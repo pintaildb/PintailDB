@@ -12,14 +12,17 @@ An analytical SQL database engine: a port of [the C++ baseline](third_party/cpp-
     `UnifiedFormat`, and `DataChunk`;
   - the vectorized executors (unary/binary, nullable and fallible variants, string variants,
     and selection for filters);
-  - `Value` and the C++ baseline-exact VARCHAR rendering of numbers, decimals and blobs.
+  - temporal types (`Date`, `Time`, `TimeTz`, `Timestamp` and the `_S`/`_MS`/`_NS`/`TZ`
+    variants), with the C++ baseline's parsing and formatting, plus interval formatting and UUIDs;
+  - The C++ baseline's hash functions (bit-for-bit, checked against `hash()`), for scalars and vectors;
+  - `Value` and the C++ baseline-exact VARCHAR rendering of every scalar type.
 - `crates/duckrs`: the public API surface (`Database`, `Connection`). Every query returns
   `Not implemented Error`.
 - `tools/sqllogictest`: a port of the C++ baseline's sqllogictest runner. It runs the C++ baseline `.test` corpus
   against duckrs, or against the C++ baseline library as a reference.
 
-Still to do in Phase 1: date/time/timestamp types and their formatting, hashing, the row layout
-(`TupleDataCollection`), `ColumnDataCollection`, sorting, and the binary serializer.
+Still to do in Phase 1: the row layout (`TupleDataCollection`), `ColumnDataCollection`, sorting,
+the binary serializer, interval parsing, and hashing of LIST/ARRAY values.
 
 The full roadmap is in [`../RUST_PORT_PLAN.md`](../RUST_PORT_PLAN.md).
 
