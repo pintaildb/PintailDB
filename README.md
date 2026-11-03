@@ -31,8 +31,10 @@ An analytical SQL database engine: a port of [the C++ baseline](third_party/cpp-
   exactly like the C++ baseline's `ToString`. It covers every statement in the C++ baseline's grammar (SELECT with
   every expression form, DML, DDL, utility statements, PIVOT, MERGE, MATCH_RECOGNIZE, external
   resources, ...): all 94.8k corpus statements that parse also transform, and their renderings
-  parse again (CI gate). Remaining Phase 2 work: parser speed and rejecting the invalid
-  statements the C++ baseline's transformer rejects (56.57% of the corpus's must-fail statements today).
+  parse again (CI gate). It rejects 88.57% of the statements the corpus expects a parser error
+  for (CI gate); the rest are raised by the C++ baseline's binder or at run time, so they arrive with
+  later phases. Expression depth is limited like the C++ baseline (`max_expression_depth`). Remaining
+  Phase 2 work: parser speed.
 - `crates/duckrs`: the public API surface (`Database`, `Connection`). Every query returns
   `Not implemented Error`.
 - `tools/sqllogictest`: a port of the C++ baseline's sqllogictest runner. It runs the C++ baseline `.test` corpus
