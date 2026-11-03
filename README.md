@@ -15,14 +15,18 @@ An analytical SQL database engine: a port of [the C++ baseline](third_party/cpp-
   - temporal types (`Date`, `Time`, `TimeTz`, `Timestamp` and the `_S`/`_MS`/`_NS`/`TZ`
     variants), with the C++ baseline's parsing and formatting, plus interval formatting and UUIDs;
   - The C++ baseline's hash functions (bit-for-bit, checked against `hash()`), for scalars and vectors;
-  - `Value` and the C++ baseline-exact VARCHAR rendering of every scalar type.
+  - `Value` and the C++ baseline-exact VARCHAR rendering of every scalar type;
+  - vector copy, `ColumnDataCollection` (chunked columnar row buffer), and the C++ baseline's row format
+    (`TupleDataLayout`, `TupleDataCollection`, `RowMatcher`) for hash tables and aggregation;
+  - The C++ baseline's comparison semantics (NaN ordering, NULL-aware `DISTINCT FROM`).
 - `crates/duckrs`: the public API surface (`Database`, `Connection`). Every query returns
   `Not implemented Error`.
 - `tools/sqllogictest`: a port of the C++ baseline's sqllogictest runner. It runs the C++ baseline `.test` corpus
   against duckrs, or against the C++ baseline library as a reference.
 
-Still to do in Phase 1: the row layout (`TupleDataCollection`), `ColumnDataCollection`, sorting,
-the binary serializer, interval parsing, and hashing of LIST/ARRAY values.
+Still to do in Phase 1: sorting, the binary serializer, interval parsing, and LIST/ARRAY support
+in hashing and the row format. `ColumnDataCollection` and `TupleDataCollection` are in-memory;
+spilling to disk comes with the buffer manager (Phase 9).
 
 The full roadmap is in [`../RUST_PORT_PLAN.md`](../RUST_PORT_PLAN.md).
 
