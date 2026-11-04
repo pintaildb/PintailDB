@@ -1,6 +1,8 @@
 // Ported from cpp-baseline/src/common/types.cpp and cpp-baseline/src/include/pintaildb/common/types.hpp
 // @ rust-port-baseline
 
+pub mod bignum;
+pub mod bit;
 mod date;
 mod date_part;
 mod identifier;
