@@ -2,3 +2,5 @@
 /sqllogictest-results
 *.pintaildb
 *.wal
+
+.idea
