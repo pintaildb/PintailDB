@@ -1502,6 +1502,10 @@ impl Binder<'_> {
                 if entry.is_err() && name.qualification.is_empty() && Self::is_system_table(&name.name) {
                     return self.bind_system_table(table_ref, &name.name);
                 }
+                // the `pintaildb_logs` view of `default_views.cpp`
+                if entry.is_err() && name.qualification.is_empty() && name.name.eq_ignore_ascii_case("pintaildb_logs") {
+                    return self.bind_log_table("pintaildb_logs", true, table_ref);
+                }
                 let table = match entry? {
                     TableOrView::Table(table) => table,
                     TableOrView::View(view) => return self.bind_view(table_ref, view),
@@ -1735,6 +1739,9 @@ impl Binder<'_> {
         let name = call.name.name.to_lowercase();
         if name == "pintaildb_settings" {
             return self.bind_pintaildb_settings(call, table_ref);
+        }
+        if name == "pintaildb_logs" || name == "pintaildb_log_contexts" {
+            return self.bind_pintaildb_logs(&name, call, table_ref);
         }
         if name == "pragma_storage_info" {
             return self.bind_storage_info(call, table_ref);
