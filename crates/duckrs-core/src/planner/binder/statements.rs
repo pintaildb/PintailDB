@@ -3018,6 +3018,14 @@ impl Binder<'_> {
         if name == "pintaildb_settings" {
             return self.bind_pintaildb_settings(call, table_ref).map(|op| table_function_rows(op, &name));
         }
+        if matches!(
+            name.as_str(),
+            "pintaildb_secrets" | "pintaildb_secret_types" | "pintaildb_secret_type_parameters" | "which_secret"
+        ) {
+            return self
+                .bind_secret_function(&name, call, table_ref)
+                .map(|op| table_function_rows(op, &name));
+        }
         if name == "pintaildb_logs" || name == "pintaildb_log_contexts" {
             return self.bind_pintaildb_logs(&name, call, table_ref).map(|op| table_function_rows(op, &name));
         }
