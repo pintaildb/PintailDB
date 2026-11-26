@@ -429,4 +429,48 @@ handles! {
     pintaildb_error_data = _pintaildb_error_data;
     pintaildb_vector = _pintaildb_vector;
     pintaildb_selection_vector = _pintaildb_selection_vector;
+    pintaildb_expression = _pintaildb_expression;
+    pintaildb_function_info = _pintaildb_function_info;
+    pintaildb_bind_info = _pintaildb_bind_info;
+    pintaildb_init_info = _pintaildb_init_info;
+    pintaildb_scalar_function = _pintaildb_scalar_function;
+    pintaildb_scalar_function_set = _pintaildb_scalar_function_set;
+    pintaildb_aggregate_function = _pintaildb_aggregate_function;
+    pintaildb_aggregate_function_set = _pintaildb_aggregate_function_set;
+    pintaildb_aggregate_state = _pintaildb_aggregate_state;
+    pintaildb_table_function = _pintaildb_table_function;
 }
+
+/// The callbacks of the user-defined functions. A null function pointer is `None`.
+pub type pintaildb_delete_callback_t = Option<unsafe extern "C" fn(data: *mut c_void)>;
+pub type pintaildb_copy_callback_t = Option<unsafe extern "C" fn(data: *mut c_void) -> *mut c_void>;
+pub type pintaildb_scalar_function_bind_t = Option<unsafe extern "C" fn(info: pintaildb_bind_info)>;
+pub type pintaildb_scalar_function_init_t = Option<unsafe extern "C" fn(info: pintaildb_init_info)>;
+pub type pintaildb_scalar_function_t =
+    Option<unsafe extern "C" fn(info: pintaildb_function_info, input: pintaildb_data_chunk, output: pintaildb_vector)>;
+pub type pintaildb_aggregate_state_size = Option<unsafe extern "C" fn(info: pintaildb_function_info) -> idx_t>;
+pub type pintaildb_aggregate_init_t = Option<unsafe extern "C" fn(info: pintaildb_function_info, state: pintaildb_aggregate_state)>;
+pub type pintaildb_aggregate_destroy_t = Option<unsafe extern "C" fn(states: *mut pintaildb_aggregate_state, count: idx_t)>;
+pub type pintaildb_aggregate_update_t = Option<
+    unsafe extern "C" fn(info: pintaildb_function_info, input: pintaildb_data_chunk, states: *mut pintaildb_aggregate_state),
+>;
+pub type pintaildb_aggregate_combine_t = Option<
+    unsafe extern "C" fn(
+        info: pintaildb_function_info,
+        source: *mut pintaildb_aggregate_state,
+        target: *mut pintaildb_aggregate_state,
+        count: idx_t,
+    ),
+>;
+pub type pintaildb_aggregate_finalize_t = Option<
+    unsafe extern "C" fn(
+        info: pintaildb_function_info,
+        source: *mut pintaildb_aggregate_state,
+        result: pintaildb_vector,
+        count: idx_t,
+        offset: idx_t,
+    ),
+>;
+pub type pintaildb_table_function_bind_t = Option<unsafe extern "C" fn(info: pintaildb_bind_info)>;
+pub type pintaildb_table_function_init_t = Option<unsafe extern "C" fn(info: pintaildb_init_info)>;
+pub type pintaildb_table_function_t = Option<unsafe extern "C" fn(info: pintaildb_function_info, output: pintaildb_data_chunk)>;
