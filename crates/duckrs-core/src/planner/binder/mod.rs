@@ -32,6 +32,7 @@ mod statements;
 mod table_constraints;
 mod table_functions;
 mod tpc;
+mod user_functions;
 pub use table_functions::named_argument;
 mod window;
 
@@ -746,6 +747,9 @@ pub struct SessionValues {
     pub connection_count: u64,
     /// `pintaildb_approx_database_count()`
     pub approx_database_count: u64,
+    /// the functions the client registered (`pintaildb_register_scalar_function`, ...), which the C++ baseline has in its
+    /// system catalog
+    pub user_functions: Option<Arc<crate::function::udf::UserFunctions>>,
 }
 
 /// A row of `pintaildb_prepared_statements()`.
