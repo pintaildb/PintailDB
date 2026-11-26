@@ -740,6 +740,10 @@ pub struct SessionValues {
     pub attached_catalog: AttachedCatalogLookup,
     /// `pintaildb_prepared_statements()`: the connection's prepared statements
     pub prepared_statements: Vec<PreparedStatementRow>,
+    /// `pintaildb_connection_count()`
+    pub connection_count: u64,
+    /// `pintaildb_approx_database_count()`
+    pub approx_database_count: u64,
 }
 
 /// A row of `pintaildb_prepared_statements()`.
