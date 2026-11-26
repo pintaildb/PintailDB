@@ -146,7 +146,7 @@ pub unsafe extern "C" fn pintaildb_create_map_type(key_type: pintaildb_logical_t
 #[unsafe(no_mangle)]
 pub extern "C" fn pintaildb_create_decimal_type(width: u8, scale: u8) -> pintaildb_logical_type {
     // `Decimal::IsValidWidthScale`
-    if width < 1 || width > 38 || scale > width {
+    if !(1..=38).contains(&width) || scale > width {
         return std::ptr::null_mut();
     }
     new_type(LogicalType::decimal(width, scale))
