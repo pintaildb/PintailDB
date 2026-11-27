@@ -226,10 +226,11 @@ pub unsafe extern "C" fn pintaildb_register_cast_function(
             extra: cast.extra.clone(),
         }),
     };
-    match ffi::guard(None, || Some(connection.lock().register_cast(user_cast))) {
-        Some(()) => PintailDBSuccess,
-        None => PintailDBError,
-    }
+    let registered = ffi::guard(false, || {
+        connection.lock().register_cast(user_cast);
+        true
+    });
+    if registered { PintailDBSuccess } else { PintailDBError }
 }
 
 #[unsafe(no_mangle)]
