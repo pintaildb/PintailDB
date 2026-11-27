@@ -474,3 +474,11 @@ pub type pintaildb_aggregate_finalize_t = Option<
 pub type pintaildb_table_function_bind_t = Option<unsafe extern "C" fn(info: pintaildb_bind_info)>;
 pub type pintaildb_table_function_init_t = Option<unsafe extern "C" fn(info: pintaildb_init_info)>;
 pub type pintaildb_table_function_t = Option<unsafe extern "C" fn(info: pintaildb_function_info, output: pintaildb_data_chunk)>;
+
+handles! {
+    pintaildb_replacement_scan_info = _pintaildb_replacement_scan_info;
+}
+
+/// The callback of a replacement scan (`pintaildb_add_replacement_scan`).
+pub type pintaildb_replacement_callback_t =
+    Option<unsafe extern "C" fn(info: pintaildb_replacement_scan_info, table_name: *const c_char, data: *mut c_void)>;
