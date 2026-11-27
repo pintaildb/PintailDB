@@ -216,7 +216,7 @@ pub unsafe extern "C" fn pintaildb_register_cast_function(
     if contains_invalid_or_any(source) || contains_invalid_or_any(target) {
         return PintailDBError;
     }
-    let ConnectionWrapper { connection } = connection;
+    let ConnectionWrapper { connection, .. } = connection;
     let user_cast = UserCast {
         source: source.clone(),
         target: target.clone(),
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn pintaildb_register_logical_type(
     if contains_invalid_or_any(ty) {
         return PintailDBError;
     }
-    let ConnectionWrapper { connection } = connection;
+    let ConnectionWrapper { connection, .. } = connection;
     match ffi::guard(None, || Some(connection.lock().register_type(name, ty.clone()))) {
         Some(Ok(())) => PintailDBSuccess,
         _ => PintailDBError,

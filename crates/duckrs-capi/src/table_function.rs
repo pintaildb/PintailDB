@@ -328,7 +328,7 @@ pub unsafe extern "C" fn pintaildb_register_table_function(
     else {
         return PintailDBError;
     };
-    let ConnectionWrapper { connection } = connection;
+    let ConnectionWrapper { connection, .. } = connection;
     if function.name.is_empty() {
         return PintailDBError;
     }

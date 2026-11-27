@@ -551,7 +551,7 @@ unsafe fn register(connection: pintaildb_connection, name: &str, functions: &[Sc
     let Some(connection) = (unsafe { ffi::get::<_pintaildb_connection>(connection) }) else {
         return PintailDBError;
     };
-    let ConnectionWrapper { connection } = connection;
+    let ConnectionWrapper { connection, .. } = connection;
     let Some(overloads) = functions.iter().map(|f| overload(name, f)).collect::<Option<Vec<_>>>() else {
         return PintailDBError;
     };
