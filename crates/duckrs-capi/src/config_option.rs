@@ -73,8 +73,9 @@ pub unsafe extern "C" fn pintaildb_config_option_set_type(option: pintaildb_conf
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_config_option_set_default_value(option: pintaildb_config_option, value: pintaildb_value) {
     // SAFETY: C passes a live option and a live value.
-    let (Some(option), Some(value)) = (unsafe { option_mut(option) }, unsafe { ffi::get::<_pintaildb_value>(value) })
-    else {
+    let (Some(option), Some(value)) = (unsafe { option_mut(option) }, unsafe {
+        ffi::get::<_pintaildb_value>(value)
+    }) else {
         return;
     };
     // without a type, the option takes the value's; else the value is cast to it (`DefaultCastAs`, which throws)
@@ -166,7 +167,9 @@ pub unsafe extern "C" fn pintaildb_client_context_get_config_option(
 ) -> pintaildb_value {
     // SAFETY: C passes a live client context and a NUL-terminated name.
     let (Some(ClientContextWrapper { connection_id }), Some(name)) =
-        (unsafe { ffi::get::<_pintaildb_client_context>(context) }, unsafe { ffi::c_str(name) })
+        (unsafe { ffi::get::<_pintaildb_client_context>(context) }, unsafe {
+            ffi::c_str(name)
+        })
     else {
         return std::ptr::null_mut();
     };

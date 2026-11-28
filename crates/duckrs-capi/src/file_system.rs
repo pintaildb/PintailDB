@@ -209,7 +209,9 @@ pub unsafe extern "C" fn pintaildb_destroy_file_handle(file: *mut pintaildb_file
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_file_handle_error_data(file: pintaildb_file_handle) -> pintaildb_error_data {
     // SAFETY: C passes a live file handle, or none.
-    let error = unsafe { ffi::get(file) }.map(|file| file.error.clone()).unwrap_or_default();
+    let error = unsafe { ffi::get(file) }
+        .map(|file| file.error.clone())
+        .unwrap_or_default();
     ffi::into_handle(error)
 }
 

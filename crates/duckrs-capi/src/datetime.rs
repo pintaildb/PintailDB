@@ -68,7 +68,11 @@ pub extern "C" fn pintaildb_to_time(time: pintaildb_time_struct) -> pintaildb_ti
 pub extern "C" fn pintaildb_from_timestamp(ts: pintaildb_timestamp) -> pintaildb_timestamp_struct {
     let timestamp = Timestamp(ts.micros);
     // an infinite timestamp has no time of day: it gets the parts of the infinite date
-    let time = if timestamp.is_finite() { timestamp.time() } else { Time(0) };
+    let time = if timestamp.is_finite() {
+        timestamp.time()
+    } else {
+        Time(0)
+    };
     pintaildb_timestamp_struct {
         date: pintaildb_from_date(pintaildb_date {
             days: timestamp.date().0,
@@ -146,7 +150,9 @@ pub extern "C" fn pintaildb_double_to_decimal(value: f64, width: u8, scale: u8) 
     if scale > width || width > 38 || width == 0 {
         return pintaildb_decimal::default();
     }
-    let cast = crate::ffi::guard(None, || duckrs::cast_value(&Value::double(value), &LogicalType::decimal(width, scale)).ok());
+    let cast = crate::ffi::guard(None, || {
+        duckrs::cast_value(&Value::double(value), &LogicalType::decimal(width, scale)).ok()
+    });
     match cast.as_ref().map(Value::data) {
         Some(ValueData::Null) | None => pintaildb_decimal::default(),
         Some(_) => pintaildb_decimal {
