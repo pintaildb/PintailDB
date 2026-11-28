@@ -482,3 +482,68 @@ handles! {
 /// The callback of a replacement scan (`pintaildb_add_replacement_scan`).
 pub type pintaildb_replacement_callback_t =
     Option<unsafe extern "C" fn(info: pintaildb_replacement_scan_info, table_name: *const c_char, data: *mut c_void)>;
+
+pub type pintaildb_file_flag = u32;
+pub const PINTAILDB_FILE_FLAG_INVALID: pintaildb_file_flag = 0;
+pub const PINTAILDB_FILE_FLAG_READ: pintaildb_file_flag = 1;
+pub const PINTAILDB_FILE_FLAG_WRITE: pintaildb_file_flag = 2;
+pub const PINTAILDB_FILE_FLAG_CREATE: pintaildb_file_flag = 3;
+pub const PINTAILDB_FILE_FLAG_CREATE_NEW: pintaildb_file_flag = 4;
+pub const PINTAILDB_FILE_FLAG_APPEND: pintaildb_file_flag = 5;
+
+pub type pintaildb_config_option_scope = u32;
+pub const PINTAILDB_CONFIG_OPTION_SCOPE_INVALID: pintaildb_config_option_scope = 0;
+pub const PINTAILDB_CONFIG_OPTION_SCOPE_LOCAL: pintaildb_config_option_scope = 1;
+pub const PINTAILDB_CONFIG_OPTION_SCOPE_SESSION: pintaildb_config_option_scope = 2;
+pub const PINTAILDB_CONFIG_OPTION_SCOPE_GLOBAL: pintaildb_config_option_scope = 3;
+
+pub type pintaildb_catalog_entry_type = u32;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_INVALID: pintaildb_catalog_entry_type = 0;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_TABLE: pintaildb_catalog_entry_type = 1;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_SCHEMA: pintaildb_catalog_entry_type = 2;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_VIEW: pintaildb_catalog_entry_type = 3;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_INDEX: pintaildb_catalog_entry_type = 4;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_PREPARED_STATEMENT: pintaildb_catalog_entry_type = 5;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_SEQUENCE: pintaildb_catalog_entry_type = 6;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_COLLATION: pintaildb_catalog_entry_type = 7;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_TYPE: pintaildb_catalog_entry_type = 8;
+pub const PINTAILDB_CATALOG_ENTRY_TYPE_DATABASE: pintaildb_catalog_entry_type = 9;
+
+handles! {
+    pintaildb_config_option = _pintaildb_config_option;
+    pintaildb_create_type_info = _pintaildb_create_type_info;
+    pintaildb_profiling_info = _pintaildb_profiling_info;
+    pintaildb_file_open_options = _pintaildb_file_open_options;
+    pintaildb_file_system = _pintaildb_file_system;
+    pintaildb_file_handle = _pintaildb_file_handle;
+    pintaildb_catalog = _pintaildb_catalog;
+    pintaildb_catalog_entry = _pintaildb_catalog_entry;
+    pintaildb_cast_function = _pintaildb_cast_function;
+    pintaildb_copy_function = _pintaildb_copy_function;
+    pintaildb_copy_function_bind_info = _pintaildb_copy_function_bind_info;
+    pintaildb_copy_function_global_init_info = _pintaildb_copy_function_global_init_info;
+    pintaildb_copy_function_sink_info = _pintaildb_copy_function_sink_info;
+    pintaildb_copy_function_finalize_info = _pintaildb_copy_function_finalize_info;
+    pintaildb_log_storage = _pintaildb_log_storage;
+}
+
+/// `pintaildb_task_state`: an opaque pointer.
+pub type pintaildb_task_state = *mut c_void;
+
+pub type pintaildb_cast_function_t = Option<
+    unsafe extern "C" fn(info: pintaildb_function_info, count: idx_t, input: pintaildb_vector, output: pintaildb_vector) -> bool,
+>;
+pub type pintaildb_copy_function_bind_t = Option<unsafe extern "C" fn(info: pintaildb_copy_function_bind_info)>;
+pub type pintaildb_copy_function_global_init_t = Option<unsafe extern "C" fn(info: pintaildb_copy_function_global_init_info)>;
+pub type pintaildb_copy_function_sink_t =
+    Option<unsafe extern "C" fn(info: pintaildb_copy_function_sink_info, input: pintaildb_data_chunk)>;
+pub type pintaildb_copy_function_finalize_t = Option<unsafe extern "C" fn(info: pintaildb_copy_function_finalize_info)>;
+pub type pintaildb_logger_write_log_entry_t = Option<
+    unsafe extern "C" fn(
+        extra_data: *mut c_void,
+        timestamp: *mut pintaildb_timestamp,
+        level: *const c_char,
+        log_type: *const c_char,
+        log_message: *const c_char,
+    ),
+>;
