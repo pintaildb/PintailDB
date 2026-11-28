@@ -275,7 +275,9 @@ fn scans_of_tables_in_place_answer_as_in_pintaildb() {
                 }
             };
             if actual != expected {
-                failures.push(format!("{file}: {query}\n  pintail: {actual:?}\n  PintailDB: {expected:?}"));
+                failures.push(format!(
+                    "{file}: {query}\n  pintail: {actual:?}\n  PintailDB: {expected:?}"
+                ));
             }
         }
     }
