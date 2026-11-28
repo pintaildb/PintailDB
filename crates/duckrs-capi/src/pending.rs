@@ -107,7 +107,9 @@ pub unsafe extern "C" fn pintaildb_pending_execute_task(pending_result: pintaild
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_pending_execute_check_state(pending_result: pintaildb_pending_result) -> pintaildb_pending_state {
+pub unsafe extern "C" fn pintaildb_pending_execute_check_state(
+    pending_result: pintaildb_pending_result,
+) -> pintaildb_pending_state {
     // SAFETY: C passes a live pending result.
     unsafe { state(pending_result) }
 }
@@ -127,8 +129,9 @@ pub unsafe extern "C" fn pintaildb_execute_pending(
     out_result: *mut pintaildb_result,
 ) -> pintaildb_state {
     // SAFETY: C passes a live pending result and where to write the result.
-    let (Some(pending), Some(out)) = (unsafe { ffi::get_mut(pending_result) }, unsafe { ffi::reference_mut(out_result) })
-    else {
+    let (Some(pending), Some(out)) = (unsafe { ffi::get_mut(pending_result) }, unsafe {
+        ffi::reference_mut(out_result)
+    }) else {
         return PintailDBError;
     };
     *out = pintaildb_result::zeroed();

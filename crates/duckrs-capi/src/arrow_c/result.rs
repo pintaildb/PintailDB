@@ -10,7 +10,9 @@
 use super::export;
 use super::options::ArrowOptions;
 use super::raw::ArrowSchema;
-use super::{_pintaildb_arrow, ArrowArray, pintaildb_arrow, pintaildb_arrow_array, pintaildb_arrow_schema, write_array, write_schema};
+use super::{
+    _pintaildb_arrow, ArrowArray, pintaildb_arrow, pintaildb_arrow_array, pintaildb_arrow_schema, write_array, write_schema,
+};
 use crate::error::c_string;
 use crate::ffi::{self, Handle};
 use crate::types::*;
@@ -162,7 +164,10 @@ pub unsafe extern "C" fn pintaildb_query_arrow(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_query_arrow_schema(result: pintaildb_arrow, out_schema: *mut pintaildb_arrow_schema) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_query_arrow_schema(
+    result: pintaildb_arrow,
+    out_schema: *mut pintaildb_arrow_schema,
+) -> pintaildb_state {
     if out_schema.is_null() {
         return PintailDBSuccess;
     }
@@ -187,7 +192,10 @@ pub unsafe extern "C" fn pintaildb_query_arrow_schema(result: pintaildb_arrow, o
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_query_arrow_array(result: pintaildb_arrow, out_array: *mut pintaildb_arrow_array) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_query_arrow_array(
+    result: pintaildb_arrow,
+    out_array: *mut pintaildb_arrow_array,
+) -> pintaildb_state {
     if out_array.is_null() {
         return PintailDBSuccess;
     }
@@ -195,10 +203,9 @@ pub unsafe extern "C" fn pintaildb_query_arrow_array(result: pintaildb_arrow, ou
     let Some(result) = (unsafe { ffi::get_mut(result) }) else {
         return PintailDBError;
     };
-    let next = ffi::guard(
-        Err(Error::new(ErrorKind::Internal, "Unknown error in Fetch")),
-        || result.next_array(),
-    );
+    let next = ffi::guard(Err(Error::new(ErrorKind::Internal, "Unknown error in Fetch")), || {
+        result.next_array()
+    });
     let array = match next {
         Ok(Some(array)) => array,
         Ok(None) => return PintailDBSuccess,
@@ -270,7 +277,9 @@ pub unsafe extern "C" fn pintaildb_execute_prepared_arrow(
     if out_result.is_null() {
         return PintailDBError;
     }
-    let options = ffi::guard(ArrowOptions::default(), || ArrowOptions::of(&wrapper.connection().lock()));
+    let options = ffi::guard(ArrowOptions::default(), || {
+        ArrowOptions::of(&wrapper.connection().lock())
+    });
     let Some((result, properties)) = wrapper.run() else {
         return PintailDBError;
     };
@@ -290,7 +299,9 @@ pub unsafe extern "C" fn pintaildb_prepared_arrow_schema(
     let Some(wrapper) = (unsafe { crate::prepared::prepared_wrapper(prepared) }) else {
         return PintailDBError;
     };
-    let options = ffi::guard(ArrowOptions::default(), || ArrowOptions::of(&wrapper.connection().lock()));
+    let options = ffi::guard(ArrowOptions::default(), || {
+        ArrowOptions::of(&wrapper.connection().lock())
+    });
     // Every parameter is of type UNKNOWN, which is NULL in Arrow ('AdbcStatementGetParameterSchema')
     let count = wrapper.parameter_count();
     let types = vec![LogicalType::SQLNULL; count];
