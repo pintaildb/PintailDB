@@ -1,6 +1,6 @@
 //! A Rust port of the C++ baseline's sqllogictest runner (`cpp-baseline/test/sqlite`).
 //!
-//! It runs the `.test` corpus from a C++ baseline checkout against any [`engine::Engine`]: duckrs
+//! It runs the `.test` corpus from a C++ baseline checkout against any [`engine::Engine`]: pintail
 //! itself, or (with the `reference` feature) the C++ baseline library, which validates the
 //! harness and serves as the oracle for differential testing.
 
