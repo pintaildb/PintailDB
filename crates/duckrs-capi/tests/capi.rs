@@ -190,7 +190,10 @@ fn prepared_statements() {
         pintaildb_free(name.cast_mut().cast());
         let mut index = 0;
         let high = CString::new("HIGH").unwrap();
-        assert_eq!(pintaildb_bind_parameter_index(stmt, &mut index, high.as_ptr()), PintailDBSuccess);
+        assert_eq!(
+            pintaildb_bind_parameter_index(stmt, &mut index, high.as_ptr()),
+            PintailDBSuccess
+        );
         assert_eq!(index, 2);
         assert_eq!(pintaildb_bind_int32(stmt, 1, 3), PintailDBSuccess);
         assert_eq!(pintaildb_bind_int64(stmt, 2, 7), PintailDBSuccess);
@@ -219,7 +222,10 @@ fn appenders() {
     let table = CString::new("t").unwrap();
     // SAFETY: the appender `pintaildb_appender_create` makes.
     unsafe {
-        assert_eq!(pintaildb_appender_create(db.con, null(), table.as_ptr(), &mut appender), PintailDBSuccess);
+        assert_eq!(
+            pintaildb_appender_create(db.con, null(), table.as_ptr(), &mut appender),
+            PintailDBSuccess
+        );
         assert_eq!(pintaildb_appender_column_count(appender), 3);
         for i in 0..5000 {
             let s = CString::new(format!("v{i}")).unwrap();
@@ -230,7 +236,10 @@ fn appenders() {
         }
         assert_eq!(pintaildb_append_int64(appender, 1), PintailDBSuccess);
         assert_eq!(pintaildb_appender_end_row(appender), PintailDBError);
-        assert_eq!(text(pintaildb_appender_error(appender)), "Call to EndRow before all columns have been appended to!");
+        assert_eq!(
+            text(pintaildb_appender_error(appender)),
+            "Call to EndRow before all columns have been appended to!"
+        );
         assert_eq!(pintaildb_append_null(appender), PintailDBSuccess);
         assert_eq!(pintaildb_append_double(appender, 1.0), PintailDBSuccess);
         assert_eq!(pintaildb_append_null(appender), PintailDBError);
@@ -247,7 +256,10 @@ fn appenders() {
         assert_eq!(pintaildb_value_int64(&mut result, 3, 0), 5000);
         pintaildb_destroy_result(&mut result);
         let missing = CString::new("missing").unwrap();
-        assert_eq!(pintaildb_appender_create(db.con, null(), missing.as_ptr(), &mut appender), PintailDBError);
+        assert_eq!(
+            pintaildb_appender_create(db.con, null(), missing.as_ptr(), &mut appender),
+            PintailDBError
+        );
         assert!(!pintaildb_appender_error(appender).is_null());
         pintaildb_appender_destroy(&mut appender);
     }
@@ -279,10 +291,29 @@ fn values_types_and_dates() {
             pintaildb_destroy_logical_type(ty);
         }
 
-        let date = pintaildb_to_date(pintaildb_date_struct { year: 2024, month: 2, day: 29 });
+        let date = pintaildb_to_date(pintaildb_date_struct {
+            year: 2024,
+            month: 2,
+            day: 29,
+        });
         assert_eq!(date.days, 19782);
-        assert_eq!(pintaildb_from_date(date), pintaildb_date_struct { year: 2024, month: 2, day: 29 });
-        assert_eq!(pintaildb_to_date(pintaildb_date_struct { year: 2023, month: 2, day: 29 }).days, 0);
+        assert_eq!(
+            pintaildb_from_date(date),
+            pintaildb_date_struct {
+                year: 2024,
+                month: 2,
+                day: 29
+            }
+        );
+        assert_eq!(
+            pintaildb_to_date(pintaildb_date_struct {
+                year: 2023,
+                month: 2,
+                day: 29
+            })
+            .days,
+            0
+        );
         let time = pintaildb_from_time(pintaildb_time { micros: 3_723_000_004 });
         assert_eq!((time.hour, time.min, time.sec, time.micros), (1, 2, 3, 4));
         assert_eq!(pintaildb_hugeint_to_double(pintaildb_double_to_hugeint(-1e20)), -1e20);

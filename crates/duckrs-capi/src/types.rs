@@ -449,7 +449,8 @@ pub type pintaildb_scalar_function_init_t = Option<unsafe extern "C" fn(info: pi
 pub type pintaildb_scalar_function_t =
     Option<unsafe extern "C" fn(info: pintaildb_function_info, input: pintaildb_data_chunk, output: pintaildb_vector)>;
 pub type pintaildb_aggregate_state_size = Option<unsafe extern "C" fn(info: pintaildb_function_info) -> idx_t>;
-pub type pintaildb_aggregate_init_t = Option<unsafe extern "C" fn(info: pintaildb_function_info, state: pintaildb_aggregate_state)>;
+pub type pintaildb_aggregate_init_t =
+    Option<unsafe extern "C" fn(info: pintaildb_function_info, state: pintaildb_aggregate_state)>;
 pub type pintaildb_aggregate_destroy_t = Option<unsafe extern "C" fn(states: *mut pintaildb_aggregate_state, count: idx_t)>;
 pub type pintaildb_aggregate_update_t = Option<
     unsafe extern "C" fn(info: pintaildb_function_info, input: pintaildb_data_chunk, states: *mut pintaildb_aggregate_state),

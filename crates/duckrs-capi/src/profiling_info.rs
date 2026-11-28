@@ -45,7 +45,10 @@ pub unsafe extern "C" fn pintaildb_get_profiling_info(connection: pintaildb_conn
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_profiling_info_get_value(info: pintaildb_profiling_info, key: *const c_char) -> pintaildb_value {
+pub unsafe extern "C" fn pintaildb_profiling_info_get_value(
+    info: pintaildb_profiling_info,
+    key: *const c_char,
+) -> pintaildb_value {
     // SAFETY: C passes a live profiling info and a NUL-terminated key.
     let (Some(node), Some(key)) = (unsafe { ffi::get(info) }, unsafe { ffi::c_str(key) }) else {
         return std::ptr::null_mut();
@@ -104,7 +107,10 @@ pub unsafe extern "C" fn pintaildb_profiling_info_get_child_count(info: pintaild
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_profiling_info_get_child(info: pintaildb_profiling_info, index: idx_t) -> pintaildb_profiling_info {
+pub unsafe extern "C" fn pintaildb_profiling_info_get_child(
+    info: pintaildb_profiling_info,
+    index: idx_t,
+) -> pintaildb_profiling_info {
     // SAFETY: C passes a live profiling info.
     let Some(node) = (unsafe { ffi::get(info) }) else {
         return std::ptr::null_mut();
