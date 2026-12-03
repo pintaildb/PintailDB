@@ -3686,6 +3686,11 @@ impl Binder<'_> {
                 .bind_external_resource_function(&name, call, table_ref)
                 .map(|op| table_function_rows(op, &name));
         }
+        if super::autocomplete::AUTOCOMPLETE_FUNCTIONS.contains(&name.as_str()) {
+            return self
+                .bind_autocomplete_function(&name, call, table_ref)
+                .map(|op| table_function_rows(op, &name));
+        }
         if name == "pintaildb_logs" || name == "pintaildb_log_contexts" {
             return self
                 .bind_pintaildb_logs(&name, call, table_ref)
