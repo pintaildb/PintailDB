@@ -563,9 +563,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
     (`CTERefPruner`, `ColumnBindingReplacer` of the RHS only), so `column_count` follows
     (`materialized_cte_column_count`; column counts and results checked against the C++ reference CLI). Not with a
     subquery plan or a recursive CTE in the plan, nor when the CTE's output is a reader's (`readers_visible_in_output`)
-  - [ ] table indexes are not unique after the CTE filter pushdown: a reader of a materialized CTE and a projection
-    in its definition can share one, which a renumbering by binding over the whole plan
-    (`unused_columns`' `WINDOW_RENUMBERING`) would apply to both
+  - [x] table indexes stay unique after the CTE filter pushdown: the filter pushdown it runs on a CTE's definition
+    numbers the projections it adds from the whole plan (`binder.GenerateTableIndex()`), not from the highest index
+    of the definition, which a reader of the CTE could have; checked by `crates/pintail/tests/table_indexes.rs`. A
+    survey of the optimizer, CTE, subquery, join, TPC-H, aggregate and window tests, checking after every pass, found
+    no other pass that makes a duplicate
+  - [ ] the binder gives a recursive CTE with a nested `WITH` in its recursive part (`recursive_cte_limit`, issue
+    #20838; `recursive_cte_key_finalize_reads`, `recursive_cte_large_payload`) a table index a projection or a CTE
+    scan of it also has
 - [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 9 failing of 185, 95.0% pass)
   - [ ] what the 9 still need (2026-12-02): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
     volatile aggregate filters computed in a projection below the ungrouped aggregate, which EXPLAIN shows from
