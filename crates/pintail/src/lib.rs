@@ -865,7 +865,7 @@ mod tests {
         let result = con.query("SELECT * FROM t WHERE i IN (SELECT i FROM t)").unwrap();
         assert_eq!(result.row_count(), 2);
         // what is not ported yet is a "not implemented" error (loading extensions comes after v1)
-        let err = con.query("LOAD httpfs").unwrap_err();
+        let err = con.query("LOAD spatial").unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotImplemented);
     }
 

@@ -12,7 +12,13 @@ pintail-parser.workspace = true
 pintail-tpch.workspace = true
 pintail-tpcds.workspace = true
 pintail-core.workspace = true
+pintail-httpfs = { workspace = true, optional = true }
 parking_lot.workspace = true
+
+[features]
+default = ["httpfs"]
+# the http(s):// file system (the C++ baseline's httpfs extension, built in)
+httpfs = ["dep:pintail-httpfs"]
 
 [lints]
 workspace = true

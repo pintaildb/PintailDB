@@ -256,7 +256,7 @@ impl Binder<'_> {
         let mut files = Vec::new();
         for pattern in &patterns {
             self.check_file_access(pattern)?;
-            let found = file_system::glob_or_directory(pattern, "parquet");
+            let found = file_system::try_glob_or_directory(pattern, "parquet")?;
             if found.is_empty() && !allow_empty {
                 return Err(Error::new(
                     ErrorKind::Io,

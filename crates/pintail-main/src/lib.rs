@@ -336,6 +336,29 @@ struct OpenTransactions {
     open: HashSet<u64>,
 }
 
+/// `ClientContextFileOpener`: the settings of a connection the file systems read, by name.
+#[derive(Debug, Default)]
+struct SettingsOpener(Vec<(String, Value)>);
+
+impl pintail_common::file_system::FileOpener for SettingsOpener {
+    fn setting(&self, name: &str) -> Option<Value> {
+        self.0
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// `VirtualFileSystem` of a new database: the local files, and `http(s)://` ones with the `httpfs` feature.
+fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
+    let file_system = pintail_common::file_system::VirtualFileSystem::new();
+    #[cfg(feature = "httpfs")]
+    file_system
+        .register(Arc::new(pintail_httpfs::HttpFileSystem))
+        .expect("a new file system has no HTTP file system yet");
+    Arc::new(file_system)
+}
+
 impl DatabaseInstance {
     /// What the rows of its tables in memory take, and those of the databases attached to it, counted against
     /// `memory_limit` as IN_MEMORY_TABLE (C++ keeps them in blocks of the buffer manager), within the part of the
@@ -381,7 +404,7 @@ impl DatabaseInstance {
             detached: AtomicBool::new(false),
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
-            file_system: Arc::default(),
+            file_system: new_file_system(),
             // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
             buffer_pool: storage::buffer_pool::BufferPool::new(
                 pintail_core::execution::temporary::default_memory_limit(),
@@ -2244,6 +2267,46 @@ impl ClientContext {
         settings::add_extension_option(option, &mut self.home.settings.write())
     }
 
+    /// `ClientContextFileOpener`: what the file systems read of this connection's settings, as they are when its
+    /// statement starts.
+    fn file_opener(&self) -> SettingsOpener {
+        #[cfg(feature = "httpfs")]
+        let names = pintail_httpfs::SETTINGS.iter().map(|(name, ..)| *name);
+        #[cfg(not(feature = "httpfs"))]
+        let names = std::iter::empty::<&str>();
+        SettingsOpener(
+            names
+                .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
+                .collect(),
+        )
+    }
+
+    /// `LoadInternal` of the httpfs extension (`HTTPSettings::Register`): its settings, once per database. Its file
+    /// system is there from the start, as C++ autoloads the extension at the first `http(s)://` path.
+    #[cfg(feature = "httpfs")]
+    fn load_httpfs(&self) -> Result<()> {
+        if self.lookup_setting("http_timeout").is_some() {
+            return Ok(());
+        }
+        for (name, ty, default, description) in pintail_httpfs::SETTINGS {
+            let (ty, default_value) = match *ty {
+                "UBIGINT" => (LogicalType::UBIGINT, Value::ubigint(default.parse().unwrap_or(0))),
+                "FLOAT" => (LogicalType::FLOAT, Value::float(default.parse().unwrap_or(0.0))),
+                "BOOLEAN" => (LogicalType::BOOLEAN, Value::boolean(*default == "true")),
+                _ => (LogicalType::VARCHAR, Value::varchar(*default)),
+            };
+            self.add_extension_option(settings::ExtensionOption {
+                name: name.to_string(),
+                description: description.to_string(),
+                ty,
+                default_value,
+                default_scope: pintail_parser::ast::SetScope::Session,
+                on_set: None,
+            })?;
+        }
+        Ok(())
+    }
+
     /// `LoadInternal` of the ICU extension: the `TimeZone` and `Calendar` options, once per database.
     fn load_icu(&self) -> Result<()> {
         use pintail_core::function::icu;
@@ -4083,7 +4146,12 @@ impl ClientContext {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string),
         );
-        pintail_core::execution::file_system::set_file_system(Some(self.db.file_system.clone()));
+        pintail_core::execution::file_system::set_file_system(Some(
+            pintail_core::execution::file_system::StatementFiles {
+                file_system: self.db.file_system.clone(),
+                opener: Arc::new(self.file_opener()),
+            },
+        ));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
@@ -5851,6 +5919,17 @@ impl ClientContext {
         if let Some(call) = configuring_select(statement) {
             return self.execute_statement(&Statement::Call(Box::new(call)));
         }
+        // `ExtensionHelper::AutoLoadExtension` from `Catalog::UnrecognizedConfigurationError`: an httpfs setting loads
+        // httpfs, which is compiled in
+        #[cfg(feature = "httpfs")]
+        if let Statement::SetVariable { name, scope, .. } | Statement::ResetVariable { name, scope } = statement
+            && *scope != pintail_parser::ast::SetScope::Variable
+            && pintail_httpfs::SETTINGS
+                .iter()
+                .any(|(setting, ..)| setting.eq_ignore_ascii_case(name))
+        {
+            self.load_httpfs()?;
+        }
         match statement {
             Statement::Export { database, info } => return self.export_database(database, info),
             // statistics here are made when they are needed, and in-memory tables have nothing to
@@ -6483,6 +6562,19 @@ impl ClientContext {
             {
                 if info.load_type == pintail_parser::ast::LoadType::Load {
                     self.load_icu()?;
+                }
+                return Ok(Self::success());
+            }
+            // httpfs is compiled in; loading it adds its settings
+            #[cfg(feature = "httpfs")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("httpfs") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_httpfs()?;
                 }
                 return Ok(Self::success());
             }

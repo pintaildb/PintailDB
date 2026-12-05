@@ -186,9 +186,9 @@ pub fn glob_match(name: &[u8], pattern: &[u8]) -> bool {
     }
 }
 
-/// `FileSystem::IsRemoteFile`, by the scheme of the path.
+/// `FileSystem::IsRemoteFile`, by the scheme of the path: any scheme but `file:`, which is local.
 pub fn is_remote(path: &str) -> bool {
-    path.contains("://")
+    path.contains("://") && !path.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
 /// A time of the file system, in microseconds since the epoch.
@@ -205,7 +205,16 @@ fn io_error(message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use super::{glob_match, is_remote};
+
+    #[test]
+    fn remote_paths() {
+        assert!(is_remote("https://host/a.parquet"));
+        assert!(is_remote("s3://bucket/a.parquet"));
+        assert!(!is_remote("file:///tmp/a.parquet"));
+        assert!(!is_remote("FILE:///tmp/a.parquet"));
+        assert!(!is_remote("/tmp/a.parquet"));
+    }
 
     #[test]
     fn patterns() {

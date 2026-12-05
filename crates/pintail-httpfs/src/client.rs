@@ -1,0 +1,406 @@
+// Ported from cpp-baseline/src/main/http/http_util.cpp (`HTTPUtil::Request`, its retries) and
+// cpp-baseline-httpfs/src/http/httpfs_httplib_client.cpp, at the pintaildb-httpfs commit ../cpp-baseline pins
+// @ rust-port-baseline
+//
+//! The HTTP client of the file systems: HTTP/1.1 over TCP, or over TLS (`tokio-rustls`, the Mozilla roots and
+//! `ca_cert_file`), on a small tokio runtime of its own. The engine's threads are not async: a request is sent on the
+//! runtime and its thread waits for the answer, which works from any thread, also one inside another runtime (the
+//! server's). Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request
+//! that fails to connect, or gets a status that may pass, is sent again (`http_retries`, waiting `http_retry_wait_ms`
+//! times `http_retry_backoff` to the power of the attempt).
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::client::conn::http1::SendRequest;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+/// `HTTPParams`: what a request is sent with, from the client's settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HttpParams {
+    /// `http_timeout`, in seconds: of each attempt, from connecting to the last byte of the body
+    pub timeout: u64,
+    /// `http_retries`
+    pub retries: u64,
+    /// `http_retry_wait_ms`
+    pub retry_wait_ms: u64,
+    /// `http_retry_backoff`
+    pub retry_backoff: f64,
+    /// `http_keep_alive`
+    pub keep_alive: bool,
+    /// `ca_cert_file`: CA certificates (PEM) trusted besides the Mozilla roots
+    pub ca_cert_file: String,
+}
+
+impl Default for HttpParams {
+    /// `HTTPParams::DEFAULT_*`.
+    fn default() -> Self {
+        Self {
+            timeout: 30,
+            retries: 3,
+            retry_wait_ms: 100,
+            retry_backoff: 4.0,
+            keep_alive: true,
+            ca_cert_file: String::new(),
+        }
+    }
+}
+
+/// `RequestType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Head,
+    Get,
+}
+
+impl Method {
+    /// `EnumUtil::ToString(RequestType)`, as the errors name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Method::Head => "HEAD",
+            Method::Get => "GET",
+        }
+    }
+}
+
+/// A response: its status, its headers (names in lower case) and its body (empty for HEAD).
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Bytes,
+    /// The URL that answered, after redirects.
+    pub url: String,
+}
+
+impl Response {
+    /// `HTTPHeaders::GetHeaderValue`, case-insensitively.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Why a request got no response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestError(pub String);
+
+/// `HTTPUtil::IsRetryableStatus`.
+pub fn is_retryable_status(status: u16) -> bool {
+    match status {
+        408 | 418 | 429 => true,
+        501 | 505 | 511 => false,
+        status => (500..600).contains(&status),
+    }
+}
+
+/// The redirects a request follows (curl's and httplib's default is to follow them).
+const MAX_REDIRECTS: usize = 10;
+
+type Sender = SendRequest<http_body_util::Empty<Bytes>>;
+
+/// The client: the runtime, the TLS configurations by `ca_cert_file`, and the idle connections by origin.
+struct Client {
+    runtime: tokio::runtime::Runtime,
+    tls: Mutex<HashMap<String, Arc<ClientConfig>>>,
+    idle: Mutex<HashMap<String, Vec<Sender>>>,
+}
+
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| Client {
+        runtime: tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("pintail-http")
+            .enable_all()
+            .build()
+            .expect("the HTTP runtime starts"),
+        tls: Mutex::new(HashMap::new()),
+        idle: Mutex::new(HashMap::new()),
+    })
+}
+
+/// The TLS configuration that trusts the Mozilla roots and the certificates of `ca_cert_file`.
+fn tls_config(ca_cert_file: &str) -> Result<Arc<ClientConfig>, RequestError> {
+    if let Some(config) = client().tls.lock().get(ca_cert_file) {
+        return Ok(config.clone());
+    }
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if !ca_cert_file.is_empty() {
+        let certificates = CertificateDer::pem_file_iter(ca_cert_file)
+            .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
+            .map_err(|error| {
+                RequestError(format!(
+                    "Failed to read the CA certificate file \"{ca_cert_file}\": {error}"
+                ))
+            })?;
+        roots.add_parsable_certificates(certificates);
+    }
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| RequestError(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = Arc::new(config);
+    client().tls.lock().insert(ca_cert_file.to_string(), config.clone());
+    Ok(config)
+}
+
+/// The parts of a URL a request needs.
+struct Target {
+    tls: bool,
+    host: String,
+    port: u16,
+    /// `host:port` as the Host header gives it
+    authority: String,
+    path_and_query: String,
+}
+
+impl Target {
+    fn parse(url: &str) -> Result<Self, RequestError> {
+        let uri: hyper::Uri = url
+            .parse()
+            .map_err(|error| RequestError(format!("Invalid URL \"{url}\": {error}")))?;
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") => false,
+            _ => return Err(RequestError(format!("Invalid URL \"{url}\": not http:// or https://"))),
+        };
+        let authority = uri
+            .authority()
+            .ok_or_else(|| RequestError(format!("Invalid URL \"{url}\": no host")))?;
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        Ok(Self {
+            tls,
+            port: authority.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+            authority: authority.to_string(),
+            host,
+            path_and_query: uri.path_and_query().map_or("/", |p| p.as_str()).to_string(),
+        })
+    }
+
+    fn origin(&self) -> String {
+        format!(
+            "{}://{}:{}",
+            if self.tls { "https" } else { "http" },
+            self.host,
+            self.port
+        )
+    }
+}
+
+/// A connection to `target`: an idle one, or a new one.
+async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, RequestError> {
+    if params.keep_alive {
+        let idle = client().idle.lock().get_mut(&target.origin()).and_then(Vec::pop);
+        if let Some(mut sender) = idle
+            && sender.ready().await.is_ok()
+        {
+            return Ok(sender);
+        }
+    }
+    let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .map_err(|error| RequestError(format!("Could not establish connection ({error})")))?;
+    let _ = tcp.set_nodelay(true);
+    if target.tls {
+        let name = rustls_pki_types::ServerName::try_from(target.host.clone())
+            .map_err(|error| RequestError(format!("Invalid host name \"{}\": {error}", target.host)))?;
+        let stream = tokio_rustls::TlsConnector::from(tls_config(&params.ca_cert_file)?)
+            .connect(name, tcp)
+            .await
+            .map_err(|error| RequestError(format!("SSL connection failed ({error})")))?;
+        handshake(hyper_util::rt::TokioIo::new(stream)).await
+    } else {
+        handshake(hyper_util::rt::TokioIo::new(tcp)).await
+    }
+}
+
+async fn handshake<T>(io: T) -> Result<Sender, RequestError>
+where
+    T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+{
+    let (sender, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|error| RequestError(format!("Could not establish connection ({error})")))?;
+    tokio::spawn(connection);
+    Ok(sender)
+}
+
+/// One attempt: the request and its whole body, within `http_timeout`.
+async fn attempt(
+    method: Method,
+    target: &Target,
+    headers: &[(String, String)],
+    params: &HttpParams,
+) -> Result<(u16, Vec<(String, String)>, Bytes), RequestError> {
+    let mut sender = connect(target, params).await?;
+    let mut request = hyper::Request::builder()
+        .method(match method {
+            Method::Head => hyper::Method::HEAD,
+            Method::Get => hyper::Method::GET,
+        })
+        .uri(target.path_and_query.as_str())
+        .header(hyper::header::HOST, target.authority.as_str())
+        .header(
+            hyper::header::USER_AGENT,
+            concat!("pintail/", env!("CARGO_PKG_VERSION")),
+        );
+    if !params.keep_alive {
+        request = request.header(hyper::header::CONNECTION, "close");
+    }
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let request = request
+        .body(http_body_util::Empty::<Bytes>::new())
+        .map_err(|error| RequestError(error.to_string()))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| RequestError(format!("Failed to read connection ({error})")))?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|error| RequestError(format!("Failed to read connection ({error})")))?
+        .to_bytes();
+    if params.keep_alive && !sender.is_closed() {
+        client().idle.lock().entry(target.origin()).or_default().push(sender);
+    }
+    Ok((status, headers, body))
+}
+
+/// `HTTPUtil::Request`: `method` of `url`, with redirects followed and retries, waited for on this thread.
+pub fn request(
+    method: Method,
+    url: &str,
+    headers: &[(String, String)],
+    params: &HttpParams,
+) -> Result<Response, RequestError> {
+    let (url, headers, params) = (url.to_string(), headers.to_vec(), params.clone());
+    let (send, receive) = std::sync::mpsc::channel();
+    client().runtime.spawn(async move {
+        let _ = send.send(request_with_retries(method, url, headers, params).await);
+    });
+    receive
+        .recv()
+        .unwrap_or_else(|_| Err(RequestError("the HTTP runtime stopped".into())))
+}
+
+async fn request_with_retries(
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    params: HttpParams,
+) -> Result<Response, RequestError> {
+    let mut tries = 0u64;
+    loop {
+        let result = follow_redirects(method, &url, &headers, &params).await;
+        let retry = match &result {
+            Ok(response) => is_retryable_status(response.status),
+            Err(_) => true,
+        };
+        if !retry || tries >= params.retries {
+            return result;
+        }
+        // `HTTPUtil::Request`: wait `retry_wait_ms * retry_backoff ^ (tries - 1)` before the next try
+        let wait = params.retry_wait_ms as f64 * params.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
+        tries += 1;
+        tokio::time::sleep(Duration::from_millis(wait.min(60_000.0) as u64)).await;
+    }
+}
+
+async fn follow_redirects(
+    method: Method,
+    url: &str,
+    headers: &[(String, String)],
+    params: &HttpParams,
+) -> Result<Response, RequestError> {
+    let mut url = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let target = Target::parse(&url)?;
+        let (status, response_headers, body) = tokio::time::timeout(
+            Duration::from_secs(params.timeout.max(1)),
+            attempt(method, &target, headers, params),
+        )
+        .await
+        .map_err(|_| RequestError("Timeout".into()))??;
+        let location = response_headers
+            .iter()
+            .find(|(name, _)| name == "location")
+            .map(|(_, value)| value.clone());
+        match (status, location) {
+            (301 | 302 | 303 | 307 | 308, Some(location)) => {
+                url = if location.contains("://") {
+                    location
+                } else if location.starts_with('/') {
+                    format!("{}{location}", target.origin())
+                } else {
+                    let base = url.rsplit_once('/').map_or(url.as_str(), |(base, _)| base);
+                    format!("{base}/{location}")
+                };
+            }
+            _ => {
+                return Ok(Response {
+                    status,
+                    headers: response_headers,
+                    body,
+                    url,
+                });
+            }
+        }
+    }
+    Err(RequestError(format!("Too many redirects for \"{url}\"")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_statuses_are_core_s() {
+        for status in [408, 418, 429, 500, 502, 503, 504, 599] {
+            assert!(is_retryable_status(status), "{status}");
+        }
+        for status in [200, 206, 301, 400, 403, 404, 416, 501, 505, 511] {
+            assert!(!is_retryable_status(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn urls_give_host_port_and_path() {
+        let target = Target::parse("https://example.com/a/b.parquet?x=1").unwrap();
+        assert!(target.tls);
+        assert_eq!((target.host.as_str(), target.port), ("example.com", 443));
+        assert_eq!(target.path_and_query, "/a/b.parquet?x=1");
+        let target = Target::parse("http://127.0.0.1:8080/f").unwrap();
+        assert!(!target.tls);
+        assert_eq!(target.authority, "127.0.0.1:8080");
+        assert!(Target::parse("ftp://x/y").is_err());
+    }
+}

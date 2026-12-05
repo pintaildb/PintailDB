@@ -3,34 +3,50 @@
 //
 //! Globbing and whole-file and ranged reads, through the file system of the statement's database
 //! ([`file_system`], a `VirtualFileSystem` of `pintail-common`), with what C++'s `FileSystem` adds around a file
-//! system: `~` and `file:` paths, `file_search_path`, compressed files. Remote file systems are not here yet
-//! (docs/OBJECT_STORAGE_DESIGN.md), and a file compressed in a way nothing here reads fails instead of reading as
-//! garbage.
+//! system: `~` and `file:` paths, `file_search_path`, compressed files. The statement's [`opener`] (its client's
+//! settings) goes with every call, for the remote file systems (docs/OBJECT_STORAGE_DESIGN.md) to read theirs. A file
+//! compressed in a way nothing here reads fails instead of reading as garbage.
 
 pub use pintail_common::file_system::FileStats;
-use pintail_common::file_system::{FileHandle, FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
+use pintail_common::file_system::{FileHandle, FileOpener, FileSystem, NoOpener, OpenFlags, VirtualFileSystem};
 pub use pintail_common::file_system::{glob_match, has_glob};
 use pintail_common::{Error, ErrorKind, Result};
 use std::sync::{Arc, OnceLock};
 
+/// The files of a statement: the file system of its database, and the opener of its client (`FileOpener`), which
+/// gives the file systems the client's settings.
+#[derive(Clone)]
+pub struct StatementFiles {
+    pub file_system: Arc<VirtualFileSystem>,
+    pub opener: Arc<dyn FileOpener + Send + Sync>,
+}
+
+impl std::fmt::Debug for StatementFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatementFiles")
+            .field("file_system", &self.file_system)
+            .finish_non_exhaustive()
+    }
+}
+
 thread_local! {
-    /// The file system of the database whose statement this thread runs.
-    static FILE_SYSTEM: std::cell::RefCell<Option<Arc<VirtualFileSystem>>> = const { std::cell::RefCell::new(None) };
+    /// The files of the statement this thread runs.
+    static FILE_SYSTEM: std::cell::RefCell<Option<StatementFiles>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Sets the file system of this thread, for the statement that starts: that of its database.
-pub fn set_file_system(file_system: Option<Arc<VirtualFileSystem>>) {
-    FILE_SYSTEM.with(|current| *current.borrow_mut() = file_system);
+/// Sets the files of this thread, for the statement that starts: its database's file system and its client's opener.
+pub fn set_file_system(files: Option<StatementFiles>) {
+    FILE_SYSTEM.with(|current| *current.borrow_mut() = files);
 }
 
-/// The file system this thread was given, if any: what a task this thread starts on another thread carries there.
-pub fn current_file_system() -> Option<Arc<VirtualFileSystem>> {
+/// The files this thread was given, if any: what a task this thread starts on another thread carries there.
+pub fn current_file_system() -> Option<StatementFiles> {
     FILE_SYSTEM.with(|current| current.borrow().clone())
 }
 
-/// Runs `f` with `file_system` the file system of this thread, as the thread that started the work had it.
-pub fn with_file_system<T>(file_system: Option<Arc<VirtualFileSystem>>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<VirtualFileSystem>>);
+/// Runs `f` with `files` the files of this thread, as the thread that started the work had them.
+pub fn with_file_system<T>(file_system: Option<StatementFiles>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<StatementFiles>);
     impl Drop for Restore {
         fn drop(&mut self) {
             FILE_SYSTEM.with(|current| *current.borrow_mut() = self.0.take());
@@ -62,7 +78,7 @@ impl std::fmt::Debug for FileReader {
 impl FileReader {
     /// `OpenFile` with `FILE_FLAGS_READ`; the error is C++'s "Cannot open file".
     pub fn open(path: &str) -> Result<Self> {
-        let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &NoOpener)?);
+        let handle: Arc<dyn FileHandle> = Arc::from(file_system().open(path, OpenFlags::READ, &*opener())?);
         let size = handle.size()?;
         Ok(Self {
             handle,
@@ -126,7 +142,7 @@ impl std::io::Seek for FileReader {
 
 /// `GetStatsIfExists` of the statement's file system: the size and time of what is at `path`, if anything is.
 pub fn file_stats(path: &str) -> Option<FileStats> {
-    file_system().stats(path, &NoOpener).ok().flatten()
+    file_system().stats(path, &*opener()).ok().flatten()
 }
 
 /// The size of what is at `path`, if anything is (a pipe's is 0).
@@ -139,8 +155,15 @@ pub fn file_size(path: &str) -> Option<u64> {
 pub fn file_system() -> Arc<VirtualFileSystem> {
     static LOCAL: OnceLock<Arc<VirtualFileSystem>> = OnceLock::new();
     FILE_SYSTEM
-        .with(|current| current.borrow().clone())
+        .with(|current| current.borrow().as_ref().map(|files| files.file_system.clone()))
         .unwrap_or_else(|| LOCAL.get_or_init(|| Arc::new(VirtualFileSystem::new())).clone())
+}
+
+/// `FileOpener` of the statement this thread runs: its client's settings, or none (their defaults).
+pub fn opener() -> Arc<dyn FileOpener + Send + Sync> {
+    FILE_SYSTEM
+        .with(|current| current.borrow().as_ref().map(|files| files.opener.clone()))
+        .unwrap_or_else(|| Arc::new(NoOpener))
 }
 
 fn io_error(message: impl Into<String>) -> Error {
@@ -184,16 +207,29 @@ fn join(directory: &str, name: &str) -> String {
 }
 
 fn is_file(path: &str) -> bool {
-    file_system().file_exists(path, &NoOpener).unwrap_or(false)
+    file_system().file_exists(path, &*opener()).unwrap_or(false)
 }
 
 /// `FileSystem::Glob`: the files that `pattern` names, sorted.
 /// `LocalFileSystem::IsPipe`.
 pub fn is_pipe(path: &str) -> bool {
-    file_system().is_pipe(path, &NoOpener).unwrap_or(false)
+    file_system().is_pipe(path, &*opener()).unwrap_or(false)
 }
 
 pub fn glob(pattern: &str) -> Vec<String> {
+    try_glob(pattern).unwrap_or_default()
+}
+
+/// [`glob`], with the error of a remote file system's `Glob` (a `*` in an `http://` URL).
+pub fn try_glob(pattern: &str) -> Result<Vec<String>> {
+    // a remote file system globs (or not) on its own: `HTTPFileSystem::Glob` gives the URL as it is
+    if pintail_common::file_system::is_remote(pattern) {
+        return file_system().glob(pattern, &*opener());
+    }
+    Ok(local_glob(pattern))
+}
+
+fn local_glob(pattern: &str) -> Vec<String> {
     let expanded = expand_path(pattern);
     let pattern = expanded.as_str();
     let absolute = pattern.starts_with('/');
@@ -214,12 +250,12 @@ pub fn glob(pattern: &str) -> Vec<String> {
     let mut result = Vec::new();
     // a relative pattern starts in the directories of `file_search_path`, if it names any
     if search_path.is_empty() {
-        result = file_system.glob(pattern, &NoOpener).unwrap_or_default();
+        result = file_system.glob(pattern, &*opener()).unwrap_or_default();
     } else {
         for directory in &search_path {
             result.extend(
                 file_system
-                    .glob(&join(directory, pattern), &NoOpener)
+                    .glob(&join(directory, pattern), &*opener())
                     .unwrap_or_default(),
             );
         }
@@ -236,11 +272,16 @@ pub fn glob(pattern: &str) -> Vec<String> {
 /// `FileSystem::GlobFileList` with `FALLBACK_GLOB`: a path that is no file and has no glob is read as
 /// a directory of files with the reader's extension, as a partitioned COPY writes them.
 pub fn glob_or_directory(pattern: &str, extension: &str) -> Vec<String> {
-    let found = glob(pattern);
-    if !found.is_empty() || has_glob(pattern) {
-        return found;
+    try_glob_or_directory(pattern, extension).unwrap_or_default()
+}
+
+/// [`glob_or_directory`], with the error of a remote file system's `Glob`.
+pub fn try_glob_or_directory(pattern: &str, extension: &str) -> Result<Vec<String>> {
+    let found = try_glob(pattern)?;
+    if !found.is_empty() || has_glob(pattern) || pintail_common::file_system::is_remote(pattern) {
+        return Ok(found);
     }
-    glob(&join(&join(pattern, "**"), &format!("*.{extension}")))
+    try_glob(&join(&join(pattern, "**"), &format!("*.{extension}")))
 }
 
 /// `FileCompressionType`.
@@ -339,7 +380,7 @@ pub fn read_range(path: &str, start: u64, len: usize) -> Result<Vec<u8>> {
 
 /// [`read_range`], after what `data` holds: with room for them reserved by the caller, no other buffer is needed.
 pub fn read_range_into(path: &str, start: u64, len: usize, data: &mut Vec<u8>) -> Result<()> {
-    let file = file_system().open(&expand_path(path), OpenFlags::READ, &NoOpener)?;
+    let file = file_system().open(&expand_path(path), OpenFlags::READ, &*opener())?;
     let available = usize::try_from(file.size()?.saturating_sub(start)).unwrap_or(usize::MAX);
     let before = data.len();
     data.resize(before + len.min(available), 0);
@@ -379,8 +420,8 @@ const ZSTD_IN_BUFFER_SIZE: usize = (1 << 17) + 3;
 pub fn read_file(path: &str, compression: Compression) -> Result<Vec<u8>> {
     check_compression(path, compression)?;
     let expanded = expand_path(path);
-    let data = if is_file(&expanded) {
-        let file = file_system().open(&expanded, OpenFlags::READ, &NoOpener)?;
+    let data = if pintail_common::file_system::is_remote(&expanded) || is_file(&expanded) {
+        let file = file_system().open(&expanded, OpenFlags::READ, &*opener())?;
         let mut data = vec![0; usize::try_from(file.size()?).unwrap_or(usize::MAX)];
         let read = file.read_at(&mut data, 0)?;
         data.truncate(read);

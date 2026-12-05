@@ -263,7 +263,7 @@ impl Binder<'_> {
                     ));
                 }
             } else {
-                file_system::glob_or_directory(pattern, "json")
+                file_system::try_glob_or_directory(pattern, "json")?
             };
             if found.is_empty() && !allow_empty {
                 return Err(Error::new(
