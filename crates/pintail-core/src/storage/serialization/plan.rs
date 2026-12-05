@@ -754,6 +754,7 @@ impl PlanWriter {
                 op,
                 sequence,
                 arguments,
+                ..
             } => {
                 let name = match op {
                     SequenceOp::Next => "nextval",

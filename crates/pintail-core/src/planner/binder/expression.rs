@@ -3271,7 +3271,7 @@ impl Binder<'_> {
             qualification: qualification.to_vec(),
             name: name.clone(),
         };
-        let (sequence, database) = self.lookup_sequence(&qualified)?;
+        let (sequence, database, counter_derives_last_value) = self.lookup_sequence(&qualified)?;
         // `NextValModifiedDatabases`: nextval and setval write the database of the sequence
         if op != SequenceOp::Current
             && let Some(database) = database
@@ -3291,6 +3291,7 @@ impl Binder<'_> {
                 op,
                 sequence,
                 arguments: children[1..].to_vec(),
+                counter_derives_last_value,
             },
             LogicalType::BIGINT,
         ))
@@ -3298,11 +3299,18 @@ impl Binder<'_> {
 
     /// `BindSequence`: the sequence `name` names along the search path, and the database it is in (`None`
     /// for a temporary one): this binder's, another attached one that qualifies it, or the default one.
-    fn lookup_sequence(&self, name: &ast::QualifiedName) -> Result<(Arc<SequenceCatalogEntry>, Option<String>)> {
+    /// Also whether the sequence's database file is older than v2.0.0 (see `counter_derives_last_value`).
+    fn lookup_sequence(&self, name: &ast::QualifiedName) -> Result<(Arc<SequenceCatalogEntry>, Option<String>, bool)> {
+        // `GetExhaustedCounter`: what `StorageManager::GetStorageVersion` says of the database
+        let prior_to_v2 = |catalog: &crate::catalog::Catalog| {
+            catalog
+                .storage_version()
+                .is_some_and(|version| version < pintail_common::serializer::StorageVersion::V2_0_0)
+        };
         let session = self.session.as_ref();
         if let Some((catalog, schema)) = self.other_database_of(name) {
             let sequence = catalog.get_sequence(schema.as_deref(), None, &name.name)?;
-            return Ok((sequence, name.qualification.first().cloned()));
+            return Ok((sequence, name.qualification.first().cloned(), prior_to_v2(&catalog)));
         }
         let mut schema = self.schema_of(name)?;
         // a stored DEFAULT bound as the file loads, before it has the name it is attached by: what
@@ -3327,10 +3335,10 @@ impl Binder<'_> {
             .get_sequence(schema.as_deref(), self.search_schema.as_deref(), &name.name)
         {
             Ok(sequence) => {
-                let database = (!temporary(&sequence))
-                    .then(|| session.map(|s| s.database.clone()))
-                    .flatten();
-                Ok((sequence, database))
+                // a temporary sequence is stored nowhere
+                let stored = !temporary(&sequence);
+                let database = stored.then(|| session.map(|s| s.database.clone())).flatten();
+                Ok((sequence, database, stored && prior_to_v2(self.catalog)))
             }
             Err(error) => {
                 // past the search path of this database comes that of the connection's default one
@@ -3339,7 +3347,8 @@ impl Binder<'_> {
                     .filter(|s| !s.default_database.eq_ignore_ascii_case(&s.database))
                     .and_then(|s| Some(((s.attached_catalog)(&s.default_database)?, s.default_database.clone())))
                     .and_then(|(catalog, database)| {
-                        Some((catalog.get_sequence(None, None, &name.name).ok()?, Some(database)))
+                        let sequence = catalog.get_sequence(None, None, &name.name).ok()?;
+                        Some((sequence, Some(database), prior_to_v2(&catalog)))
                     });
                 fallback.ok_or(error)
             }

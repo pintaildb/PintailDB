@@ -1952,8 +1952,9 @@ impl SequenceCatalogEntry {
         })
     }
 
-    /// `SequenceCatalogEntry::NextValue`.
-    pub fn next_value(&self) -> Result<i64> {
+    /// `SequenceCatalogEntry::NextValue`; `counter_derives_last_value` as `GetExhaustedCounter` checks it: the
+    /// sequence is stored in a file older than v2.0.0, where an exhausted counter would read as a last value.
+    pub fn next_value(&self, counter_derives_last_value: bool) -> Result<i64> {
         let mut data = self.data.lock();
         let result = data.counter;
         let next = data.counter.checked_add(data.increment);
@@ -1973,6 +1974,7 @@ impl SequenceCatalogEntry {
                 // the counter moves to an int64 outside of the range, if there is one
                 let outside = [i64::MAX, i64::MIN]
                     .into_iter()
+                    .filter(|_| !counter_derives_last_value)
                     .find(|c| *c < data.min_value || *c > data.max_value);
                 match outside {
                     Some(outside) => counter = outside,
@@ -2002,7 +2004,7 @@ impl SequenceCatalogEntry {
     }
 
     /// `SequenceCatalogEntry::SetValue`.
-    pub fn set_value(&self, value: i64, is_called: bool) -> Result<i64> {
+    pub fn set_value(&self, value: i64, is_called: bool, counter_derives_last_value: bool) -> Result<i64> {
         {
             let mut data = self.data.lock();
             if value < data.min_value || value > data.max_value {
@@ -2023,7 +2025,7 @@ impl SequenceCatalogEntry {
             }
         }
         // as if nextval had just returned `value`
-        self.next_value()
+        self.next_value(counter_derives_last_value)
     }
 }
 
@@ -2965,9 +2967,10 @@ impl SchemaCatalogEntry {
     }
 }
 
-/// A lineage for a table that is new.
+/// A lineage for a table that is new, which is its oid too (`DatabaseManager::NextOid`, whose first is 20000): the
+/// object id that an ALTER keeps.
 fn next_lineage() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(20000);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 

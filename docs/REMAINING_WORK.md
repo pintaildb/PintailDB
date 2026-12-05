@@ -836,7 +836,22 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 12: Catalog, settings, APIs and shell
 
-- [ ] 36. Catalog failures (`sql/catalog`: 73 failing)
+- [ ] 36. Catalog failures (`sql/catalog`: 176 of 180 pass, 1 skipped, 2026-12-06)
+  - [x] `SystemCatalogScanner` (phase 285): `pintaildb_tables()`, `pintaildb_views()` and `pintaildb_columns()` take the
+    filters on their identity columns that can't throw, show them as `Filters`, and EXPLAIN ANALYZE shows the
+    catalogs, schemas and entries scanned. Their rows are still computed while binding, so the filters prune rows,
+    not a walk of the catalog; schemas list in `Identifier` order (case-insensitive)
+  - [x] a table's oid is its own and an ALTER keeps it (its lineage, from 20000 as `DatabaseManager::NextOid`)
+  - [x] the columns of a view in an attached database in `pintaildb_columns()`; a qualified `nextval` of another
+    database in autocommit is logged there; a sequence in a file before v2.0.0 stops before its last value
+    (`GetExhaustedCounter`); `COLUMNS(lambda ...)` sees the select list aliases of enclosing queries; a missing
+    schema of a nested path is named as the statement wrote it
+  - [ ] views, schemas, sequences and indexes have no oid of their own yet (made up where they are listed)
+  - [ ] `test_temporary`: a schema named `temp` next to the temporary one; the session's temporary schema has the
+    key `temp` in the schema map (71 uses of `TEMP_SCHEMA`)
+  - [ ] `sequence_wal_last_value_concurrent`: the WAL logs a sequence's shared state at commit, not the
+    transaction's own snapshot (`PushSequenceUsage`), so an open transaction's `nextval` leaks into it
+  - [ ] `test_extension_suggestion`: expects json not loaded; pintail links json in
 - [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 35 failing, 2 erroring)
 - [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 16 failing, 0%)
 - [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 85 of 101 pass, 2026-12-05)

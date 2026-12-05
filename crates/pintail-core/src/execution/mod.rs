@@ -8,6 +8,7 @@
 
 pub mod art;
 pub mod asof_loop_join;
+pub mod catalog_scan;
 pub mod copy_batch;
 pub mod csv;
 pub mod csv_sniffer;
@@ -562,6 +563,20 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 types,
                 chunks: Arc::new(chunks),
             })
+        }
+        LogicalOperatorKind::ExpressionGet {
+            expressions,
+            catalog_scan: Some(scan),
+            ..
+        } => {
+            // `SystemCatalogScanner`: the filters keep the rows of what they accept. They can't throw, which the
+            // optimizer checked before pushing them, and what fails to evaluate rejects a row.
+            let expressions = if scan.filters.is_empty() {
+                expressions
+            } else {
+                catalog_scan::apply(&scan, &expressions).0
+            };
+            Box::new(PhysicalExpressionScan { types, expressions })
         }
         LogicalOperatorKind::ExpressionGet { expressions, .. } => {
             Box::new(PhysicalExpressionScan { types, expressions })

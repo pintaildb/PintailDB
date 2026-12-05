@@ -197,6 +197,10 @@ pub enum BoundExprKind {
         op: SequenceOp,
         sequence: Arc<SequenceCatalogEntry>,
         arguments: Vec<BoundExpr>,
+        /// the sequence is stored in a database file older than v2.0.0, which derives the last value from the
+        /// counter, so the counter of an exhausted sequence cannot move out of its range
+        /// (`SequenceCatalogEntry::GetExhaustedCounter`)
+        counter_derives_last_value: bool,
     },
     /// A subquery; `child` is what ANY compares with its rows, and `correlated` the values of
     /// `subquery.correlated` for a row of this query.
@@ -653,6 +657,7 @@ impl fmt::Display for BoundExpr {
                 op,
                 sequence,
                 arguments,
+                ..
             } => {
                 let name = match op {
                     SequenceOp::Next => "nextval",

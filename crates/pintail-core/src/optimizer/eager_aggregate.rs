@@ -225,6 +225,7 @@ pub(super) fn try_execute(op: &LogicalOperator) -> Option<LogicalOperator> {
             table_index: *aggregate_index,
             types,
             expressions: vec![row],
+            catalog_scan: None,
         },
         Vec::new(),
     ))

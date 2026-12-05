@@ -158,6 +158,9 @@ pub enum LogicalOperatorKind {
         /// rows computed while binding, as SHOW and DESCRIBE give them, which C++ plans as a
         /// `LogicalColumnDataGet` of their collection rather than as VALUES
         materialized: bool,
+        /// the rows are those of `pintaildb_tables()`, `pintaildb_views()` or `pintaildb_columns()`, which take filters on
+        /// the names and oids of what they list (`SystemCatalogScanner`)
+        catalog_scan: Option<Box<CatalogScan>>,
     },
     /// `LogicalFilter`: keeps the rows for which all expressions are true.
     Filter { expressions: Vec<BoundExpr> },
@@ -1029,4 +1032,53 @@ impl LogicalOperator {
             _ => Vec::new(),
         }
     }
+}
+
+/// The columns of a `SystemCatalogScanner` function's rows that name the database, schema and entry of each row
+/// (`SystemCatalogScannerData`): by position, each `None` where the function lacks it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CatalogScanColumns {
+    pub database_name: Option<usize>,
+    pub database_oid: Option<usize>,
+    pub schema_name: Option<usize>,
+    pub schema_oid: Option<usize>,
+    pub entry_name: Option<usize>,
+    pub entry_oid: Option<usize>,
+}
+
+impl CatalogScanColumns {
+    /// `SystemCatalogScannerData::IsIdentityColumn`.
+    pub fn is_identity(&self, column: usize) -> bool {
+        [
+            self.database_name,
+            self.database_oid,
+            self.schema_name,
+            self.schema_oid,
+            self.entry_name,
+            self.entry_oid,
+        ]
+        .contains(&Some(column))
+    }
+}
+
+/// A schema a `SystemCatalogScanner` function can list, with the tables and views in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogScanSchema {
+    pub database: String,
+    pub database_oid: i64,
+    pub schema: String,
+    pub schema_oid: i64,
+    /// the name and oid of each table and view
+    pub entries: Vec<(String, i64)>,
+}
+
+/// What a scan of `pintaildb_tables()` and its kin knows of the catalog besides its rows, and the filters on its
+/// identity columns it was given (`TableFilterSet` of a `SystemCatalogScanner` function).
+#[derive(Debug, Clone)]
+pub struct CatalogScan {
+    pub columns: CatalogScanColumns,
+    /// every schema of every database, as `Catalog::GetAllSchemas` orders them
+    pub schemas: Vec<CatalogScanSchema>,
+    /// conditions on one identity column each, on the bindings of the scan's columns
+    pub filters: Vec<BoundExpr>,
 }
