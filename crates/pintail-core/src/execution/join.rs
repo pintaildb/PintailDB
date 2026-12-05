@@ -1328,8 +1328,13 @@ impl LocalBuild {
             .step_by(STANDARD_VECTOR_SIZE)
             .map(|start| {
                 let len = STANDARD_VECTOR_SIZE.min(self.rows - start);
-                let chunk = DataChunk::from_columns(columns.iter().map(|column| column.range(start, len)).collect(), len);
-                let keys = if keyed { rest.by_ref().take(len).collect() } else { Vec::new() };
+                let chunk =
+                    DataChunk::from_columns(columns.iter().map(|column| column.range(start, len)).collect(), len);
+                let keys = if keyed {
+                    rest.by_ref().take(len).collect()
+                } else {
+                    Vec::new()
+                };
                 (chunk, keys)
             })
             .collect()
@@ -2831,7 +2836,10 @@ mod tests {
     #[test]
     fn local_build_copies_its_rows_in_and_gives_them_back_as_chunks() {
         let mut local = LocalBuild::new();
-        local.push(&chunk_of(&[1, 2], &["a", "a string longer than inline"]), vec![Some((3, JoinKey::Word(1))), None]);
+        local.push(
+            &chunk_of(&[1, 2], &["a", "a string longer than inline"]),
+            vec![Some((3, JoinKey::Word(1))), None],
+        );
         // a slice of a larger chunk: only its rows are copied
         let mut sliced = chunk_of(&[7, 8, 9], &["x", "y", "z"]);
         sliced.slice(&SelectionVector::from_vec(vec![2]), 1);
@@ -2844,8 +2852,18 @@ mod tests {
         assert_eq!(chunk.len(), 3);
         let column = |c: usize| (0..3).map(|row| chunk.column(c).get_value(row)).collect::<Vec<_>>();
         assert_eq!(column(0), vec![Value::bigint(1), Value::bigint(2), Value::bigint(9)]);
-        assert_eq!(column(1), vec![Value::varchar("a"), Value::varchar("a string longer than inline"), Value::varchar("z")]);
-        assert_eq!(keys, &vec![Some((3, JoinKey::Word(1))), None, Some((5, JoinKey::Word(9)))]);
+        assert_eq!(
+            column(1),
+            vec![
+                Value::varchar("a"),
+                Value::varchar("a string longer than inline"),
+                Value::varchar("z")
+            ]
+        );
+        assert_eq!(
+            keys,
+            &vec![Some((3, JoinKey::Word(1))), None, Some((5, JoinKey::Word(9)))]
+        );
     }
 
     #[test]
