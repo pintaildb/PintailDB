@@ -1252,11 +1252,14 @@ impl KeySegment {
     }
 }
 
-/// What a thread sinks into the build side: its chunks, and the keys of their rows already in the partitions of
-/// their hash, each with its row among the chunks, so that handing them over to the build only adds where the rows
-/// start.
+/// What a thread sinks into the build side: its rows, and their keys already in the partitions of their hash, each
+/// with its row among the thread's, so that handing them over to the build only adds where the rows start.
 struct LocalBuild {
-    chunks: Vec<DataChunk>,
+    /// the rows, copied in as they come, as C++ appends them to the blocks of its rows: not the chunks, which would
+    /// keep what they slice, and be freed together at the end, leaving room the allocator does not give back
+    columns: Vec<Vector>,
+    /// how many chunks came
+    chunks: usize,
     rows: usize,
     /// what its rows take of the memory limit
     bytes: usize,
@@ -1269,7 +1272,8 @@ struct LocalBuild {
 impl LocalBuild {
     fn new() -> Self {
         Self {
-            chunks: Vec::new(),
+            columns: Vec::new(),
+            chunks: 0,
             rows: 0,
             bytes: 0,
             charged: 0,
@@ -1287,8 +1291,22 @@ impl LocalBuild {
                 None => self.has_null_key = true,
             }
         }
-        self.rows += chunk.len();
-        self.chunks.push(chunk.clone());
+        if self.columns.is_empty() {
+            self.columns = chunk
+                .columns()
+                .iter()
+                .map(|column| Vector::new(column.logical_type().clone(), chunk.len().max(STANDARD_VECTOR_SIZE)))
+                .collect();
+        }
+        let rows = self.rows + chunk.len();
+        for (target, source) in self.columns.iter_mut().zip(chunk.columns()) {
+            if target.capacity() < rows {
+                target.resize(rows.next_power_of_two());
+            }
+            target.copy_range_from(source, 0, chunk.len(), self.rows, StringCopy::Reference);
+        }
+        self.rows = rows;
+        self.chunks += 1;
     }
 
     /// The chunks with the keys of their rows, as [`PhysicalHashJoin::append`] takes them; a row with a NULL key
@@ -1305,11 +1323,15 @@ impl LocalBuild {
             }
         }
         let mut rest = by_row.into_iter();
-        self.chunks
-            .into_iter()
-            .map(|chunk| {
+        let columns = self.columns;
+        (0..self.rows)
+            .step_by(STANDARD_VECTOR_SIZE)
+            .map(|start| {
+                let len = STANDARD_VECTOR_SIZE.min(self.rows - start);
+                let chunk =
+                    DataChunk::from_columns(columns.iter().map(|column| column.range(start, len)).collect(), len);
                 let keys = if keyed {
-                    rest.by_ref().take(chunk.len()).collect()
+                    rest.by_ref().take(len).collect()
                 } else {
                     Vec::new()
                 };
@@ -1677,11 +1699,11 @@ impl PhysicalJoin {
         let first = build.count as u32;
         build.reserved += local.charged;
         let bytes = local.bytes - local.charged;
-        for chunk in local.chunks.iter().filter(|chunk| !chunk.is_empty()) {
-            for (pending, source) in build.pending.iter_mut().zip(chunk.columns()) {
-                pending.push((source.clone(), build.count, chunk.len()));
+        if local.rows > 0 {
+            for (pending, source) in build.pending.iter_mut().zip(local.columns) {
+                pending.push((source, build.count, local.rows));
             }
-            build.count += chunk.len();
+            build.count += local.rows;
         }
         // the keys wait to be put after the others until the build is done, on its threads
         for (segments, keys) in build.segments.iter_mut().zip(local.keys) {
@@ -2610,7 +2632,7 @@ impl PhysicalOperator for PhysicalJoin {
         if !full {
             local.charged += bytes;
         }
-        if self.spill.is_some() && (full || local.chunks.len() >= LOCAL_BUILD_CHUNKS) {
+        if self.spill.is_some() && (full || local.chunks >= LOCAL_BUILD_CHUNKS) {
             let local = std::mem::replace(local, LocalBuild::new());
             self.hand_over(&mut self.build.lock(), local)?;
         }
@@ -2798,6 +2820,49 @@ mod tests {
         assert_eq!(
             words.into_iter().collect::<Vec<_>>(),
             vec![JoinKey::Word(7), JoinKey::Word(9), row]
+        );
+    }
+
+    fn chunk_of(numbers: &[i64], strings: &[&str]) -> DataChunk {
+        let mut first = Vector::new(LogicalType::BIGINT, numbers.len());
+        let mut second = Vector::new(LogicalType::VARCHAR, strings.len());
+        for (row, (number, string)) in numbers.iter().zip(strings).enumerate() {
+            first.set_value(row, &Value::bigint(*number)).unwrap();
+            second.set_value(row, &Value::varchar(*string)).unwrap();
+        }
+        DataChunk::from_columns(vec![first, second], numbers.len())
+    }
+
+    #[test]
+    fn local_build_copies_its_rows_in_and_gives_them_back_as_chunks() {
+        let mut local = LocalBuild::new();
+        local.push(
+            &chunk_of(&[1, 2], &["a", "a string longer than inline"]),
+            vec![Some((3, JoinKey::Word(1))), None],
+        );
+        // a slice of a larger chunk: only its rows are copied
+        let mut sliced = chunk_of(&[7, 8, 9], &["x", "y", "z"]);
+        sliced.slice(&SelectionVector::from_vec(vec![2]), 1);
+        local.push(&sliced, vec![Some((5, JoinKey::Word(9)))]);
+        assert_eq!((local.rows, local.chunks), (3, 2));
+        assert!(local.has_null_key);
+        let chunks = local.into_chunks(true);
+        assert_eq!(chunks.len(), 1);
+        let (chunk, keys) = &chunks[0];
+        assert_eq!(chunk.len(), 3);
+        let column = |c: usize| (0..3).map(|row| chunk.column(c).get_value(row)).collect::<Vec<_>>();
+        assert_eq!(column(0), vec![Value::bigint(1), Value::bigint(2), Value::bigint(9)]);
+        assert_eq!(
+            column(1),
+            vec![
+                Value::varchar("a"),
+                Value::varchar("a string longer than inline"),
+                Value::varchar("z")
+            ]
+        );
+        assert_eq!(
+            keys,
+            &vec![Some((3, JoinKey::Word(1))), None, Some((5, JoinKey::Word(9)))]
         );
     }
 
