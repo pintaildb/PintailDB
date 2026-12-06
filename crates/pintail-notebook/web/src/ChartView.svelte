@@ -9,7 +9,7 @@
   import 'facetviz/series/scatter';
   import 'facetviz/series/pie';
   import { theme } from './theme.svelte';
-  import { PALETTE, axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec } from './chart';
+  import { PALETTE, axisOf, columnsOf, plot, stackable, suggest, type Aggregate, type ChartKind, type ChartSpec, type Stack } from './chart';
 
   interface Props {
     table: Table;
@@ -25,6 +25,11 @@
   const columns = $derived(columnsOf(table));
   const current = $derived(suggest(table, columns, spec));
   const plotted = $derived(current ? plot(table, current) : { error: 'There are no columns to chart.' });
+  // stacking needs a kind that stacks and two series or more (more Y columns, or a split)
+  const stackWhy = $derived(
+    'error' in plotted ? 'Nothing to stack' : !stackable(plotted.type) ? 'Only column, bar and area charts stack' : plotted.series.length < 2 ? 'Pick more Y columns, or split by a column, to stack' : '',
+  );
+  const stack = $derived<Stack>(stackWhy ? 'none' : (current?.stack ?? 'none'));
 
   let host = $state<HTMLDivElement>();
   let chart: FacetViz | undefined;
@@ -44,6 +49,8 @@
     const p = plotted;
     const x = columns[current.x].name;
     const y0 = current.y.length ? columns[current.y[0]].name : '';
+    const percent = stack === 'percent';
+    const yTitle = p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '';
     const options: ChartOptions = {
       chart: { type: p.type, height: 360, animation: false },
       theme: theme.dark ? 'dark' : 'light',
@@ -54,9 +61,11 @@
           ? { type: 'category', categories: p.categories, title: { text: x } }
           : { type: p.axis === 'time' ? 'datetime' : 'linear', title: { text: x } },
       yAxis: {
-        title: { text: p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '' },
-        labels: { formatter: (v) => (typeof v === 'number' ? compact.format(v) : String(v)) },
+        title: { text: percent ? `% of ${yTitle || 'the total'}` : yTitle },
+        ...(percent ? { max: 100 } : {}),
+        labels: { formatter: (v) => (typeof v !== 'number' ? String(v) : percent ? `${compact.format(v)}%` : compact.format(v)) },
       },
+      ...(stack !== 'none' ? { plotOptions: { series: { stacking: stack } } } : {}),
       legend: { enabled: p.series.length > 1 || p.type === 'pie' },
       series: p.type === 'pie' ? [{ name: p.series[0].name, data: p.categories!.map((c, i) => ({ name: c, y: (p.series[0].data[i] as number | null) ?? 0 })) }] : p.series,
     };
@@ -100,6 +109,11 @@
 
   const aggregates: Aggregate[] = ['none', 'sum', 'avg', 'count', 'min', 'max'];
   const kinds: ChartKind[] = ['auto', 'column', 'bar', 'line', 'area', 'scatter', 'pie'];
+  const stacks: [Stack, string][] = [
+    ['none', 'side by side'],
+    ['normal', 'stacked'],
+    ['percent', '100% stacked'],
+  ];
   const fmt = new Intl.NumberFormat();
   const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 });
 </script>
@@ -141,6 +155,12 @@
       <span>Chart</span>
       <select value={current.kind} onchange={(e) => set({ kind: e.currentTarget.value as ChartKind })}>
         {#each kinds as k (k)}<option value={k}>{k}</option>{/each}
+      </select>
+    </label>
+    <label>
+      <span>Stack</span>
+      <select value={stack} disabled={!!stackWhy} title={stackWhy || undefined} onchange={(e) => set({ stack: e.currentTarget.value as Stack })}>
+        {#each stacks as [s, label] (s)}<option value={s}>{label}</option>{/each}
       </select>
     </label>
   </div>

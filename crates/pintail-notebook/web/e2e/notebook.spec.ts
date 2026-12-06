@@ -62,6 +62,33 @@ test('a notebook saves itself and opens again', async ({ page }) => {
   await expect(cell(page, 0).getByRole('cell', { name: '7', exact: true })).toBeVisible();
 });
 
+test('columns and bars stack, also to 100%', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT * FROM (VALUES ('a', 'north', 10), ('a', 'south', 30), ('b', 'north', 20), ('b', 'south', 20)) t(shop, region, sold)");
+  await first.getByRole('tab', { name: 'Chart' }).click();
+  const stack = first.getByLabel('Stack');
+  // one series: nothing to stack
+  await expect(stack).toBeDisabled();
+  await expect(stack).toHaveAttribute('title', /split by a column/);
+  await first.getByLabel('Split by').selectOption('region');
+  await expect(stack).toBeEnabled();
+  await stack.selectOption('stacked');
+  await expect(first.locator('.chart svg, .chart canvas').first()).toBeVisible();
+  // 100%: the axis is a share of each x
+  await stack.selectOption('100% stacked');
+  await expect(first.locator('.chart')).toContainText('% of');
+  await expect(first.locator('.chart')).toContainText('100%');
+  await first.getByRole('combobox', { name: 'Chart' }).selectOption('bar');
+  await expect(stack).toHaveValue('percent');
+  // a line doesn't stack: the choice shows as side by side, and comes back with bars
+  await first.getByRole('combobox', { name: 'Chart' }).selectOption('line');
+  await expect(stack).toBeDisabled();
+  await expect(stack).toHaveValue('none');
+  await first.getByRole('combobox', { name: 'Chart' }).selectOption('column');
+  await expect(stack).toHaveValue('percent');
+});
+
 test('find a column, chart it, see the plan, export it', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);

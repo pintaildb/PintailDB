@@ -7,6 +7,13 @@ import { columnOf, type Column } from './format';
 export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'min' | 'max';
 export type ChartKind = 'auto' | 'column' | 'bar' | 'line' | 'area' | 'scatter' | 'pie';
 export type Axis = 'numeric' | 'time' | 'text';
+/** Series side by side, piled up, or piled up to 100% at each x. */
+export type Stack = 'none' | 'normal' | 'percent';
+
+/** The kinds of chart whose series can be stacked. */
+export function stackable(type: string): boolean {
+  return type === 'column' || type === 'bar' || type === 'area';
+}
 
 /** The columns by their place in the result, as two may have the same name (`SELECT 1 a, 2 a`). */
 export interface ChartSpec {
@@ -16,6 +23,8 @@ export interface ChartSpec {
   kind: ChartKind;
   /** a column whose values each get a series of their own */
   by?: number | null;
+  /** how the series of a column, bar or area chart stand together; none when missing */
+  stack?: Stack;
   /** the result's column names when the spec was made: a run again keeps it while they stay the same */
   of: string;
 }
