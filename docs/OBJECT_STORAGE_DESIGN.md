@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -163,8 +163,9 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 - **SQL tests:** the `httpfs` repository's `test/sql` files that use S3 run against the fake server (or MinIO,
   below) through the corpus runner. They are not in `../cpp-baseline`: `pintaildb-httpfs` is its own repository, so a
   copy of it at the commit `../cpp-baseline`'s extension config names is needed (a download: to be asked for).
-- **Acceptance:** `tools/s3_acceptance/run.sh`, as `tools/oidc_acceptance/run.sh`: MinIO in Docker (the image
-  must be local already; `--pull never`), PintailDB and the C++ build with `httpfs` both reading the same
+- **Acceptance:** `tools/s3_acceptance/run.sh`, as `tools/oidc_acceptance/run.sh`: MinIO, a binary built from a
+  release tag (MinIO publishes no images any more: its releases are source only; a local Docker image still works,
+  `--pull never`), PintailDB and the C++ build with `httpfs` both reading the same
   bucket, and the server serving a remote read-only database. A run against real S3 is for someone with an
   account, by hand.
 - **Speed:** TPC-H SF1 from Parquet in MinIO against C++ with `httpfs`, as the TPC-H timings are taken today.
@@ -178,8 +179,8 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 | 4c | `pintail-httpfs`: `HttpFileSystem`, the runtime and pool, `http_*` settings; `read_parquet('https://...')` | fake-server tests; C++'s results on the same files |
 | 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 (done, phase 291); MinIO and `httpfs`'s S3 read tests still to run |
 | 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload (fake S3 done, phase 309) |
-| 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO (fake S3 and HTTP done, phase 312) |
-| 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes (fake-S3 tests done, phase 319; the script is written, not yet run: no MinIO image) |
+| 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO (fake S3 and HTTP, phase 312; MinIO, phase 329) |
+| 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes (fake-S3 tests, phase 319; against MinIO, phase 329) |
 
 **Done, 4a (phase 269):** `pintail-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
 (settings only so far, and `NoOpener`), `LocalFileSystem` and `VirtualFileSystem` (sub-systems by `can_handle`,
@@ -315,10 +316,22 @@ settings only (statements refused by S3 without their own), and over HTTP with `
 a credentials file, checks its metrics and shutdown, `allow_remote_paths = false`, and the start-up checks.
 `tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
 Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
-C++'s database with its metrics. It has not been run: no MinIO image is local (§7 question 3). Left: `read_text` and
+C++'s database with its metrics. Left: `read_text` and
 `read_blob` still read with `std::fs` (`planner/binder/copy.rs`, `bind_read_file`), so they do not reach remote
 files; `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
 database opens, so rotated session tokens need a restart.
+
+**Done, acceptance (phase 329):** `tools/s3_acceptance/run.sh` passes against MinIO built from source
+(`RELEASE.2025-10-15T17-29-55Z`; the script runs the binary at `$MINIO`, or a local Docker image given as its
+argument). C++ writes a 2,000,000-row database and Parquet files; PintailDB's shell reads the Parquet files from
+`s3://` (one, and a glob) and ATTACHes C++'s database file with C++'s results on the local files; the attached file
+takes no writes; a COPY TO `s3://` of more than 5 MiB goes up by multipart upload and C++ reads it back whole; and
+pintail-server serves C++'s database from the bucket with the keys of a 0600 credentials file, over Postgres, with
+C++'s results, an INSERT refused, and its remote bytes and requests in `/metrics`. Nothing in the engine or the
+server needed a change: the fixes were the script's own (`-no-agent` for C++'s shell, which `AI_AGENT` puts in
+agent mode; exact DECIMAL amounts, not DOUBLE sums whose last digits depend on the order; zsh's `path`, tied to
+`$PATH`; a cleanup that `set -e` cut short). The check of C++ reading the bucket is skipped while C++'s httpfs is
+not installed here.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
@@ -331,7 +344,9 @@ needed first: the trait sits in `pintail-common`, below every module that uses i
    that has its own.
 2. Settled in phase 281: yes, cloned to `../cpp-baseline-httpfs`. The `pintaildb-httpfs` source and tests: may it be fetched (a clone of a public GitHub repository) as the baseline
    for 4c–4e?
-3. MinIO for the acceptance script: is its image already local, or may it be pulled?
+3. Settled in phase 329: MinIO's images are gone from Docker Hub and quay.io (its releases are source only), so it is
+   built from the tag `RELEASE.2025-10-15T17-29-55Z` with Go into `~/.local/share/pintail-acceptance/bin/minio`,
+   which the script runs. MinIO for the acceptance script: is its image already local, or may it be pulled?
 4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?
 5. A remote database's blocks: through the external file cache only (C++), or also a local disk cache, for a
    server that restarts often?

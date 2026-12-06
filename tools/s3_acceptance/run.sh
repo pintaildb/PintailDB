@@ -9,16 +9,20 @@
 #     bytes and requests;
 #   - with C++'s httpfs installed (`INSTALL httpfs` done beforehand), C++ reads the bucket too.
 #
-#   tools/s3_acceptance/run.sh [minio image, default minio/minio:latest]
+#   tools/s3_acceptance/run.sh [minio binary or docker image]
 #
-# The image must be there already: the script pulls nothing (docker run --pull never), and C++'s httpfs is only
-# used if it is installed. Needs docker, psql, curl (for --aws-sigv4) and nc, and the C++ shell at $PINTAILDB (default
-# ../cpp-baseline-build/release/pintaildb). It builds pintail and pintail-server in $CARGO_TARGET_DIR or target/ (release),
-# works in a temporary directory, and removes the container at the end.
+# MinIO publishes no images any more (its releases are source only), so the default is a binary built from a release
+# tag, at $MINIO or ~/.local/share/pintail-acceptance/bin/minio:
+#   git clone --depth 1 --branch RELEASE.2025-10-15T17-29-55Z https://github.com/minio/minio <dir>
+#   (cd <dir> && go build -trimpath -o ~/.local/share/pintail-acceptance/bin/minio .)
+# An argument that is not a file is a docker image already there: the script pulls nothing (docker run --pull
+# never). C++'s httpfs is only used if it is installed. Needs psql, curl (for --aws-sigv4) and nc, and the C++
+# shell at $PINTAILDB (default ../cpp-baseline-build/release/pintaildb). It builds pintail and pintail-server in
+# $CARGO_TARGET_DIR or target/ (release), works in a temporary directory, and stops MinIO at the end.
 set -eu
 here=${0:a:h}
 root=${here:h:h}
-image=${1:-minio/minio:latest}
+minio=${1:-${MINIO:-$HOME/.local/share/pintail-acceptance/bin/minio}}
 target=${CARGO_TARGET_DIR:-$root/target}
 pintaildb=${PINTAILDB:-$root/../cpp-baseline-build/release/duckdb}
 s3_port=19000
@@ -32,12 +36,27 @@ container=pintail-s3-$$
 (cd $root && cargo build --offline -q --release -p pintail-cli -p pintail-server)
 pintail=$target/release/pintail
 
-docker run -d --pull never --name $container -p 127.0.0.1:$s3_port:9000 \
-	-e MINIO_ROOT_USER=$key -e MINIO_ROOT_PASSWORD=$secret $image server /data > /dev/null
 server=
-cleanup() {
-	[[ -n $server ]] && { kill $server 2>/dev/null || true; wait $server 2>/dev/null || true; }
-	docker rm -f $container > /dev/null 2>&1 || true
+minio_pid=
+if [[ -f $minio ]]; then
+	MINIO_ROOT_USER=$key MINIO_ROOT_PASSWORD=$secret $minio server $work/minio-data --quiet \
+		--address 127.0.0.1:$s3_port --console-address 127.0.0.1:$((s3_port + 1)) > $work/minio.log 2>&1 &
+	minio_pid=$!
+else
+	docker run -d --pull never --name $container -p 127.0.0.1:$s3_port:9000 \
+		-e MINIO_ROOT_USER=$key -e MINIO_ROOT_PASSWORD=$secret $minio server /data > /dev/null
+fi
+cleanup() { # `if`, not `[[ ]] &&`: under set -e a false test would end the function there
+	if [[ -n $server ]]; then
+		kill $server 2>/dev/null || true
+		wait $server 2>/dev/null || true
+	fi
+	if [[ -n $minio_pid ]]; then
+		kill $minio_pid 2>/dev/null || true
+		wait $minio_pid 2>/dev/null || true
+	else
+		docker rm -f $container > /dev/null 2>&1 || true
+	fi
 	rm -rf $work
 }
 trap cleanup EXIT
@@ -45,19 +64,20 @@ for _ in {1..100}; do
 	curl -sf http://127.0.0.1:$s3_port/minio/health/ready > /dev/null && break
 	sleep 0.2
 done
-curl -sf http://127.0.0.1:$s3_port/minio/health/ready > /dev/null || { docker logs $container | tail -20; exit 1; }
+curl -sf http://127.0.0.1:$s3_port/minio/health/ready > /dev/null ||
+	{ [[ -n $minio_pid ]] && tail -20 $work/minio.log || docker logs $container | tail -20; exit 1; }
 
 s3() { # method, path (bucket/key), then curl's arguments
-	local method=$1 path=$2
+	local method=$1 object=$2 # not `path`, which zsh ties to $PATH
 	shift 2
-	curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user $key:$secret -X $method "$@" http://127.0.0.1:$s3_port/$path
+	curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user $key:$secret -X $method "$@" http://127.0.0.1:$s3_port/$object
 }
 s3 PUT bucket > /dev/null
 
 # C++ writes the files
 mkdir -p $work/local/parts
-$pintaildb $work/local/cpp.pintaildb -c "
-	CREATE TABLE orders AS SELECT range AS id, range % 97 AS customer, (range * 7) % 1000 / 10.0 AS amount,
+$pintaildb -no-agent $work/local/cpp.pintaildb -c "
+	CREATE TABLE orders AS SELECT range AS id, range % 97 AS customer, ((range * 7) % 1000 * 0.1)::DECIMAL(9, 1) AS amount,
 		DATE '2020-01-01' + (range % 1500)::INTEGER AS day, 'order ' || range AS note FROM range(2000000);
 	CREATE VIEW totals AS SELECT customer, sum(amount) AS total, count(*) AS n FROM orders GROUP BY customer;
 	COPY orders TO '$work/local/orders.parquet' (ROW_GROUP_SIZE 100000);
@@ -70,8 +90,8 @@ done
 
 secret_sql="CREATE SECRET s (TYPE s3, KEY_ID '$key', SECRET '$secret', REGION 'us-east-1', \
 ENDPOINT '127.0.0.1:$s3_port', USE_SSL false, URL_STYLE 'path');"
-cpp() { $pintaildb -csv -noheader -c "$1"; }
-pt() { $pintail -csv -noheader -c "$secret_sql $1" | tail -n +2; }
+cpp() { $pintaildb -no-agent -csv -noheader -c "$1"; } # agent mode (AI_AGENT set) prints no CSV
+pt() { $pintail -csv -noheader -c "$secret_sql $1"; } # CREATE SECRET prints nothing, as in C++'s shell
 
 failures=0
 check() { # name, then a command that must succeed
@@ -117,7 +137,7 @@ copy_out() { # COPY TO s3:// of more than 5 MiB, fetched, as C++ reads the Parqu
 	s3 GET bucket/out/orders.csv -o $work/orders.csv
 	(($(stat -f %z $work/orders.csv) > 5242880)) || { echo "only $(stat -f %z $work/orders.csv) bytes"; return 1; }
 	same "cpp \"SELECT count(*), sum(id), sum(amount) FROM '$work/local/orders.parquet'\"" \
-		"cpp \"SELECT count(*), sum(id), sum(amount) FROM '$work/orders.csv'\""
+		"cpp \"SELECT count(*), sum(id), sum(amount::DECIMAL(9, 1)) FROM '$work/orders.csv'\""
 }
 check "shell: COPY TO s3:// of more than 5 MiB (multipart), read back by C++" copy_out
 
