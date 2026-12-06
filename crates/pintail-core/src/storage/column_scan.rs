@@ -12,7 +12,7 @@
 use super::buffer_manager::BufferManager;
 use super::compression::{
     COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_UNCOMPRESSED, DictFsstSegment, StringRows,
-    bitpacking_rows, scan_bitpacking_rows, select_bitpacking_rows,
+    scan_bitpacking_rows, select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -195,10 +195,7 @@ impl ColumnReader {
         }
         let first = self.next;
         if let (Some(keep), Data::Fixed { .. }) = (keep, &self.data) {
-            let vector = match keep.len() * 4 <= count {
-                true => self.fixed_rows(first, keep)?,
-                false => self.select_fixed(keep, first as u32)?,
-            };
+            let vector = self.select_fixed(keep, first as u32)?;
             self.next += count;
             return Ok(vector);
         }
@@ -467,65 +464,6 @@ impl ColumnReader {
         self.cache.keep(&vector);
         Ok(vector)
     }
-
-    /// Of numbers, rows `keep` (offsets from row `first` of the group, ascending) taken one by one, as few of them are
-    /// wanted (`ColumnData::Select` of a `FetchRow` per row): a bit-packed row is read from its group, not the group
-    /// decoded.
-    fn fixed_rows(&mut self, first: usize, keep: &[u32]) -> Result<Vector> {
-        let Data::Fixed { width, at, current, .. } = &mut self.data else {
-            unreachable!("a column of numbers");
-        };
-        let width = *width;
-        let mut data: Vec<u8> = Vec::with_capacity(keep.len() * width);
-        let mut local: Vec<u32> = Vec::new();
-        let mut kept_at = 0;
-        while kept_at < keep.len() {
-            let row = first + keep[kept_at] as usize;
-            if at.seek(&self.column, row)? {
-                *current = None;
-            }
-            let pointer = &self.column.pointers[at.segment];
-            let end = at.start + pointer.tuple_count;
-            local.clear();
-            while kept_at < keep.len() && first + (keep[kept_at] as usize) < end {
-                local.push((first + keep[kept_at] as usize - at.start) as u32);
-                kept_at += 1;
-            }
-            let segment_now = match current {
-                Some(segment_now) => segment_now,
-                None => current.insert(FixedSegment::open(&self.buffer, pointer)?),
-            };
-            match segment_now {
-                FixedSegment::Constant(value) => {
-                    for _ in 0..local.len() {
-                        data.extend_from_slice(&value[..width]);
-                    }
-                }
-                FixedSegment::Uncompressed(block, offset) => {
-                    let values = &block[*offset..];
-                    for &row in &local {
-                        let at = row as usize * width;
-                        data.extend_from_slice(values.get(at..at + width).ok_or_else(|| {
-                            corrupted("Corrupted fixed-size segment: array count extends past the end of the segment")
-                        })?);
-                    }
-                }
-                FixedSegment::BitPacked(block, offset) => {
-                    bitpacking_rows(&block[*offset..], pointer.tuple_count, width, &local, &mut data)?
-                }
-            }
-        }
-        let mut vector = Vector::new(self.ty.clone(), keep.len().max(1));
-        vector.number_bytes_mut()[..data.len()].copy_from_slice(&data);
-        if let Some(validity) = &self.validity {
-            for (position, &offset) in keep.iter().enumerate() {
-                if !validity[first + offset as usize] {
-                    vector.set_null(position, true);
-                }
-            }
-        }
-        Ok(vector)
-    }
 }
 
 impl ColumnVectors for ColumnReader {
@@ -538,8 +476,8 @@ impl ColumnVectors for ColumnReader {
         if rows.len() == window.len() {
             return self.read(window.len(), None);
         }
-        // most of the window's numbers: those rows selected as they are decoded, given as rows of the group
-        if matches!(self.data, Data::Fixed { .. }) && rows.len() * 4 > window.len() {
+        // numbers: those rows selected as they are decoded, given as rows of the group
+        if matches!(self.data, Data::Fixed { .. }) {
             let vector = self.select_fixed(rows, 0)?;
             self.next = window.end;
             return Ok(vector);

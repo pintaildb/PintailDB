@@ -755,6 +755,21 @@ fn select_narrow(
         ($ty:ty) => {{
             const SIZE: usize = std::mem::size_of::<$ty>();
             let (slots, _) = out.as_chunks_mut::<SIZE>();
+            // few rows to each run of 32 (the 2048 rows a group spans at most): each read where it is packed, as unpacking
+            // its whole run would cost more than it saves
+            let span = match (rows.first(), rows.last()) {
+                (Some(&first), Some(&last)) => last.wrapping_sub(first) as usize + 1,
+                _ => 0,
+            };
+            if rows.len() * ALGORITHM_GROUP_SIZE < span * SPARSE_RUN {
+                // at most [`MAX_GROUP_WIDTH`] bits
+                let mask = (1u64 << packed_width) - 1;
+                for (slot, &row) in slots.iter_mut().zip(rows) {
+                    let value = load_bits(packed, row.wrapping_add(delta) as usize * packed_width, mask);
+                    *slot = (value.wrapping_add(frame) as $ty).to_le_bytes();
+                }
+                return;
+            }
             let mut written = 0;
             select_groups(packed, packed_width, rows, delta, move |start, values, kept| {
                 // `frame` the closure's own: a value it keeps in a register, not one read again past each store
@@ -805,6 +820,9 @@ fn select_groups(
     widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
         38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57)
 }
+
+/// Fewer rows than this to a run of 32 packed values, on average, are read one by one, not by unpacking runs.
+const SPARSE_RUN: usize = 8;
 
 fn select_groups_of<const W: usize>(
     data: &[u8],
