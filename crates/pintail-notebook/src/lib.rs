@@ -168,7 +168,7 @@ pub struct App {
     opened: Option<String>,
     /// exports waiting to be downloaded
     exports: explore::Exports,
-    /// the History and the Untitled notebook, kept for every notebook this user runs; `None`: the page keeps them
+    /// the Untitled notebook, kept for every notebook this user runs; `None`: the page keeps it
     state: Option<state::Store>,
 }
 
@@ -194,7 +194,7 @@ impl App {
         })
     }
 
-    /// Keeps the History and the Untitled notebook in `dir` (see [`state`]); without it the page keeps them.
+    /// Keeps the Untitled notebook in `dir` (see [`state`]); without it the page keeps it.
     pub fn with_state(mut self, dir: Option<PathBuf>) -> Self {
         self.state = dir.map(state::Store::new);
         self
@@ -272,7 +272,7 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             app.with_notebooks(&startup.folder, startup.notebook.clone())
                 .map_err(|e| e.to_string())
         }) {
-        // the History and the Untitled notebook outlive this run and this port
+        // the Untitled notebook outlives this run and this port
         Ok(app) => Arc::new(app.with_state(state::default_dir())),
         Err(error) => {
             eprintln!("pintail notebook: {error}");
@@ -380,7 +380,6 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/explain", post(explain))
         .route("/format", post(format_sql))
         .route("/export", post(export))
-        .route("/history", get(read_history).post(add_history).put(replace_history))
         .route("/untitled", get(read_untitled).put(keep_untitled))
         // a data file is far larger than a notebook: its own limit, checked as it is written
         .route(
@@ -710,7 +709,7 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "version": version,
             "notebook_dir": app.folder.root().display().to_string(),
             "notebook": app.opened,
-            // the History and the Untitled notebook are kept by the server (`/api/history`, `/api/untitled`)
+            // the Untitled notebook is kept by the server (`/api/untitled`)
             "keeps_state": app.state.is_some(),
         }))
         .into_response(),
@@ -722,7 +721,7 @@ async fn info(State(app): State<Arc<App>>) -> Response {
 fn no_state() -> Response {
     error(
         StatusCode::NOT_FOUND,
-        "this notebook has no data folder to keep the history in (set PINTAIL_NOTEBOOK_DATA)",
+        "this notebook has no data folder to keep the Untitled notebook in (set PINTAIL_NOTEBOOK_DATA)",
     )
 }
 
@@ -744,40 +743,6 @@ async fn with_store<T: Send + 'static>(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the data folder: the thread failed",
         )),
-    }
-}
-
-/// `GET /api/history`: the queries run, newest first, by this user's notebooks.
-async fn read_history(State(app): State<Arc<App>>) -> Response {
-    match with_store(app, |store| Ok(store.history())).await {
-        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
-        Err(response) => response,
-    }
-}
-
-#[derive(Deserialize)]
-struct AddHistory {
-    entry: serde_json::Value,
-}
-
-/// `POST /api/history` with `{"entry": {"sql", "at", ...}}`: puts a run first; answers the list.
-async fn add_history(State(app): State<Arc<App>>, Json(request): Json<AddHistory>) -> Response {
-    match with_store(app, move |store| store.remember(request.entry)).await {
-        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
-        Err(response) => response,
-    }
-}
-
-#[derive(Deserialize)]
-struct ReplaceHistory {
-    entries: Vec<serde_json::Value>,
-}
-
-/// `PUT /api/history` with `{"entries": [...]}`: keeps this list (one taken out, cleared, or moved from a browser).
-async fn replace_history(State(app): State<Arc<App>>, Json(request): Json<ReplaceHistory>) -> Response {
-    match with_store(app, move |store| store.replace_history(request.entries)).await {
-        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
-        Err(response) => response,
     }
 }
 

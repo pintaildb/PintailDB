@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The notebook: its cells, the file it is saved in, and the sidebar of notebooks and history.
+  // The notebook: its cells, the file it is saved in, and the sidebar of notebooks, outline and tables.
   import { onMount, tick } from 'svelte';
   import {
     ApiError,
@@ -22,7 +22,6 @@
     type NotebookCell,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
-  import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
@@ -69,7 +68,6 @@
   // cells this browser kept of an earlier visit to the open notebook that never reached the file
   let restorable = $state<NotebookCell[] | null>(null);
   let notebooks = $state<Listed[]>([]);
-  let ranList = $state<Ran[]>(loadHistory());
   let focused = $state<string | null>(null);
   let autofocusId = $state<string | null>(null);
   let runAll = $state<{ at: number; total: number } | null>(null);
@@ -126,7 +124,6 @@
   const sample = 'SELECT range AS n, n * n AS square\nFROM range(10);';
 
   onMount(() => {
-    const unlisten = onHistory((list) => (ranList = list));
     start();
     const keys = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -187,13 +184,11 @@
     window.addEventListener('dragleave', dragLeave, true);
     window.addEventListener('drop', dropFiles, true);
     narrowQuery.addEventListener('change', narrowed);
-    // notebooks made or deleted outside the page (another editor, git pull), and queries run in another notebook,
-    // show when you come back to it, and every half minute while it is in view
+    // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
+    // half minute while it is in view
     const relist = () => {
       if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) {
         refreshList();
-        // another notebook of this user may have run queries meanwhile
-        refreshHistory();
       }
     };
     window.addEventListener('focus', relist);
@@ -203,7 +198,6 @@
       window.removeEventListener('focus', relist);
       document.removeEventListener('visibilitychange', relist);
       clearInterval(relistTimer);
-      unlisten();
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
       window.removeEventListener('pagehide', cancelOnLeave);
@@ -230,8 +224,9 @@
     }
     refreshCatalog();
     await refreshList();
-    // History and the Untitled notebook: kept by the server for every notebook this user runs, when it can
-    await startHistory(!!conn.info.keeps_state);
+    // the queries an older page kept in this browser, for a History the notebook no longer has
+    store.remove('pintail-notebook-history');
+    // the Untitled notebook: kept by the server for every notebook this user runs, when it can
     untitledCells = (await loadUntitled(!!conn.info.keeps_state))?.cells ?? null;
     scratchKept = hasScratch();
     const last = store.get<string | null>(LAST, null);
@@ -929,7 +924,8 @@
     for (const id of runQueue) refs[id]?.stop?.();
   }
 
-  function insertFromHistory(sql: string) {
+  /** A new SQL cell with `sql`, after the focused cell. */
+  function insertCell(sql: string) {
     afterChoice();
     const index = focused ? cells.findIndex((c) => c.id === focused) : cells.length - 1;
     addCell(index + 1, 'sql', sql);
@@ -1083,7 +1079,7 @@
     if (insert) {
       afterChoice();
       insert(text);
-    } else insertFromHistory(text);
+    } else insertCell(text);
   }
 
   function showToast(message: string, undo?: () => void) {
@@ -1331,11 +1327,9 @@
       current={path}
       untitled={path === null || scratchKept}
       onuntitled={goUntitled}
-      history={ranList}
       onopen={(p) => (afterChoice(), open(p))}
       onnew={() => (afterChoice(), nameDialog('new'))}
       onrefresh={refreshList}
-      oninsert={insertFromHistory}
       onquery={queryTable}
       onname={insertName}
       {outline}

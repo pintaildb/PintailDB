@@ -2,15 +2,15 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-/** Forgets the History and the Untitled notebook the server keeps, so a test starts as on a first visit. */
+/** Forgets the Untitled notebook the server keeps, so a test starts as on a first visit. */
 export function forgetState() {
   const data = process.env.NOTEBOOK_DATA;
   if (!data) throw new Error('NOTEBOOK_DATA is not set: run the tests with `npm run e2e`');
-  for (const file of ['history.json', 'untitled.json']) rmSync(join(data, file), { force: true });
+  rmSync(join(data, 'untitled.json'), { force: true });
 }
 
 /** Opens the notebook page with the server's token; each test starts on the sample Untitled notebook, with no
- * History (the tests run one at a time). */
+ * Untitled cells kept (the tests run one at a time). */
 export async function open(page: Page, { fresh = true } = {}): Promise<void> {
   const url = process.env.NOTEBOOK_URL;
   if (!url) throw new Error('NOTEBOOK_URL is not set: run the tests with `npm run e2e`');
