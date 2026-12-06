@@ -2048,6 +2048,7 @@ version = "1.0.0"
 dependencies = [
  "criterion",
  "hashbrown",
+ "libc",
  "parking_lot 0.13.0",
  "proptest",
  "rayon",

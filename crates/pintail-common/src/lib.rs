@@ -2,6 +2,7 @@
 //! the type system, `string_t`, validity masks, selection vectors, vectors, data chunks, the
 //! vectorized executors, and scalar values.
 
+pub mod alloc;
 pub mod column_data;
 pub mod comparison;
 mod error;
