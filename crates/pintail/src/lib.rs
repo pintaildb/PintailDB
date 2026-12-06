@@ -12,7 +12,7 @@ pub use pintail_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time
 pub use pintail_common::value::Value;
 pub use pintail_common::vector::DataChunk;
 pub use pintail_common::{Error, ErrorKind, Result};
-pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem};
+pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem, reader_stopped};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::Replacement;
 pub use pintail_main::MaterializedQueryResult as QueryResult;
