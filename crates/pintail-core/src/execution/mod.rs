@@ -983,6 +983,12 @@ impl Pipeline<'_> {
             if let Some(profiler) = &profiler {
                 profiler.record(*op, time, &output, false);
             }
+            // One input chunk can keep an operator giving output for long, empty chunks too, such as a nested loop
+            // join whose pairs all fail its condition, so every call of it is checked (`PipelineExecutor::Execute`
+            // checks each time round): a chunk with rows where it goes on, an empty one here.
+            if output.is_empty() {
+                interrupt::check()?;
+            }
             self.push_into(output, index + 1, states, sink)?;
             // A finished operator wants no more input, which only stops what feeds it: the
             // operators above it still emit the output of the rows it already passed on.

@@ -82,3 +82,48 @@ fn interrupt_stops_only_its_own_connection() {
     assert_eq!(scalar(&mut second, "SELECT count(*) FROM range(100000)"), "100000");
     assert!(first.query("SELECT 1").is_err());
 }
+
+/// Runs `sql` on another thread, interrupts it once it has run for a while, and returns how long it took to stop.
+fn time_to_stop(sql: &'static str) -> Duration {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET max_execution_time = 30000").unwrap();
+    let handle = connection.interrupt_handle();
+    let (send, done) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let result = connection.query(sql).map(|_| ());
+        send.send(result).unwrap();
+    });
+    // let the query get into its operators' loops before stopping it
+    assert!(
+        done.recv_timeout(Duration::from_millis(500)).is_err(),
+        "{sql} ended before the interrupt"
+    );
+    let start = std::time::Instant::now();
+    let error = interrupt_until_done(&handle, &done).expect_err("the query was interrupted");
+    let elapsed = start.elapsed();
+    worker.join().unwrap();
+    assert_eq!(error.kind, ErrorKind::Interrupt);
+    assert!(error.to_string().contains("Interrupted!"), "{sql}: {error}");
+    elapsed
+}
+
+/// Operators that give many output chunks for one input chunk (`ClientContext::InterruptCheck` in their loops) stop
+/// soon after the interrupt, not when the input chunk is done.
+#[test]
+fn interrupt_stops_joins_inside_their_loops() {
+    for sql in [
+        // a nested loop join: the condition is not an equality of the two sides
+        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i + b.j = 7",
+        // a cross product
+        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j)",
+        // a nested loop join with a comparison
+        "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE a.i < b.j - 200000",
+        // a correlated EXISTS: a delim join around a nested loop join
+        "SELECT count(*) FROM range(100000000) a(i) WHERE EXISTS (SELECT 1 FROM range(100000) b(j) WHERE a.i + b.j < 0)",
+    ] {
+        let elapsed = time_to_stop(sql);
+        eprintln!("{sql}: stopped in {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(100), "{sql} took {elapsed:?} to stop");
+    }
+}
