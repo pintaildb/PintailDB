@@ -506,21 +506,21 @@ impl PyConnection {
     }
 
     /// The rows not fetched yet as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_record_batch<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
         PyRecordBatchReader::new(arrow_io::reader(schema, batches)).into_pyarrow(py)
     }
 
     /// The rows not fetched yet as a `pyarrow.Table`.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn arrow<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
         PyTable::try_new(batches, schema)?.into_pyarrow(py)
     }
 
     /// The same as `arrow`.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_arrow_table<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, rows_per_batch)
     }

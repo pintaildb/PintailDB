@@ -1,10 +1,12 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phases 1 to 4 (§7) are built, as phases 282, 283, 288 and 290 of the work:
+Status, 2026-12-06: phases 1 to 5 (§7) are built, as phases 282, 283, 288, 290 and 293 of the work:
 `crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
 `con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
-callback: the engine doesn't track query progress yet (§6, The GIL).
+callback: the engine doesn't track query progress yet (§6, The GIL). Phase 5 has the wheel workflow
+(`.github/workflows/python.yml`), checked stubs and the user guide (`docs/PYTHON.md`). It has not yet
+published to PyPI. That waits for a `v*` tag, and for PyPI's trusted publisher to be set up for the project (§8 item 2).
 
 ## 1. Goal
 
@@ -235,7 +237,14 @@ Each phase is its own branch, with the next free phase number.
      `pintail-capi` entry of 2026-11-26.
 
    Recommended: a, with b as the fallback if `pyo3-arrow` lags our `arrow` version.
-2. **Name on PyPI.** `pintaildb` (import `pintail`). Check that the name is free before phase 5.
+2. **Name on PyPI.** `pintaildb` (import `pintail`). Checked 2026-12-06: `pintaildb` is free. The import name
+   `pintail` is also the module of an unrelated PyPI package (`pintail` 0.6, a Mallard documentation site
+   builder), so the two can't be installed together; the user guide says so. To publish:
+   - On pypi.org, add a pending trusted publisher for `pintaildb`: repository `jmishra01/duckrs`, workflow
+     `python.yml`, environment `pypi`.
+   - Make the `pypi` environment in the GitHub repository's settings, with required reviewers if a person
+     should approve each upload.
+   - A `v*` tag then builds, tests and uploads the wheels and the sdist.
 3. **Lowest Python version.** 3.9 (abi3-py39) matches what pandas and Polars still support; 3.10
    drops one wheel tag and nothing else.
 4. **Free-threaded CPython (3.13t).** Not in the first release; abi3 wheels don't cover it. Revisit

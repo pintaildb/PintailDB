@@ -1,0 +1,159 @@
+name: Python
+
+# Builds the pintaildb wheels (abi3: one wheel per platform serves Python 3.9 and later) and the sdist, installs each wheel in a
+# fresh environment and runs the package's tests against it. A tag like v1.0.0 also publishes them to PyPI, through PyPI's trusted
+# publishing (no token in the repository: the project on PyPI names this repository, this workflow and the `pypi` environment).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/python.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/python.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGE: crates/pintail-python
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: "2_28"
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64
+          - name: windows-x64
+            os: windows-latest
+            target: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ${{ env.PACKAGE }}
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+          sccache: "true"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: ${{ env.PACKAGE }}/dist/*.whl
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: ${{ env.PACKAGE }}
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: ${{ env.PACKAGE }}/dist/*.tar.gz
+
+  # The built wheel, not the source tree, under the oldest and newest Python the package supports: abi3 is checked by running it.
+  test:
+    name: test ${{ matrix.name }} py${{ matrix.python }}
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [linux-x86_64, linux-aarch64, macos-arm64, macos-x86_64, windows-x64]
+        python: ["3.9", "3.13"]
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm }
+          - { name: macos-arm64, os: macos-latest }
+          - { name: macos-x86_64, os: macos-15-intel }
+          - { name: windows-x64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ env.PACKAGE }}/tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: dist
+      - name: Install the wheel with the optional dataframe libraries
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --only-binary :all: --find-links dist pintaildb pytest
+          # pyarrow, pandas and polars are optional: the tests that use them skip without them. Install what has wheels here.
+          python -m pip install --only-binary :all: pyarrow pandas polars || python -m pip install --only-binary :all: pyarrow || true
+      - name: Run the tests against the installed wheel
+        shell: bash
+        # from a folder without the package's sources, so `import pintail` finds the wheel
+        working-directory: ${{ env.PACKAGE }}/tests
+        run: python -m pytest -q -p no:cacheprovider .
+
+  typing:
+    needs: wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-linux-x86_64
+          path: dist
+      - name: Check the stubs against the compiled module
+        run: |
+          python -m pip install --find-links dist pintaildb mypy
+          python -m mypy.stubtest pintail --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
+          python -m mypy --strict ${{ env.PACKAGE }}/python/pintail/__init__.py ${{ env.PACKAGE }}/python/pintail/exceptions.py
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, sdist, typing]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

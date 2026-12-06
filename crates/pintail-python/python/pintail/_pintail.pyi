@@ -1,10 +1,11 @@
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, final
 
 from typing_extensions import Self
 
 _Parameters = Optional[Union[Sequence[Any], Mapping[str, Any]]]
 
+@final
 class Connection:
     arraysize: int
     @property
@@ -59,6 +60,7 @@ class Connection:
     def __iter__(self) -> Self: ...
     def __next__(self) -> tuple[Any, ...]: ...
 
+@final
 class Relation:
     @property
     def alias(self) -> str: ...
