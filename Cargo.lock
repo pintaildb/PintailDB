@@ -2172,6 +2172,7 @@ dependencies = [
  "hyper-util",
  "pgwire",
  "pintail",
+ "pintail-httpfs",
  "postgres-types",
  "prost",
  "ring",

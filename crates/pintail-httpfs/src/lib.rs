@@ -179,6 +179,7 @@ impl HttpFileSystem {
         if let Some(file) = text("ca_cert_file") {
             params.ca_cert_file = file;
         }
+        params.stats = client::Stats(opener.remote_stats());
         params
     }
 }

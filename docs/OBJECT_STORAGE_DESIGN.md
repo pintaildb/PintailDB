@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -179,7 +179,7 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 | 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 (done, phase 291); MinIO and `httpfs`'s S3 read tests still to run |
 | 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload (fake S3 done, phase 309) |
 | 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO (fake S3 and HTTP done, phase 312) |
-| 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes |
+| 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes (fake-S3 tests done, phase 319; the script is written, not yet run: no MinIO image) |
 
 **Done, 4a (phase 269):** `pintail-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
 (settings only so far, and `NoOpener`), `LocalFileSystem` and `VirtualFileSystem` (sub-systems by `can_handle`,
@@ -290,6 +290,35 @@ attaches C++'s `block_size_16kb.db` and a 500,000-row database from the fake S3 
 `crates/pintail-capi/tests/file_system.rs` covers local files and an S3 file written and read through the C API.
 Left: no prefetch or cache of remote blocks (C++'s external file cache, §7 question 5), so each block read is a
 request; the WAL is read whole; not yet run against MinIO.
+
+**Done, 4g (phase 319):** the server serves remote databases. `[[databases]]` (`name`, `path`, `read_only`) puts a
+database at a path of its own, local or remote, in place of `<data_dir>/<name>.db`; a remote one without
+`read_only = true` stops the server at start, naming the entry. `[s3]` (`region`, `endpoint`, `url_style`,
+`use_ssl`, `credentials_file`) is how the server reaches S3: the keys come from the credentials file (a TOML of
+`access_key_id`, `secret_access_key`, `session_token`), which is refused when its mode lets others read it, or from
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Unlike §4.4's plan, they do not become a
+secret of the instance: the engine's new `Database::open_remote(path, read_only, settings)` (pintail-main's
+`open_remote_file`) opens the file with a file system and opener of its own, outside any statement, and the file's
+handle keeps those settings for the blocks it reads later, so no statement of a user ever sees the server's keys
+(`Database::open` of a remote path is the same with none, which reads a public `https://` file). A remote
+database's temporary files stay local (`.tmp`, or `<data_dir>/<name>.tmp` in the server), it takes no WAL, and the
+server does not checkpoint it at shutdown. `[limits] allow_remote_paths = false` sets `disabled_filesystems` to the
+HTTP and S3 file systems, which statements cannot turn back on; the server's own remote databases read on through
+their open handles. Metrics: `VirtualFileSystem` gained `RemoteStats`, a database's counters, which openers hand to
+httpfs (`HttpParams::stats`) and the request loop adds to as each request ends, so `/metrics` has
+`pintail_remote_bytes_total{database, direction="read"|"written"}` and
+`pintail_remote_requests_total{database, outcome="ok"|"error"|"retried"}` (an error is a status of 400 or more, or
+no answer, after retries: the HEAD of an absent WAL counts as one). The C API's `pintaildb_file_system` and statements
+count into the same database's counters. Tests: `crates/pintail/tests/s3.rs` opens a database from the fake S3 with
+settings only (statements refused by S3 without their own), and over HTTP with `Database::open`;
+`crates/pintail-server/tests/postgres_clients.rs` serves a remote database read-only over Postgres with the keys of
+a credentials file, checks its metrics and shutdown, `allow_remote_paths = false`, and the start-up checks.
+`tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
+Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
+C++'s database with its metrics. It has not been run: no MinIO image is local (§7 question 3). Left: `read_text` and
+`read_blob` still read with `std::fs` (`planner/binder/copy.rs`, `bind_read_file`), so they do not reach remote
+files; `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
+database opens, so rotated session tokens need a restart.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -56,9 +56,134 @@ pub struct Config {
     /// Quotas of a database (a tenant), by its name: `[tenants.sales]`. What one leaves out is `[limits]`'s.
     #[serde(default)]
     pub tenants: std::collections::BTreeMap<String, Tenant>,
+    /// Databases at paths of their own, local or remote (`s3://`, `https://`), in place of `<data_dir>/<name>.db`:
+    /// `[[databases]]`.
+    #[serde(default)]
+    pub databases: Vec<DatabaseEntry>,
+    /// How the server reaches S3 for its remote databases; none without the section.
+    #[serde(default)]
+    pub s3: Option<S3>,
     /// Who may log in.
     #[serde(default)]
     pub users: Vec<User>,
+}
+
+/// A database at a path of its own (`[[databases]]`). A remote one is read-only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseEntry {
+    /// What clients name it, as a database of `data_dir` is named.
+    pub name: String,
+    /// Its file: a local path, or `s3://`, `gs://`, `r2://`, `http://` or `https://`.
+    pub path: String,
+    /// Whether it takes no writes; a remote database must say so.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl DatabaseEntry {
+    /// Whether its file is reached over HTTP or S3.
+    pub fn is_remote(&self) -> bool {
+        pintail::is_remote(&self.path)
+    }
+}
+
+/// How the server reaches S3 (`[s3]`) for its remote databases: their files alone are read with these, never the
+/// statements of its users. The keys are not in the TOML: they come from `credentials_file`, or the environment
+/// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3 {
+    /// `s3_region`
+    pub region: Option<String>,
+    /// `s3_endpoint`, as `host:port`, for an S3 other than AWS's (MinIO, R2)
+    pub endpoint: Option<String>,
+    /// `s3_url_style`: `vhost` (the default) or `path`
+    pub url_style: Option<String>,
+    /// `s3_use_ssl`; true by default
+    pub use_ssl: Option<bool>,
+    /// A TOML file of `access_key_id`, `secret_access_key` and, optionally, `session_token`, which only its owner
+    /// may read (as 0600). Without one, the environment's keys.
+    pub credentials_file: Option<PathBuf>,
+}
+
+/// The keys of [`S3`], as its `credentials_file` holds them.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Keys {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default)]
+    pub session_token: Option<String>,
+}
+
+impl std::fmt::Debug for S3Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Keys")
+            .field("access_key_id", &self.access_key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl S3 {
+    /// The keys: those of `credentials_file`, which must not be readable by others, or the environment's, or none
+    /// (a public bucket).
+    pub fn keys(&self) -> Result<Option<S3Keys>, String> {
+        let Some(path) = &self.credentials_file else {
+            let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+            return Ok(
+                match (variable("AWS_ACCESS_KEY_ID"), variable("AWS_SECRET_ACCESS_KEY")) {
+                    (Some(access_key_id), Some(secret_access_key)) => Some(S3Keys {
+                        access_key_id,
+                        secret_access_key,
+                        session_token: variable("AWS_SESSION_TOKEN"),
+                    }),
+                    _ => None,
+                },
+            );
+        };
+        let shown = path.display();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path)
+                .map_err(|error| format!("s3.credentials_file {shown}: {error}"))?
+                .permissions()
+                .mode();
+            if mode & 0o077 != 0 {
+                return Err(format!(
+                    "s3.credentials_file {shown} may be read by others (mode {:o}): make it 0600",
+                    mode & 0o777
+                ));
+            }
+        }
+        let text = std::fs::read_to_string(path).map_err(|error| format!("s3.credentials_file {shown}: {error}"))?;
+        toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| format!("s3.credentials_file {shown}: {error}"))
+    }
+
+    /// The settings a remote database's file is read with: `[s3]` and its keys.
+    pub fn settings(&self) -> Result<Vec<(String, pintail::Value)>, String> {
+        let mut settings = Vec::new();
+        let mut text = |name: &str, value: &Option<String>| {
+            if let Some(value) = value {
+                settings.push((name.to_string(), pintail::Value::varchar(value.clone())));
+            }
+        };
+        text("s3_region", &self.region);
+        text("s3_endpoint", &self.endpoint);
+        text("s3_url_style", &self.url_style);
+        if let Some(keys) = self.keys()? {
+            text("s3_access_key_id", &Some(keys.access_key_id));
+            text("s3_secret_access_key", &Some(keys.secret_access_key));
+            text("s3_session_token", &keys.session_token);
+        }
+        if let Some(use_ssl) = self.use_ssl {
+            settings.push(("s3_use_ssl".to_string(), pintail::Value::boolean(use_ssl)));
+        }
+        Ok(settings)
+    }
 }
 
 fn default_shutdown_grace_ms() -> u64 {
@@ -322,6 +447,10 @@ pub struct Limits {
     pub max_failed_logins: u32,
     /// The window of `max_failed_logins`, in seconds.
     pub failed_login_window_secs: u64,
+    /// Whether SQL may read remote files (`http(s)://`, `s3://`) where `external_access` lets it read files at all.
+    /// Off, the HTTP and S3 file systems are disabled for statements; the server's own remote databases are read
+    /// as before.
+    pub allow_remote_paths: bool,
 }
 
 impl Default for Limits {
@@ -335,6 +464,7 @@ impl Default for Limits {
             threads: None,
             max_failed_logins: 20,
             failed_login_window_secs: 60,
+            allow_remote_paths: true,
         }
     }
 }
@@ -433,7 +563,7 @@ impl Config {
                         "tenants.{name}.max_database_size {size:?} is not a size such as \"10GB\""
                     ));
                 }
-                if self.data_dir.is_none() {
+                if self.data_dir.is_none() && self.database_entry(name).is_none() {
                     return Err(format!(
                         "tenants.{name}.max_database_size needs data_dir: databases in memory have no file"
                     ));
@@ -451,6 +581,43 @@ impl Config {
             if backup.dir.starts_with(data_dir) || data_dir.starts_with(&backup.dir) {
                 return Err("backup.dir must be outside data_dir, and data_dir outside it".into());
             }
+        }
+        for (index, entry) in self.databases.iter().enumerate() {
+            let name = &entry.name;
+            if !valid_database_name(name) {
+                return Err(format!("[[databases]] {name:?} is not a database name"));
+            }
+            if self.databases[..index].iter().any(|other| &other.name == name) {
+                return Err(format!("database {name:?} is listed twice in [[databases]]"));
+            }
+            if entry.path.is_empty() {
+                return Err(format!("database {name:?}: path is empty"));
+            }
+            if entry.is_remote() && !entry.read_only {
+                return Err(format!(
+                    "database {name:?}: a remote path ({}) must have read_only = true",
+                    entry.path
+                ));
+            }
+            if entry.is_remote()
+                && self
+                    .tenants
+                    .get(name)
+                    .is_some_and(|tenant| tenant.max_database_size.is_some())
+            {
+                return Err(format!(
+                    "tenants.{name}.max_database_size: database {name:?} is remote and read-only"
+                ));
+            }
+        }
+        if let Some(s3) = &self.s3 {
+            if let Some(style) = &s3.url_style
+                && style != "path"
+                && style != "vhost"
+            {
+                return Err(format!("s3.url_style {style:?} is not \"path\" or \"vhost\""));
+            }
+            s3.keys()?;
         }
         for (index, user) in self.users.iter().enumerate() {
             if self.users[..index].iter().any(|other| other.name == user.name) {
@@ -475,6 +642,11 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Database `name` of `[[databases]]`, if it is listed there.
+    pub fn database_entry(&self, name: &str) -> Option<&DatabaseEntry> {
+        self.databases.iter().find(|entry| entry.name == name)
     }
 
     pub fn user(&self, name: &str) -> Option<&User> {

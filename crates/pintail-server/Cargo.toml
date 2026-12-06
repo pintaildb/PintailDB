@@ -41,6 +41,7 @@ http-body-util = "0.1"
 webpki-roots = "1"
 
 [dev-dependencies]
+pintail-httpfs = { workspace = true, features = ["test-server"] }
 serde_json = "1"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

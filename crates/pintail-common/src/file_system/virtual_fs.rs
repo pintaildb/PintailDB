@@ -18,6 +18,8 @@ pub struct VirtualFileSystem {
     local: Arc<dyn FileSystem>,
     /// `disabled_file_systems`
     disabled: RwLock<BTreeSet<String>>,
+    /// what the remote file systems did for the database
+    remote_stats: Arc<super::RemoteStats>,
 }
 
 impl std::fmt::Debug for VirtualFileSystem {
@@ -42,7 +44,13 @@ impl VirtualFileSystem {
             sub_systems: RwLock::new(Vec::new()),
             local: Arc::new(LocalFileSystem),
             disabled: RwLock::new(BTreeSet::new()),
+            remote_stats: Arc::default(),
         }
+    }
+
+    /// The counters of the database's remote reads and writes, which its openers give the remote file systems.
+    pub fn remote_stats(&self) -> &Arc<super::RemoteStats> {
+        &self.remote_stats
     }
 
     /// `RegisterSubSystem`.

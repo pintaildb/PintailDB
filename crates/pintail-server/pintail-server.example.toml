@@ -32,6 +32,8 @@ key = "/etc/pintail/server.key"
 # threads = 8                     # per database: the threads one query runs on; default all cores
 # max_failed_logins = 20          # failed logins from one address (both protocols) before its logins are refused...
 # failed_login_window_secs = 60   # ...until the oldest is this old; max_failed_logins = 0 refuses none
+# allow_remote_paths = true       # SQL may read http(s):// and s3:// files where external_access lets it read
+#                                 # files at all; false disables them for statements (not for [[databases]] below)
 
 # Health checks and metrics over HTTP: GET /healthz (the process answers), /readyz (it takes clients) and
 # /metrics (Prometheus). They need no login: keep the address one only the operators' network reaches.
@@ -91,6 +93,25 @@ listen = "127.0.0.1:31337"
 # postgres_auth = "password"     # Postgres token logins: the token as the password (any client), or "oauthbearer":
 #                                # SASL OAUTHBEARER, as libpq 18's oauth_issuer/oauth_client_id (it runs the device flow)
 # scope = "openid"               # the scopes an OAUTHBEARER client asks the provider for
+
+# Databases at paths of their own, in place of <data_dir>/<name>.db: a local file, or a remote one (s3://, gs://,
+# r2://, http(s)://), which must be read_only. A remote database's blocks are read as queries need them, with the
+# keys of [s3] below; its users' statements never get those keys. One entry per database.
+# [[databases]]
+# name = "sales"
+# path = "s3://analytics/sales.pintaildb"
+# read_only = true
+
+# How the server reaches S3 for the remote [[databases]]. The keys are not in this file: they come from
+# credentials_file, a TOML file of access_key_id, secret_access_key and (optionally) session_token that only its
+# owner may read (chmod 600), or else from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN. Without
+# either, the bucket must be public. /metrics counts each database's remote bytes and requests.
+# [s3]
+# region = "eu-west-1"
+# endpoint = "minio.internal:9000"   # for an S3 other than AWS's
+# url_style = "path"                 # "vhost" (the default) or "path"
+# use_ssl = true
+# credentials_file = "/etc/pintail/s3-credentials.toml"
 
 # Quotas of one database (a tenant), each in place of [limits]' for it; what one leaves out is [limits]'. The
 # server-wide max_connections and max_running_queries still hold too. A section per database that has quotas.

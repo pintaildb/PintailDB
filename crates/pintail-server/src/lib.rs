@@ -362,12 +362,17 @@ impl Server {
         lock(&self.databases).get(name).cloned()
     }
 
-    /// The WAL file of database `name`, if it has a file.
+    /// The WAL file of database `name`, if it has a local file.
     fn wal_path(&self, name: &str) -> Option<std::path::PathBuf> {
-        self.config
-            .data_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{name}.db.wal")))
+        match self.config.database_entry(name) {
+            Some(entry) if entry.is_remote() => None,
+            Some(entry) => Some(format!("{}.wal", entry.path).into()),
+            None => self
+                .config
+                .data_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("{name}.db.wal"))),
+        }
     }
 
     /// Writes a login, or a client refused, to the audit log if the server has one.
@@ -436,9 +441,20 @@ impl Server {
         if let Some(database) = databases.get(name) {
             return Ok(database.clone());
         }
-        let database = match &self.config.data_dir {
-            Some(dir) => Database::open(dir.join(format!("{name}.db")), false)?,
-            None => Database::open_in_memory()?,
+        let database = match (self.config.database_entry(name), &self.config.data_dir) {
+            // its file is read with the server's `[s3]`, which no statement sees
+            (Some(entry), _) if entry.is_remote() => {
+                let settings = match &self.config.s3 {
+                    Some(s3) => s3
+                        .settings()
+                        .map_err(|error| pintail::Error::new(pintail::ErrorKind::Io, error))?,
+                    None => Vec::new(),
+                };
+                Database::open_remote(&entry.path, entry.read_only, settings)?
+            }
+            (Some(entry), _) => Database::open(&entry.path, entry.read_only)?,
+            (None, Some(dir)) => Database::open(dir.join(format!("{name}.db")), false)?,
+            (None, None) => Database::open_in_memory()?,
         };
         // Set by SQL, which gives the settings their types: `Database::set_startup_setting` stores text, which
         // `enable_external_access` doesn't read as false.
@@ -456,6 +472,22 @@ impl Server {
         }
         if let Some(threads) = limits.threads {
             settings.push(format!("SET GLOBAL threads = {threads}"));
+        }
+        if !self.config.limits.allow_remote_paths {
+            // statements open no remote file; the database's own file was opened above, and its handle reads on
+            settings.push("SET GLOBAL disabled_filesystems = 'HTTPFileSystem,S3FileSystem'".into());
+        }
+        if self.config.database_entry(name).is_some_and(|entry| entry.is_remote())
+            && let Some(dir) = &self.config.data_dir
+        {
+            // a remote database spills next to the local ones, not in the server's working directory
+            settings.push(format!(
+                "SET GLOBAL temp_directory = '{}'",
+                dir.join(format!("{name}.tmp"))
+                    .display()
+                    .to_string()
+                    .replace('\'', "''")
+            ));
         }
         if !self.config.external_access {
             // no file or URL of the server's, and no SET that would allow one or lift a limit
@@ -575,6 +607,12 @@ impl Server {
     /// [`Server::render_metrics`], with the memory of the databases given.
     pub fn render_metrics_with(&self, memory: Vec<metrics::DatabaseMemory>) -> String {
         let limits = &self.config.limits;
+        // read before the gauges, which lock the databases again
+        let mut remote: Vec<_> = lock(&self.databases)
+            .iter()
+            .map(|(name, database)| (name.clone(), database.remote_stats()))
+            .collect();
+        remote.sort_by(|a, b| a.0.cmp(&b.0));
         self.metrics.render(&metrics::Gauges {
             sessions: limits.max_connections - self.connections.available_permits(),
             max_connections: limits.max_connections,
@@ -583,6 +621,7 @@ impl Server {
             databases: lock(&self.databases).len(),
             uptime: self.started.elapsed(),
             memory,
+            remote,
         })
     }
 
@@ -662,13 +701,13 @@ impl Server {
             Ok(Ok(_))
         );
         let databases: Vec<(String, Arc<Database>)> = lock(&self.databases).drain().collect();
-        let in_files = self.config.data_dir.is_some();
+        let in_files = self.config.data_dir.is_some() || !self.config.databases.is_empty();
         let checkpointed = tokio::task::spawn_blocking(move || {
             let mut names = Vec::new();
             let mut errors = Vec::new();
             for (name, database) in databases {
-                // a database in memory has nothing to write
-                let checkpoint = if in_files {
+                // a database in memory, or a read-only one, has nothing to write
+                let checkpoint = if in_files && database.path().is_some() && !database.is_read_only() {
                     database
                         .connect()
                         .and_then(|mut connection| connection.query("CHECKPOINT"))
