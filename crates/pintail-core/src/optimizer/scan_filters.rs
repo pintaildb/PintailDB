@@ -551,6 +551,38 @@ fn push_into(
         }
         return;
     }
+    // `SystemCatalogScanner::RegisterPushdown`: a filter on one identity column that can't throw goes into the scan
+    // (`PushdownExpression`), and none stays above it (`SupportsPushdown`)
+    if let K::ExpressionGet {
+        catalog_scan: Some(scan),
+        table_index,
+        ..
+    } = &mut op.children[0].kind
+    {
+        let mut conjuncts = Vec::new();
+        for expr in std::mem::take(expressions) {
+            split_conjuncts(expr, &mut conjuncts);
+        }
+        for expr in conjuncts {
+            let mut columns = Vec::new();
+            let mut outer = false;
+            columns_of(&expr, &mut columns, &mut outer);
+            let identity = columns.first().is_some_and(|first| {
+                first.table_index == *table_index
+                    && columns.iter().all(|c| c == first)
+                    && scan.columns.is_identity(first.column_index)
+            });
+            if identity && !outer && !expr.is_volatile() && !can_throw(&expr) {
+                scan.filters.push(expr);
+            } else {
+                expressions.push(expr);
+            }
+        }
+        if expressions.is_empty() {
+            *op = op.children.remove(0);
+        }
+        return;
+    }
     if !matches!(op.children[0].kind, K::Get { .. } | K::ParquetScan { .. }) {
         return;
     }

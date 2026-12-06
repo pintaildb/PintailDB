@@ -13,7 +13,9 @@ use super::{Binder, ShowBehavior, binder_error};
 use crate::catalog::{SchemaCatalogEntry, SegmentInfo, TEMP_SCHEMA, TableCatalogEntry, TableConstraint, TableOrView};
 use crate::execution::expression_executor::evaluate_scalar;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
-use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, LogicalOperator, LogicalOperatorKind};
+use crate::planner::logical::{
+    COLUMN_IDENTIFIER_ROW_ID, CatalogScan, CatalogScanColumns, CatalogScanSchema, LogicalOperator, LogicalOperatorKind,
+};
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::Value;
 use pintail_common::{ErrorKind, Result};
@@ -458,6 +460,7 @@ impl Binder<'_> {
                 table_index,
                 types,
                 expressions,
+                catalog_scan: None,
             },
             vec![],
         ))
@@ -546,9 +549,36 @@ impl Binder<'_> {
     }
 
     fn view_columns(&mut self, view: &crate::catalog::ViewCatalogEntry) -> Result<(Vec<String>, Vec<LogicalType>)> {
+        self.view_columns_in(None, view)
+    }
+
+    /// The columns of a view that the catalog functions list, of `database`: one other than this binder's is
+    /// named by it.
+    fn listed_view_columns(
+        &mut self,
+        listed: &ListedEntry,
+        view: &crate::catalog::ViewCatalogEntry,
+    ) -> Result<(Vec<String>, Vec<LogicalType>)> {
+        let current = self
+            .session
+            .as_ref()
+            .map_or_else(|| self.catalog.name.clone(), |session| session.database.clone());
+        let other = !listed.database.eq_ignore_ascii_case(&current) && !listed.database.eq_ignore_ascii_case("temp");
+        self.view_columns_in(other.then_some(listed.database.as_str()), view)
+    }
+
+    fn view_columns_in(
+        &mut self,
+        database: Option<&str>,
+        view: &crate::catalog::ViewCatalogEntry,
+    ) -> Result<(Vec<String>, Vec<LogicalType>)> {
         let reference = TableRef::from(TableRefKind::BaseTable {
             name: QualifiedName {
-                qualification: vec![view.schema.clone()],
+                qualification: database
+                    .map(str::to_string)
+                    .into_iter()
+                    .chain([view.schema.clone()])
+                    .collect(),
                 ..QualifiedName::new(view.name.clone())
             },
             at_clause: None,
@@ -627,7 +657,7 @@ impl Binder<'_> {
                         columns.iter().map(|c| c.ty.clone()).collect(),
                     )
                 }
-                TableOrView::View(view) => self.view_columns(view)?,
+                TableOrView::View(view) => self.listed_view_columns(&listed, view)?,
             };
             let temporary = listed.schema.name.eq_ignore_ascii_case(TEMP_SCHEMA);
             rows.push(vec![
@@ -1164,7 +1194,11 @@ impl Binder<'_> {
                     database_oid: listed.database_oid,
                     schema: listed.schema.clone(),
                     schema_oid: listed.oid,
-                    oid,
+                    // a table's is its own, which an ALTER keeps; a view's is where it is listed
+                    oid: match &entry {
+                        TableOrView::Table(table) => table.lineage as i64,
+                        TableOrView::View(_) => oid,
+                    },
                     entry,
                 });
             }
@@ -1245,7 +1279,8 @@ impl Binder<'_> {
                 oid: 0,
             });
         }
-        result.sort_by(|a, b| (&a.database, &a.display).cmp(&(&b.database, &b.display)));
+        // by `Identifier`, which compares as `StringUtil::CILessThan`: the bytes upper-cased
+        result.sort_by_cached_key(|s| (s.database.to_ascii_uppercase(), s.display.to_ascii_uppercase()));
         for (index, listed) in result.iter_mut().enumerate() {
             listed.oid = index as i64 + 1;
         }
@@ -1740,7 +1775,63 @@ impl Binder<'_> {
     /// `pintaildb_databases()` and the like.
     pub(super) fn bind_system_table(&mut self, table_ref: &TableRef, name: &str) -> Result<LogicalOperator> {
         let (names, types, rows) = self.system_table_rows(name)?;
-        self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)
+        let scan = self.catalog_scan(name, &names, &types);
+        let mut op = self.bind_rows(table_ref, &name.to_lowercase(), names, types, rows)?;
+        if let LogicalOperatorKind::ExpressionGet { catalog_scan, .. } = &mut op.kind {
+            *catalog_scan = scan;
+        }
+        Ok(op)
+    }
+
+    /// `SystemCatalogScanner::CreateBindData` of the functions that take filters on what they list: the identity
+    /// columns among `names`, each only of the type its filters are evaluated against, and the schemas there are.
+    fn catalog_scan(&self, name: &str, names: &[String], types: &[LogicalType]) -> Option<Box<CatalogScan>> {
+        let (entry_name, entry_oid) = match name.to_lowercase().as_str() {
+            "pintaildb_tables" | "pintaildb_columns" => ("table_name", "table_oid"),
+            "pintaildb_views" => ("view_name", "view_oid"),
+            _ => return None,
+        };
+        let mut columns = CatalogScanColumns::default();
+        for (index, (name, ty)) in names.iter().zip(types).enumerate() {
+            let (slot, oid) = match name.as_str() {
+                "database_name" => (&mut columns.database_name, false),
+                "database_oid" => (&mut columns.database_oid, true),
+                "schema_name" => (&mut columns.schema_name, false),
+                "schema_oid" => (&mut columns.schema_oid, true),
+                name if name == entry_name => (&mut columns.entry_name, false),
+                name if name == entry_oid => (&mut columns.entry_oid, true),
+                _ => continue,
+            };
+            let expected = if oid {
+                LogicalTypeId::BigInt
+            } else {
+                LogicalTypeId::Varchar
+            };
+            if ty.id() == expected {
+                *slot = Some(index);
+            }
+        }
+        let entries = self.listed_entries();
+        let schemas = self
+            .listed_schemas()
+            .into_iter()
+            .map(|listed| CatalogScanSchema {
+                entries: entries
+                    .iter()
+                    .filter(|entry| entry.schema_oid == listed.oid)
+                    .map(|entry| (entry.entry.name().to_string(), entry.oid))
+                    .collect(),
+                database: listed.database,
+                database_oid: listed.database_oid,
+                schema: listed.display,
+                schema_oid: listed.oid,
+            })
+            .collect();
+        Some(Box::new(CatalogScan {
+            columns,
+            schemas,
+            filters: Vec::new(),
+        }))
     }
 
     /// The column names, types and rows of the system table `name`.
@@ -3063,7 +3154,10 @@ impl Binder<'_> {
                     let temporary = listed.schema.name.eq_ignore_ascii_case(TEMP_SCHEMA);
                     let schema = if temporary { "main" } else { listed.schema.name.as_str() };
                     // `GetColumnInfo`: a view made by CREATE VIEW is bound; one that doesn't bind is not
-                    let columns = self.view_columns(view).ok().map(|(names, _)| names.len() as i64);
+                    let columns = self
+                        .listed_view_columns(listed, view)
+                        .ok()
+                        .map(|(names, _)| names.len() as i64);
                     keyed.push((
                         position(&listed.database, schema),
                         vec![
@@ -3151,7 +3245,7 @@ impl Binder<'_> {
                                 )
                             })
                             .collect(),
-                        TableOrView::View(view) => match self.view_columns(view) {
+                        TableOrView::View(view) => match self.listed_view_columns(&listed, view) {
                             Ok((names, types)) => names
                                 .into_iter()
                                 .zip(types)

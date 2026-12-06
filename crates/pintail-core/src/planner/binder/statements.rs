@@ -256,11 +256,15 @@ pub fn schema_of(name: &QualifiedName) -> Result<Option<String>> {
         [schema] => Ok(Some(schema.clone())),
         [catalog, _] if catalog.eq_ignore_ascii_case(TEMP_SCHEMA) => Ok(Some(TEMP_SCHEMA.to_string())),
         [catalog, schema] if catalog.eq_ignore_ascii_case(DEFAULT_CATALOG) => Ok(Some(schema.clone())),
-        [catalog, path @ ..] if catalog.eq_ignore_ascii_case(DEFAULT_CATALOG) => {
-            Ok(Some(crate::catalog::schema_key(path)))
-        }
-        path => Ok(Some(crate::catalog::schema_key(path))),
+        [catalog, path @ ..] if catalog.eq_ignore_ascii_case(DEFAULT_CATALOG) => Ok(Some(schema_path(path))),
+        path => Ok(Some(schema_path(path))),
     }
+}
+
+/// A path of schemas as the catalog looks it up, which ignores case, with the names as they were written, so an
+/// error about a missing schema names it the way the statement did.
+fn schema_path(path: &[String]) -> String {
+    path.join(&crate::catalog::SCHEMA_PATH_SEPARATOR.to_string())
 }
 
 /// The alias of a COLLATE that an ORDER BY position applies to its select list entry.
@@ -3394,6 +3398,7 @@ impl Binder<'_> {
                         table_index,
                         types,
                         expressions,
+                        catalog_scan: None,
                     },
                     vec![],
                 ))
@@ -4452,6 +4457,7 @@ impl Binder<'_> {
                             function: None,
                             volatile: false,
                             materialized: false,
+                            catalog_scan: None,
                         },
                         vec![],
                     )

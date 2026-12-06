@@ -1462,6 +1462,7 @@ test/sql/catalog/function/test_macro_correlated_cte.test
 test/sql/catalog/function/test_macro_default_arg.test
 test/sql/catalog/function/test_macro_default_arg_with_dependencies.test
 test/sql/catalog/function/test_macro_issue_13104.test
+test/sql/catalog/function/test_macro_issue_14276.test
 test/sql/catalog/function/test_macro_issue_18927.test
 test/sql/catalog/function/test_macro_issue_19119.test
 test/sql/catalog/function/test_macro_overloads.test
@@ -1518,13 +1519,19 @@ test/sql/catalog/sequence/sequence_currval_before_nextval_v1_5_storage.test
 test/sql/catalog/sequence/sequence_currval_before_nextval_wal_supported.test
 test/sql/catalog/sequence/sequence_currval_before_nextval_wal_v1_5_storage.test
 test/sql/catalog/sequence/sequence_cycle.test
+test/sql/catalog/sequence/sequence_derive_last_value_v1_5_storage.test
 test/sql/catalog/sequence/sequence_empty_name.test
+test/sql/catalog/sequence/sequence_int64_limit.test
 test/sql/catalog/sequence/sequence_offset_increment.test
 test/sql/catalog/sequence/sequence_overflow.test
 test/sql/catalog/sequence/setval.test
 test/sql/catalog/sequence/test_duckdb_sequences.test
 test/sql/catalog/sequence/test_sequence.test
 test/sql/catalog/sequence/test_sequence_dependency.test
+test/sql/catalog/sequence/test_sequence_google_fuzz.test
+test/sql/catalog/system_functions/system_catalog_entry_pushdown.test
+test/sql/catalog/system_functions/system_catalog_scanner.test
+test/sql/catalog/system_functions/system_catalog_scanner_fallible_filters.test
 test/sql/catalog/table/create_table_as_abort.test
 test/sql/catalog/table/create_table_parameters.test
 test/sql/catalog/table/long_identifier.test
@@ -1533,6 +1540,7 @@ test/sql/catalog/table/test_default.test
 test/sql/catalog/table/test_default_not_null.test
 test/sql/catalog/table/test_default_values.test
 test/sql/catalog/table/test_many_columns.test
+test/sql/catalog/test_alter_oid_stability.test
 test/sql/catalog/test_catalog_errors.test
 test/sql/catalog/test_create_from_select.test
 test/sql/catalog/test_if_not_exists.test

@@ -286,6 +286,7 @@ impl Binder<'_> {
                     table_index,
                     types: vec![LogicalType::INTEGER],
                     expressions: vec![vec![BoundExpr::constant(Value::integer(42))]],
+                    catalog_scan: None,
                 },
                 vec![],
             );

@@ -977,7 +977,8 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
             op,
             sequence,
             arguments,
-        } => execute_sequence(*op, sequence, arguments, input),
+            counter_derives_last_value,
+        } => execute_sequence(*op, sequence, arguments, *counter_derives_last_value, input),
         BoundExprKind::Cast {
             child,
             try_cast,
@@ -1194,6 +1195,7 @@ fn execute_sequence(
     op: SequenceOp,
     sequence: &SequenceCatalogEntry,
     arguments: &[BoundExpr],
+    counter_derives_last_value: bool,
     input: &DataChunk,
 ) -> Result<Vector> {
     let count = input.len();
@@ -1209,12 +1211,16 @@ fn execute_sequence(
             continue;
         }
         let value = match (op, values.as_slice()) {
-            (SequenceOp::Next, _) => sequence.next_value()?,
+            (SequenceOp::Next, _) => sequence.next_value(counter_derives_last_value)?,
             (SequenceOp::Current, _) => sequence.current_value()?,
-            (SequenceOp::Set, [value]) => sequence.set_value(value.as_i128().unwrap_or(0) as i64, true)?,
-            (SequenceOp::Set, [value, is_called]) => {
-                sequence.set_value(value.as_i128().unwrap_or(0) as i64, *is_called == Value::boolean(true))?
+            (SequenceOp::Set, [value]) => {
+                sequence.set_value(value.as_i128().unwrap_or(0) as i64, true, counter_derives_last_value)?
             }
+            (SequenceOp::Set, [value, is_called]) => sequence.set_value(
+                value.as_i128().unwrap_or(0) as i64,
+                *is_called == Value::boolean(true),
+                counter_derives_last_value,
+            )?,
             (SequenceOp::Set, _) => unreachable!("setval takes one or two arguments after the name"),
         };
         result.set_value(row, &Value::bigint(value))?;

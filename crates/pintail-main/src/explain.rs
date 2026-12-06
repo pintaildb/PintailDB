@@ -491,8 +491,24 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
         // `PhysicalTableScan::ParamsToString` of a table function without `to_string`
         K::ExpressionGet {
             function: Some(function),
+            catalog_scan,
+            expressions,
             ..
-        } if physical => entry("Function", function.to_uppercase()),
+        } if physical => {
+            let mut info = entry("Function", function.to_uppercase());
+            if let Some(scan) = catalog_scan {
+                if !scan.filters.is_empty() {
+                    let marked: Vec<(BoundExpr, bool)> = scan.filters.iter().map(|f| (f.clone(), false)).collect();
+                    info.extend(entry("Filters", scan_filter_lines_marked(&marked)));
+                }
+                // `SystemCatalogScanner::ReportMetrics`, of a plan that ran
+                if ANALYZED.with(|a| a.borrow().is_some()) {
+                    let (_, stats) = pintail_core::execution::catalog_scan::apply(scan, expressions);
+                    info.extend(stats.extra_info());
+                }
+            }
+            info
+        }
         K::MaterializedCte { name, table_index, .. } => {
             let mut info = entry("CTE Name", name.clone());
             info.extend(entry("Table Index", table_index.to_string()));

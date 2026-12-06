@@ -185,6 +185,7 @@ impl Binder<'_> {
                 table_index,
                 types,
                 expressions,
+                catalog_scan: None,
             },
             vec![],
         ))

@@ -3773,18 +3773,23 @@ impl ClientContext {
 
     /// A commit, as far as this connection can fail one.
     fn log_commit(&self) -> Result<()> {
+        self.log_commit_of(&self.db.clone())
+    }
+
+    /// `log_commit` of `database`, which a statement wrote without running in it.
+    fn log_commit_of(&self, database: &Arc<DatabaseInstance>) -> Result<()> {
         let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
         let entry_limit = self
             .setting_text("wal_autocheckpoint_entries")
             .trim()
             .parse()
             .unwrap_or(0);
-        match self.db.log_commit(self.checkpoint_threshold(), entry_limit, &abort)? {
+        match database.log_commit(self.checkpoint_threshold(), entry_limit, &abort)? {
             None => Ok(()),
-            Some((error, true)) => Err(self.autocheckpoint_error(&self.db.clone(), error)),
+            Some((error, true)) => Err(self.autocheckpoint_error(database, error)),
             // `error.Merge`: with nothing in the log, the commit failed (`TransactionContext::Commit`)
             Some((error, false)) => {
-                let failure = self.checkpoint_failure(&self.db.clone(), error);
+                let failure = self.checkpoint_failure(database, error);
                 Err(Error::new(
                     ErrorKind::Transaction,
                     format!("Failed to commit: {}", failure.message),
@@ -4426,13 +4431,13 @@ impl ClientContext {
             &mut *self.sequence_writes.lock().expect("not poisoned"),
             previous_sequence_writes,
         );
+        let sequence_database = sequence_writes.as_deref().and_then(|name| self.find_database(name));
         if result.is_ok()
-            && let Some(name) = sequence_writes
-            && let Some(database) = self.find_database(&name)
+            && let Some(database) = &sequence_database
             && let Some(transaction) = &mut self.transaction
             && transaction.modified.is_none()
         {
-            transaction.modified = Some(database);
+            transaction.modified = Some(database.clone());
         }
         if let Err(error) = &result {
             // a streaming SELECT whose reader closed its result wrote nothing: the transaction goes on
@@ -4463,6 +4468,10 @@ impl ClientContext {
             }
             // also for a SELECT, as `nextval` is one
             self.log_commit()?;
+            // the sequences of another database the statement advanced commit there
+            if let Some(database) = sequence_database.filter(|database| !Arc::ptr_eq(database, &self.db)) {
+                self.log_commit_of(&database)?;
+            }
         }
         result
     }

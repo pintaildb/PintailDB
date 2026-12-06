@@ -414,6 +414,8 @@ impl Binder<'_> {
         binder.session = self.session.clone();
         binder.macro_arguments = self.macro_arguments.clone();
         binder.parameters = self.parameters.clone();
+        // `BindInEnclosingScope`: a name no lambda has may be a select list alias of an enclosing query
+        binder.outer_aliases = self.outer_aliases.clone();
         let bound = match binder.bind_expression(argument) {
             Ok(bound) => bound,
             // `TryBindLambdaOrJson`: an arrow lambda that does not bind is reported as deprecated
