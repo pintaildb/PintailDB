@@ -4,6 +4,7 @@
   import type { SchemaTable } from './api.svelte';
   import { catalog, refreshCatalog } from './catalog.svelte';
   import { mainDatabase, quoter } from './completion';
+  import TablePeek from './TablePeek.svelte';
 
   interface Props {
     oninsert: (text: string) => void;
@@ -15,6 +16,9 @@
   let { oninsert, onquery, folded = false, onfold }: Props = $props();
 
   let filter = $state('');
+  // the table whose first rows show beside the sidebar, and the button it opened from
+  let peeking = $state<{ id: string; table: SchemaTable; from: HTMLElement } | null>(null);
+  const selectFrom = (t: SchemaTable) => `SELECT *\nFROM ${qualified(t)}\nLIMIT 100;`;
   let open = $state<Record<string, boolean>>({});
 
   const key = (t: SchemaTable) => `${t.database}.${t.schema}.${t.name}`;
@@ -81,7 +85,18 @@
               <span class="kind" title={table.view ? 'view' : 'table'}>{table.view ? 'V' : 'T'}</span>
               {table.name}
             </button>
-            <button class="query" type="button" onclick={() => onquery(`SELECT *\nFROM ${qualified(table)}\nLIMIT 100;`)} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
+            {#if table.database !== 'temp'}
+              <button
+                class="query peekb"
+                class:on={peeking?.id === id}
+                type="button"
+                aria-label="First rows of {table.name}"
+                aria-expanded={peeking?.id === id}
+                title="Show the first rows of {table.name}"
+                onclick={(e) => (peeking = peeking?.id === id ? null : { id, table, from: e.currentTarget })}
+                ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.4" /><circle cx="8" cy="8" r="2" fill="currentColor" /></svg></button>
+            {/if}
+            <button class="query" type="button" onclick={() => onquery(selectFrom(table))} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
           </div>
           {#if expanded}
             <ul id="columns-{id}" aria-label="Columns of {table.name}">
@@ -102,6 +117,19 @@
       {/each}
     </ul>
   </div>
+{/if}
+{#if peeking}
+  {#key peeking.id}
+    <TablePeek
+      table={peeking.table}
+      from={peeking.from}
+      onquery={() => {
+        const t = peeking!.table;
+        peeking = null;
+        onquery(selectFrom(t));
+      }}
+      onclose={() => (peeking = null)} />
+  {/key}
 {/if}
 
 <style>
@@ -127,7 +155,9 @@
   .fchev { flex: none; transition: transform 0.12s; }
   .fchev.shut { transform: rotate(-90deg); }
   .query { font-size: 12px; color: var(--mute); padding: 4px 6px; opacity: 0; }
-  .row:hover .query, .query:focus-visible { opacity: 1; }
+  .row:hover .query, .query:focus-visible, .peekb.on { opacity: 1; }
+  .peekb { display: grid; place-items: center; padding: 4px 5px; }
+  .peekb.on { color: var(--cell-on-bar); }
   .col { width: 100%; display: flex; justify-content: space-between; gap: 8px; padding: 3px 6px; font: 12.5px var(--mono); text-align: left; }
   .col span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .type { color: var(--type); flex: none; font-size: 11.5px; }

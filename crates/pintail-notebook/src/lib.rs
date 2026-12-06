@@ -374,6 +374,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         )
         .route("/rename", post(rename_notebook))
         .route("/schema", get(schema))
+        .route("/peek", get(peek))
         .route("/explain", post(explain))
         .route("/format", post(format_sql))
         .route("/export", post(export))
@@ -812,6 +813,30 @@ async fn schema(State(app): State<Arc<App>>) -> Response {
     match tokio::task::spawn_blocking(move || explore::schema(&database)).await {
         Ok(Ok(schema)) => Json(schema).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct PeekQuery {
+    database: String,
+    schema: String,
+    name: String,
+    #[serde(default)]
+    view: bool,
+}
+
+/// `GET /api/peek?database=&schema=&name=&view=`: the first rows of a table or view, and a table's row count
+/// ([`explore::peek`]); an error of the SQL as a run's is.
+async fn peek(State(app): State<Arc<App>>, Query(query): Query<PeekQuery>) -> Response {
+    let database = app.database.clone();
+    let peeked = tokio::task::spawn_blocking(move || {
+        explore::peek(&database, &query.database, &query.schema, &query.name, query.view)
+    })
+    .await;
+    match peeked {
+        Ok(Ok(peek)) => Json(peek).into_response(),
+        Ok(Err(e)) => sql_error(&e, None),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }
 }

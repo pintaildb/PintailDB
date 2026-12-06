@@ -37,8 +37,14 @@
     name?: string;
     onname?: (name: string | undefined) => void;
     nameTaken?: (name: string) => boolean;
+    /** how many cells read this one's name; running them */
+    readers?: number;
+    onrunreaders?: () => void;
+    /** whether a name is another cell's; running that cell, then this one */
+    namedCell?: (name: string) => boolean;
+    onrunnamed?: (name: string) => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -195,6 +201,13 @@
       }),
     };
   });
+  /** The name of a cell this one reads but that hasn't run in this session, from the error that says so. */
+  const notRun = $derived.by(() => {
+    if (cell.kind !== 'error') return null;
+    const missing = /(?:Table|View|Table Function) with name "?([A-Za-z_][A-Za-z0-9_]*)"? does not exist/.exec(cell.error.message)?.[1];
+    return missing && namedCell?.(missing) ? missing : null;
+  });
+
   function useName(sql: string) {
     if (suggestion) editor?.replace(suggestion.from, suggestion.to, sql);
   }
@@ -556,6 +569,9 @@
         aria-label={name ? `Rename ${name}` : 'Name the result'}
         title={name ? `Later cells read this result with FROM ${name} (a temporary view of its last query). Click to rename; empty takes the name away` : 'Name the result, so later cells read it with FROM name'}>{#if name}<span class="as">as</span> {name}{:else}+ name{/if}</button>
     {/if}
+    {#if name && readers > 0 && cell.kind === 'rows' && cell.query}
+      <button type="button" class="readers" onclick={() => onrunreaders?.()} title="Run the cells that read {name}, and those that read them, in order">{readers === 1 ? 'Run the cell that reads it' : `Run the ${readers} cells that read it`}</button>
+    {/if}
     {#if formatProblem}<span class="formatted" role="status">{formatProblem}</span>{/if}
     {#if count !== null && ranAt !== null}
       <span class="count" title="Run {count} of this page">Ran {clockTime.format(ranAt)}</span>
@@ -675,6 +691,12 @@
         </div>
       {:else if cell.kind === 'error'}
         <pre class="err"><b>{cell.error.kind} Error</b>: {cell.error.message}</pre>
+        {#if notRun}
+          <p class="notrun">
+            <code>{notRun}</code> is the name of a cell that hasn't run since the notebook started.
+            <button type="button" class="btn" onclick={() => onrunnamed?.(notRun)}>Run it, then this cell</button>
+          </p>
+        {/if}
         {#if suggestion}
           <div class="use" role="group" aria-label="Suggested names">
             {#each suggestion.names as n (n.sql)}
@@ -704,6 +726,10 @@
   .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
   .naming input.bad { border-color: var(--err); }
   .naming .problem { color: var(--err); font-size: 12px; }
+  .readers { border: 0; background: none; color: var(--kw); font: 12px Inter, system-ui, sans-serif; padding: 1px 4px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .readers:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; border-radius: 4px; }
+  .notrun { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; font-size: 13px; color: var(--ink); }
+  .notrun code { font: 12.5px var(--mono); background: var(--panel); padding: 1px 6px; border-radius: 4px; }
   .formatted { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }

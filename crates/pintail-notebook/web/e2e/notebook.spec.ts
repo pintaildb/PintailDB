@@ -1008,3 +1008,79 @@ test('Format SQL lays a cell out, and Ctrl/⌘+Z takes it back', async ({ page }
   await page.getByRole('menuitem', { name: /Format SQL/ }).click();
   await expect(first.locator('.cm-line').first()).toHaveText('SELECT a, b');
 });
+
+test('the cells that read a named cell run again from its header, and a reader of one not run says so', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await first.getByRole('button', { name: 'Name the result' }).click();
+  await first.getByRole('textbox', { name: "Name of the cell's result" }).fill('src_rows');
+  await first.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  await write(first, 'SELECT 1 AS n');
+  // a reader before its source has run: the hint runs the source, then the reader
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const second = cell(page, 1);
+  await second.getByRole('button', { name: 'Name the result' }).click();
+  await second.getByRole('textbox', { name: "Name of the cell's result" }).fill('doubled');
+  await second.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  await runIn(second, 'SELECT n * 2 AS m FROM src_rows');
+  await expect(second.locator('.notrun')).toContainText('src_rows');
+  await second.getByRole('button', { name: 'Run it, then this cell' }).click();
+  await expect(second.locator('.row .td').first()).toHaveText('2');
+  // a reader of the reader: run again with them
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const third = cell(page, 2);
+  await runIn(third, 'SELECT m + 1 AS k FROM doubled');
+  await expect(third.locator('.row .td').first()).toHaveText('3');
+  await write(first, 'SELECT 10 AS n');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.locator('.row .td').first()).toHaveText('10');
+  await first.getByRole('button', { name: 'Run the 2 cells that read it' }).click();
+  await expect(second.locator('.row .td').first()).toHaveText('20');
+  await expect(third.locator('.row .td').first()).toHaveText('21');
+});
+
+test('the eye beside a table shows its row count and first rows', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "CREATE OR REPLACE TABLE peek_me AS SELECT range AS id, CASE WHEN range = 0 THEN NULL ELSE 'v' || range END AS label FROM range(25)");
+  await page.getByLabel('Find a table or column').fill('peek_me');
+  const tree = page.getByRole('list', { name: 'Tables and columns' });
+  await tree.getByRole('button', { name: 'First rows of peek_me' }).click();
+  const peek = page.getByRole('dialog', { name: 'First rows of peek_me' });
+  await expect(peek).toContainText('25 rows');
+  await expect(peek.locator('tbody tr')).toHaveCount(10);
+  await expect(peek.locator('tbody tr').first()).toContainText('NULL');
+  await page.keyboard.press('Escape');
+  await expect(peek).toHaveCount(0);
+  // Query adds a cell that selects from it
+  await tree.getByRole('button', { name: 'First rows of peek_me' }).click();
+  await peek.getByRole('button', { name: 'Query' }).click();
+  await expect(cell(page, 1).locator('.cm-content')).toContainText('FROM peek_me');
+});
+
+test('Ctrl/⌘+K lists commands by name, and Enter runs the one picked', async ({ page }) => {
+  await open(page);
+  await write(cell(page, 0), 'select 1 as a');
+  await page.keyboard.press('ControlOrMeta+k');
+  const input = page.getByRole('combobox', { name: 'Command' });
+  await expect(input).toBeFocused();
+  await input.fill('format');
+  await expect(page.getByRole('option').first()).toHaveText(/Format SQL of this cell/);
+  await input.press('Enter');
+  await expect(input).toHaveCount(0);
+  await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT 1 AS a');
+  // arrows move; Escape closes and runs nothing
+  await page.keyboard.press('ControlOrMeta+k');
+  await input.fill('add cell');
+  await expect(page.getByRole('option')).toHaveText([/Add a SQL cell/, /Add a Markdown cell/]);
+  await input.press('ArrowDown');
+  await expect(page.getByRole('option', { name: /Markdown/ })).toHaveAttribute('aria-selected', 'true');
+  await input.press('Escape');
+  await expect(input).toHaveCount(0);
+  await expect(page.locator('section.cell')).toHaveCount(1);
+  // run all, by name
+  await page.keyboard.press('ControlOrMeta+k');
+  await input.fill('run all');
+  await input.press('Enter');
+  await expect(meta(cell(page, 0))).toContainText('1 row');
+});

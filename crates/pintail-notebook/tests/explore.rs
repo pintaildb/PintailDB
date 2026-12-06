@@ -301,3 +301,42 @@ async fn format_lays_the_sql_out_and_keeps_its_tokens() {
         "SELECT a, 'from' AS b\nFROM t\nWHERE x = 1 -- done"
     );
 }
+
+#[tokio::test]
+async fn a_peek_shows_the_first_rows_and_a_tables_count() {
+    let address = start().await;
+    run(
+        address,
+        "CREATE TABLE \"my t\" AS SELECT range AS n, CASE WHEN range = 1 THEN NULL ELSE 'x' END AS s FROM range(25); \
+         CREATE VIEW v AS SELECT n FROM \"my t\" WHERE n < 3",
+        10,
+    )
+    .await;
+    let table = request(
+        address,
+        "GET",
+        "/api/peek?database=memory&schema=main&name=my%20t",
+        None,
+    )
+    .await;
+    assert_eq!(table.status, 200, "{}", String::from_utf8_lossy(&table.body));
+    let peek = table.json();
+    assert_eq!(peek["count"], 25);
+    assert_eq!(peek["rows"].as_array().unwrap().len(), 10);
+    assert_eq!(peek["columns"][1]["type"], "VARCHAR");
+    assert_eq!(peek["rows"][1], serde_json::json!(["1", null]));
+    let view = request(
+        address,
+        "GET",
+        "/api/peek?database=memory&schema=main&name=v&view=true",
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(
+        (view["count"].is_null(), view["rows"].as_array().unwrap().len()),
+        (true, 3)
+    );
+    let missing = request(address, "GET", "/api/peek?database=memory&schema=main&name=nope", None).await;
+    assert_eq!((missing.status, missing.header("x-sql-error")), (400, "true"));
+}

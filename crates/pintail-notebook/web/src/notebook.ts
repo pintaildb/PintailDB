@@ -75,6 +75,32 @@ export function cleanView(view: unknown): CellView | null {
   return Object.keys(out).length ? out : null;
 }
 
+/** Whether `sql` reads the cell named `name`: after FROM, JOIN or a comma of a FROM list (strings and comments set
+ * aside), `name`, `"name"` or `temp.main.name`. */
+export function reads(sql: string, name: string): boolean {
+  const plain = sql
+    .replace(/'(?:[^']|'')*'/g, "''")
+    .replace(/--[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  const n = name.replace(/[$]/g, '\\$&');
+  return new RegExp(`(?:\\bfrom|\\bjoin|,)\\s+(?:temp\\.(?:main\\.)?)?(?:"${n}"|${n})(?![\\w$])`, 'i').test(plain);
+}
+
+/** The SQL cells that read the cell `id`'s name, and those that read theirs in turn, in the notebook's order. */
+export function readersOf(cells: NotebookCell[], id: string): string[] {
+  const found = new Set<string>();
+  const names = [cells.find((c) => c.id === id)?.name].filter((n): n is string => !!n);
+  while (names.length) {
+    const name = names.pop()!;
+    for (const c of cells) {
+      if (c.kind !== 'sql' || c.id === id || found.has(c.id) || !reads(c.source, name)) continue;
+      found.add(c.id);
+      if (c.name) names.push(c.name);
+    }
+  }
+  return cells.filter((c) => found.has(c.id)).map((c) => c.id);
+}
+
 /** A line of the notebook's outline: a Markdown heading (levels 1 to 3), or a named SQL cell, a level under the
  * heading before it. */
 export interface OutlineItem {

@@ -105,6 +105,54 @@ pub fn schema(database: &Database) -> pintail::Result<Schema> {
     })
 }
 
+/// The first rows of a table or view, for the page to show without a cell; its row count when it is a table (a view
+/// would run its query once more to count).
+#[derive(Serialize, Debug)]
+pub struct Peek {
+    pub columns: Vec<Column>,
+    /// the values as text, NULL as null
+    pub rows: Vec<Vec<Option<String>>>,
+    pub count: Option<u64>,
+}
+
+/// The most rows a peek shows.
+pub const PEEK_ROWS: usize = 10;
+
+/// The first [`PEEK_ROWS`] rows of `database.schema.name`, read on a connection of its own, so the result a cell has
+/// open stays open. Values are shown as text (a cold path: ten rows).
+pub fn peek(db: &Database, database: &str, schema: &str, name: &str, view: bool) -> pintail::Result<Peek> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let table = format!("{}.{}.{}", quote(database), quote(schema), quote(name));
+    let mut connection = db.connect()?;
+    let result = connection.query(&format!("SELECT * FROM {table} LIMIT {PEEK_ROWS}"))?;
+    let columns = result
+        .names
+        .iter()
+        .zip(&result.types)
+        .map(|(name, ty)| Column {
+            name: name.clone(),
+            ty: ty.to_string(),
+        })
+        .collect();
+    let rows = (0..result.row_count())
+        .map(|r| {
+            (0..result.column_count())
+                .map(|c| {
+                    let value = result.value(c, r);
+                    (!value.is_null()).then(|| value.try_to_string().unwrap_or_default())
+                })
+                .collect()
+        })
+        .collect();
+    let count = if view {
+        None
+    } else {
+        let counted = connection.query(&format!("SELECT count(*) FROM {table}"))?;
+        counted.value(0, 0).try_to_string().ok().and_then(|n| n.parse().ok())
+    };
+    Ok(Peek { columns, rows, count })
+}
+
 /// The last statement of `sql`, which the plan and the export are of, without the `;` that ends it.
 pub fn last_statement(database: &Database, sql: &str) -> pintail::Result<String> {
     let mut connection = database.connect()?;

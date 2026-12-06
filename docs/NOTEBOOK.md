@@ -48,6 +48,7 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Alt+Enter | run the cell and add one below |
 | Ctrl/⌘+Shift+Enter | run all cells (stops at the first that fails) |
 | Ctrl/⌘+S | save |
+| Ctrl/⌘+K | commands: run any action by name, open a notebook, go to a heading or named cell |
 | Ctrl/⌘+Shift+F | find and replace in every cell |
 | Shift+Alt+F in a SQL cell | format its SQL |
 | ↑ / ↓ at the first or last line | go to the cell above or below |
@@ -71,6 +72,16 @@ again each time it is read, so `random()` or `now()` give new values there. Run 
 read it (Run all runs them in order). Renaming the cell, or taking its name away (empty), drops the old view at its
 next run. Names are letters, digits and `_`, not starting with a digit, and one cell each. The Tables list shows the
 views under `temp.main`. The notebook file keeps the names.
+
+After a named cell has run, its header offers **Run the N cells that read it**: the cells whose SQL reads the name
+(`FROM name`, `JOIN name`), and the cells that read those, in notebook order. A cell that reads a named cell not run
+yet (since the page opened) fails with "does not exist"; it then says which cell that is, with **Run it, then this
+cell**.
+
+**Commands** (Ctrl/⌘+K, or the notebook's **⋯** menu) lists what the page does by name, with its keys: run all, save,
+find, a new or renamed notebook, add a cell, run or format the cell you are in, the sidebar, the theme, the keys.
+It lists the other notebooks too, to open one, and the outline's headings and named cells, to go to one. Type words
+of the name to narrow it; ↑ ↓ pick, Enter runs, Escape closes.
 
 **Format SQL** (Shift+Alt+F, or the cell's **⋯** menu) lays a cell's SQL out: keywords in capitals, each clause
 (`SELECT`, `FROM`, `WHERE`, `GROUP BY`, a join, …) on a line of its own, a long select list one item a line, long
@@ -169,7 +180,9 @@ read a file where it is, write its path in a cell.
 **Tables** in the sidebar lists the tables and views with their columns. Type in **Find a table or column** to
 filter by name. Tables are sorted by name, upper and lower case alike; with more than one schema, each has a heading of
 its own. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from the table
-(its first 100 rows) and runs it. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
+(its first 100 rows) and runs it. The eye beside a table or view shows its first 10 rows (a table's with its row
+count) in a box beside the list, read on a connection of its own, without adding a cell; Escape or a click elsewhere
+closes it. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
 
 Each section of the sidebar (Notebooks, Tables, History) folds by its heading; the browser keeps which are folded.
 

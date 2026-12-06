@@ -24,8 +24,9 @@
   import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanPath, newCell, outlineOf, store, toFile } from './notebook';
+  import { cleanPath, newCell, outlineOf, readersOf, store, toFile } from './notebook';
   import FindBar from './FindBar.svelte';
+  import CommandPalette, { type Command } from './CommandPalette.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
@@ -127,6 +128,9 @@
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
         save();
+      } else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k' && !dialog) {
+        e.preventDefault();
+        paletteOpen = !paletteOpen;
       } else if (mod && e.shiftKey && e.code === 'KeyF' && !dialog) {
         e.preventDefault();
         openFind();
@@ -761,8 +765,25 @@
   /** Runs the SQL cells from `from` up to (not including) `to`, in order; stops at the first that fails. A cell
    * running already is waited for: the runs queue. */
   async function runCells(from: number, to = cells.length) {
+    await runList(cells.slice(from, to).filter((c) => c.kind === 'sql'));
+  }
+
+  /** Runs the cells that read cell `id`'s name, and those that read them, in order. */
+  function runReaders(id: string) {
+    const ids = new Set(readersOf(cells, id));
+    runList(cells.filter((c) => ids.has(c.id)));
+  }
+
+  /** Runs the cell named `name`, then cell `id`, which reads it. */
+  function runNamedThen(name: string, id: string) {
+    const named = cells.find((c) => c.name?.toLowerCase() === name.toLowerCase());
+    const then = cells.find((c) => c.id === id);
+    if (named && then) runList([named, then]);
+  }
+
+  /** Runs `queue` in turn, as Run all does: stops at the first that fails, and says where. */
+  async function runList(queue: NotebookCell[]) {
     if (runAll) return;
-    const queue = cells.slice(from, to).filter((c) => c.kind === 'sql');
     const gen = generation;
     runQueue = queue.map((c) => c.id);
     stopAll = false;
@@ -799,6 +820,39 @@
     const cell = addCell(index + 1, 'sql', sql);
     await tick();
     refs[cell.id]?.run?.();
+  }
+
+  // The command palette, Ctrl/⌘+K: the page's actions, the notebooks, the outline
+  let paletteOpen = $state(false);
+  function commandList(): Command[] {
+    const here = focused ? cells.find((c) => c.id === focused) : undefined;
+    const after = () => (focused ? cells.findIndex((c) => c.id === focused) + 1 : cells.length);
+    const list: Command[] = [
+      { id: 'run-all', label: 'Run all cells', group: 'Notebook', keys: 'Ctrl/⌘+Shift+Enter', run: () => runCells(0) },
+      { id: 'save', label: 'Save', group: 'Notebook', keys: 'Ctrl/⌘+S', run: () => save() },
+      { id: 'find', label: 'Find and replace', group: 'Notebook', keys: 'Ctrl/⌘+Shift+F', run: openFind },
+      { id: 'new', label: 'New notebook…', group: 'Notebook', run: () => nameDialog('new') },
+      { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
+      ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
+      { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
+      { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
+      ...(here?.kind === 'sql'
+        ? [
+            { id: 'run-cell', label: 'Run this cell', group: 'Cells', keys: 'Ctrl/⌘+Enter', run: () => refs[here.id]?.run?.() },
+            { id: 'format', label: 'Format SQL of this cell', group: 'Cells', keys: 'Shift+Alt+F', run: () => refs[here.id]?.format?.() },
+            { id: 'run-above', label: 'Run the cells above this one', group: 'Cells', run: () => runCells(0, cells.findIndex((c) => c.id === here.id)) },
+          ]
+        : []),
+      { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
+      ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
+      { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
+      ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
+      ...notebooks
+        .filter((n) => n.path !== path)
+        .map((n) => ({ id: `open-${n.path}`, label: n.path.replace(/\.pnb$/, ''), group: 'Open', run: () => open(n.path) })),
+      ...(path ? [{ id: 'open-untitled', label: 'Untitled', group: 'Open', run: goUntitled }] : []),
+    ];
+    return list;
   }
 
   // Find and replace in the cells: a bar at the top of the cells, Ctrl/⌘+Shift+F
@@ -982,6 +1036,7 @@
     ['Alt+Enter', 'Run the cell and add one below'],
     ['Ctrl/⌘+Shift+Enter', 'Run all cells'],
     ['Ctrl/⌘+S', 'Save'],
+    ['Ctrl/⌘+K', 'Commands: run any action, open a notebook, go to a heading'],
     ['Ctrl/⌘+Shift+F', 'Find and replace in every cell'],
     ['Shift+Alt+F (in a SQL cell)', 'Format its SQL'],
     ['↑ / ↓ at the first or last line', 'Go to the cell above or below'],
@@ -1095,6 +1150,7 @@
               </button>
             {/each}
             <hr />
+            <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (paletteOpen = true))}>Commands… <span class="key">Ctrl/⌘+K</span></button>
             <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           {/if}
@@ -1159,6 +1215,9 @@
     />
   {/if}
 
+  {#if paletteOpen}
+    <CommandPalette commands={commandList()} onclose={() => (paletteOpen = false)} />
+  {/if}
   {#if dropping}
     <div class="dropping" aria-hidden="true"><p>Drop a CSV, Parquet or JSON file to query it</p></div>
   {/if}
@@ -1240,6 +1299,10 @@
                 changed();
               }}
               nameTaken={(n) => cells.some((c) => c.id !== cell.id && c.name?.toLowerCase() === n.toLowerCase())}
+              readers={cell.name ? readersOf(cells, cell.id).length : 0}
+              onrunreaders={() => runReaders(cell.id)}
+              namedCell={(n) => cells.some((c) => c.id !== cell.id && c.kind === 'sql' && c.name?.toLowerCase() === n.toLowerCase())}
+              onrunnamed={(n) => runNamedThen(n, cell.id)}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow

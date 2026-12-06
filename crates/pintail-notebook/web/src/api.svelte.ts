@@ -331,6 +331,24 @@ export interface Schema {
   keywords: { all: string[]; reserved: string[] };
 }
 
+/** The first rows of a table or view, and a table's row count. */
+export interface Peek {
+  columns: SchemaColumn[];
+  rows: (string | null)[][];
+  count: number | null;
+}
+
+export async function peekTable(t: SchemaTable): Promise<Peek> {
+  const q = new URLSearchParams({ database: t.database, schema: t.schema, name: t.name, view: String(t.view) });
+  const response = await send(`/peek?${q}`);
+  if (response.headers.get('x-sql-error') === 'true') {
+    const e = (await response.json()) as SqlError;
+    throw new Error(`${e.kind} Error: ${e.message}`);
+  }
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
 /** The tables and views every connection sees, with their columns, and the function names. */
 export async function schema(): Promise<Schema> {
   const response = await send('/schema');
