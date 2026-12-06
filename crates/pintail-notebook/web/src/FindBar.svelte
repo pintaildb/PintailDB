@@ -38,6 +38,8 @@
     const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), matchCase ? 'g' : 'gi');
     const out: Match[] = [];
     for (const c of cells) {
+      // an input's value is not text of the notebook to find in
+      if (c.kind === 'input') continue;
       for (const m of c.source.matchAll(pattern)) out.push({ id: c.id, from: m.index, to: m.index + m[0].length });
       if (out.length >= 10_000) break;
     }

@@ -31,6 +31,7 @@ pub mod kernel;
 mod location;
 mod named;
 pub mod notebooks;
+mod params;
 pub mod state;
 mod upload;
 
@@ -841,11 +842,25 @@ async fn peek(State(app): State<Arc<App>>, Query(query): Query<PeekQuery>) -> Re
     }
 }
 
+/// `sql` reading the inputs `params` ([`params`]), which are set on the notebook's connection first.
+fn with_inputs(kernel: &Kernel, sql: &str, params: &[params::Param]) -> Result<String, Failure> {
+    if params.is_empty() {
+        return Ok(sql.to_string());
+    }
+    let setup = params::setup(params)
+        .map_err(|message| Failure::Sql(pintail::Error::new(pintail::ErrorKind::Invalid, message)))?;
+    kernel.run(&setup, 0)?;
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    Ok(params::rewrite(sql, &names).text)
+}
+
 #[derive(Deserialize)]
 struct ExplainRequest {
     sql: String,
     #[serde(default)]
     analyze: bool,
+    #[serde(default)]
+    params: Vec<params::Param>,
 }
 
 /// `POST /api/explain` with `{"sql": ..., "analyze": bool}`: the plan of the cell's last statement as text. With
@@ -855,6 +870,7 @@ async fn explain(State(app): State<Arc<App>>, Json(request): Json<ExplainRequest
     let worker = app.clone();
     let planned = {
         tokio::task::spawn_blocking(move || -> Result<String, Failure> {
+            let sql = with_inputs(&worker.kernel, &sql, &request.params)?;
             let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
             explore::explain(&worker.kernel, &statement, request.analyze)
         })
@@ -873,6 +889,8 @@ struct ExportRequest {
     format: explore::Format,
     /// the name to give the file, without its extension
     name: Option<String>,
+    #[serde(default)]
+    params: Vec<params::Param>,
 }
 
 /// `POST /api/export` with `{"sql": ..., "format": "csv" | "parquet" | "json"}`: writes the whole result of the
@@ -884,6 +902,7 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
     let written = {
         let name = request.name.unwrap_or_else(|| "result".into());
         tokio::task::spawn_blocking(move || -> Result<(String, u64), Failure> {
+            let sql = with_inputs(&worker.kernel, &sql, &request.params)?;
             let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
             worker.exports.export(&worker.kernel, &statement, request.format, &name)
         })
@@ -944,6 +963,9 @@ struct RunRequest {
     view: Option<String>,
     /// the view an earlier name of the cell made, dropped first
     forget: Option<String>,
+    /// the notebook's inputs, set before the cell runs; its `$name`s read them ([`params`])
+    #[serde(default)]
+    params: Vec<params::Param>,
 }
 
 /// `POST /api/run` with `{"sql": ..., "rows": n}`: runs the SQL and answers with the first rows of the last
@@ -957,6 +979,10 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     {
         return error(StatusCode::BAD_REQUEST, &message);
     }
+    let setup = match params::setup(&request.params) {
+        Ok(setup) => setup,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
     let rows = request.rows.unwrap_or(PAGE_ROWS);
     let sql = request.sql;
     let view = request.view.clone();
@@ -964,23 +990,36 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     let ran = {
         let sql = sql.clone();
         tokio::task::spawn_blocking(move || {
+            let names: Vec<&str> = request.params.iter().map(|p| p.name.as_str()).collect();
+            let rewritten = params::rewrite(&sql, &names);
+            let sql = rewritten.text.as_str();
             // whether the rows are a query's, which can be charted, exported and planned again, or a statement's
             // (`Count`, `Success`)
-            let last = explore::last_statement(&worker.database, &sql).ok();
+            let last = explore::last_statement(&worker.database, sql).ok();
             let query = last.as_deref().is_some_and(explore::is_query);
             // a named cell whose last statement is a query makes its view too; another runs as it is
             let script = match (&request.view, &last) {
-                (Some(name), Some(last)) if query => named::Script::new(&sql, last, name, request.forget.as_deref()),
+                (Some(name), Some(last)) if query => named::Script::new(sql, last, name, request.forget.as_deref()),
                 (None, _) => request
                     .forget
                     .as_deref()
-                    .and_then(|old| named::Script::forgetting(&sql, old)),
+                    .and_then(|old| named::Script::forgetting(sql, old)),
                 _ => None,
             };
-            let text = script.as_ref().map_or(sql.as_str(), |s| s.text.as_str());
+            let viewed = script.is_some() && request.view.is_some();
+            // the inputs first, when there are any; then the cell, as a script that knows where its parts came from
+            let script = match script {
+                _ if setup.is_empty() => script,
+                script => {
+                    let mut script = script.unwrap_or_else(|| named::Script::plain(sql));
+                    script.prepend(&setup);
+                    Some(script)
+                }
+            };
+            let text = script.as_ref().map_or(sql, |s| s.text.as_str());
             match worker.kernel.run_as(text, rows, request.run.as_deref()) {
-                Ok(page) => Ok((page, query, script.is_some() && request.view.is_some())),
-                Err(failure) => Err((failure, script)),
+                Ok(page) => Ok((page, query, viewed)),
+                Err(failure) => Err((failure, script.map(|s| Box::new((s, rewritten))))),
             }
         })
         .await
@@ -998,8 +1037,21 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
             }
             response
         }
-        Ok(Err((Failure::Sql(e), Some(script)))) => {
-            let located = location::locate(&e.message, &script.text).map(|l| script.locate_in_cell(l, &sql));
+        Ok(Err((Failure::Sql(e), Some(found)))) => {
+            let (script, rewritten) = *found;
+            let located = location::locate(&e.message, &script.text)
+                .map(|l| script.locate_in_cell(l, &rewritten.text))
+                .map(|l| {
+                    let (offset, length) = rewritten.to_cell(l.offset, l.length);
+                    let (line, column) = location::line_and_column(&sql, offset);
+                    location::Located {
+                        message: l.message,
+                        line,
+                        column,
+                        offset,
+                        length,
+                    }
+                });
             // a place only in the script (no place in the cell) isn't shown: its lines are the script's
             let shown = located.is_some().then_some(sql.as_str());
             sql_error_at(&e, located, shown)

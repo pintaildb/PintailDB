@@ -168,6 +168,23 @@ async function outcome(response: Response): Promise<Outcome> {
   };
 }
 
+/** An input as the server takes it: a SQL cell reads it as `$name`. No value is NULL. */
+export interface Param {
+  name: string;
+  type: 'text' | 'number' | 'date' | 'boolean';
+  value: string | null;
+}
+
+// the notebook's inputs, sent with every run, plan and export: the page that holds them says what they are
+let inputs: () => Param[] = () => [];
+export function setInputs(get: () => Param[]) {
+  inputs = get;
+}
+const params = () => {
+  const list = inputs();
+  return list.length ? list : undefined;
+};
+
 // the runs this page has asked for and not had the answer to: stopped when the page goes away
 const active = new Set<string>();
 
@@ -178,7 +195,7 @@ export async function run(sql: string, runId: string, rows = 2000, named: { view
     const response = await send('/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined }),
+      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined, params: params() }),
     });
     return await outcome(response);
   } finally {
@@ -218,7 +235,16 @@ export function cancelOnLeave() {
   }
 }
 
-export type CellKind = 'sql' | 'markdown';
+export type CellKind = 'sql' | 'markdown' | 'input';
+
+/** What an input cell holds and how it is picked: typed, or one of the values of a query (whose kind it takes). */
+export interface InputSpec {
+  type: 'text' | 'number' | 'date' | 'boolean' | 'choice';
+  /** for a choice: the query whose first column gives the values */
+  sql?: string;
+  /** for a choice: the kind of those values, found when they were read */
+  of?: 'text' | 'number' | 'date';
+}
 
 export interface NotebookCell {
   id: string;
@@ -228,8 +254,11 @@ export interface NotebookCell {
   collapsed?: { source?: boolean; output?: boolean };
   /** how a SQL cell's result shows: the tab open (Table when missing), the chart picked (suggested when missing) */
   view?: CellView;
-  /** a SQL cell's name: its rows are a temporary view of that name for later cells */
+  /** a SQL cell's name: its rows are a temporary view of that name for later cells; an input's, which SQL reads as
+   * `$name` */
   name?: string;
+  /** an input cell's kind; its value is `source` */
+  input?: InputSpec;
 }
 
 export interface CellView {
@@ -370,7 +399,7 @@ export async function explain(sql: string, analyze: boolean): Promise<PlanOutcom
     await send('/explain', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, analyze }),
+      body: JSON.stringify({ sql, analyze, params: params() }),
     }),
   );
   return answer.ok ? { ok: true, plan: answer.body.plan } : answer;
@@ -386,7 +415,7 @@ export async function exportResult(sql: string, format: ExportFormat, name: stri
     await send('/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, format, name }),
+      body: JSON.stringify({ sql, format, name, params: params() }),
     }),
   );
   return answer.ok ? { ok: true, ...answer.body } : answer;

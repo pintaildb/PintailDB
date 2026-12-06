@@ -14,6 +14,7 @@
     readNotebook,
     renameNotebook,
     saveNotebook,
+    setInputs,
     useLink,
     type CellKind,
     type Info,
@@ -24,7 +25,8 @@
   import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanPath, newCell, outlineOf, readersOf, store, toFile } from './notebook';
+  import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
+  import InputCell from './InputCell.svelte';
   import FindBar from './FindBar.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
   import Sidebar from './Sidebar.svelte';
@@ -661,8 +663,14 @@
     if (index >= 0 && index < cells.length) focusCell(cells[index].id, direction === 'up' ? 'end' : 'start');
   }
 
-  function addCell(index: number, kind: CellKind = 'sql', source = '') {
+  function addCell(index: number, kind: CellKind = 'sql', source = '', name?: string) {
     const cell = newCell(kind, source);
+    if (kind === 'input') {
+      cell.input = { type: 'text' };
+      cell.name = name ?? freeInputName();
+      // a name made up is there to be changed: it opens selected
+      nameFirst = name ? null : cell.id;
+    }
     cells.splice(index, 0, cell);
     autofocusId = cell.id;
     changed();
@@ -718,7 +726,8 @@
   function duplicateCell(id: string) {
     const index = cells.findIndex((c) => c.id === id);
     if (index < 0) return;
-    addCell(index + 1, cells[index].kind, cells[index].source);
+    const copy = addCell(index + 1, cells[index].kind, cells[index].source);
+    if (copy.kind === 'input') copy.input = cleanInput(cells[index].input);
   }
 
   /** Opens a cell's ⋯ menu with its first item focused; arrows move in it, as the ARIA menu pattern has it. */
@@ -769,6 +778,35 @@
   }
 
   /** Runs the cells that read cell `id`'s name, and those that read them, in order. */
+  // The notebook's inputs go with every run, plan and export: a cell reads them as `$name`
+  setInputs(() => paramsOf(cells));
+
+  let nameFirst = $state<string | null>(null);
+
+  /** A name no cell has: input1, input2, … */
+  function freeInputName(): string {
+    const taken = new Set(cells.map((c) => c.name?.toLowerCase()));
+    let n = 1;
+    while (taken.has(`input${n}`)) n++;
+    return `input${n}`;
+  }
+
+  /** Keeps input `id`'s new value and runs the cells that read it, and theirs. */
+  function inputChanged(id: string, value: string) {
+    const cell = cells.find((c) => c.id === id);
+    if (!cell) return;
+    cell.source = value;
+    changed();
+    const ids = new Set(usersOf(cells, id));
+    if (ids.size) runList(cells.filter((c) => ids.has(c.id)));
+  }
+
+  /** Adds an input named `name` before cell `id`, which reads `$name`. */
+  function addInputFor(name: string, id: string) {
+    const index = cells.findIndex((c) => c.id === id);
+    addCell(Math.max(0, index), 'input', '', name);
+  }
+
   function runReaders(id: string) {
     const ids = new Set(readersOf(cells, id));
     runList(cells.filter((c) => ids.has(c.id)));
@@ -836,6 +874,7 @@
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
+      { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
       ...(here?.kind === 'sql'
         ? [
             { id: 'run-cell', label: 'Run this cell', group: 'Cells', keys: 'Ctrl/⌘+Enter', run: () => refs[here.id]?.run?.() },
@@ -1269,6 +1308,7 @@
         <div class="add" role="group" aria-label="Add a cell">
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
+          <button type="button" onclick={() => addCell(i, 'input')}>+ Input</button>
         </div>
         <section data-cell={cell.id} class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
           {#if cell.kind === 'sql'}
@@ -1303,11 +1343,34 @@
               onrunreaders={() => runReaders(cell.id)}
               namedCell={(n) => cells.some((c) => c.id !== cell.id && c.kind === 'sql' && c.name?.toLowerCase() === n.toLowerCase())}
               onrunnamed={(n) => runNamedThen(n, cell.id)}
+              onaddinput={(n) => addInputFor(n, cell.id)}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow
                 if (!r) refreshCatalog();
               }}
+            />
+          {:else if cell.kind === 'input'}
+            <InputCell
+              bind:this={refs[cell.id]}
+              name={cell.name}
+              value={cell.source}
+              spec={cleanInput(cell.input)}
+              users={usersOf(cells, cell.id).length}
+              autofocus={autofocusId === cell.id}
+              nameFirst={nameFirst === cell.id}
+              nameTaken={(n) => cells.some((c) => c.id !== cell.id && c.name?.toLowerCase() === n.toLowerCase())}
+              onname={(n) => {
+                cell.name = n;
+                changed();
+              }}
+              onspec={(s) => {
+                cell.input = s;
+                changed();
+              }}
+              oncommit={(v) => inputChanged(cell.id, v)}
+              onfocus={() => (focused = cell.id)}
+              onleave={(d) => focusNext(cell.id, d)}
             />
           {:else}
             <MarkdownCell
@@ -1339,7 +1402,9 @@
                 title="More: change kind, duplicate, clear output, delete">⋯</button>
               {#if cellMenu === cell.id}
                 <div class="menu" role="menu" id="menu-{cell.id}" aria-label="Cell {i + 1}" tabindex="-1" onkeydown={cellMenuKeys}>
-                  <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
+                  {#if cell.kind !== 'input'}
+                    <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
+                  {/if}
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
                   {#if cell.kind === 'sql'}
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => refs[cell.id]?.format?.())}>Format SQL <span class="key">Shift+Alt+F</span></button>
@@ -1357,6 +1422,7 @@
       <div class="add end">
         <button type="button" onclick={() => addCell(cells.length, 'sql')}>+ SQL</button>
         <button type="button" onclick={() => addCell(cells.length, 'markdown')}>+ Markdown</button>
+        <button type="button" onclick={() => addCell(cells.length, 'input')}>+ Input</button>
       </div>
     {/if}
   </main>

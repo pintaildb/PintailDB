@@ -1,6 +1,6 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, CellView, NotebookCell, NotebookFile } from './api.svelte';
+import type { CellKind, CellView, InputSpec, NotebookCell, NotebookFile, Param } from './api.svelte';
 import type { Aggregate, ChartKind, Stack } from './chart';
 
 export function newId(): string {
@@ -19,12 +19,13 @@ export function toFile(cells: NotebookCell[], database: string | null = null): N
   return {
     format: 'pintail-notebook/1',
     database,
-    cells: cells.map(({ id, kind, source, collapsed, view, name }) => {
+    cells: cells.map(({ id, kind, source, collapsed, view, name, input }) => {
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
       const shown = kind === 'sql' ? cleanView(view) : null;
-      const named = kind === 'sql' && name && cellName(name) === null ? { name } : {};
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named };
+      const named = kind !== 'markdown' && name && cellName(name) === null ? { name } : {};
+      const spec = kind === 'input' ? { input: cleanInput(input) } : {};
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec };
     }),
   };
 }
@@ -35,6 +36,61 @@ export function cellName(name: string): string | null {
   if (name.length > 63) return 'At most 63 characters';
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return 'Letters, digits and _, not starting with a digit';
   return null;
+}
+
+const INPUT_TYPES = ['text', 'number', 'date', 'boolean', 'choice'];
+const VALUE_TYPES = ['text', 'number', 'date'];
+
+/** An input cell's kind as far as it makes sense; text when it doesn't. */
+export function cleanInput(input: unknown): InputSpec {
+  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const type = INPUT_TYPES.includes(i.type as string) ? (i.type as InputSpec['type']) : 'text';
+  if (type !== 'choice') return { type };
+  return {
+    type,
+    sql: typeof i.sql === 'string' ? i.sql : '',
+    ...(VALUE_TYPES.includes(i.of as string) ? { of: i.of as InputSpec['of'] } : {}),
+  };
+}
+
+/** The inputs of `cells` as the server takes them: those with a name that can be one, the first of a name. An empty
+ * number, date or choice is NULL. */
+export function paramsOf(cells: NotebookCell[]): Param[] {
+  const seen = new Set<string>();
+  const out: Param[] = [];
+  for (const c of cells) {
+    if (c.kind !== 'input' || !c.name || cellName(c.name) !== null || seen.has(c.name)) continue;
+    seen.add(c.name);
+    const spec = cleanInput(c.input);
+    const type = spec.type === 'choice' ? (spec.of ?? 'text') : spec.type;
+    const empty = c.source === '' && (type !== 'text' || spec.type === 'choice');
+    out.push({ name: c.name, type, value: empty ? null : type === 'boolean' ? String(c.source === 'true') : c.source });
+  }
+  return out;
+}
+
+/** Whether `sql` reads the input `name` as `$name` (strings, quoted names and comments set aside). */
+export function uses(sql: string, name: string): boolean {
+  const plain = sql
+    .replace(/'(?:[^']|'')*'/g, "''")
+    .replace(/"(?:[^"]|"")*"/g, '""')
+    .replace(/--[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  return new RegExp(`(?<![\\w$])\\$${name}(?![\\w$])`).test(plain);
+}
+
+/** The SQL cells that read the input `id` as `$name`, and those that read their names in turn, in the notebook's
+ * order. */
+export function usersOf(cells: NotebookCell[], id: string): string[] {
+  const name = cells.find((c) => c.id === id)?.name;
+  if (!name) return [];
+  const found = new Set<string>();
+  for (const c of cells) {
+    if (c.kind !== 'sql' || !uses(c.source, name)) continue;
+    found.add(c.id);
+    if (c.name) for (const r of readersOf(cells, c.id)) found.add(r);
+  }
+  return cells.filter((c) => found.has(c.id)).map((c) => c.id);
 }
 
 const AGGREGATES = ['none', 'sum', 'avg', 'count', 'min', 'max'];
@@ -125,7 +181,7 @@ export function outlineOf(cells: NotebookCell[]): OutlineItem[] {
           out.push({ id: c.id, level, text: m[2].replace(/[*_`]/g, ''), named: false });
         }
       }
-    } else if (c.name) {
+    } else if (c.kind === 'sql' && c.name) {
       out.push({ id: c.id, level: Math.min(level + 1, 4), text: c.name, named: true });
     }
   }

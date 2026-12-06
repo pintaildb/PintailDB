@@ -1072,9 +1072,9 @@ test('Ctrl/⌘+K lists commands by name, and Enter runs the one picked', async (
   // arrows move; Escape closes and runs nothing
   await page.keyboard.press('ControlOrMeta+k');
   await input.fill('add cell');
-  await expect(page.getByRole('option')).toHaveText([/Add a SQL cell/, /Add a Markdown cell/]);
+  await expect(page.getByRole('option')).toHaveText([/Add a SQL cell/, /Add an input cell/, /Add a Markdown cell/]);
   await input.press('ArrowDown');
-  await expect(page.getByRole('option', { name: /Markdown/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('option', { name: /input/ })).toHaveAttribute('aria-selected', 'true');
   await input.press('Escape');
   await expect(input).toHaveCount(0);
   await expect(page.locator('section.cell')).toHaveCount(1);
@@ -1083,4 +1083,65 @@ test('Ctrl/⌘+K lists commands by name, and Enter runs the one picked', async (
   await input.fill('run all');
   await input.press('Enter');
   await expect(meta(cell(page, 0))).toContainText('1 row');
+});
+
+test('an input cell is read as $name, and changing it runs the cells that read it', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-inputs');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-inputs.pnb');
+  const first = cell(page, 0);
+  await runIn(first, "CREATE OR REPLACE TABLE inp_sales AS SELECT ['north', 'south', 'east'][range % 3 + 1] AS region, range AS amount FROM range(30)");
+  // a reader of `$low` before there is an input: the hint adds one, above the cell
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const reader = cell(page, 1);
+  await reader.getByRole('button', { name: 'Name the result' }).click();
+  await reader.getByRole('textbox', { name: "Name of the cell's result" }).fill('big');
+  await reader.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  await runIn(reader, 'SELECT count(*) AS n FROM inp_sales WHERE amount >= $low');
+  await expect(reader.locator('.notrun')).toContainText('No input is named $low');
+  await reader.getByRole('button', { name: 'Add an input $low' }).click();
+  const low = cell(page, 1);
+  await expect(low.getByRole('button', { name: 'Rename $low' })).toBeVisible();
+  await low.getByRole('combobox', { name: 'Kind of $low' }).selectOption('number');
+  // a cell that reads the reader's name runs again with it
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const after = cell(page, 3);
+  await runIn(after, 'SELECT n * 10 AS tens FROM big');
+  await expect(low.locator('.users')).toHaveText('Runs 2 cells when it changes');
+  const value = low.getByRole('textbox', { name: 'Value of $low' });
+  await value.fill('abc');
+  await expect(low.getByRole('alert')).toHaveText('Digits, with a - or a . if any');
+  await value.fill('25');
+  await value.press('Enter');
+  await expect(cell(page, 2).locator('.row .td').first()).toHaveText('5');
+  await expect(after.locator('.row .td').first()).toHaveText('50');
+
+  // a choice: the values of a query, of the kind of its column
+  await page.getByRole('button', { name: '+ Input' }).last().click();
+  const region = cell(page, 4);
+  await region.getByRole('textbox', { name: 'Name of the input' }).fill('region');
+  await region.getByRole('textbox', { name: 'Name of the input' }).press('Enter');
+  await region.getByRole('combobox', { name: 'Kind of $region' }).selectOption('choice');
+  await region.getByLabel('Values of').fill('SELECT DISTINCT region FROM inp_sales ORDER BY 1');
+  await region.getByLabel('Values of').press('Enter');
+  const pick = region.getByRole('combobox', { name: 'Value of $region' });
+  await expect(pick.locator('option')).toHaveText(['(none)', 'east', 'north', 'south']);
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const total = cell(page, 5);
+  await runIn(total, 'SELECT sum(amount) AS total FROM inp_sales WHERE region = $region');
+  await expect(total.locator('.row .td').first()).toHaveText('NULL');
+  await pick.selectOption('south');
+  await expect(total.locator('.row .td').first()).toHaveText('145');
+
+  // the file keeps the inputs, their kind and their value
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-inputs.pnb`;
+  await expect
+    .poll(() => JSON.parse(readFileSync(path, 'utf8')).cells.filter((c: { kind: string }) => c.kind === 'input'))
+    .toEqual([
+      expect.objectContaining({ kind: 'input', name: 'low', source: '25', input: { type: 'number' } }),
+      expect.objectContaining({ kind: 'input', name: 'region', source: 'south', input: { type: 'choice', sql: 'SELECT DISTINCT region FROM inp_sales ORDER BY 1', of: 'text' } }),
+    ]);
 });

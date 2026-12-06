@@ -243,3 +243,63 @@ async fn time_with_time_zone_keeps_its_offset() {
     assert_eq!(57599 - (bits & 0xff_ffff) as i64, 5 * 3600 + 30 * 60);
     assert!(batches[0].column(1).is_null(0));
 }
+
+async fn run_with(address: SocketAddr, body: serde_json::Value) -> Response {
+    request(address, "POST", "/api/run", Some(body)).await
+}
+
+#[tokio::test]
+async fn inputs_are_read_as_dollar_names_and_follow_into_a_named_view() {
+    let address = start().await;
+    let params = |n: &str| {
+        serde_json::json!([
+            { "name": "low", "type": "number", "value": n },
+            { "name": "word", "type": "text", "value": "it's" },
+        ])
+    };
+    // `$low` reads the input; `$word` too, quoted by the server; `'$low'` is a string
+    let ran = run_with(
+        address,
+        serde_json::json!({
+            "sql": "SELECT range::BIGINT AS n FROM range(10) WHERE range >= $low AND $word = 'it''s' AND '$low' = '$low'",
+            "view": "above",
+            "params": params("7"),
+        }),
+    )
+    .await;
+    assert_eq!(ran.first_column(), vec![7, 8, 9]);
+    // a later cell reads the view, which follows the input when it changes
+    let read = run_with(
+        address,
+        serde_json::json!({ "sql": "SELECT count(*)::BIGINT FROM above", "params": params("2") }),
+    )
+    .await;
+    assert_eq!(read.first_column(), vec![8]);
+    // a value that isn't of its kind is refused before anything runs
+    let bad = run_with(
+        address,
+        serde_json::json!({ "sql": "SELECT $low", "params": params("1; DROP TABLE x") }),
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    assert!(bad.json()["error"].as_str().unwrap().contains("$low is not a number"));
+    // an error after a `$name` is marked where it is in the cell as written
+    let failed = run_with(
+        address,
+        serde_json::json!({ "sql": "SELECT $low,\n  nope", "params": params("1") }),
+    )
+    .await;
+    let body = failed.json();
+    assert_eq!(
+        (body["line"].clone(), body["column"].clone(), body["position"].clone()),
+        (2.into(), 3.into(), 15.into()),
+        "{body}"
+    );
+    // a `$name` no input has is the engine's to report
+    let unknown = run_with(
+        address,
+        serde_json::json!({ "sql": "SELECT $missing", "params": params("1") }),
+    )
+    .await;
+    assert!(unknown.json()["error"].as_str().unwrap().contains("missing"));
+}

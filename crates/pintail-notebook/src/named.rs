@@ -67,6 +67,29 @@ impl Script {
         Some(script)
     }
 
+    /// `sql` as it is, to [`Script::prepend`] to.
+    pub fn plain(sql: &str) -> Script {
+        let mut script = Script {
+            text: String::new(),
+            parts: Vec::new(),
+        };
+        script.push(sql, Some(0));
+        script
+    }
+
+    /// Puts `text`, which the cell didn't write, before the script.
+    pub fn prepend(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let len = text.encode_utf16().count();
+        for part in &mut self.parts {
+            part.0 += len;
+        }
+        self.parts.insert(0, (0, len, None));
+        self.text.insert_str(0, text);
+    }
+
     fn push(&mut self, text: &str, from: Option<usize>) {
         if text.is_empty() {
             return;
@@ -153,5 +176,20 @@ mod tests {
         // in the CREATE VIEW the cell didn't write: the start of its last statement
         let header = script.text.find("CREATE").unwrap();
         assert_eq!(script.locate_in_cell(place(header + 3), sql).offset, 10);
+    }
+
+    #[test]
+    fn a_place_after_what_is_put_first_moves_back() {
+        let sql = "SELECT 1;\nSELECT nope";
+        let mut script = Script::plain(sql);
+        script.prepend("SET VARIABLE p = 1;\n");
+        let place = Located {
+            message: String::new(),
+            line: 0,
+            column: 0,
+            offset: script.text.find("nope").unwrap(),
+            length: 4,
+        };
+        assert_eq!(script.locate_in_cell(place, sql).offset, 17);
     }
 }

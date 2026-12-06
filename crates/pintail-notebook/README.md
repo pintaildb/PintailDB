@@ -199,14 +199,14 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `PUT /api/notebooks/{path}` `{"notebook", "base_version"}` | saves it if the file is at `base_version` (`null`: a new file); 409 with the file's version if not. A `database` set in the notebook is kept; `null` records the open one |
 | `DELETE /api/notebooks/{path}?version=v` | deletes it if the file is at `v`; 409 with its version if not |
 | `POST /api/rename` `{"from", "to", "base_version", "copy"}` | moves (with `copy`, copies) a notebook at `base_version` to a name not taken; the new version |
-| `POST /api/run` `{"sql", "rows", "run", "view", "forget"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's. `view` makes the last statement, a query, a temporary view of that name too (`x-view` says it did); `forget` drops a view first |
+| `POST /api/run` `{"sql", "rows", "run", "view", "forget", "params"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's. `view` makes the last statement, a query, a temporary view of that name too (`x-view` says it did); `forget` drops a view first. `params` (`[{"name", "type", "value"}]`, `type` one of `text`, `number`, `date`, `boolean`) are the notebook's inputs: each is set with `SET VARIABLE` first, from a literal the server writes and checks, and `$name` in the SQL reads it (`getvariable`); a value not of its kind is a 400 |
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |
 | `GET /api/schema` | the tables and views with their columns, and the function names |
 | `GET /api/peek?database=&schema=&name=&view=` | a table's or view's first 10 rows as text (`{"columns", "rows", "count"}`; `count`, the rows of a table, is `null` for a view), read on a connection of its own |
-| `POST /api/explain` `{"sql", "analyze"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
-| `POST /api/export` `{"sql", "format", "name"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
+| `POST /api/explain` `{"sql", "analyze", "params"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
+| `POST /api/export` `{"sql", "format", "name", "params"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
 | `POST /api/format` `{"sql"}` | the SQL laid out (`{"sql"}`); 422 when it can't be without changing its tokens |
 | `GET /api/history` | the queries run, newest first (`{"entries"}`) |
 | `POST /api/history` `{"entry"}` | puts a run first, in place of an older run of the same SQL; the list |
