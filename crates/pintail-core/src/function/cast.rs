@@ -229,6 +229,19 @@ fn numeric_to_numeric<S: CastNumber, T: CastNumber>(
             return Ok(());
         }
     }
+    // a dictionary's integers, without NULLs (a join's rows of its probe side): those of the rows taken side by
+    // side, then cut as above
+    if source.vector_type() == VectorType::Dictionary {
+        let unified = source.to_unified(count);
+        if let (true, Some(indices)) = (unified.validity.all_valid(), unified.sel.indices()) {
+            let data = unified.data::<S>();
+            let values: Vec<S> = indices[..count].iter().map(|&index| data[index as usize]).collect();
+            result.prepare_flat(count);
+            if S::cast_integers(&values, result) == Some(true) {
+                return Ok(());
+            }
+        }
+    }
     executor::unary_fallible::<S, T>(source, result, count, |v| match T::from_number(v.to_number()) {
         Some(r) => Ok(Some(r)),
         None if mode == CastMode::Try => Ok(None),

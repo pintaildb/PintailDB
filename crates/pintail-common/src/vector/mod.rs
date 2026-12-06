@@ -576,6 +576,29 @@ impl Vector {
         }
     }
 
+    /// [`Self::write_strs`] of strings of at most 16 bytes, which `produce` writes at the start of the array it is
+    /// given, giving their length (or `None` for a NULL): no bytes in a buffer between, and the string buffer only for
+    /// those longer than an inlined string.
+    pub fn write_short_strs(&mut self, rows: usize, mut produce: impl FnMut(usize, &mut [u8; 16]) -> Option<usize>) {
+        let buffer = self.string_buffer();
+        let mut nulls = Vec::new();
+        {
+            // SAFETY: every string written is inlined or lives in `buffer`, this vector's own string buffer.
+            let strings = unsafe { self.string_data_mut() };
+            let mut bytes = [0u8; 16];
+            for (row, slot) in strings[..rows].iter_mut().enumerate() {
+                match produce(row, &mut bytes) {
+                    Some(length) if length <= StringT::INLINE_LENGTH => *slot = StringT::inlined(&bytes[..length]),
+                    Some(length) => *slot = buffer.add(&bytes[..length]),
+                    None => nulls.push(row),
+                }
+            }
+        }
+        for row in nulls {
+            self.set_null(row, true);
+        }
+    }
+
     /// Copies `bytes` into this vector's string buffer and stores the string at row `i`.
     pub fn set_str(&mut self, i: usize, bytes: &[u8]) {
         let s = self.string_buffer().add(bytes);

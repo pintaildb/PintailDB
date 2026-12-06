@@ -939,11 +939,12 @@ packed!(u8, u16, u32, u64, u128);
 /// `StringCompress`: the bytes from the most significant byte down, the length in the lowest.
 fn compress_string<R: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
     executor::unary_str::<R>(args.column(0), result, args.len(), |bytes| {
-        let mut value: u128 = 0;
-        for i in 0..R::SIZE - 1 {
-            value = (value << 8) | u128::from(bytes.get(i).copied().unwrap_or(0));
-        }
-        R::from_u128((value << 8) | bytes.len() as u128)
+        // the bytes copied in at once, the length in the last of the type's bytes, read big-endian (`BSwap`)
+        let mut packed = [0u8; 16];
+        let length = bytes.len().min(R::SIZE - 1);
+        packed[..length].copy_from_slice(&bytes[..length]);
+        packed[R::SIZE - 1] = bytes.len() as u8;
+        R::from_u128(u128::from_be_bytes(packed) >> (8 * (16 - R::SIZE)))
     });
     Ok(())
 }
@@ -960,19 +961,22 @@ fn compress_mini_string(args: &DataChunk, result: &mut Vector) -> Result<()> {
 
 /// `StringDecompress`.
 fn decompress_string<C: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    executor::unary_to_str::<C>(args.column(0), result, args.len(), |packed, out| {
+    // at most 15 bytes, written where they go
+    executor::unary_to_short_str::<C>(args.column(0), result, args.len(), |packed, out| {
         let value = packed.to_u128();
         if C::SIZE == 1 {
             // `MiniStringDecompress`
-            if value != 0 {
-                out.push((value - 1) as u8);
+            if value == 0 {
+                return 0;
             }
-            return;
+            out[0] = (value - 1) as u8;
+            return 1;
         }
         // the bytes from the highest down: the big-endian bytes of the value, from its first one on
         let length = ((value & 0xff) as usize).min(C::SIZE - 1);
         let bytes = value.to_be_bytes();
-        out.extend_from_slice(&bytes[16 - C::SIZE..][..length]);
+        out[..length].copy_from_slice(&bytes[16 - C::SIZE..][..length]);
+        length
     });
     Ok(())
 }
@@ -1187,5 +1191,58 @@ fn decompress_callback(compressed: &LogicalType, original: &LogicalType) -> Opti
         LogicalTypeId::UInteger => by_original!(u32, original),
         LogicalTypeId::UBigInt => by_original!(u64, original),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintail_common::vector::SelectionVector;
+
+    /// Strings of each length a type packs (up to one byte less than it), packed: the integers order as the strings
+    /// do, and unpack to the strings again, of a dictionary and with a NULL too.
+    fn packs_and_unpacks<R: Packed>(ty: LogicalType) {
+        let mut strings: Vec<Vec<u8>> = vec![Vec::new()];
+        for length in 1..R::SIZE {
+            strings.push((0..length as u8).map(|i| b'a' + (i * 7) % 26).collect());
+            strings.push(vec![0xff; length]);
+            strings.push(vec![0; length]);
+        }
+        let count = strings.len() + 1;
+        let mut input = Vector::new(LogicalType::VARCHAR, count);
+        input.set_strs(strings.iter().map(Vec::as_slice));
+        input.set_null(count - 1, true);
+        // the rows backwards, through a selection
+        input.slice(&SelectionVector::from_vec((0..count as u32).rev().collect()), count);
+        let expected: Vec<Option<&[u8]>> = (0..count)
+            .rev()
+            .map(|row| strings.get(row).map(Vec::as_slice))
+            .collect();
+        let mut packed = Vector::new(ty, count);
+        compress_string::<R>(&DataChunk::from_columns(vec![input], count), &mut packed).unwrap();
+        let values = packed.data::<R>();
+        for (a, b) in (0..count).zip(1..count) {
+            if let (Some(left), Some(right)) = (expected[a], expected[b]) {
+                assert_eq!(
+                    left.cmp(right),
+                    values[a].to_u128().cmp(&values[b].to_u128()),
+                    "{left:?} {right:?}"
+                );
+            }
+        }
+        let mut unpacked = Vector::new(LogicalType::VARCHAR, count);
+        decompress_string::<R>(&DataChunk::from_columns(vec![packed], count), &mut unpacked).unwrap();
+        let format = unpacked.to_unified(count);
+        for (row, expected) in expected.iter().enumerate() {
+            assert_eq!(format.is_valid(row).then(|| format.str_at(row)), *expected, "row {row}");
+        }
+    }
+
+    #[test]
+    fn strings_pack_and_unpack() {
+        packs_and_unpacks::<u16>(LogicalType::USMALLINT);
+        packs_and_unpacks::<u32>(LogicalType::UINTEGER);
+        packs_and_unpacks::<u64>(LogicalType::UBIGINT);
+        packs_and_unpacks::<u128>(LogicalType::UHUGEINT);
     }
 }

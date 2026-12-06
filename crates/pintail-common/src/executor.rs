@@ -422,6 +422,25 @@ pub fn unary_to_str<A: NativeType>(
     });
 }
 
+/// [`unary_to_str`] of strings of at most 16 bytes, which `f` writes at the start of the array it is given, giving
+/// their length (e.g. decompressing a string packed in an integer).
+pub fn unary_to_short_str<A: NativeType>(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mut f: impl FnMut(A, &mut [u8; 16]) -> usize,
+) {
+    let u = input.to_unified(count);
+    let a = u.data::<A>();
+    let constant = input.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    result.prepare_flat(rows);
+    result.write_short_strs(rows, |i, bytes| u.is_valid(i).then(|| f(a[u.sel.get(i)], bytes)));
+    if constant {
+        result.set_constant();
+    }
+}
+
 /// Applies `f` to the string at every row, writing a string result.
 pub fn unary_str_to_str(input: &Vector, result: &mut Vector, count: usize, mut f: impl FnMut(&[u8], &mut Vec<u8>)) {
     let u = input.to_unified(count);
