@@ -4391,8 +4391,7 @@ impl Partitioning {
 
     /// The path of file number `offset` of a partition's directory, which it creates.
     pub fn create_file_path_at(&self, directory: &str, offset: usize) -> Result<String> {
-        std::fs::create_dir_all(directory)
-            .map_err(|e| Error::new(ErrorKind::Io, format!("Cannot create directory \"{directory}\": {e}")))?;
+        super::file_system::create_directory_all(directory)?;
         Ok(file_name(directory, &self.filename_pattern, &self.extension, offset))
     }
 }
@@ -5181,9 +5180,7 @@ impl PhysicalOperator for PhysicalCopyToParquet {
         }
         if files.created == 0 {
             if self.options.partitioning.is_some() {
-                std::fs::create_dir_all(&self.path).map_err(|e| {
-                    Error::new(ErrorKind::Io, format!("Cannot create directory \"{}\": {e}", self.path))
-                })?;
+                super::file_system::create_directory_all(&self.path)?;
                 return Ok(());
             }
             let path = files.next_path(&self.path, "", None, rotation)?;

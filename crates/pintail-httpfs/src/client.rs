@@ -54,6 +54,9 @@ impl Default for HttpParams {
 pub enum Method {
     Head,
     Get,
+    Put,
+    Post,
+    Delete,
 }
 
 impl Method {
@@ -62,7 +65,16 @@ impl Method {
         match self {
             Method::Head => "HEAD",
             Method::Get => "GET",
+            Method::Put => "PUT",
+            Method::Post => "POST",
+            Method::Delete => "DELETE",
         }
+    }
+
+    /// Whether sending it twice does what sending it once does, so that it can be retried (all but POST, whose
+    /// outcome, as C++'s multipart initialization and completion, is unknown when it gets no answer).
+    fn idempotent(self) -> bool {
+        self != Method::Post
     }
 }
 
@@ -102,7 +114,7 @@ pub fn is_retryable_status(status: u16) -> bool {
 /// The redirects a request follows (curl's and httplib's default is to follow them).
 const MAX_REDIRECTS: usize = 10;
 
-type Sender = SendRequest<http_body_util::Empty<Bytes>>;
+type Sender = SendRequest<http_body_util::Full<Bytes>>;
 
 /// The client: the runtime, the TLS configurations by `ca_cert_file`, and the idle connections by origin.
 struct Client {
@@ -245,6 +257,7 @@ async fn attempt(
     method: Method,
     target: &Target,
     headers: &[(String, String)],
+    body: &Bytes,
     params: &HttpParams,
 ) -> Result<(u16, Vec<(String, String)>, Bytes), RequestError> {
     let mut sender = connect(target, params).await?;
@@ -252,6 +265,9 @@ async fn attempt(
         .method(match method {
             Method::Head => hyper::Method::HEAD,
             Method::Get => hyper::Method::GET,
+            Method::Put => hyper::Method::PUT,
+            Method::Post => hyper::Method::POST,
+            Method::Delete => hyper::Method::DELETE,
         })
         .uri(target.path_and_query.as_str())
         .header(
@@ -269,7 +285,7 @@ async fn attempt(
         request = request.header(name.as_str(), value.as_str());
     }
     let request = request
-        .body(http_body_util::Empty::<Bytes>::new())
+        .body(http_body_util::Full::new(body.clone()))
         .map_err(|error| RequestError(error.to_string()))?;
     let response = sender
         .send_request(request)
@@ -305,10 +321,21 @@ pub fn request(
     headers: &[(String, String)],
     params: &HttpParams,
 ) -> Result<Response, RequestError> {
+    request_with_body(method, url, headers, Bytes::new(), params)
+}
+
+/// [`request`] with a body (PUT and POST); a POST is not retried.
+pub fn request_with_body(
+    method: Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Bytes,
+    params: &HttpParams,
+) -> Result<Response, RequestError> {
     let (url, headers, params) = (url.to_string(), headers.to_vec(), params.clone());
     let (send, receive) = std::sync::mpsc::channel();
     client().runtime.spawn(async move {
-        let _ = send.send(request_with_retries(method, url, headers, params).await);
+        let _ = send.send(request_with_retries(method, url, headers, body, params).await);
     });
     receive
         .recv()
@@ -319,15 +346,17 @@ async fn request_with_retries(
     method: Method,
     url: String,
     headers: Vec<(String, String)>,
+    body: Bytes,
     params: HttpParams,
 ) -> Result<Response, RequestError> {
     let mut tries = 0u64;
     loop {
-        let result = follow_redirects(method, &url, &headers, &params).await;
-        let retry = match &result {
-            Ok(response) => is_retryable_status(response.status),
-            Err(_) => true,
-        };
+        let result = follow_redirects(method, &url, &headers, &body, &params).await;
+        let retry = method.idempotent()
+            && match &result {
+                Ok(response) => is_retryable_status(response.status),
+                Err(_) => true,
+            };
         if !retry || tries >= params.retries {
             return result;
         }
@@ -342,6 +371,7 @@ async fn follow_redirects(
     method: Method,
     url: &str,
     headers: &[(String, String)],
+    body: &Bytes,
     params: &HttpParams,
 ) -> Result<Response, RequestError> {
     let mut url = url.to_string();
@@ -349,7 +379,7 @@ async fn follow_redirects(
         let target = Target::parse(&url)?;
         let (status, response_headers, body) = tokio::time::timeout(
             Duration::from_secs(params.timeout.max(1)),
-            attempt(method, &target, headers, params),
+            attempt(method, &target, headers, body, params),
         )
         .await
         .map_err(|_| RequestError("Timeout".into()))??;

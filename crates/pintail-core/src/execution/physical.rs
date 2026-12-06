@@ -1988,7 +1988,7 @@ impl PhysicalOperator for PhysicalCsvScan {
 /// (`PINTAILDB_LOG_FILE_SYSTEM_WRITE` and `_CLOSE` of `LocalFileSystem`).
 #[derive(Debug)]
 struct LoggedFile {
-    file: std::fs::File,
+    file: super::file_system::OutputFile,
     path: String,
     position: u64,
     logger: Option<Arc<crate::logging::LogTarget>>,
@@ -2110,8 +2110,7 @@ impl PhysicalCopyToFile {
     }
 
     fn open(&self, path: &str) -> Result<CopyWriter> {
-        let file = std::fs::File::create(path)
-            .map_err(|e| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}")))?;
+        let file = super::file_system::OutputFile::create(path)?;
         crate::logging::log_file_system_to(self.logger.as_ref(), path, "OPEN", None);
         let file = std::io::BufWriter::new(LoggedFile {
             file,
@@ -2208,18 +2207,26 @@ impl PhysicalCopyToFile {
         let mut writer = out.writer;
         write_all(&mut writer, self.options.suffix.as_bytes())?;
         let finished = match writer {
-            CopyWriter::Plain(mut writer) => std::io::Write::flush(&mut writer),
-            CopyWriter::Gzip(writer) => writer.finish().and_then(|mut file| std::io::Write::flush(&mut file)),
-            CopyWriter::Zstd(writer) => writer.finish().and_then(|mut file| std::io::Write::flush(&mut file)),
+            CopyWriter::Plain(writer) => writer.into_inner().map_err(|e| e.into_error()),
+            CopyWriter::Gzip(writer) => writer
+                .finish()
+                .and_then(|file| file.into_inner().map_err(|e| e.into_error())),
+            CopyWriter::Zstd(writer) => writer
+                .finish()
+                .and_then(|file| file.into_inner().map_err(|e| e.into_error())),
         };
-        finished.map_err(|e| Error::new(ErrorKind::Io, format!("Could not write file: {e}")))
+        let mut file = finished.map_err(|e| {
+            super::file_system::write_error(e, |e| Error::new(ErrorKind::Io, format!("Could not write file: {e}")))
+        })?;
+        // `FileSync`: a remote file's upload completes
+        file.file.finish()
     }
 }
 
 fn write_all(writer: &mut impl std::io::Write, bytes: &[u8]) -> Result<()> {
-    writer
-        .write_all(bytes)
-        .map_err(|e| Error::new(ErrorKind::Io, format!("Could not write file: {e}")))
+    writer.write_all(bytes).map_err(|e| {
+        super::file_system::write_error(e, |e| Error::new(ErrorKind::Io, format!("Could not write file: {e}")))
+    })
 }
 
 impl PhysicalOperator for PhysicalCopyToFile {
@@ -2269,8 +2276,7 @@ impl PhysicalOperator for PhysicalCopyToFile {
         }
         if files.created == 0 {
             if self.options.partitioning.is_some() {
-                return std::fs::create_dir_all(&self.path)
-                    .map_err(|e| Error::new(ErrorKind::Io, format!("Cannot create directory \"{}\": {e}", self.path)));
+                return super::file_system::create_directory_all(&self.path);
             }
             let path = files.next_path(&self.path, "", None, rotation)?;
             let writer = self.open(&path)?;

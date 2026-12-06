@@ -1,21 +1,25 @@
 // Ported from cpp-baseline-httpfs/src/s3/s3fs.cpp, s3_request.cpp (`S3FileSystem::HeadRequest`, `GetRangeRequest`,
 // `S3RequestExecutor::Run`'s region correction, `S3RequestUtil::GetError`) and s3_list.cpp (`S3GlobResult`,
-// `AWSListObjectV2`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
-//! [`S3FileSystem`]: `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` files, read-only (writes are step 4e).
+//! [`S3FileSystem`]: `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` files.
 //! Each request is signed with the credentials of the best secret for the path, or the `s3_*` settings, or the
 //! environment (`AWS_ACCESS_KEY_ID`, ...), and is sent to the endpoint those name. A file is opened with a HEAD request
 //! (a ranged GET where HEAD fails other than with 404) and read with range requests. A glob lists the bucket from the
 //! pattern's prefix up to its first wildcard (`ListObjectsV2`) and matches the keys a path segment at a time, `**`
 //! spanning segments. A request S3 answers with another region (301 or 400 naming it) is sent once more there.
+//! A file opened for writing is uploaded as it is written ([`upload`]): one PUT, or a multipart upload that closing
+//! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE.
 //!
 //! Differences from C++, for now: no URL parameters (`s3_enable_deprecated_url_parameters`; off by default in C++
 //! too), no `s3_url_scheme_aliases`, object versions (`s3_version_id_pinning`), SSE-C keys, credential refresh or
 //! `extra_http_headers`; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
-//! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
+//! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried;
+//! OVERWRITE removes files one DELETE at a time, not by C++'s bulk delete (`POST ?delete`).
 
 pub mod auth;
 pub mod endpoint;
+pub mod upload;
 pub mod url;
 pub mod xml;
 
@@ -37,6 +41,18 @@ enum Operation {
     Get,
     /// GET of the bucket (`listing`)
     List,
+    /// PUT of a whole object
+    Put,
+    /// DELETE of an object
+    Delete,
+    /// POST `?uploads` of an object
+    CreateMultipart,
+    /// PUT of a part
+    UploadPart,
+    /// POST `?uploadId` with the parts
+    CompleteMultipart,
+    /// DELETE `?uploadId`
+    AbortMultipart,
 }
 
 impl Operation {
@@ -44,6 +60,9 @@ impl Operation {
         match self {
             Self::Head => Method::Head,
             Self::Get | Self::List => Method::Get,
+            Self::Put | Self::UploadPart => Method::Put,
+            Self::CreateMultipart | Self::CompleteMultipart => Method::Post,
+            Self::Delete | Self::AbortMultipart => Method::Delete,
         }
     }
 
@@ -53,7 +72,17 @@ impl Operation {
             Self::Head => "checking",
             Self::Get => "reading",
             Self::List => "listing",
+            Self::Put | Self::UploadPart => "uploading to",
+            Self::Delete => "deleting",
+            Self::CreateMultipart => "initializing multipart upload for",
+            Self::CompleteMultipart => "completing multipart upload for",
+            Self::AbortMultipart => "aborting multipart upload for",
         }
+    }
+
+    /// `uses_kms_headers`: the requests that create an object.
+    fn uses_kms(self) -> bool {
+        matches!(self, Self::Put | Self::CreateMultipart)
     }
 }
 
@@ -126,7 +155,34 @@ impl Requester {
         query: &[(&str, &str)],
         extra: &[(String, String)],
     ) -> Result<Response> {
+        self.try_send(url, operation, query, extra, Bytes::new())?
+            .map_err(|error| {
+                let display = if operation == Operation::List {
+                    url.trim_end_matches('/')
+                } else {
+                    url
+                };
+                request_error(error, operation.method(), display)
+            })
+    }
+
+    /// [`Requester::send`] with a body (PUT and POST, sent as `application/octet-stream`), and a request that got no
+    /// answer kept apart, for uploads to tell what became of it.
+    fn try_send(
+        &self,
+        url: &str,
+        operation: Operation,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: Bytes,
+    ) -> Result<std::result::Result<Response, RequestError>> {
         let method = operation.method();
+        let payload_hash = auth::payload_hash(&body);
+        let content_type = if matches!(method, Method::Put | Method::Post) {
+            "application/octet-stream"
+        } else {
+            ""
+        };
         let mut corrected = false;
         loop {
             let params = self.params();
@@ -139,28 +195,23 @@ impl Requester {
             let mut headers = auth::create_headers(
                 &params,
                 &auth::Request {
-                    method: method.name(),
-                    host: &parsed.host,
-                    path,
-                    query: &query,
-                    stamps: None,
+                    payload_hash: &payload_hash,
+                    content_type,
+                    kms: operation.uses_kms(),
+                    ..auth::Request::new(method.name(), &parsed.host, path, &query)
                 },
             );
             headers.extend_from_slice(extra);
-            let response = client::request(method, &http_url, &headers, &self.http).map_err(|error| {
-                let display = if operation == Operation::List {
-                    url.trim_end_matches('/')
-                } else {
-                    url
-                };
-                request_error(error, method, display)
-            })?;
+            let response = match client::request_with_body(method, &http_url, &headers, body.clone(), &self.http) {
+                Ok(response) => response,
+                Err(error) => return Ok(Err(error)),
+            };
             if !corrected && let Some(region) = region_redirect(&response, &params) {
                 *self.params.lock() = params.with_region(&region)?;
                 corrected = true;
                 continue;
             }
-            return Ok(response);
+            return Ok(Ok(response));
         }
     }
 
@@ -289,6 +340,105 @@ impl FileHandle for S3File {
     }
 }
 
+/// `S3FileHandle` opened for writing: an object uploaded as it is written ([`upload::Upload`]), complete once the
+/// file is synced, and its multipart upload aborted if it is dropped before.
+#[derive(Debug)]
+struct S3WriteFile {
+    url: String,
+    requester: Requester,
+    upload: Mutex<upload::Upload>,
+}
+
+impl FileHandle for S3WriteFile {
+    fn path(&self) -> &str {
+        &self.url
+    }
+
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> Result<usize> {
+        Err(Error::new(
+            ErrorKind::Internal,
+            "Read called on file not opened in read mode",
+        ))
+    }
+
+    /// `S3FileSystem::Write`.
+    fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
+        self.upload.lock().write(&self.requester, buf, offset)
+    }
+
+    fn size(&self) -> Result<u64> {
+        Ok(self.upload.lock().written())
+    }
+
+    fn last_modified(&self) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    /// `S3FileSystem::FileSync`: the upload completed.
+    fn sync(&self) -> Result<()> {
+        self.upload.lock().finish(&self.requester)
+    }
+
+    fn truncate(&self, _len: u64) -> Result<()> {
+        Err(Error::new(
+            ErrorKind::NotImplemented,
+            "S3FileSystem: Truncate is not implemented!",
+        ))
+    }
+
+    fn on_disk(&self) -> bool {
+        false
+    }
+}
+
+impl Drop for S3WriteFile {
+    /// `AbortFileWrite`: an upload not completed leaves nothing.
+    fn drop(&mut self) {
+        self.upload.get_mut().abandon(&self.requester);
+    }
+}
+
+/// `S3UploadConfig::ReadFrom`: the upload sizes of the settings, within what the provider allows.
+fn upload_config(opener: &dyn FileOpener, params: &AuthParams) -> Result<upload::Config> {
+    let max_file_size = match opener
+        .setting("s3_uploader_max_filesize")
+        .filter(|value| !value.is_null())
+    {
+        None => upload::DEFAULT_MAX_FILESIZE,
+        Some(value) => {
+            // `DBConfig::ParseMemoryLimit`: a negative size or none is no limit
+            let text = value.try_to_string()?;
+            let lower = text.trim().to_lowercase();
+            if lower.starts_with('-') || lower == "none" || lower == "null" {
+                u64::MAX
+            } else {
+                match pintail_common::string_util::parse_formatted_bytes(&text) {
+                    Ok(bytes) => bytes,
+                    Err(message) if message == "Memory cannot be negative" => u64::MAX,
+                    Err(message) => return Err(Error::new(ErrorKind::Parser, message)),
+                }
+            }
+        }
+    };
+    let max_parts = match opener
+        .setting("s3_uploader_max_parts_per_file")
+        .filter(|value| !value.is_null())
+    {
+        None => upload::DEFAULT_MAX_PARTS_PER_FILE,
+        Some(value) => value.try_to_string()?.parse().map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                "s3_uploader_max_parts_per_file must be a number",
+            )
+        })?,
+    };
+    upload::Config::new(
+        max_file_size,
+        max_parts,
+        upload::Policy::for_provider(params.r2_profile),
+    )
+}
+
 /// `Match` of s3_list.cpp: whether `key`'s segments match `pattern`'s, `**` matching any number of them.
 fn segments_match(key: &[&str], pattern: &[&str]) -> bool {
     match (key.split_first(), pattern.split_first()) {
@@ -316,13 +466,30 @@ impl FileSystem for S3FileSystem {
     }
 
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>> {
-        if flags.write || flags.append || flags.create || flags.create_new {
+        let writing = flags.write || flags.create || flags.create_new;
+        if flags.read && writing {
             return Err(Error::new(
                 ErrorKind::NotImplemented,
-                "Writing to S3 files is not implemented yet",
+                "Cannot open an HTTP file for both reading and writing",
+            ));
+        }
+        if flags.append {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "Cannot open an HTTP file for appending",
             ));
         }
         let requester = Requester::new(path, opener)?;
+        if writing {
+            let config = upload_config(opener, &requester.params())?;
+            // the URL must name an object
+            ParsedUrl::parse(path, &requester.params())?;
+            return Ok(Box::new(S3WriteFile {
+                url: path.to_string(),
+                requester,
+                upload: Mutex::new(upload::Upload::new(path, config)),
+            }));
+        }
         let mut info = requester
             .file_info(path, false)?
             .expect("a missing object is an error here");
@@ -396,11 +563,21 @@ impl FileSystem for S3FileSystem {
         }))
     }
 
-    fn remove_file(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
-        Err(Error::new(
-            ErrorKind::NotImplemented,
-            "Removing S3 files is not implemented yet",
-        ))
+    /// `S3FileSystem::RemoveFile`: a DELETE of the object.
+    fn remove_file(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
+        let requester = Requester::new(path, opener)?;
+        let response = requester
+            .try_send(path, Operation::Delete, &[], &[], Bytes::new())?
+            .map_err(|error| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!("S3 delete request for \"{path}\" could not be completed: {}", error.0),
+                )
+            })?;
+        if response.status != 200 && response.status != 204 {
+            return Err(status_error(&requester.params(), &response, Operation::Delete, path));
+        }
+        Ok(())
     }
 
     fn create_directory(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
