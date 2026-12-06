@@ -9,6 +9,10 @@ mod renderers;
 mod table_metadata;
 
 use pintail::{Connection, Database, Error, QueryResult};
+
+/// Large blocks are mappings of their own, given back when freed ([`pintail_common::alloc`]).
+#[global_allocator]
+static GLOBAL: pintail_common::alloc::PintailAllocator = pintail_common::alloc::PintailAllocator;
 use pintail_parser::ast::Statement;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
