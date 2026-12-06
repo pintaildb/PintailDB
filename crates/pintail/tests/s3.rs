@@ -508,3 +508,47 @@ fn read_text_and_read_blob_read_remote_files() {
         "plain http"
     );
 }
+
+#[test]
+fn a_remote_scan_reads_adjacent_blocks_at_once() {
+    let dir = std::env::temp_dir().join(format!("pintail-s3-prefetch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("big.pintaildb");
+    {
+        let database = Database::open(local.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(
+                "CREATE TABLE t AS SELECT range AS i, 'value ' || range AS s, range % 1000 AS k FROM range(1000000); \
+                 CHECKPOINT",
+            )
+            .unwrap();
+    }
+    let query = "SELECT sum(i) + sum(k) + sum(length(s)) FROM t";
+    let expected = {
+        let database = Database::open(local.to_str().unwrap(), true).unwrap();
+        text(&mut database.connect().unwrap(), query)
+    };
+    let file = std::fs::read(&local).unwrap();
+    let blocks = file.len() / (256 * 1024);
+    let server = TestServer::start();
+    server.put("big.pintaildb", file);
+    let database = Database::open(server.url("big.pintaildb"), true).unwrap();
+    let mut connection = database.connect().unwrap();
+    let before = server.behaviour.gets.load(Ordering::SeqCst);
+    assert_eq!(text(&mut connection, query), expected);
+    let gets = server.behaviour.gets.load(Ordering::SeqCst) - before;
+    // one GET per block read would be at least `blocks` (35 without prefetch, 21 with)
+    assert!(gets < blocks, "{gets} GETs for {blocks} blocks");
+    // the same again: from memory
+    let before = server.behaviour.gets.load(Ordering::SeqCst);
+    text(&mut connection, "SELECT sum(i) FROM t");
+    assert_eq!(
+        server.behaviour.gets.load(Ordering::SeqCst),
+        before,
+        "the blocks are cached"
+    );
+    drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -637,6 +637,41 @@ impl SingleFileBlockManager {
         Ok(buffer)
     }
 
+    /// `ReadBlocks`: blocks `first` to `first + count - 1`, read with one read (one range request of a remote
+    /// file), each without its checksum, which is verified.
+    pub fn read_blocks(&self, first: u64, count: usize) -> Result<Vec<Vec<u8>>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let location = self.location(first)?;
+        // the last block has to be in the file too
+        self.location(first + count as u64 - 1)?;
+        let size = self.block_alloc_size();
+        let mut run = vec![0; size * count];
+        self.read_at(location, &mut run)?;
+        run.chunks_exact(size)
+            .enumerate()
+            .map(|(index, block)| {
+                let at = location + (index * size) as u64;
+                if let Some(encryption) = &self.encryption {
+                    let mut block = block.to_vec();
+                    encryption.decrypt_block(&mut block)?;
+                    verify_checksum(&block, ENCRYPTED_BLOCK_HEADER_SIZE, at)?;
+                    return Ok(block.split_off(ENCRYPTED_BLOCK_HEADER_SIZE));
+                }
+                let (sum, buffer) = block.split_at(BLOCK_HEADER_SIZE);
+                let stored = u64::from_le_bytes(sum.try_into().expect("a block has its checksum"));
+                let computed = checksum(buffer);
+                if stored != computed {
+                    return Err(corrupt(format!(
+                        "computed checksum {computed} does not match stored checksum {stored} in block at location {at}"
+                    )));
+                }
+                Ok(buffer.to_vec())
+            })
+            .collect()
+    }
+
     /// The bytes of the file at `location`, read with no lock held.
     fn read_at(&self, location: u64, buffer: &mut [u8]) -> Result<()> {
         crate::execution::profiler::track_read(buffer.len());

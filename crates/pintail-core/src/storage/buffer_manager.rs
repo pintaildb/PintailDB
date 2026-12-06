@@ -137,6 +137,79 @@ impl BufferManager {
         self.pin_tagged(block_id, MemoryTag::Metadata)
     }
 
+    /// `Prefetch` of the blocks a scan is about to pin, for a remote file (`StorageBlockPrefetch::REMOTE_ONLY`):
+    /// those not in memory, in runs of adjacent blocks of up to 32 MiB (`RegisterPrefetch`), each run read with one
+    /// request and its blocks put in the cache (`BatchRead`). A run of one block is left to its pin, which is one
+    /// request anyway. Best effort: a run the pool has no room for, or whose read fails, is left for the scan to pin
+    /// on demand, which reports the error.
+    pub fn prefetch(&self, blocks: &mut Vec<u64>) {
+        /// `MAX_PREFETCH_RUN_SIZE`
+        const MAX_RUN_BYTES: usize = 32 * 1024 * 1024;
+        if !self.blocks.is_remote() {
+            return;
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        {
+            let state = self.state.lock();
+            blocks.retain(|id| *id < PROVISIONAL_BLOCK && !state.cached.contains_key(id));
+        }
+        let size = self.blocks.block_alloc_size();
+        let max_run = (MAX_RUN_BYTES / size).max(1);
+        let mut runs: Vec<(u64, usize)> = Vec::new();
+        for &id in blocks.iter() {
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count as u64 == id && *count < max_run => *count += 1,
+                _ => runs.push((id, 1)),
+            }
+        }
+        for (first, count) in runs.into_iter().filter(|&(_, count)| count > 1) {
+            if self.batch_read(first, count, size).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// `BatchRead`: blocks `first..first + count` read at once and cached, each with its room in the pool.
+    fn batch_read(&self, first: u64, count: usize, size: usize) -> Result<()> {
+        let tag = MemoryTag::BaseTable;
+        // room for all of them first, as C++ reserves before it reads; none, and the run is the scan's to pin
+        self.pool.reserve(tag, size * count, || {
+            format!(
+                "failed to prefetch {count} blocks of size {}",
+                bytes_to_human_readable(size as u64)
+            )
+        })?;
+        let read = match self.blocks.read_blocks(first, count) {
+            Ok(read) => read,
+            Err(error) => {
+                self.pool.release(tag, size * count);
+                return Err(error);
+            }
+        };
+        let clock = self.pool.tick();
+        let mut state = self.state.lock();
+        for (id, block) in (first..).zip(read) {
+            if state.cached.contains_key(&id) {
+                // a scan pinned it in the meantime
+                self.pool.release(tag, size);
+                continue;
+            }
+            state.used += size;
+            state.insertions += 1;
+            state.cached.insert(
+                id,
+                Cached {
+                    block: Arc::new(block),
+                    last_use: clock,
+                    tag,
+                    size,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn pin_tagged(&self, block_id: u64, tag: MemoryTag) -> Result<Arc<Vec<u8>>> {
         if block_id >= PROVISIONAL_BLOCK {
             let found = self.provisional.lock().get(&block_id).cloned();
