@@ -2,21 +2,23 @@
 
 //! The file system of a client context (`pintaildb_file_system`), its open options and its file handles.
 //!
-//! pintail reads and writes local files, so the file system is the local one (`LocalFileSystem`): a handle is an
-//! open `std::fs::File` with the errors of the C++ baseline's local file system.
+//! The file system is the database's `VirtualFileSystem`, with the opener of the context's connection (its settings
+//! and secrets), so a path opens as the connection's statements open it: a local file, or with httpfs an
+//! `http(s)://` or `s3://` one. A handle reads and writes at its position, which pintail's handles, read at an
+//! offset, do not keep themselves.
 
+use crate::database::context_of;
 use crate::error::ErrorData;
 use crate::ffi::{self, Handle};
 use crate::function_info::ClientContextWrapper;
 use crate::types::*;
-use pintail::ErrorKind;
+use pintail::{ErrorKind, StatementFiles};
+use pintail_common::file_system::{FileHandle, FileSystem, OpenFlags};
 use std::ffi::{c_char, c_void};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 
 /// `CFileSystem`: the file system and the error of its last open.
-#[derive(Default)]
 pub struct CFileSystem {
+    files: StatementFiles,
     error: ErrorData,
 }
 
@@ -30,9 +32,12 @@ pub struct CFileOpenOptions {
     create_new: bool,
 }
 
-/// `CFileHandle`: an open file and the error of its last operation.
+/// `CFileHandle`: an open file, where it reads and writes next, and the error of its last operation.
 pub struct CFileHandle {
-    file: Option<File>,
+    file: Option<Box<dyn FileHandle>>,
+    /// opened for writing: closing a remote file completes it
+    write: bool,
+    position: u64,
     path: String,
     error: ErrorData,
 }
@@ -49,46 +54,67 @@ impl Handle for _pintaildb_file_handle {
     type Target = CFileHandle;
 }
 
-/// `strerror` of an I/O error: its message without Rust's " (os error N)".
-fn describe(error: &std::io::Error) -> String {
-    let text = error.to_string();
-    match text.find(" (os error") {
-        Some(end) => text[..end].to_string(),
-        None => text,
+/// The message of an error of the file system, without Rust's " (os error N)" after `strerror`'s text.
+fn describe(error: &pintail::Error) -> String {
+    match error.message.find(" (os error") {
+        Some(start) => {
+            let end = error.message[start..]
+                .find(')')
+                .map_or(error.message.len(), |end| start + end + 1);
+            format!("{}{}", &error.message[..start], &error.message[end..])
+        }
+        None => error.message.clone(),
     }
 }
 
-/// `LocalFileSystem::OpenFile`.
-fn open(path: &str, flags: CFileOpenOptions) -> Result<File, String> {
+/// `FileSystem::OpenFile` of the flags set, with `FileOpenFlags::Verify`'s errors.
+fn open(files: &StatementFiles, path: &str, flags: CFileOpenOptions) -> Result<CFileHandle, String> {
     if !flags.read && !flags.write {
         return Err("READ, WRITE or both should be specified when opening a file".to_string());
     }
     if (flags.create || flags.create_new || flags.append) && !flags.write {
         return Err("Cannot open a file for creating or appending without opening it for writing".to_string());
     }
-    let mut options = OpenOptions::new();
-    options.read(flags.read).write(flags.write).append(flags.append);
-    if flags.create_new {
-        options.create_new(true);
-    } else if flags.create {
-        options.create(true);
-    }
-    options
-        .open(path)
-        .map_err(|error| format!("Cannot open file \"{path}\": {}", describe(&error)))
+    let open_flags = OpenFlags {
+        read: flags.read,
+        write: flags.write,
+        create: flags.create,
+        create_new: flags.create_new,
+        append: flags.append,
+    };
+    let file = files
+        .file_system
+        .open(path, open_flags, &*files.opener)
+        .map_err(|error| describe(&error))?;
+    // appending writes start at the end
+    let position = if flags.append {
+        file.size().map_err(|error| describe(&error))?
+    } else {
+        0
+    };
+    Ok(CFileHandle {
+        file: Some(file),
+        write: flags.write,
+        position,
+        path: path.to_string(),
+        error: ErrorData::default(),
+    })
 }
 
 impl CFileHandle {
-    /// Runs `body` on the open file; an error of it is the handle's error.
-    fn run<R>(&mut self, fallback: R, body: impl FnOnce(&mut File) -> std::io::Result<R>) -> R {
-        let Some(file) = self.file.as_mut() else {
+    /// Runs `body` on the open file and its position; an error of it is the handle's error.
+    fn run<R>(&mut self, fallback: R, body: impl FnOnce(&dyn FileHandle, &mut u64) -> pintail::Result<R>) -> R {
+        let Some(file) = self.file.as_deref() else {
             self.error = ErrorData::new(ErrorKind::Io, format!("File \"{}\" is closed", self.path));
             return fallback;
         };
-        match body(file) {
+        match ffi::guard(
+            Err(pintail::Error::new(ErrorKind::Io, "Unknown error occurred")),
+            || body(file, &mut self.position),
+        ) {
             Ok(result) => result,
             Err(error) => {
-                self.error = ErrorData::new(ErrorKind::Io, describe(&error));
+                self.error = ErrorData::new(error.kind, describe(&error));
                 fallback
             }
         }
@@ -98,8 +124,24 @@ impl CFileHandle {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pintaildb_client_context_get_file_system(context: pintaildb_client_context) -> pintaildb_file_system {
     // SAFETY: C passes a live client context.
-    match unsafe { ffi::get::<_pintaildb_client_context>(context) } {
-        Some(ClientContextWrapper { .. }) => ffi::into_handle(CFileSystem::default()),
+    let Some(ClientContextWrapper { connection_id }) = (unsafe { ffi::get::<_pintaildb_client_context>(context) }) else {
+        return std::ptr::null_mut();
+    };
+    // the connection's opener, unless a query runs on it (whose callback asks): then that of its statement
+    let files = context_of(*connection_id).and_then(|(database, connection)| {
+        ffi::guard(None, || {
+            if connection.is_busy() {
+                Some(database.upgrade()?.statement_files())
+            } else {
+                Some(connection.lock().statement_files())
+            }
+        })
+    });
+    match files {
+        Some(files) => ffi::into_handle(CFileSystem {
+            files,
+            error: ErrorData::default(),
+        }),
         None => std::ptr::null_mut(),
     }
 }
@@ -171,15 +213,11 @@ pub unsafe extern "C" fn pintaildb_file_system_open(
     };
     let path = String::from_utf8_lossy(path).into_owned();
     let opened = ffi::guard(Err("Unknown error occurred during file open".to_string()), || {
-        open(&path, *options)
+        open(&fs.files, &path, *options)
     });
     match opened {
         Ok(file) => {
-            let handle = ffi::into_handle(CFileHandle {
-                file: Some(file),
-                path,
-                error: ErrorData::default(),
-            });
+            let handle = ffi::into_handle(file);
             // SAFETY: `out_file` is not null, and C passes it to write the handle to.
             unsafe { ffi::write(out_file, handle) };
             PintailDBSuccess
@@ -226,17 +264,10 @@ pub unsafe extern "C" fn pintaildb_file_handle_read(file: pintaildb_file_handle,
     };
     // SAFETY: C passes a buffer with room for `size` bytes, which nothing else uses during the call.
     let buffer = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), size as usize) };
-    file.run(-1, |file| {
-        // `LocalFileSystem::Read`: as many bytes as there are, up to `size`
-        let mut read = 0;
-        while read < buffer.len() {
-            match file.read(&mut buffer[read..]) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+    file.run(-1, |file, position| {
+        // `FileHandle::Read`: as many bytes as there are, up to `size`
+        let read = file.read_at(buffer, *position)?;
+        *position += read as u64;
         Ok(read as i64)
     })
 }
@@ -254,7 +285,11 @@ pub unsafe extern "C" fn pintaildb_file_handle_write(file: pintaildb_file_handle
     let Some(bytes) = (unsafe { ffi::bytes(buffer, size as idx_t) }) else {
         return -1;
     };
-    file.run(-1, |file| file.write_all(bytes).map(|()| size))
+    file.run(-1, |file, position| {
+        file.write_at(bytes, *position)?;
+        *position += bytes.len() as u64;
+        Ok(size)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -263,7 +298,7 @@ pub unsafe extern "C" fn pintaildb_file_handle_tell(file: pintaildb_file_handle)
     let Some(file) = (unsafe { ffi::get_mut(file) }) else {
         return -1;
     };
-    file.run(-1, |file| file.stream_position().map(|p| p as i64))
+    file.run(-1, |_, position| Ok(*position as i64))
 }
 
 #[unsafe(no_mangle)]
@@ -272,7 +307,7 @@ pub unsafe extern "C" fn pintaildb_file_handle_size(file: pintaildb_file_handle)
     let Some(file) = (unsafe { ffi::get_mut(file) }) else {
         return -1;
     };
-    file.run(-1, |file| file.metadata().map(|m| m.len() as i64))
+    file.run(-1, |file, _| Ok(file.size()? as i64))
 }
 
 #[unsafe(no_mangle)]
@@ -284,8 +319,9 @@ pub unsafe extern "C" fn pintaildb_file_handle_seek(file: pintaildb_file_handle,
     let Some(file) = (unsafe { ffi::get_mut(file) }) else {
         return PintailDBError;
     };
-    file.run(PintailDBError, |file| {
-        file.seek(SeekFrom::Start(position as u64)).map(|_| PintailDBSuccess)
+    file.run(PintailDBError, |_, at| {
+        *at = position as u64;
+        Ok(PintailDBSuccess)
     })
 }
 
@@ -295,7 +331,7 @@ pub unsafe extern "C" fn pintaildb_file_handle_sync(file: pintaildb_file_handle)
     let Some(file) = (unsafe { ffi::get_mut(file) }) else {
         return PintailDBError;
     };
-    file.run(PintailDBError, |file| file.sync_all().map(|()| PintailDBSuccess))
+    file.run(PintailDBError, |file, _| file.sync().map(|()| PintailDBSuccess))
 }
 
 #[unsafe(no_mangle)]
@@ -304,7 +340,13 @@ pub unsafe extern "C" fn pintaildb_file_handle_close(file: pintaildb_file_handle
     let Some(file) = (unsafe { ffi::get_mut(file) }) else {
         return PintailDBError;
     };
-    // closing a closed file does nothing, as `FileHandle::Close` of a closed one
+    // `FileHandle::Close`: a remote file written completes (S3's upload), as its `FileSync` does; a local one is
+    // closed. Closing a closed file does nothing.
+    if file.write && file.file.as_deref().is_some_and(|handle| !handle.on_disk()) {
+        let state = file.run(PintailDBError, |handle, _| handle.sync().map(|()| PintailDBSuccess));
+        drop(file.file.take());
+        return state;
+    }
     drop(file.file.take());
     PintailDBSuccess
 }

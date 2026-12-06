@@ -2027,6 +2027,7 @@ dependencies = [
  "libc",
  "pintail",
  "pintail-common",
+ "pintail-httpfs",
 ]
 
 [[package]]
