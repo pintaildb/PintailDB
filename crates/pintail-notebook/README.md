@@ -204,6 +204,7 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |
 | `GET /api/schema` | the tables and views with their columns, and the function names |
+| `POST /api/values` `{"sql", "params"}` | the values of an input's choice: the first column of the SQL, first seen first, without NULLs or repeats, at most 1000 (`{"values", "type", "more"}`), read on a connection of its own with the inputs written in as literals (a `SET VARIABLE` there would wait while a result is open on the notebook's connection) |
 | `GET /api/peek?database=&schema=&name=&view=` | a table's or view's first 10 rows as text (`{"columns", "rows", "count"}`; `count`, the rows of a table, is `null` for a view), read on a connection of its own |
 | `POST /api/explain` `{"sql", "analyze", "params"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
 | `POST /api/export` `{"sql", "format", "name", "params"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |

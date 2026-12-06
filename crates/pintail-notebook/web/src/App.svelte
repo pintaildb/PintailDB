@@ -49,7 +49,7 @@
     report?: () => Shown;
   };
   type Dialog =
-    | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string }
+    | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string; inputs?: { id: string; name: string; value: string; type: string }[] }
     | { kind: 'delete'; error: string }
     | { kind: 'leave'; error: string }
     | { kind: 'keys' }
@@ -528,7 +528,14 @@
     // the name without .pnb, which the dialog shows after the field: typing replaces the name, not the extension
     const stem = path?.replace(/\.pnb$/, '') ?? 'untitled';
     const name = kind === 'new' ? '' : kind === 'rename' ? stem : path ? `${stem}-copy` : stem;
-    dialog = { kind, name, error: '' };
+    // a copy can have other values in its inputs: a "north" and a "south" of one notebook
+    const inputs =
+      kind === 'save-as'
+        ? cells
+            .filter((c) => c.kind === 'input' && c.name)
+            .map((c) => ({ id: c.id, name: c.name!, value: c.source, type: cleanInput(c.input).type }))
+        : [];
+    dialog = { kind, name, error: '', ...(inputs.length ? { inputs } : {}) };
   }
 
   function nameError(message: string) {
@@ -573,6 +580,16 @@
       if (!ok) return;
     }
     const content = kind === 'new' ? [newCell()] : $state.snapshot(cells);
+    // the values given for the copy's inputs
+    const given = kind === 'save-as' && dialog?.kind === 'save-as' ? (dialog.inputs ?? []) : [];
+    let inputsChanged = false;
+    for (const g of given) {
+      const c = content.find((c) => c.id === g.id);
+      if (c && c.source !== g.value) {
+        c.source = g.value;
+        inputsChanged = true;
+      }
+    }
     const database = kind === 'new' ? null : recordedDb;
     try {
       const saved = await saveNotebook(target, toFile(content, database), null);
@@ -596,6 +613,11 @@
       afterChoice();
       await refreshList();
       if (kind === 'new') focusCell(cells[0].id);
+      // the results shown were of the old values
+      if (inputsChanged) {
+        await tick();
+        runInputUsers();
+      }
     } catch (e) {
       nameError(e instanceof Conflict ? `${target} already exists; open it from the list, or pick another name.` : (e as Error).message);
     }
@@ -847,6 +869,12 @@
     if (ids.size) runList(cells.filter((c) => ids.has(c.id)));
   }
 
+  /** Runs every cell that reads an input, and the cells that read theirs, in order. */
+  function runInputUsers() {
+    const ids = new Set(cells.filter((c) => c.kind === 'input').flatMap((c) => usersOf(cells, c.id)));
+    runList(cells.filter((c) => ids.has(c.id)));
+  }
+
   /** Adds an input named `name` before cell `id`, which reads `$name`. */
   function addInputFor(name: string, id: string) {
     const index = cells.findIndex((c) => c.id === id);
@@ -866,9 +894,15 @@
   }
 
   /** Runs `queue` in turn, as Run all does: stops at the first that fails, and says where. */
+  // cells asked to run while a list runs (an input changed during Run all): they run after it, in notebook order
+  let waiting: string[] = [];
   async function runList(queue: NotebookCell[]) {
-    if (runAll) return;
+    if (runAll) {
+      for (const c of queue) if (!waiting.includes(c.id) && !runQueue.slice(runAll.at).includes(c.id)) waiting.push(c.id);
+      return;
+    }
     const gen = generation;
+    let failed = false;
     runQueue = queue.map((c) => c.id);
     stopAll = false;
     for (let i = 0; i < queue.length && !stopAll && gen === generation; i++) {
@@ -879,11 +913,15 @@
         const why = refs[queue[i].id]?.problem?.();
         showToast(`Run all stopped at cell ${at + 1}${why ? ` (${why})` : ''}.`);
         focusCell(queue[i].id, 'start');
+        failed = true;
         break;
       }
     }
     runAll = null;
     runQueue = [];
+    const next = new Set(waiting);
+    waiting = [];
+    if (next.size && !failed && !stopAll && gen === generation) await runList(cells.filter((c) => next.has(c.id)));
   }
 
   function stopRunning() {
@@ -922,11 +960,15 @@
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
+      ...(cells.some((c) => c.kind === 'input')
+        ? [{ id: 'run-inputs', label: 'Run the cells that read inputs', group: 'Cells', run: runInputUsers }]
+        : []),
       ...(here?.kind === 'sql'
         ? [
             { id: 'run-cell', label: 'Run this cell', group: 'Cells', keys: 'Ctrl/⌘+Enter', run: () => refs[here.id]?.run?.() },
             { id: 'format', label: 'Format SQL of this cell', group: 'Cells', keys: 'Shift+Alt+F', run: () => refs[here.id]?.format?.() },
             { id: 'run-above', label: 'Run the cells above this one', group: 'Cells', run: () => runCells(0, cells.findIndex((c) => c.id === here.id)) },
+            { id: 'run-below', label: 'Run this cell and those below', group: 'Cells', run: () => runCells(cells.findIndex((c) => c.id === here.id)) },
           ]
         : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
@@ -1455,6 +1497,7 @@
                   {/if}
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
                   {#if cell.kind === 'sql'}
+                    <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runCells(i))}>Run this and below</button>
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => refs[cell.id]?.format?.())}>Format SQL <span class="key">Shift+Alt+F</span></button>
                     <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
                   {/if}
@@ -1561,6 +1604,21 @@
             <input id="notebook-name" bind:value={d.name} placeholder="checks, or reports/q1" autocomplete="off" spellcheck="false" />
             <span class="ext" aria-hidden="true">.pnb</span>
           </div>
+          {#if d.kind === 'save-as' && d.inputs?.length}
+            <fieldset class="copy-inputs">
+              <legend>Inputs in the copy</legend>
+              {#each d.inputs as input (input.id)}
+                <label class="copy-input">
+                  <span>${input.name}</span>
+                  {#if input.type === 'boolean'}
+                    <select bind:value={input.value}><option value="true">true</option><option value="false">false</option></select>
+                  {:else}
+                    <input type={input.type === 'date' ? 'date' : 'text'} bind:value={input.value} autocomplete="off" spellcheck="false" />
+                  {/if}
+                </label>
+              {/each}
+            </fieldset>
+          {/if}
           {#if d.error}<p class="formerr">{d.error}</p>{/if}
           <div class="actions">
             <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
@@ -1684,6 +1742,11 @@
   kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
   .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }
   .export fieldset { border: 0; padding: 0; margin: 0 0 10px; }
+  .copy-inputs { border: 0; padding: 0; margin: 14px 0 0; }
+  .copy-inputs legend { font-size: 13px; color: var(--mute); padding: 0; margin-bottom: 6px; }
+  .dialog .copy-input { display: flex; align-items: center; gap: 10px; color: var(--ink); margin-bottom: 6px; }
+  .copy-input span { font: 13px var(--mono); min-width: 10ch; }
+  .dialog .copy-input input, .copy-input select { flex: 1; font: 14px var(--mono); padding: 5px 8px; }
   .export legend { font-size: 13px; color: var(--mute); margin-bottom: 6px; padding: 0; }
   .dialog .export label.choice { display: flex; align-items: center; gap: 8px; color: var(--ink); font-size: 14px; margin-bottom: 8px; }
   .dialog .export label.choice input { width: auto; }

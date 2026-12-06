@@ -376,6 +376,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/rename", post(rename_notebook))
         .route("/schema", get(schema))
         .route("/peek", get(peek))
+        .route("/values", post(values))
         .route("/explain", post(explain))
         .route("/format", post(format_sql))
         .route("/export", post(export))
@@ -837,6 +838,29 @@ async fn peek(State(app): State<Arc<App>>, Query(query): Query<PeekQuery>) -> Re
     .await;
     match peeked {
         Ok(Ok(peek)) => Json(peek).into_response(),
+        Ok(Err(e)) => sql_error(&e, None),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ValuesRequest {
+    sql: String,
+    #[serde(default)]
+    params: Vec<params::Param>,
+}
+
+/// `POST /api/values` with `{"sql", "params"}`: the values of an input's choice ([`explore::choices`]), read on a
+/// connection of their own, which sees the database's tables but not the notebook's temporary ones.
+async fn values(State(app): State<Arc<App>>, Json(request): Json<ValuesRequest>) -> Response {
+    let sql = match params::inline(&request.sql, &request.params) {
+        Ok(sql) => sql,
+        Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+    };
+    let database = app.database.clone();
+    let read = tokio::task::spawn_blocking(move || explore::choices(&database, &sql)).await;
+    match read {
+        Ok(Ok(choices)) => Json(choices).into_response(),
         Ok(Err(e)) => sql_error(&e, None),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }

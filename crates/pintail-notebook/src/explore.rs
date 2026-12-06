@@ -153,6 +153,53 @@ pub fn peek(db: &Database, database: &str, schema: &str, name: &str, view: bool)
     Ok(Peek { columns, rows, count })
 }
 
+/// The most values [`choices`] gives.
+pub const MAX_CHOICES: usize = 1000;
+
+/// The values of an input's choice: those of the first column of `sql`'s last statement, first seen first, without
+/// NULLs or repeats, at most [`MAX_CHOICES`]; and that column's type.
+#[derive(Serialize, Debug)]
+pub struct Choices {
+    pub values: Vec<String>,
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// there were more values than are given
+    pub more: bool,
+}
+
+/// [`Choices`] of `sql`, run on a connection of its own, so the result a cell has open stays open. (`sql` has its
+/// inputs written in: a `SET` on another connection waits while a result is open.) Values are shown as text (a cold
+/// path: the values of a picker).
+pub fn choices(db: &Database, sql: &str) -> pintail::Result<Choices> {
+    let mut connection = db.connect()?;
+    let result = connection.query(sql)?;
+    let ty = result
+        .types
+        .first()
+        .map(|t| t.to_string())
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "the query gives no column to pick from"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut values = Vec::new();
+    let mut more = false;
+    for r in 0..result.row_count() {
+        let value = result.value(0, r);
+        if value.is_null() {
+            continue;
+        }
+        let text = value.try_to_string().unwrap_or_default();
+        if seen.contains(&text) {
+            continue;
+        }
+        if values.len() == MAX_CHOICES {
+            more = true;
+            break;
+        }
+        seen.insert(text.clone());
+        values.push(text);
+    }
+    Ok(Choices { values, ty, more })
+}
+
 /// The last statement of `sql`, which the plan and the export are of, without the `;` that ends it.
 pub fn last_statement(database: &Database, sql: &str) -> pintail::Result<String> {
     let mut connection = database.connect()?;

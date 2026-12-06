@@ -20,6 +20,8 @@ export type Shown =
       /** the chart, when its tab is open */
       chart: ChartSpec | null;
       chartOpen: boolean;
+      /** the columns hidden in the table, by name: left out of the report's table */
+      hidden?: string[];
     }
   | { kind: 'error'; message: string }
   | { kind: 'stopped'; message: string };
@@ -38,14 +40,17 @@ export interface ReportOptions {
 
 const fmt = new Intl.NumberFormat('en');
 
-/** The first `n` rows of `table`, as text (NULL as null), and the column names and types. */
-function firstRows(table: Table, n: number) {
-  const columns = table.schema.fields.map(columnOf);
+/** The first `n` rows of `table`, as text (NULL as null), and the column names and types; without the columns
+ * `hidden`. */
+function firstRows(table: Table, n: number, hidden: string[] = []) {
+  const all = table.schema.fields.map(columnOf);
+  const kept = all.map((_, ci) => ci).filter((ci) => !hidden.includes(all[ci].name));
+  const columns = kept.map((ci) => all[ci]);
   const rows: (string | null)[][] = [];
   let left = n;
   for (const batch of table.batches) {
     for (let i = 0; i < batch.numRows && left > 0; i++, left--) {
-      rows.push(columns.map((c, ci) => (c.full ?? c.text)(batch.data.children[ci], i)));
+      rows.push(kept.map((ci) => (all[ci].full ?? all[ci].text)(batch.data.children[ci], i)));
     }
     if (left <= 0) break;
   }
@@ -89,7 +94,7 @@ export async function reportHtml(title: string, cells: ReportCell[], options: Re
       else {
         const svg = s.chartOpen ? chartSvg(s.table, s.chart) : null;
         if (svg) out.push(`<figure class="chart">${svg}</figure>`);
-        const { columns, rows } = firstRows(s.table, options.rows);
+        const { columns, rows } = firstRows(s.table, options.rows, s.hidden);
         out.push(`<p class="note">${escape(rowsLine(s.table.numRows, rows.length, s.done))}</p>`);
         if (columns.length) {
           const head = columns.map((col) => `<th${col.numeric ? ' class="num"' : ''}>${escape(col.name)}<span>${escape(col.type)}</span></th>`).join('');
@@ -143,7 +148,7 @@ export function reportMarkdown(title: string, cells: ReportCell[], options: Repo
       else if (s.kind === 'error' || s.kind === 'stopped') parts.push(`> ${s.message.replace(/\n/g, '\n> ')}`);
       else if (s.summary) parts.push(`*${s.summary}*`);
       else {
-        const { columns, rows } = firstRows(s.table, options.rows);
+        const { columns, rows } = firstRows(s.table, options.rows, s.hidden);
         parts.push(`*${rowsLine(s.table.numRows, rows.length, s.done)}*`);
         // a value is text, not markup, in a viewer that renders HTML in Markdown
         const text = (v: string | null) => (v === null ? null : v.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'));

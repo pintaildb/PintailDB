@@ -35,7 +35,8 @@ takes the new link pasted into it, keeping the edits it has not saved yet. Optio
 
 A notebook is a list of cells: **SQL** cells, which run, **Markdown** cells, for notes, and **Input** cells, values
 the SQL reads (see Inputs). `+ SQL`, `+ Markdown` and `+ Input` add one. A cell's toolbar moves it up or down and runs the cells above it; its **⋯** menu changes its
-kind, duplicates it, clears its output, or deletes it (with undo). **SQL** and **Result** in a SQL cell's header fold
+kind, duplicates it, runs it and the cells below it (**Run this and below**), clears its output, or deletes it (with
+undo). **SQL** and **Result** in a SQL cell's header fold
 its SQL (to its first line) or its result (to the line of rows and time); the notebook file keeps the folds.
 
 Every cell runs on the same connection, so what one cell sets up the next one sees: `SET`, `USE`, temporary tables,
@@ -84,10 +85,17 @@ An **Input** cell holds a value that SQL cells read as `$name`: `WHERE region = 
 (a new one is `input1`, selected to type over) and its kind:
 - **Text**, **Number**, **Date** or **True or false**;
 - **Choice from a query**: the values of the first column of a query you write (`SELECT DISTINCT region FROM sales
-  ORDER BY 1`), at most 1000, read again with **Read**. The value takes the kind of that column.
+  ORDER BY 1`), at most 1000, read again with **Read**. The value takes the kind of that column. The values are read
+  on a connection of their own, so a cell's result still loading stays open; a query of the notebook's temporary
+  tables or views, which only its connection sees, runs there instead.
 
 Changing the value (Enter, or leaving the field; picking a choice or a date) runs again the cells that read `$name`,
 and the cells that read their names in turn; the header says how many. An empty number, date or choice is NULL.
+A value changed while Run all (or another list of cells) runs waits for it to end, then its cells run with the new
+value. **Run the cells that read inputs** in Commands runs every cell that reads one.
+
+In a SQL cell, `$` offers the inputs' names, each with its kind and value, and the pointer over `$name` shows its
+value (or that no input has that name).
 
 Each run sets every input as a variable of the connection (`SET VARIABLE name = value`) and reads `$name` as
 `getvariable('name')`. The value goes in as a literal of its kind, checked by the server, never as SQL text you wrote.
@@ -139,7 +147,9 @@ it to fit the values. Click a value to pick it: the arrows move, Ctrl/⌘+C copi
 double-click) opens it under the table, with JSON pretty-printed; Escape closes it. Shift+click, or Shift and the
 arrows, pick a range of cells, which Ctrl/⌘+C copies as tab-separated text (it pastes into a spreadsheet as cells;
 a value with a tab, a line break or a quote is quoted, NULL is empty). **Copy** above the table copies every row shown,
-with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows).
+with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows). **Columns** hides
+columns you don't need to see: a hidden column isn't drawn, copied, filtered on or put in a report, and the header
+says how many are hidden. The notebook file keeps which, by name, over a run again.
 
 Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
@@ -232,7 +242,8 @@ New saves a notebook to a `.pnb` file in the notebook folder; a name like `repor
 Edits are saved a second after you stop typing, so the header has a **Save** button only when a save failed (Ctrl/⌘+S
 saves at any time). Click the title to rename the notebook in place (Enter renames, Escape leaves it as it was), or
 to give Untitled a file. The **⋯** menu has **Save as…** (a copy under a new name, which stays open), **Rename…** and
-**Delete…**. The sidebar lists the folder's notebooks, newest first: each by its name, then its folder (cut first
+**Delete…**. When the notebook has inputs, Save as lists them, to give the copy other values (a "north" and a "south"
+of one notebook); the copy then runs the cells that read the inputs it changed. The sidebar lists the folder's notebooks, newest first: each by its name, then its folder (cut first
 when space is short) and how long ago it changed; the full path shows on hover. It reads the folder again when you
 come back to the page, every half minute, and with ↻, so notebooks made elsewhere show.
 
@@ -257,8 +268,8 @@ or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, 
 database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved; run
 the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
 is, and older files without it open unfolded. A cell's `view` is the tab and chart it shows (see Results): columns by
-their place in the result, and `of` the column names they were picked for. It is left out when the cell shows its
-table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
+their place in the result, and `of` the column names they were picked for, and `hidden`, the names of the columns
+hidden in the table. It is left out when the cell shows its table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
 its value, its `name` the `$name` SQL reads it as, and its `input` its kind (`type`: `text`, `number`, `date`,
 `boolean` or `choice`; a choice's `sql` and the kind `of` its values).
 

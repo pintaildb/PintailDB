@@ -180,10 +180,24 @@ let inputs: () => Param[] = () => [];
 export function setInputs(get: () => Param[]) {
   inputs = get;
 }
+/** The notebook's inputs now, for the editor to complete and show. */
+export const currentInputs = (): Param[] => inputs();
 const params = () => {
   const list = inputs();
   return list.length ? list : undefined;
 };
+
+/** The values of an input's choice, read on a connection of their own; or the error. */
+export async function readChoices(sql: string): Promise<{ ok: true; values: string[]; type: string; more: boolean } | { ok: false; error: SqlError }> {
+  const response = await send('/values', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql, params: params() }),
+  });
+  if (response.headers.get('x-sql-error') === 'true') return { ok: false, error: (await response.json()) as SqlError };
+  if (!response.ok) throw await failure(response);
+  return { ok: true, ...((await response.json()) as { values: string[]; type: string; more: boolean }) };
+}
 
 // the runs this page has asked for and not had the answer to: stopped when the page goes away
 const active = new Set<string>();
@@ -264,6 +278,8 @@ export interface NotebookCell {
 export interface CellView {
   tab?: 'chart' | 'plan';
   chart?: ChartSpec;
+  /** the table's columns hidden, by name */
+  hidden?: string[];
 }
 
 export interface NotebookFile {
