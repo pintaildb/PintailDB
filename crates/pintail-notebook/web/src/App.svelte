@@ -979,7 +979,7 @@
   .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
-  .cell.on { border-color: var(--ink); box-shadow: inset 3px 0 0 var(--mint); }
+  .cell.on { border-color: var(--cell-on-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); background: var(--cell-on-tint); }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within { opacity: 1; }
