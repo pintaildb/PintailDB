@@ -768,66 +768,7 @@ pub fn parse_memory_limit(text: &str) -> Result<Option<u64>> {
     }
 }
 
-/// `StringUtil::TryParseFormattedBytes`.
-pub fn parse_formatted_bytes(text: &str) -> std::result::Result<u64, String> {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    let start = index;
-    while index < bytes.len() && (bytes[index].is_ascii_digit() || b".eE-".contains(&bytes[index])) {
-        index += 1;
-    }
-    if index == start {
-        return Err("Memory must have a number (e.g. 1GB)".into());
-    }
-    let number = &text[start..index];
-    let limit: f64 = number
-        .parse()
-        .map_err(|_| format!("Invalid memory limit: '{number}'"))?;
-    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    let unit_start = index;
-    while index < bytes.len() && !bytes[index].is_ascii_whitespace() {
-        index += 1;
-    }
-    if limit < 0.0 {
-        return Err("Memory cannot be negative".into());
-    }
-    let unit = text[unit_start..index].to_lowercase();
-    let multiplier: u64 = match unit.as_str() {
-        "byte" | "bytes" | "b" => 1,
-        "kilobyte" | "kilobytes" | "kb" | "k" => 1000,
-        "megabyte" | "megabytes" | "mb" | "m" => 1000 * 1000,
-        "gigabyte" | "gigabytes" | "gb" | "g" => 1000 * 1000 * 1000,
-        "terabyte" | "terabytes" | "tb" | "t" => 1000 * 1000 * 1000 * 1000,
-        "kib" => 1 << 10,
-        "mib" => 1 << 20,
-        "gib" => 1 << 30,
-        "tib" => 1 << 40,
-        _ => {
-            return Err(format!(
-                "Unknown unit for memory: '{unit}' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB \
-                 for 1024^i units)"
-            ));
-        }
-    };
-    if number.bytes().all(|b| b.is_ascii_digit()) {
-        let integer: u64 = number
-            .parse()
-            .map_err(|_| "Memory value out of range: value is too large".to_string())?;
-        return integer
-            .checked_mul(multiplier)
-            .ok_or_else(|| "Memory value out of range: value is too large".to_string());
-    }
-    let result = limit * multiplier as f64;
-    if result >= u64::MAX as f64 {
-        return Err("Memory value out of range: value is too large".into());
-    }
-    Ok(result as u64)
-}
+pub use pintail_common::string_util::parse_formatted_bytes;
 
 /// `StringUtil::BytesToHumanReadableString` with 1024.
 pub fn format_bytes(bytes: u64) -> String {

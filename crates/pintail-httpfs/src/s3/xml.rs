@@ -212,9 +212,96 @@ pub fn parse_listing(input: &str) -> Option<Listing> {
     Some(result)
 }
 
+/// What a multipart upload's start or end answered (`S3XMLResponse` of `S3XMLResponseParser::TryParse`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadResponse {
+    /// `InitiateMultipartUploadResult` with its `UploadId`
+    Initiated(String),
+    /// `CompleteMultipartUploadResult` with an `ETag`
+    Completed,
+    /// an `<Error>`, which S3 may send with a 200 to a completion
+    Error(S3Error),
+    /// well formed, but none of those
+    Unrecognized,
+}
+
+/// `S3XMLResponseParser::TryParse` of an upload's answer, or `None` if it is not well formed.
+pub fn parse_upload_response(input: &str) -> Option<UploadResponse> {
+    let root = parse(input)?;
+    let found = |name: &str| root.child_text(name).filter(|text| !text.is_empty());
+    Some(match root.name.as_str() {
+        "InitiateMultipartUploadResult" => {
+            found("UploadId").map_or(UploadResponse::Unrecognized, UploadResponse::Initiated)
+        }
+        "CompleteMultipartUploadResult" => {
+            found("ETag").map_or(UploadResponse::Unrecognized, |_| UploadResponse::Completed)
+        }
+        "Error" => UploadResponse::Error(parse_error(input)?),
+        _ => UploadResponse::Unrecognized,
+    })
+}
+
+/// `S3XMLWriter::EscapeText`.
+fn escape(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => result += "&amp;",
+            '<' => result += "&lt;",
+            '>' => result += "&gt;",
+            '\r' => result += "&#13;",
+            c => result.push(c),
+        }
+    }
+    result
+}
+
+/// `S3XMLWriter::WriteCompleteMultipartUploadRequest`: the parts, by their ETags in order.
+pub fn complete_multipart_upload(etags: &[String]) -> String {
+    let mut result = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">".to_string();
+    for (index, etag) in etags.iter().enumerate() {
+        result += &format!(
+            "<Part><ETag>{}</ETag><PartNumber>{}</PartNumber></Part>",
+            escape(etag),
+            index + 1
+        );
+    }
+    result += "</CompleteMultipartUpload>";
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_and_writes_uploads() {
+        let initiated = "<?xml version=\"1.0\"?><InitiateMultipartUploadResult xmlns=\"x\"><Bucket>b</Bucket>\
+                         <Key>k</Key><UploadId>up&amp;1</UploadId></InitiateMultipartUploadResult>";
+        assert_eq!(
+            parse_upload_response(initiated),
+            Some(UploadResponse::Initiated("up&1".into()))
+        );
+        assert_eq!(
+            parse_upload_response("<CompleteMultipartUploadResult><ETag>\"e\"</ETag></CompleteMultipartUploadResult>"),
+            Some(UploadResponse::Completed)
+        );
+        assert_eq!(
+            parse_upload_response("<InitiateMultipartUploadResult/>"),
+            Some(UploadResponse::Unrecognized)
+        );
+        assert!(matches!(
+            parse_upload_response("<Error><Code>InternalError</Code></Error>"),
+            Some(UploadResponse::Error(error)) if error.code == "InternalError"
+        ));
+        assert_eq!(parse_upload_response("<Unclosed>"), None);
+        assert_eq!(
+            complete_multipart_upload(&["\"a&b\"".into(), "c".into()]),
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><ETag>\"a&amp;b\"</ETag>\
+             <PartNumber>1</PartNumber></Part><Part><ETag>c</ETag><PartNumber>2</PartNumber></Part>\
+             </CompleteMultipartUpload>"
+        );
+    }
 
     #[test]
     fn reads_errors() {

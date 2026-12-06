@@ -3,7 +3,8 @@
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! The remote file systems of PintailDB (docs/OBJECT_STORAGE_DESIGN.md §4.2), a port of the C++ baseline's `httpfs` extension:
-//! [`HttpFileSystem`] here, and [`s3::S3FileSystem`] (`s3://`, `gs://`, `r2://`, ...) in `s3`, both read-only so far.
+//! [`HttpFileSystem`] here, and [`s3::S3FileSystem`] (`s3://`, `gs://`, `r2://`, ...) in `s3`; S3 files can also be
+//! written (uploads), HTTP files only read.
 //!
 //! [`HttpFileSystem`] reads `http://` and `https://` files. A file is opened with a HEAD request
 //! for its size, ETag and last-modified time (a ranged GET of its first bytes where HEAD is refused), and read with
@@ -136,6 +137,18 @@ pub const SETTINGS: &[Setting] = &[
         "VARCHAR",
         None,
         "GCS billing project for Requester Pays",
+    ),
+    setting(
+        "s3_uploader_max_filesize",
+        "VARCHAR",
+        Some("80GB"),
+        "Maximum size of an S3 upload",
+    ),
+    setting(
+        "s3_uploader_max_parts_per_file",
+        "UBIGINT",
+        Some("10000"),
+        "Maximum number of parts in an S3 multipart upload",
     ),
 ];
 

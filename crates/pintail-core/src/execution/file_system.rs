@@ -170,6 +170,114 @@ fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message)
 }
 
+/// A file COPY writes from its start, as a stream: a local file, or one of a remote file system (`s3://`), whose
+/// writes go to it in order and which [`OutputFile::finish`] completes (`FileSync`, which for S3 completes the
+/// upload). A remote file dropped unfinished is abandoned: its file system aborts what it had begun
+/// (`AbortFileWrite`), so a failed COPY leaves nothing behind.
+pub struct OutputFile {
+    target: Output,
+    position: u64,
+}
+
+enum Output {
+    Local(std::fs::File),
+    Remote {
+        handle: Box<dyn FileHandle>,
+        finished: bool,
+    },
+}
+
+impl std::fmt::Debug for OutputFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.target {
+            Output::Local(_) => "local",
+            Output::Remote { .. } => "remote",
+        };
+        f.debug_struct("OutputFile")
+            .field("kind", &kind)
+            .field("position", &self.position)
+            .finish()
+    }
+}
+
+impl OutputFile {
+    /// `OpenFile` with `FILE_FLAGS_WRITE | FILE_FLAGS_FILE_CREATE_NEW`; a local file's error is C++'s "Cannot open
+    /// file".
+    pub fn create(path: &str) -> Result<Self> {
+        let target = if pintail_common::file_system::is_remote(path) {
+            Output::Remote {
+                handle: file_system().open(path, OpenFlags::WRITE_NEW, &*opener())?,
+                finished: false,
+            }
+        } else {
+            Output::Local(
+                std::fs::File::create(path).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?,
+            )
+        };
+        Ok(Self { target, position: 0 })
+    }
+
+    /// The bytes written so far.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    /// Completes the file: for a remote one, its upload. Once; the writes before it must have been flushed.
+    pub fn finish(&mut self) -> Result<()> {
+        match &mut self.target {
+            Output::Local(_) => Ok(()),
+            Output::Remote { handle, finished } => {
+                if !*finished {
+                    *finished = true;
+                    handle.sync()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::io::Write for OutputFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = match &mut self.target {
+            Output::Local(file) => file.write(bytes)?,
+            Output::Remote { handle, finished } => {
+                if *finished {
+                    return Err(std::io::Error::other("write to a finished file"));
+                }
+                handle.write_at(bytes, self.position).map_err(std::io::Error::other)?;
+                bytes.len()
+            }
+        };
+        self.position += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.target {
+            Output::Local(file) => file.flush(),
+            Output::Remote { .. } => Ok(()),
+        }
+    }
+}
+
+/// The error of a write to an [`OutputFile`]: the file system's own (an S3 status, say) when it gave one, otherwise
+/// `fallback` of the I/O error.
+pub fn write_error(error: std::io::Error, fallback: impl FnOnce(std::io::Error) -> Error) -> Error {
+    match error.get_ref().and_then(|inner| inner.downcast_ref::<Error>()) {
+        Some(inner) => inner.clone(),
+        None => fallback(error),
+    }
+}
+
+/// `CreateDirectory` of the statement's file system, with its parents: a remote one has no directories to make.
+pub fn create_directory_all(path: &str) -> Result<()> {
+    if pintail_common::file_system::is_remote(path) {
+        return file_system().create_directory(path, &*opener());
+    }
+    std::fs::create_dir_all(path).map_err(|e| io_error(format!("Cannot create directory \"{path}\": {e}")))
+}
+
 thread_local! {
     static LOCAL_DELAY_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
