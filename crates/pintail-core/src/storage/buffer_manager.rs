@@ -151,13 +151,20 @@ impl BufferManager {
             cached.last_use = clock;
             return Ok(cached.block.clone());
         }
-        // outside of the lock: others can use what is in memory during the read, and the pool can evict
-        // from this file to make room
-        let block = Arc::new(self.blocks.read_block(block_id)?);
-        let size = block.len().max(self.blocks.block_alloc_size());
+        // room first, as C++ evicts before it loads: a block the pool evicts for it is freed before this one is
+        // read in, so that its memory is used again rather than the allocator's growing by a block. Outside of the
+        // lock: others can use what is in memory during the read, and the pool can evict from this file
+        let size = self.blocks.block_alloc_size();
         self.pool.reserve(tag, size, || {
             format!("failed to pin block of size {}", bytes_to_human_readable(size as u64))
         })?;
+        let block = match self.blocks.read_block(block_id) {
+            Ok(block) => Arc::new(block),
+            Err(error) => {
+                self.pool.release(tag, size);
+                return Err(error);
+            }
+        };
         let mut state = self.state.lock();
         state.used += size;
         let previous = state.cached.insert(
@@ -259,6 +266,12 @@ mod tests {
         let third = buffer.pin(1).unwrap();
         assert_eq!((held[0], third[0]), (0, 1));
         assert_eq!(pool.used_by(MemoryTag::BaseTable), 2 * alloc);
+        // room is made before a block is read in (block 1 goes for it), and a block that can't be read gives it back
+        drop(third);
+        let error = buffer.pin(99).unwrap_err().to_string();
+        assert!(!error.contains("failed to pin block"), "{error}");
+        assert_eq!(pool.used_memory(), alloc);
+        assert!(!buffer.state.lock().cached.contains_key(&1));
         drop(buffer);
         assert_eq!(pool.used_memory(), 0);
         std::fs::remove_dir_all(&directory).unwrap();

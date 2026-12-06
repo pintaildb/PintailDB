@@ -828,6 +828,14 @@ fn write_checked(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_storage_block_read_in_is_of_the_size_the_allocator_maps() {
+        assert_eq!(
+            DEFAULT_BLOCK_ALLOC_SIZE as usize - BLOCK_HEADER_SIZE,
+            pintail_common::alloc::STORAGE_BLOCK_BYTES
+        );
+    }
+
     fn directory(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("pintail-blocks-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
