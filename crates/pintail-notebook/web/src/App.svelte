@@ -1290,7 +1290,10 @@
   .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
-  .cell.on { border-color: var(--cell-on-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); background: var(--cell-on-tint); }
+  .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
+  /* the selected cell's bar, above what the cell holds: an inset shadow was painted over by the editor's current line;
+     a running cell's bar pulses in its place */
+  .cell.on:not(.running)::after { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 10px 0 0 10px; background: var(--cell-on-bar); z-index: 2; pointer-events: none; }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
