@@ -26,7 +26,7 @@ takes the new link pasted into it, keeping the edits it has not saved yet. Optio
 
 | Option | |
 |---|---|
-| `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the current one) |
+| `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the database file's, else the current one) |
 | `--port N` | the port, on 127.0.0.1 (default 8765; a free one when it is taken) |
 | `--no-browser` | print the link, don't open it |
 | `--read-only` | open the database read-only |
@@ -54,7 +54,7 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Enter on a Markdown cell | edit it |
 | ? | list these keys |
 
-`?` in the header lists them too. While a query runs, the bar on its cell's left pulses and the cell shows the time;
+`?` in the header lists them too. While a query runs, its cell's border pulses blue and the cell shows the time;
 **Stop** (■) ends it.
 
 The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
@@ -121,8 +121,8 @@ statement such as INSERT shows its row count.
 
 **Tables** in the sidebar lists the tables and views with their columns. Type in **Find a table or column** to
 filter by name. Tables are sorted by name, upper and lower case alike; with more than one schema, each has a heading of
-its own. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from the table.
-The list is read again after each run (or with **Refresh**). Temporary tables don't show.
+its own. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from the table
+(its first 100 rows) and runs it. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
 
 Each section of the sidebar (Notebooks, Tables, History) folds by its heading; the browser keeps which are folded.
 
@@ -133,7 +133,8 @@ While you type, the editor offers table names, column names (after `t.`, the col
 New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1` makes the folder too (the
 `.pnb` is added).
 Edits are saved a second after you stop typing, so the header has a **Save** button only when a save failed (Ctrl/⌘+S
-saves at any time). The **⋯** menu has **Save as…** (a copy under a new name, which stays open), **Rename…** and
+saves at any time). Click the title to rename the notebook in place (Enter renames, Escape leaves it as it was), or
+to give Untitled a file. The **⋯** menu has **Save as…** (a copy under a new name, which stays open), **Rename…** and
 **Delete…**. The sidebar lists the folder's notebooks, newest first: each by its name, then its folder (cut first
 when space is short) and how long ago it changed; the full path shows on hover. It reads the folder again when you
 come back to the page, every half minute, and with ↻, so notebooks made elsewhere show.
@@ -154,20 +155,29 @@ database open; a banner says so, and **Use this database** changes it to the ope
 the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
 is, and older files without it open unfolded.
 
-If the file changes on disk while it is open (in an editor, say), the next save is refused, and the page offers to
-reload the file or keep your cells; if it was deleted, to save it again. A save that fails (the server stopped) is
+If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
+header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your
+cells replace the file's) or **Save mine as…** (your cells to a new file, leaving that one as it is). It says how many
+cells differ. If the file was deleted, the choices are to save it again or close it. The cells don't move meanwhile. A save that fails (the server stopped) is
 tried again, with a banner, and the edits are kept in the browser meanwhile; the page asks before you leave a
 notebook, or close the tab, with edits that aren't saved.
 
-A notebook not saved to a file yet (Untitled) is kept in the browser until you save it (**Save as…** in the header);
-the sidebar lists it as **Untitled (unsaved)**. When the browser's storage is full, the page says so.
+A notebook not saved to a file yet (Untitled) is kept until you save it (**Save as…** in the header); the sidebar
+lists it as **Untitled (unsaved)**.
 
-The sidebar's **History** lists the queries run in this browser; click one to add it as a cell.
+The sidebar's **History** lists the queries you have run, in any notebook; click one to add it as a cell. A query run
+in another notebook names it. × (or Delete on a focused entry) takes a query out; **Clear history** empties the list.
+
+History and the Untitled notebook are kept on your computer, in your data folder: `~/Library/Application
+Support/pintail/notebook` on macOS, `~/.local/share/pintail/notebook` on Linux (or under `$XDG_DATA_HOME`),
+`%APPDATA%\pintail\notebook` on Windows; `PINTAIL_NOTEBOOK_DATA` names another. So every notebook you start sees
+them, whatever its port, and a restart doesn't lose them. Only you can read the folder: queries may hold what others
+shouldn't see. A page that kept them in the browser, as earlier versions did, moves them there the first time it
+opens. Without a home folder they stay in the browser.
 
 ## Appearance
 
-The header's theme button (◐ / ☀ / ☾) switches between the system's setting, light and dark. The choice is kept
-in the browser. Charts follow it.
+The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The choice is kept in the browser. Charts follow it.
 
 ## Security
 

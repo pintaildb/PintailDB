@@ -19,7 +19,8 @@
     type NotebookCell,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
-  import { history as loadHistory, onHistory, type Ran } from './history';
+  import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
+  import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanPath, newCell, store, toFile } from './notebook';
   import Sidebar from './Sidebar.svelte';
@@ -68,6 +69,15 @@
   let newLink = $state('');
   let newLinkError = $state('');
   let menuOpen = $state(false);
+  let themeOpen = $state(false);
+  // the file changed or went on disk: the header's save state opens the choices
+  let diskOpen = $state(false);
+  // how the cells here and the file's differ: cells only here, cells only in the file
+  let diskDiff = $state<{ mine: number; theirs: number } | null>(null);
+  // the title being edited in place (the name without .pnb), and what was wrong with it
+  let titleName = $state<string | null>(null);
+  let titleError = $state('');
+  let titleInput: HTMLInputElement | undefined = $state();
   let toast = $state<{ message: string; undo?: () => void } | null>(null);
   const narrowQuery = window.matchMedia('(max-width: 760px)');
   let narrow = $state(narrowQuery.matches);
@@ -75,8 +85,10 @@
   let loaded = $state(false);
   // the Untitled notebook has cells kept in this browser, so the sidebar lists it
   let scratchKept = $state(false);
-  // the browser refused to keep the Untitled notebook (its storage is full)
+  // the browser refused to keep the Untitled notebook (its storage is full, and no server keeps it)
   let scratchLost = false;
+  // the Untitled notebook's cells as last kept (by the server, or this browser)
+  let untitledCells: NotebookCell[] | null = null;
   // goes up on every open or reload: the cells are built anew, as their editors read their text once
   let generation = $state(0);
   const refs: Record<string, Refs> = $state({});
@@ -97,7 +109,6 @@
   // answers the Leave dialog
   let leaveAnswer: ((ok: boolean) => void) | null = null;
 
-  const SCRATCH = 'pintail-notebook-scratch';
   const LAST = 'pintail-notebook-last';
   const UNSAVED = 'pintail-notebook-unsaved:';
   const sample = 'SELECT range AS n, n * n AS square\nFROM range(10);';
@@ -116,8 +127,8 @@
       } else if (e.key === 'Escape' && dialog) {
         e.preventDefault();
         closeDialog();
-      } else if (e.key === 'Escape' && menuOpen) {
-        menuOpen = false;
+      } else if (e.key === 'Escape' && (menuOpen || themeOpen || diskOpen)) {
+        menuOpen = themeOpen = diskOpen = false;
       } else if (e.key === 'Escape' && cellMenu) {
         const id = cellMenu;
         cellMenu = null;
@@ -140,19 +151,27 @@
       sidebarOpen = !narrow && store.get('pintail-notebook-sidebar', true);
     };
     const closeMenu = (e: MouseEvent) => {
-      if (menuOpen && !(e.target as Element).closest?.('.menu-wrap')) menuOpen = false;
+      const inside = (wrap: string) => !!(e.target as Element).closest?.(wrap);
+      if (menuOpen && !inside('.menu-wrap.notebook')) menuOpen = false;
+      if (themeOpen && !inside('.menu-wrap.theme')) themeOpen = false;
+      if (diskOpen && !inside('.menu-wrap.disk')) diskOpen = false;
       if (cellMenu && !(e.target as Element).closest?.('.more')) cellMenu = null;
     };
     window.addEventListener('keydown', keys, true);
     window.addEventListener('beforeunload', leaving);
     // a reload or a closed tab stops this page's queries, so the next page doesn't wait behind them
     window.addEventListener('pagehide', cancelOnLeave);
+    window.addEventListener('pagehide', untitledOnLeave);
     window.addEventListener('click', closeMenu);
     narrowQuery.addEventListener('change', narrowed);
-    // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and
-    // every half minute while it is in view
+    // notebooks made or deleted outside the page (another editor, git pull), and queries run in another notebook,
+    // show when you come back to it, and every half minute while it is in view
     const relist = () => {
-      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) refreshList();
+      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) {
+        refreshList();
+        // another notebook of this user may have run queries meanwhile
+        refreshHistory();
+      }
     };
     window.addEventListener('focus', relist);
     document.addEventListener('visibilitychange', relist);
@@ -165,6 +184,7 @@
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
       window.removeEventListener('pagehide', cancelOnLeave);
+      window.removeEventListener('pagehide', untitledOnLeave);
       window.removeEventListener('click', closeMenu);
       narrowQuery.removeEventListener('change', narrowed);
     };
@@ -183,6 +203,9 @@
     }
     refreshCatalog();
     await refreshList();
+    // History and the Untitled notebook: kept by the server for every notebook this user runs, when it can
+    await startHistory(!!conn.info.keeps_state);
+    untitledCells = (await loadUntitled(!!conn.info.keeps_state))?.cells ?? null;
     scratchKept = hasScratch();
     const last = store.get<string | null>(LAST, null);
     const first = conn.info.notebook ?? (last && notebooks.some((n) => n.path === last) ? last : null);
@@ -234,8 +257,7 @@
   }
 
   function hasScratch(): boolean {
-    const kept = store.get<NotebookCell[] | null>(SCRATCH, null);
-    return !!kept?.some((c) => c.source.trim());
+    return !!untitledCells?.some((c) => c.source.trim());
   }
 
   /** A new set of cells is shown: what was undoable or toasted was about the last. */
@@ -248,10 +270,9 @@
   }
 
   function openScratch() {
-    // the cells of the unsaved notebook live in this browser; Phase 1 kept one cell's text under another key
+    // Phase 1 kept one cell's text in this browser under another key
     const old = store.get<string | null>('pintail-notebook-draft', null);
-    const kept = store.get<NotebookCell[] | null>(SCRATCH, null);
-    cells = kept?.length ? kept : [newCell('sql', typeof old === 'string' ? old : sample)];
+    cells = untitledCells?.length ? untitledCells : [newCell('sql', typeof old === 'string' ? old : sample)];
     path = null;
     version = null;
     recordedDb = null;
@@ -338,7 +359,8 @@
       saveState = 'unsaved';
       scheduleSave();
     } else {
-      const ok = store.set(SCRATCH, $state.snapshot(cells));
+      untitledCells = $state.snapshot(cells);
+      const ok = keepUntitled(untitledCells);
       scratchKept = true;
       if (!ok && !scratchLost) showToast("This browser's storage is full, so the Untitled notebook isn't kept. Save it as a file.");
       scratchLost = !ok;
@@ -402,6 +424,8 @@
       if (e instanceof Conflict) {
         conflictVersion = e.version;
         saveState = 'conflict';
+        // the choices open over the page, which doesn't move; a click anywhere else closes them
+        showDisk();
       } else {
         saveState = 'error';
         saveError = (e as Error).message;
@@ -414,12 +438,39 @@
     }
   }
 
+  async function showDisk() {
+    diskOpen = true;
+    diskDiff = null;
+    if (!path || conflictVersion === null) return;
+    const target = path;
+    try {
+      const read = await readNotebook(target);
+      if (!read || path !== target) return;
+      const key = (c: NotebookCell) => `${c.kind}\u0000${c.source}`;
+      const left = new Map<string, number>();
+      for (const c of read.notebook.cells) left.set(key(c), (left.get(key(c)) ?? 0) + 1);
+      let mine = 0;
+      for (const c of cells) {
+        const n = left.get(key(c)) ?? 0;
+        if (n) left.set(key(c), n - 1);
+        else mine++;
+      }
+      let theirs = 0;
+      for (const n of left.values()) theirs += n;
+      diskDiff = { mine, theirs };
+    } catch {
+      // the choices stay, without the counts
+    }
+  }
+
   async function keepMine() {
+    diskOpen = false;
     saveState = 'unsaved';
     await save(conflictVersion);
   }
 
   async function reload() {
+    diskOpen = false;
     if (!path) return;
     store.remove(UNSAVED + path);
     await open(path, false);
@@ -455,6 +506,30 @@
 
   function nameError(message: string) {
     if (dialog && (dialog.kind === 'new' || dialog.kind === 'save-as' || dialog.kind === 'rename')) dialog.error = message;
+    else if (titleName !== null) titleError = message;
+  }
+
+  /** The title turns into a field with the name, selected; Enter renames (or saves Untitled), Escape leaves it. */
+  async function editTitle() {
+    if (!loaded) return;
+    titleName = path?.replace(/\.pnb$/, '') ?? 'untitled';
+    titleError = '';
+    await tick();
+    titleInput?.focus();
+    titleInput?.select();
+  }
+  async function commitTitle(e: SubmitEvent) {
+    e.preventDefault();
+    if (titleName === null) return;
+    titleError = '';
+    const before = path;
+    if (path) await renameTo(titleName);
+    else await createAt(titleName, 'save-as');
+    if (!titleError || path !== before) leaveTitle();
+  }
+  function leaveTitle() {
+    titleName = null;
+    titleError = '';
   }
 
   async function createAt(name: string, kind: 'new' | 'save-as') {
@@ -475,9 +550,12 @@
     try {
       const saved = await saveNotebook(target, toFile(content, database), null);
       if (kind === 'save-as' && !path) {
-        store.remove(SCRATCH);
+        untitledCells = null;
+        keepUntitled(null);
         scratchKept = false;
       }
+      // saved as a copy because the file changed on disk: the edits kept for the old file are in the copy now
+      if (kind === 'save-as' && path && saveState === 'conflict') store.remove(UNSAVED + path);
       cells = content;
       path = target;
       version = saved;
@@ -696,6 +774,15 @@
     addCell(index + 1, 'sql', sql);
   }
 
+  /** Query on a table: a cell that selects from it, added and run. */
+  async function queryTable(sql: string) {
+    afterChoice();
+    const index = focused ? cells.findIndex((c) => c.id === focused) : cells.length - 1;
+    const cell = addCell(index + 1, 'sql', sql);
+    await tick();
+    refs[cell.id]?.run?.();
+  }
+
   /** A name from the schema tree goes into the SQL cell being edited, or into a new one. */
   function insertName(text: string) {
     const cell = focused ? cells.find((c) => c.id === focused) : undefined;
@@ -761,7 +848,11 @@
 
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
   const themeIcon = { system: '◐', light: '☀', dark: '☾' };
-  const nextTheme = $derived(themes[(themes.indexOf(theme.choice) + 1) % themes.length]);
+  const themeName = { system: 'System', light: 'Light', dark: 'Dark' };
+  function pickTheme(choice: ThemeChoice) {
+    chooseTheme(choice);
+    themeOpen = menuOpen = false;
+  }
 
   const nextCount = () => ++counter;
   const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -792,8 +883,68 @@
   <a class="skip" href="#cells" onclick={skipToCells}>Skip to the cells</a>
   <header class="bar">
     <button class="icon" type="button" onclick={toggleSidebar} aria-label="Show or hide the sidebar" aria-expanded={sidebarOpen}>☰</button>
-    <strong class="title" title={path ?? 'Untitled'}>{path ?? 'Untitled'}</strong>
-    <span class="save" class:warn={saveState === 'error' || saveState === 'conflict'} title={saveError}>{saveLabel}</span>
+    {#if titleName !== null}
+      <form class="title-edit" onsubmit={commitTitle}>
+        <span class="named">
+          <input
+            bind:this={titleInput}
+            bind:value={titleName}
+            aria-label={path ? 'Rename the notebook' : 'Save the notebook as'}
+            aria-invalid={!!titleError}
+            aria-describedby={titleError ? 'title-error' : undefined}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                leaveTitle();
+              }
+            }}
+            onblur={leaveTitle}
+            spellcheck="false"
+            autocomplete="off" /><span class="ext">.pnb</span>
+        </span>
+        {#if titleError}<p class="title-error" id="title-error" role="alert">{titleError}</p>{/if}
+      </form>
+    {:else}
+      <button class="title" type="button" onclick={editTitle} disabled={!loaded} title={path ? `${path}: click to rename` : 'Untitled: click to save it to a file'}>{path ?? 'Untitled'}</button>
+    {/if}
+    {#if saveState === 'conflict' && path}
+      <div class="menu-wrap disk">
+        <button
+          class="save warn disk-btn"
+          type="button"
+          onclick={() => (diskOpen ? (diskOpen = false) : showDisk())}
+          aria-haspopup="true"
+          aria-expanded={diskOpen}
+          aria-controls={diskOpen ? 'disk-choices' : undefined}
+          >{saveLabel}<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+        {#if diskOpen}
+          <div class="menu pop" id="disk-choices" role="group" aria-label={deletedOnDisk ? `${path} was deleted on disk` : `${path} changed on disk`}>
+            {#if deletedOnDisk}
+              <p><b>{path}</b> was deleted on disk. Your cells are kept in this browser.</p>
+              <button type="button" onclick={keepMine}><b>Save it again</b></button>
+              <button type="button" onclick={() => ((diskOpen = false), goUntitled())}><b>Close it</b></button>
+            {:else}
+              <p>
+                <b>{path}</b> changed on disk since it was opened (in another editor, say). Your edits are kept in this browser.
+                {#if diskDiff}
+                  {#if diskDiff.mine || diskDiff.theirs}
+                    {diskDiff.mine} {diskDiff.mine === 1 ? 'cell' : 'cells'} here {diskDiff.mine === 1 ? "isn't" : "aren't"} in the file; the file has {diskDiff.theirs} that {diskDiff.theirs === 1 ? "isn't" : "aren't"} here.
+                  {:else}
+                    The cells are the same in both.
+                  {/if}
+                {/if}
+              </p>
+              <button type="button" onclick={reload}><b>Reload it</b><span>the file's cells; your edits go</span></button>
+              <button type="button" onclick={keepMine}><b>Keep mine</b><span>your cells replace the file's</span></button>
+              <button type="button" onclick={() => ((diskOpen = false), nameDialog('save-as'))}><b>Save mine as…</b><span>a new file; this one stays as it is on disk</span></button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <span class="save" class:warn={saveState === 'error'} title={saveError}>{saveLabel}</span>
+    {/if}
     <span class="sp"></span>
     {#if runAll}
       <span class="progress">Running {runAll.at} of {runAll.total}</span>
@@ -807,7 +958,7 @@
     {:else if saveState === 'error'}
       <button class="btn" type="button" onclick={() => save()} disabled={!loaded} title="Ctrl/⌘+S">Save</button>
     {/if}
-    <div class="menu-wrap">
+    <div class="menu-wrap notebook">
       <button
         class="icon"
         type="button"
@@ -824,18 +975,37 @@
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
           {#if narrow}
-            <button type="button" role="menuitem" onclick={() => chooseTheme(nextTheme)}>Theme: {theme.choice} (switch to {nextTheme})</button>
+            <hr />
+            {#each themes as t (t)}
+              <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
+                <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span>Theme: {themeName[t]}
+              </button>
+            {/each}
+            <hr />
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           {/if}
         </div>
       {/if}
     </div>
-    <button
-      class="icon wide"
-      type="button"
-      onclick={() => chooseTheme(nextTheme)}
-      aria-label="Theme: {theme.choice}. Switch to {nextTheme}"
-      title="Theme: {theme.choice} (click for {nextTheme})">{themeIcon[theme.choice]}</button>
+    <div class="menu-wrap theme wide">
+      <button
+        class="icon"
+        type="button"
+        onclick={() => (themeOpen = !themeOpen)}
+        aria-label="Theme: {themeName[theme.choice]}"
+        aria-haspopup="menu"
+        aria-expanded={themeOpen}
+        title="Theme: {themeName[theme.choice]}">{themeIcon[theme.choice]}</button>
+      {#if themeOpen}
+        <div class="menu" role="menu" aria-label="Theme">
+          {#each themes as t (t)}
+            <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
+              <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span><span class="glyph" aria-hidden="true">{themeIcon[t]}</span>{themeName[t]}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
     <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
     {#if conn.kind === 'ready'}
       <span
@@ -867,6 +1037,7 @@
       onnew={() => (afterChoice(), nameDialog('new'))}
       onrefresh={refreshList}
       oninsert={insertFromHistory}
+      onquery={queryTable}
       onname={insertName}
     />
   {/if}
@@ -893,19 +1064,6 @@
       <div class="banner" role="alert">
         <span><b>{path}</b> isn't saved: {saveError.replace(/\.?$/, '.')} It is tried again in a moment.</span>
         <button class="btn" type="button" onclick={() => save()}>Save now</button>
-      </div>
-    {/if}
-    {#if deletedOnDisk}
-      <div class="banner" role="alert">
-        <span><b>{path}</b> was deleted on disk.</span>
-        <button class="btn" type="button" onclick={keepMine}>Save it again</button>
-        <button class="btn" type="button" onclick={goUntitled}>Close it</button>
-      </div>
-    {:else if saveState === 'conflict'}
-      <div class="banner" role="alert">
-        <span><b>{path}</b> changed on disk since it was opened.</span>
-        <button class="btn" type="button" onclick={reload}>Reload it</button>
-        <button class="btn" type="button" onclick={keepMine}>Keep mine</button>
       </div>
     {/if}
     {#if restorable}
@@ -1084,7 +1242,27 @@
   .skip { position: absolute; left: 8px; top: -60px; z-index: 40; background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; }
   .skip:focus { top: 8px; }
   .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 51px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
-  .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; min-width: 4ch; flex-shrink: 1; }
+  /* the title is a button: a click renames in place */
+  .title { font: 600 15px Inter, system-ui, sans-serif; color: var(--ink); background: none; border: 1px solid transparent; border-radius: 6px; padding: 3px 6px; margin-left: -7px; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; min-width: 4ch; flex-shrink: 1; }
+  .title:hover:not(:disabled) { border-color: var(--line); }
+  .title:focus-visible { outline: 2px solid var(--kw); }
+  .title:disabled { cursor: default; }
+  .title-edit { position: relative; flex: 0 1 36ch; min-width: 12ch; margin-left: -7px; }
+  .title-edit .named { gap: 4px; }
+  .title-edit input { font: 600 15px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); border: 1px solid var(--kw); border-radius: 6px; padding: 3px 6px; outline: none; }
+  .title-edit input[aria-invalid='true'] { border-color: var(--err); }
+  .title-error { position: absolute; left: 0; top: 36px; z-index: 30; margin: 0; width: max-content; max-width: 46ch; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--err); background: var(--errbg); color: var(--err); font-size: 13px; }
+  .disk-btn { display: inline-flex; align-items: center; gap: 4px; border: 1px solid transparent; background: none; border-radius: 6px; padding: 3px 6px; cursor: pointer; font-family: inherit; }
+  .disk-btn:hover { border-color: currentColor; }
+  .disk-btn:focus-visible { outline: 2px solid var(--kw); }
+  .menu.pop { left: 0; right: auto; width: 340px; white-space: normal; }
+  .menu.pop p { margin: 4px 10px 8px; font-size: 13px; line-height: 1.45; color: var(--mute); }
+  .menu.pop p b { color: var(--ink); font-weight: 600; word-break: break-all; }
+  .menu.pop button { display: flex; flex-direction: column; white-space: normal; }
+  .menu.pop button span { font-size: 12px; color: var(--mute); }
+  .menu .tick { display: inline-block; width: 16px; color: var(--kw); }
+  .menu .glyph { display: inline-block; width: 20px; }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; width: auto; }
   .save { font-size: 13px; color: var(--mute); white-space: nowrap; }
   .save.warn { color: var(--err); }
   .sp { flex: 1; }
@@ -1112,7 +1290,7 @@
   .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
-  .cell.on { border-color: var(--cell-on-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); background: var(--cell-on-tint); }
+  .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
@@ -1123,10 +1301,11 @@
   .more .menu .danger { color: var(--err); display: flex; justify-content: space-between; gap: 16px; }
   .more .menu .key { color: var(--mute); font-size: 12px; }
   .more .menu button:disabled { color: var(--mute); cursor: default; background: none; }
-  /* a cell whose query runs: its left bar pulses, so it shows when scrolled to; still under reduced motion */
-  .cell.running::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 10px 0 0 10px; background: var(--cell-on-bar); z-index: 2; animation: pulse 1.4s ease-in-out infinite; pointer-events: none; }
-  @keyframes pulse { 50% { opacity: 0.25; } }
-  @media (prefers-reduced-motion: reduce) { .cell.running::before { animation: none; } }
+  /* a cell whose query runs: its border, the same width all round, pulses blue, so it shows when scrolled to; still
+     under reduced motion */
+  .cell.running { border-color: var(--cell-on-bar); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { border-color: var(--line); } }
+  @media (prefers-reduced-motion: reduce) { .cell.running { animation: none; } }
   .tools > button, .more > button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 13px Inter, system-ui, sans-serif; height: 30px; min-width: 30px; padding: 0 8px; cursor: pointer; }
   .tools > button:disabled { opacity: 0.4; cursor: default; }
   .tools > button:hover:not(:disabled), .more > button:hover { border-color: var(--ink); }
@@ -1175,7 +1354,8 @@
     .save { font-size: 12px; }
   }
   @media (max-width: 480px) {
-    .save { display: none; }
+    /* a file changed on disk still shows: its choices are there */
+    .save:not(.disk-btn) { display: none; }
   }
   @media (prefers-reduced-motion: reduce) { .tools, .add { transition: none; } }
 </style>

@@ -2106,7 +2106,7 @@ struct RowGroupMeta {
 
 /// A Parquet file being written (`ParquetWriter`).
 pub struct ParquetFileWriter {
-    out: std::io::BufWriter<std::fs::File>,
+    out: std::io::BufWriter<super::file_system::OutputFile>,
     path: String,
     written: u64,
     options: WriterOptions,
@@ -2178,7 +2178,7 @@ impl ParquetFileWriter {
                 })
             })
             .collect();
-        let file = std::fs::File::create(path).map_err(|e| io_error(format!("Cannot open file \"{path}\": {e}")))?;
+        let file = super::file_system::OutputFile::create(path)?;
         let mut writer = Self {
             variants,
             out: std::io::BufWriter::new(file),
@@ -2221,9 +2221,10 @@ impl ParquetFileWriter {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.out
-            .write_all(bytes)
-            .map_err(|e| io_error(format!("Could not write \"{}\": {e}", self.path)))?;
+        let path = &self.path;
+        self.out.write_all(bytes).map_err(|e| {
+            super::file_system::write_error(e, |e| io_error(format!("Could not write \"{path}\": {e}")))
+        })?;
         self.written += bytes.len() as u64;
         Ok(())
     }
@@ -2777,9 +2778,12 @@ impl ParquetFileWriter {
         self.write_bytes(&footer)?;
         self.write_bytes(&(footer.len() as u32).to_le_bytes())?;
         self.write_bytes(b"PAR1")?;
-        self.out
-            .flush()
-            .map_err(|e| io_error(format!("Could not write \"{}\": {e}", self.path)))?;
+        let path = &self.path;
+        self.out.flush().map_err(|e| {
+            super::file_system::write_error(e, |e| io_error(format!("Could not write \"{path}\": {e}")))
+        })?;
+        // `FileSync`: a remote file's upload completes
+        self.out.get_mut().finish()?;
         let stats = self.stats.as_ref().map(|accumulator| WrittenFileStats {
             row_count: self.num_rows as u64,
             file_size_bytes: self.written,

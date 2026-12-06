@@ -29,6 +29,7 @@ pub mod explore;
 pub mod kernel;
 mod location;
 pub mod notebooks;
+pub mod state;
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -50,7 +51,8 @@ pub struct Options {
     /// The database file and/or the notebook (.pnb) to open.
     #[arg(num_args = 0..=2, value_name = "FILES")]
     pub files: Vec<PathBuf>,
-    /// The folder of the notebooks the page lists and saves; default: the notebook's folder, else the current one.
+    /// The folder of the notebooks the page lists and saves; default: the notebook's folder, else the database
+    /// file's, else the current one.
     #[arg(long)]
     pub dir: Option<PathBuf>,
     /// The port to listen on, on 127.0.0.1.
@@ -85,13 +87,17 @@ impl Options {
             return Err("give at most one database and one notebook (.pnb)".into());
         }
         let notebook = notebooks.first().copied();
-        let folder_path = match (&self.dir, notebook) {
-            (Some(dir), _) => dir.clone(),
-            (None, Some(file)) => match file.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-                _ => PathBuf::from("."),
-            },
-            (None, None) => PathBuf::from("."),
+        let folder_of = |file: &FilePath| match file.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        // --dir, else the notebook's folder, else the database file's (its notebooks are kept next to it), else the
+        // current one: in memory, or a data file (CSV, Parquet, JSON), which is often read from somewhere else
+        let folder_path = match (&self.dir, notebook, databases.first()) {
+            (Some(dir), _, _) => dir.clone(),
+            (None, Some(file), _) => folder_of(file),
+            (None, None, Some(database)) if !pintail::is_data_file(database) => folder_of(database),
+            (None, None, _) => PathBuf::from("."),
         };
         let folder = notebooks::Folder::new(&folder_path).map_err(|e| format!("{}: {e}", folder_path.display()))?;
         let opened = match notebook {
@@ -158,6 +164,8 @@ pub struct App {
     opened: Option<String>,
     /// exports waiting to be downloaded
     exports: explore::Exports,
+    /// the History and the Untitled notebook, kept for every notebook this user runs; `None`: the page keeps them
+    state: Option<state::Store>,
 }
 
 impl App {
@@ -178,7 +186,14 @@ impl App {
             folder,
             opened: None,
             exports,
+            state: None,
         })
+    }
+
+    /// Keeps the History and the Untitled notebook in `dir` (see [`state`]); without it the page keeps them.
+    pub fn with_state(mut self, dir: Option<PathBuf>) -> Self {
+        self.state = dir.map(state::Store::new);
+        self
     }
 
     /// Keeps the notebooks in `folder`, and shows `opened` first.
@@ -253,7 +268,8 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             app.with_notebooks(&startup.folder, startup.notebook.clone())
                 .map_err(|e| e.to_string())
         }) {
-        Ok(app) => Arc::new(app),
+        // the History and the Untitled notebook outlive this run and this port
+        Ok(app) => Arc::new(app.with_state(state::default_dir())),
         Err(error) => {
             eprintln!("pintail notebook: {error}");
             return 1;
@@ -357,6 +373,8 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/schema", get(schema))
         .route("/explain", post(explain))
         .route("/export", post(export))
+        .route("/history", get(read_history).post(add_history).put(replace_history))
+        .route("/untitled", get(read_untitled).put(keep_untitled))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
         .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
     Router::new()
@@ -616,10 +634,102 @@ async fn info(State(app): State<Arc<App>>) -> Response {
             "version": version,
             "notebook_dir": app.folder.root().display().to_string(),
             "notebook": app.opened,
+            // the History and the Untitled notebook are kept by the server (`/api/history`, `/api/untitled`)
+            "keeps_state": app.state.is_some(),
         }))
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+fn no_state() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "this notebook has no data folder to keep the history in (set PINTAIL_NOTEBOOK_DATA)",
+    )
+}
+
+/// Runs `work` on the store, off the async threads.
+async fn with_store<T: Send + 'static>(
+    app: Arc<App>,
+    work: impl FnOnce(&state::Store) -> std::io::Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    if app.state.is_none() {
+        return Err(no_state());
+    }
+    match tokio::task::spawn_blocking(move || work(app.state.as_ref().expect("checked above"))).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("the data folder: {e}"),
+        )),
+        Err(_) => Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the data folder: the thread failed",
+        )),
+    }
+}
+
+/// `GET /api/history`: the queries run, newest first, by this user's notebooks.
+async fn read_history(State(app): State<Arc<App>>) -> Response {
+    match with_store(app, |store| Ok(store.history())).await {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+struct AddHistory {
+    entry: serde_json::Value,
+}
+
+/// `POST /api/history` with `{"entry": {"sql", "at", ...}}`: puts a run first; answers the list.
+async fn add_history(State(app): State<Arc<App>>, Json(request): Json<AddHistory>) -> Response {
+    match with_store(app, move |store| store.remember(request.entry)).await {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+struct ReplaceHistory {
+    entries: Vec<serde_json::Value>,
+}
+
+/// `PUT /api/history` with `{"entries": [...]}`: keeps this list (one taken out, cleared, or moved from a browser).
+async fn replace_history(State(app): State<Arc<App>>, Json(request): Json<ReplaceHistory>) -> Response {
+    match with_store(app, move |store| store.replace_history(request.entries)).await {
+        Ok(entries) => Json(serde_json::json!({ "entries": entries })).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// `GET /api/untitled`: the Untitled notebook's cells as last kept (`{"untitled": {"cells", "at"} | null}`).
+async fn read_untitled(State(app): State<Arc<App>>) -> Response {
+    match with_store(app, |store| Ok(store.untitled())).await {
+        Ok(untitled) => Json(serde_json::json!({ "untitled": untitled })).into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(Deserialize)]
+struct KeepUntitled {
+    untitled: Option<serde_json::Value>,
+}
+
+/// `PUT /api/untitled` with `{"untitled": {"cells": [...], "at": ms} | null}`: keeps it, or forgets it.
+async fn keep_untitled(State(app): State<Arc<App>>, Json(request): Json<KeepUntitled>) -> Response {
+    if request
+        .untitled
+        .as_ref()
+        .is_some_and(|u| !u.get("cells").is_some_and(serde_json::Value::is_array))
+    {
+        return error(StatusCode::BAD_REQUEST, "the Untitled notebook is {\"cells\": [...]}");
+    }
+    match with_store(app, move |store| store.keep_untitled(request.untitled.as_ref())).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(response) => response,
     }
 }
 

@@ -12,7 +12,7 @@ use pintail_common::serializer::StorageVersion;
 use pintail_common::{Error, ErrorKind, Result};
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const FILE_HEADER_SIZE: usize = 4096;
@@ -267,21 +267,79 @@ fn verify_block_alloc_size(size: u64) -> Result<()> {
     Ok(())
 }
 
+/// What blocks are read from: a local file, read at an offset without a lock (`pread`), or a file of a remote file
+/// system (`s3://`, `https://`), read with range requests.
+enum Source {
+    Local(File),
+    Remote(Box<dyn pintail_common::file_system::FileHandle>),
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local(file) => f.debug_tuple("Local").field(file).finish(),
+            Self::Remote(handle) => f.debug_tuple("Remote").field(&handle.path()).finish(),
+        }
+    }
+}
+
+impl Source {
+    /// Fills `buffer` from `location`; a file that ends first is `UnexpectedEof`.
+    fn read_exact_at(&self, buffer: &mut [u8], location: u64) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Local(file) => std::os::unix::fs::FileExt::read_exact_at(file, buffer, location),
+            #[cfg(windows)]
+            Self::Local(file) => {
+                let mut done = 0;
+                while done < buffer.len() {
+                    match std::os::windows::fs::FileExt::seek_read(file, &mut buffer[done..], location + done as u64)? {
+                        0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                        read => done += read,
+                    }
+                }
+                Ok(())
+            }
+            Self::Remote(handle) => {
+                let mut done = 0;
+                while done < buffer.len() {
+                    match handle
+                        .read_at(&mut buffer[done..], location + done as u64)
+                        .map_err(std::io::Error::other)?
+                    {
+                        0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                        read => done += read,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        match self {
+            Self::Local(file) => Ok(file.metadata()?.len()),
+            Self::Remote(handle) => handle.size().map_err(std::io::Error::other),
+        }
+    }
+}
+
 /// Reads and writes the blocks of one file (`SingleFileBlockManager`).
 #[derive(Debug)]
 pub struct SingleFileBlockManager {
     path: PathBuf,
-    file: Mutex<File>,
-    /// the file again, which threads read blocks of at once, each at its place (`pread`)
-    reader: File,
+    /// the file written, which a remote database has not: it is read-only
+    file: Option<Mutex<File>>,
+    /// the file again, which threads read blocks of at once, each at its place
+    reader: Source,
     main_header: MainHeader,
     /// what the main header says of the version now, after `rewrite_main_header`
     main_version: std::sync::atomic::AtomicU64,
     state: Mutex<State>,
     /// of an encrypted file: how, with the key
     encryption: Option<FileEncryption>,
-    /// keeps other processes from writing the file while it is open here
-    _lock: std::sync::Arc<super::file_lock::FileLock>,
+    /// keeps other processes from writing the file while it is open here (a local file's)
+    _lock: Option<std::sync::Arc<super::file_lock::FileLock>>,
 }
 
 #[derive(Debug)]
@@ -301,37 +359,54 @@ impl SingleFileBlockManager {
     /// `LoadExistingDatabase`, up to the free list, which takes the metadata layer to read. `encryption` is what
     /// `ATTACH` gave to open an encrypted file with.
     pub fn open(path: &Path, read_only: bool, encryption: Option<&EncryptionRequest>) -> Result<Self> {
-        let lock = super::file_lock::lock(path, read_only)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(!read_only)
-            .open(path)
-            .map_err(|e| io_error(path, e))?;
-        let size = file.metadata().map_err(|e| io_error(path, e))?.len();
+        let text = path.to_string_lossy();
+        let (file, reader, lock) = if pintail_common::file_system::is_remote(&text) {
+            // a remote file through the statement's file system, which a write to would have refused
+            let files = crate::execution::file_system::file_system();
+            let flags = if read_only {
+                pintail_common::file_system::OpenFlags::READ
+            } else {
+                pintail_common::file_system::OpenFlags {
+                    write: true,
+                    ..pintail_common::file_system::OpenFlags::READ
+                }
+            };
+            let handle = pintail_common::file_system::FileSystem::open(
+                &*files,
+                &text,
+                flags,
+                &*crate::execution::file_system::opener(),
+            )?;
+            (None, Source::Remote(handle), None)
+        } else {
+            let lock = super::file_lock::lock(path, read_only)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(!read_only)
+                .open(path)
+                .map_err(|e| io_error(path, e))?;
+            let reader = Source::Local(file.try_clone().map_err(|e| io_error(path, e))?);
+            (Some(Mutex::new(file)), reader, Some(lock))
+        };
+        let size = reader.len().map_err(|e| io_error(path, e))?;
         if size < 12 {
             return Err(invalid_file(path));
         }
         let mut magic = [0; 12];
-        file.read_exact(&mut magic).map_err(|e| io_error(path, e))?;
+        reader.read_exact_at(&mut magic, 0).map_err(|e| io_error(path, e))?;
         if &magic[8..12] != MAGIC_BYTES {
             return Err(invalid_file(path));
         }
         let mut buffer = vec![0; FILE_HEADER_SIZE];
         // the main header is never encrypted
-        read_checked(&mut file, path, 0, &mut buffer, None)?;
+        read_checked(&reader, path, 0, &mut buffer, None)?;
         let main_header = MainHeader::read(&buffer[BLOCK_HEADER_SIZE..])?;
         let encryption = main_header.encryption(path, encryption, read_only)?;
         let header_size = header_size(encryption.as_ref());
-        read_checked(
-            &mut file,
-            path,
-            FILE_HEADER_SIZE as u64,
-            &mut buffer,
-            encryption.as_ref(),
-        )?;
+        read_checked(&reader, path, FILE_HEADER_SIZE as u64, &mut buffer, encryption.as_ref())?;
         let h1 = DatabaseHeader::read(&buffer[header_size..])?;
         read_checked(
-            &mut file,
+            &reader,
             path,
             FILE_HEADER_SIZE as u64 * 2,
             &mut buffer,
@@ -340,10 +415,9 @@ impl SingleFileBlockManager {
         let h2 = DatabaseHeader::read(&buffer[header_size..])?;
         let (active_header, header) = if h1.iteration > h2.iteration { (0, h1) } else { (1, h2) };
         verify_block_alloc_size(header.block_alloc_size)?;
-        let reader = file.try_clone().map_err(|e| io_error(path, e))?;
         Ok(Self {
             path: path.to_path_buf(),
-            file: Mutex::new(file),
+            file,
             reader,
             main_version: std::sync::atomic::AtomicU64::new(main_header.version_number),
             main_header,
@@ -514,12 +588,7 @@ impl SingleFileBlockManager {
     /// knows of, and name them in the log. `MarkBlockAsUsed` of each comes down to this when nothing
     /// is going to be written.
     pub fn include_blocks_past_checkpoint(&self) -> Result<()> {
-        let length = self
-            .file
-            .lock()
-            .metadata()
-            .map_err(|error| io_error(&self.path, error))?
-            .len();
+        let length = self.reader.len().map_err(|error| io_error(&self.path, error))?;
         let mut state = self.state.lock();
         let blocks = length.saturating_sub(BLOCK_START) / state.header.block_alloc_size;
         state.header.block_count = state.header.block_count.max(blocks);
@@ -549,8 +618,16 @@ impl SingleFileBlockManager {
         }
         let mut sum = [0; BLOCK_HEADER_SIZE];
         let mut buffer = vec![0; self.block_alloc_size() - BLOCK_HEADER_SIZE];
-        self.read_at(location, &mut sum)?;
-        self.read_at(location + BLOCK_HEADER_SIZE as u64, &mut buffer)?;
+        if self.is_remote() {
+            // one range request for the block, not two
+            let mut block = vec![0; self.block_alloc_size()];
+            self.read_at(location, &mut block)?;
+            sum.copy_from_slice(&block[..BLOCK_HEADER_SIZE]);
+            buffer.copy_from_slice(&block[BLOCK_HEADER_SIZE..]);
+        } else {
+            self.read_at(location, &mut sum)?;
+            self.read_at(location + BLOCK_HEADER_SIZE as u64, &mut buffer)?;
+        }
         let (stored, computed) = (u64::from_le_bytes(sum), checksum(&buffer));
         if stored != computed {
             return Err(corrupt(format!(
@@ -561,30 +638,26 @@ impl SingleFileBlockManager {
     }
 
     /// The bytes of the file at `location`, read with no lock held.
-    #[cfg(unix)]
     fn read_at(&self, location: u64, buffer: &mut [u8]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
         crate::execution::profiler::track_read(buffer.len());
         self.reader
             .read_exact_at(buffer, location)
-            .map_err(|e| self.read_error(e, location))
+            .map_err(|e| read_error(&self.path, e, location))
     }
 
-    #[cfg(not(unix))]
-    fn read_at(&self, location: u64, buffer: &mut [u8]) -> Result<()> {
-        let mut file = self.file.lock();
-        file.seek(SeekFrom::Start(location))
-            .map_err(|e| io_error(&self.path, e))?;
-        crate::execution::profiler::track_read(buffer.len());
-        file.read_exact(buffer).map_err(|e| self.read_error(e, location))
+    /// Whether the file is a remote one (`IsRemote`), which is read-only.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.reader, Source::Remote(_))
     }
 
-    fn read_error(&self, error: std::io::Error, location: u64) -> Error {
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            corrupt(format!("the file ends before the block at location {location}"))
-        } else {
-            io_error(&self.path, error)
-        }
+    /// The file written; a remote one is not.
+    fn writer(&self) -> Result<parking_lot::MutexGuard<'_, File>> {
+        self.file.as_ref().map(Mutex::lock).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Internal,
+                format!("the remote database file \"{}\" is read-only", self.path.display()),
+            )
+        })
     }
 
     /// `Write`: `data` is what a block holds. The block must be in the current header's count or
@@ -602,7 +675,7 @@ impl SingleFileBlockManager {
         buffer[header_size..].copy_from_slice(data);
         let location = BLOCK_START + block_id * alloc_size as u64;
         write_checked(
-            &mut self.file.lock(),
+            &mut *self.writer()?,
             &self.path,
             location,
             &mut buffer,
@@ -642,9 +715,9 @@ impl SingleFileBlockManager {
         if self.main_version.load(std::sync::atomic::Ordering::SeqCst) == number {
             return Ok(());
         }
-        let mut file = self.file.lock();
+        let mut file = self.writer()?;
         let mut buffer = vec![0; FILE_HEADER_SIZE];
-        read_checked(&mut file, &self.path, 0, &mut buffer, None)?;
+        read_checked(&self.reader, &self.path, 0, &mut buffer, None)?;
         buffer[BLOCK_HEADER_SIZE + 4..BLOCK_HEADER_SIZE + 12].copy_from_slice(&number.to_le_bytes());
         write_checked(&mut file, &self.path, 0, &mut buffer, None)?;
         drop(file);
@@ -653,7 +726,7 @@ impl SingleFileBlockManager {
     }
 
     pub fn write_header(&self, mut header: DatabaseHeader) -> Result<()> {
-        let mut file = self.file.lock();
+        let mut file = self.writer()?;
         file.sync_all().map_err(|e| io_error(&self.path, e))?;
         let mut state = self.state.lock();
         header.iteration = state.header.iteration + 1;
@@ -703,23 +776,29 @@ fn verify_checksum(block: &[u8], header_size: usize, location: u64) -> Result<()
     Ok(())
 }
 
+fn read_error(path: &Path, error: std::io::Error, location: u64) -> Error {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        return corrupt(format!("the file ends before the block at location {location}"));
+    }
+    // a remote file system's own error (an HTTP status), as it is
+    if let Some(inner) = error.get_ref().and_then(|inner| inner.downcast_ref::<Error>()) {
+        return inner.clone();
+    }
+    io_error(path, error)
+}
+
 /// `ReadAndChecksum`, decrypting an encrypted file's header or block.
 fn read_checked(
-    file: &mut File,
+    source: &Source,
     path: &Path,
     location: u64,
     buffer: &mut [u8],
     encryption: Option<&FileEncryption>,
 ) -> Result<()> {
-    file.seek(SeekFrom::Start(location)).map_err(|e| io_error(path, e))?;
     crate::execution::profiler::track_read(buffer.len());
-    file.read_exact(buffer).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-            corrupt(format!("the file ends before the block at location {location}"))
-        } else {
-            io_error(path, e)
-        }
-    })?;
+    source
+        .read_exact_at(buffer, location)
+        .map_err(|e| read_error(path, e, location))?;
     if let Some(encryption) = encryption {
         encryption.decrypt_block(buffer)?;
     }

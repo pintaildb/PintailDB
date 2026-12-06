@@ -2947,6 +2947,9 @@ impl PartitionOptions {
 
     /// `PrepareOutputDirectory`: a directory to write files into, cleared with OVERWRITE.
     fn prepare_directory(&self, path: &str) -> Result<()> {
+        if pintail_common::file_system::is_remote(path) {
+            return self.prepare_remote_directory(path);
+        }
         let target = std::path::Path::new(path);
         if target.is_file() {
             if self.overwrite {
@@ -2977,6 +2980,31 @@ impl PartitionOptions {
         Ok(())
     }
 
+    /// `CheckDirectory` of a remote directory (`s3://bucket/dir`), which is there if a file is under it: the files
+    /// under it, listed, are left with OVERWRITE_OR_IGNORE and APPEND, removed with OVERWRITE, and otherwise an error.
+    fn prepare_remote_directory(&self, path: &str) -> Result<()> {
+        if self.overwrite_or_ignore || self.append {
+            return Ok(());
+        }
+        let files = crate::execution::file_system::file_system();
+        let opener = crate::execution::file_system::opener();
+        use pintail_common::file_system::FileSystem as _;
+        let listed = files.glob(&format!("{}/**", path.trim_end_matches('/')), &*opener)?;
+        if listed.is_empty() {
+            return Ok(());
+        }
+        if !self.overwrite {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("Directory \"{path}\" is not empty! Enable OVERWRITE option to overwrite files"),
+            ));
+        }
+        for file in listed {
+            files.remove_file(&file, &*opener)?;
+        }
+        Ok(())
+    }
+
     /// `FILE_SIZE_BYTES`, `ROW_GROUPS_PER_FILE` and `PER_THREAD_OUTPUT`: files in the directory of `path`.
     pub(super) fn rotation(
         &self,
@@ -2991,8 +3019,7 @@ impl PartitionOptions {
         }
         if self.columns.is_none() {
             self.prepare_directory(path)?;
-            std::fs::create_dir_all(path)
-                .map_err(|e| Error::new(ErrorKind::Io, format!("Cannot create directory \"{path}\": {e}")))?;
+            crate::execution::file_system::create_directory_all(path)?;
         }
         Ok(Some(crate::execution::parquet::Rotation {
             file_size_bytes,

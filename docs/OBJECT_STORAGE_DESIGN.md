@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -177,8 +177,8 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 | 4b | The readers (Parquet, CSV, JSON, text/blob) and the binder's file checks through the VFS | as 4a; no `std::fs` left in those files |
 | 4c | `pintail-httpfs`: `HttpFileSystem`, the runtime and pool, `http_*` settings; `read_parquet('https://...')` | fake-server tests; C++'s results on the same files |
 | 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 (done, phase 291); MinIO and `httpfs`'s S3 read tests still to run |
-| 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload |
-| 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO |
+| 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload (fake S3 done, phase 309) |
+| 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO (fake S3 and HTTP done, phase 312) |
 | 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes |
 
 **Done, 4a (phase 269):** `pintail-common/src/file_system/` has `FileSystem`, `FileHandle`, `OpenFlags`, `FileOpener`
@@ -244,7 +244,7 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 `secret`, which looks the path up in the connection's secret manager. `crates/pintail/tests/s3.rs` reads Parquet and
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
-later: writes (4e); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
+later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
 `s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened; the region a request learned is
@@ -253,6 +253,43 @@ Not yet run against MinIO or AWS (§7, question 3). `test/sql/secrets/secret_aut
 `known_passing.txt`: it expects `CREATE SECRET (TYPE S3)` to fail for want of httpfs, which is built in here, as in a
 C++ build that links httpfs statically. `crates/pintail/tests/system_catalog_views.rs` fails on main before this phase
 as well.
+
+**Done, 4e (phase 309):** COPY writes through the file system. `execution/file_system.rs` gained `OutputFile`, a file
+written from its start: a local `std::fs::File`, or a remote file system's handle written at the offset reached, which
+`finish` completes (`FileSync`) and which, dropped unfinished, its file system abandons (`AbortFileWrite`). The CSV and
+JSON writer (`PhysicalCopyToFile`) and the Parquet writer write to it and finish it when they close a file; an error
+of the file system (an S3 status) is the statement's error as it is, not wrapped in "Could not write file". Partition
+directories go through `create_directory_all` (nothing to make on S3), and the binder's `PrepareOutputDirectory` of a
+remote path is C++'s: no file check, the files under it listed, removed with OVERWRITE, an error without it. In
+`pintail-httpfs`, `s3/upload.rs` ports `S3UploadSession` and `S3UploadConfig`: writes must come in order; they fill a
+part, a full part starts a multipart upload (`POST ?uploads`) and goes up (`PUT ?partNumber&uploadId`, its ETag
+kept), and closing completes it (`POST ?uploadId` with C++'s XML) or, with no full part, PUTs the object whole. Part
+sizes are C++'s: from 5 MiB, doubling over eleven tiers so that `s3_uploader_max_filesize` (80GB) fits in
+`s3_uploader_max_parts_per_file` (10000), fixed from 8 MiB on R2; both settings are registered. A failure is the
+upload's from then on, and when S3 knows its outcome the multipart upload is aborted (`DELETE ?uploadId`), C++'s
+"Additionally, Failed to abort ..." added if that fails too; a POST that got no answer is left (C++'s ambiguous
+outcome). Requests sign their body (`x-amz-content-sha256`), send `application/octet-stream`, and `s3_kms_key_id`'s
+KMS headers on uploads; the client gained PUT, POST and DELETE with bodies, and does not retry a POST.
+`remove_file` is a DELETE. `pintail_common::string_util::parse_formatted_bytes` moved down from `temporary.rs` for
+the size setting. The test server's S3 takes PUT, the multipart calls and DELETE, checks each body's hash against
+its signature and S3's 5 MiB minimum part, and `writes_s3_files_by_upload` checks a one-PUT file, a multipart one, a
+partitioned write with and without OVERWRITE, a refused part and a failing query (no upload left, no object), and the
+uploader's limits. Left: parts go up one at a time from the writing thread (C++ sends them concurrently); OVERWRITE
+deletes one object at a time (not `POST ?delete`); SSE-C; not yet run against MinIO or AWS.
+
+**Done, 4f (phase 312):** `ATTACH` of an `s3://` or `http(s)://` database file. A remote ATTACH with no mode given is
+READ_ONLY, as C++'s `DatabaseManager::AttachDatabase` makes it; an explicit READ_WRITE gets httpfs's "Cannot open an
+HTTP file for both reading and writing", and a missing file C++'s "Cannot open database ... in read-only mode:
+database does not exist". `SingleFileBlockManager` reads through a `Source`, a local file or a file system's handle;
+a remote file takes no file lock, is never written (its writer errors), and a block is one range read. The WAL of a
+remote database is read whole through the file system. The C API's `pintaildb_file_system` is the database's
+`VirtualFileSystem` with the opener of the context's connection (or, while a query runs on it, that of its
+statement), so a handle opens what SQL opens, `disabled_filesystems` and secrets included; a handle keeps its own
+position, and closing a remote file written completes it (`FileSync`, S3's upload). `crates/pintail/tests/s3.rs`
+attaches C++'s `block_size_16kb.db` and a 500,000-row database from the fake S3 and over HTTP;
+`crates/pintail-capi/tests/file_system.rs` covers local files and an S3 file written and read through the C API.
+Left: no prefetch or cache of remote blocks (C++'s external file cache, §7 question 5), so each block read is a
+request; the WAL is read whole; not yet run against MinIO.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -1,9 +1,9 @@
 <script lang="ts">
   // The notebooks in the folder, the tables and their columns, and the queries run in this browser. Each section
   // folds by its heading; the page keeps which are folded.
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type { Listed } from './api.svelte';
-  import type { Ran } from './history';
+  import { clearHistory, forget, type Ran } from './history';
   import { store } from './notebook';
   import SchemaTree from './SchemaTree.svelte';
 
@@ -20,10 +20,12 @@
     /** read the folder's notebooks again */
     onrefresh: () => void;
     oninsert: (sql: string) => void;
+    /** a query of a table, to add as a cell and run */
+    onquery: (sql: string) => void;
     /** a table or column name, for the cell being edited */
     onname: (text: string) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onname }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onquery, onname }: Props = $props();
 
   const FOLDED = 'pintail-notebook-folded';
   type Section = 'notebooks' | 'tables' | 'history';
@@ -72,6 +74,18 @@
     if (minutes < 24 * 60) return `${Math.floor(minutes / 60)} h`;
     return new Date(ms).getFullYear() === new Date(now).getFullYear() ? day.format(ms) : dayYear.format(ms);
   }
+
+  // History: where a query was run, when that isn't the open notebook; an entry is removed with × or Delete
+  const ranIn = (r: Ran) => (r.notebook === current ? '' : r.notebook ? parts(r.notebook).name : 'Untitled');
+  let histList: HTMLUListElement | undefined = $state();
+  async function remove(r: Ran, at: number) {
+    forget(r);
+    await tick();
+    // the focus goes to the entry that took its place, else the one before, else the filter
+    const left = histList?.querySelectorAll<HTMLElement>('button.entry') ?? [];
+    (left[Math.min(at, left.length - 1)] ?? document.getElementById('history-filter'))?.focus();
+  }
+  let clearing = $state(false);
 </script>
 
 {#snippet chevron(shut: boolean)}
@@ -120,7 +134,7 @@
   </section>
 
   <section>
-    <SchemaTree oninsert={onname} onquery={oninsert} folded={folded.tables} onfold={() => fold('tables')} />
+    <SchemaTree oninsert={onname} {onquery} folded={folded.tables} onfold={() => fold('tables')} />
   </section>
 
   <section>
@@ -132,18 +146,41 @@
     {#if !folded.history}
       <div id="side-history">
         <input type="search" placeholder="Filter queries" aria-label="Filter history" bind:value={filter} id="history-filter" />
-        <ul class="list hist">
-          {#each shown.slice(0, 100) as r (r.at + r.sql)}
+        <ul class="list hist" bind:this={histList}>
+          {#each shown.slice(0, 100) as r, i (r.at + r.sql)}
+            {@const where = ranIn(r)}
             <li>
-              <button type="button" onclick={() => oninsert(r.sql)} title="Add as a new cell:&#10;{r.sql}">
+              <button
+                class="entry"
+                type="button"
+                onclick={() => oninsert(r.sql)}
+                onkeydown={(e) => {
+                  if (e.key === 'Delete' || e.key === 'Backspace') {
+                    e.preventDefault();
+                    remove(r, i);
+                  }
+                }}
+                title="Add as a new cell (Delete takes it out of History):&#10;{r.sql}">
                 <span class="q" class:bad={!r.ok && !r.stopped}>{oneLine(r.sql)}</span>
-                <span class="when">{when.format(r.at)} · {outcome(r)}</span>
+                <span class="when">{when.format(r.at)} · {outcome(r)}{#if where} · <span class="in">{where}</span>{/if}</span>
               </button>
+              <button class="forget" type="button" onclick={() => remove(r, i)} aria-label="Take out of History" title="Take out of History">×</button>
             </li>
           {:else}
             <li class="empty">{filter ? 'No query matches.' : 'Queries you run show here.'}</li>
           {/each}
         </ul>
+        {#if history.length}
+          {#if clearing}
+            <div class="clear" role="group" aria-label="Clear history">
+              <span>Clear all {history.length} {history.length === 1 ? 'query' : 'queries'}? It can't be undone.</span>
+              <button class="small danger" type="button" onclick={() => (clearHistory(), (clearing = false))}>Clear</button>
+              <button class="small" type="button" onclick={() => (clearing = false)}>Keep them</button>
+            </div>
+          {:else}
+            <button class="link" type="button" onclick={() => (clearing = true)}>Clear history</button>
+          {/if}
+        {/if}
       </div>
     {/if}
   </section>
@@ -166,8 +203,8 @@
   .list button { width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: inherit; padding: 6px 8px; border-radius: 6px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
   .list button:hover { background: var(--active); }
   .list button:focus-visible { outline: 2px solid var(--kw); }
-  /* the open notebook: the blue of the selected cell */
-  .list button.active { background: var(--cell-on-cursor-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); }
+  /* the open notebook: the blue tint of the selected cell */
+  .list button.active { background: var(--cell-on-cursor-line); }
   .nb button { display: flex; align-items: baseline; gap: 6px; }
   /* the name takes what it needs; the folder gets what is left, so it is cut first */
   .nb .name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
@@ -178,7 +215,21 @@
   .empty { color: var(--mute); font-size: 13px; padding: 4px 8px; }
   .hist .q { display: block; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; }
   .hist .q.bad { color: var(--err); }
-  .hist .when { display: block; font-size: 11.5px; color: var(--mute); }
+  .hist .when { display: block; font-size: 11.5px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; }
+  .hist li { position: relative; }
+  .hist .entry { padding-right: 28px; }
+  /* × shows on the entry under the pointer or with the focus */
+  .hist .forget { position: absolute; right: 4px; top: 6px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 4px; background: none; color: var(--mute); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; }
+  .hist li:hover .forget, .hist li:focus-within .forget { opacity: 1; }
+  .hist .forget:hover { color: var(--ink); background: var(--line); }
+  .hist .forget:focus-visible { opacity: 1; outline: 2px solid var(--kw); }
+  @media (hover: none) { .hist .forget { opacity: 1; } }
+  .link { border: 0; background: none; color: var(--mute); font: 12.5px Inter, system-ui, sans-serif; padding: 4px 8px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .link:hover { color: var(--ink); }
+  .link:focus-visible { outline: 2px solid var(--kw); border-radius: 4px; }
+  .clear { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; color: var(--mute); padding: 4px 8px; }
+  .clear span { flex-basis: 100%; }
+  .small.danger { color: var(--err); }
   input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); margin-bottom: 8px; }
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .small:hover { border-color: var(--ink); }

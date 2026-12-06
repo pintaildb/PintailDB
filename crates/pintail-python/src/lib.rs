@@ -9,6 +9,7 @@ mod params;
 mod pytypes;
 mod relation;
 mod scan;
+mod stream;
 mod udf;
 
 use arrow_io::ScanState;
@@ -19,7 +20,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
 use pyo3_arrow::{PyRecordBatchReader, PyTable};
 use pytypes::PyTypes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -29,14 +30,24 @@ pub(crate) type Objects = HashMap<String, Py<PyAny>>;
 /// Rows per record batch of a fetched result.
 const BATCH_ROWS: usize = 2048;
 
-/// The rows of the last statement a connection ran, and how far fetching has got.
+/// The rows of the last statement a connection ran, and how far fetching has got: all of them (a relation's, or
+/// those of `executemany`), or those received so far of a result still streaming ([`stream`]).
 struct ResultSet {
     names: Vec<String>,
     types: Vec<LogicalType>,
-    batches: Vec<RecordBatch>,
-    /// the batch and the row in it that the next fetch starts at
-    batch: usize,
+    schema: SchemaRef,
+    /// batches not fetched yet; `row` rows of the first are fetched already
+    batches: VecDeque<RecordBatch>,
     row: usize,
+    /// where the rest comes from, while the query streams it
+    channel: Option<Arc<stream::Channel>>,
+    /// stops the streaming query on Ctrl-C while a fetch waits for it
+    interrupt: Option<pintail::InterruptHandle>,
+    /// the statement, for its errors
+    sql: String,
+    /// the error the query failed with after its rows so far were read in ([`Self::drain`]), raised once they are
+    /// fetched
+    failed: Option<pintail::Error>,
 }
 
 impl ResultSet {
@@ -44,19 +55,96 @@ impl ResultSet {
         Ok(Self {
             names: result.names.clone(),
             types: result.types.clone(),
-            batches: pintail::record_batches(result, BATCH_ROWS)?,
-            batch: 0,
+            schema: Arc::new(pintail::arrow_schema_of(&result.names, &result.types)),
+            batches: pintail::record_batches(result, BATCH_ROWS)?.into(),
             row: 0,
+            channel: None,
+            interrupt: None,
+            sql: String::new(),
+            failed: None,
         })
+    }
+
+    /// Reads in the rest of a streaming result, so its query is done and lets go of the connection: what the
+    /// connection does next can't end it early. An error of the query is kept for the fetch that reaches it.
+    fn drain(&mut self, py: Python<'_>) -> PyResult<()> {
+        let Some(channel) = self.channel.clone() else {
+            return Ok(());
+        };
+        loop {
+            match py.detach(|| channel.receive(SIGNAL_POLL)) {
+                stream::Received::Waiting => {
+                    if let Err(signal) = py.check_signals() {
+                        channel.close();
+                        if let Some(interrupt) = &self.interrupt {
+                            interrupt.interrupt();
+                        }
+                        self.channel = None;
+                        return Err(signal);
+                    }
+                }
+                stream::Received::Message(stream::Message::Batch(batch)) => self.batches.push_back(batch),
+                stream::Received::Message(stream::Message::Columns(..)) => {}
+                stream::Received::Message(stream::Message::Error(e)) => {
+                    self.failed = Some(e);
+                    self.channel = None;
+                    return Ok(());
+                }
+                stream::Received::Done | stream::Received::Closed => {
+                    self.channel = None;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// The batch to fetch from next, waiting for the query when it streams; `None` at the end. A wait lets go of
+    /// the GIL and looks for Ctrl-C, which stops the query and raises `KeyboardInterrupt`.
+    fn front(&mut self, py: Python<'_>) -> PyResult<Option<&RecordBatch>> {
+        while self.batches.is_empty() {
+            let Some(channel) = self.channel.clone() else {
+                if let Some(e) = self.failed.take() {
+                    return Err(error::engine(py, &e, Some(&self.sql)));
+                }
+                return Ok(None);
+            };
+            let received = py.detach(|| channel.receive(SIGNAL_POLL));
+            match received {
+                stream::Received::Waiting => {
+                    if let Err(signal) = py.check_signals() {
+                        channel.close();
+                        if let Some(interrupt) = &self.interrupt {
+                            interrupt.interrupt();
+                        }
+                        self.channel = None;
+                        return Err(signal);
+                    }
+                }
+                stream::Received::Message(stream::Message::Batch(batch)) => self.batches.push_back(batch),
+                stream::Received::Message(stream::Message::Columns(..)) => {}
+                stream::Received::Message(stream::Message::Error(e)) => {
+                    self.channel = None;
+                    return Err(error::engine(py, &e, Some(&self.sql)));
+                }
+                stream::Received::Closed => {
+                    self.channel = None;
+                    return Err(error::engine(py, &stream::closed_error(), None));
+                }
+                stream::Received::Done => self.channel = None,
+            }
+        }
+        Ok(self.batches.front())
     }
 
     /// Up to `limit` more rows as tuples, a column of a batch at a time.
     fn fetch(&mut self, t: &PyTypes<'_>, limit: usize) -> PyResult<Vec<Py<PyAny>>> {
         let mut rows = Vec::new();
-        while rows.len() < limit && self.batch < self.batches.len() {
-            let batch = &self.batches[self.batch];
-            let take = (batch.num_rows() - self.row).min(limit - rows.len());
-            let part = batch.slice(self.row, take);
+        while rows.len() < limit {
+            let row = self.row;
+            let Some(batch) = self.front(t.py)? else { break };
+            let take = (batch.num_rows() - row).min(limit - rows.len());
+            let part = batch.slice(row, take);
+            let ended = row + take == batch.num_rows();
             let columns = part
                 .columns()
                 .iter()
@@ -69,25 +157,43 @@ impl ResultSet {
                 rows.push(PyTuple::new(t.py, row)?.into_any().unbind());
             }
             self.row += take;
-            if self.row == batch.num_rows() {
-                self.batch += 1;
+            if ended {
+                self.batches.pop_front();
                 self.row = 0;
             }
         }
         Ok(rows)
     }
 
-    /// The rows not fetched yet, as record batches of their schema; fetching then has nothing left.
-    fn take_remaining(&mut self) -> (SchemaRef, Vec<RecordBatch>) {
-        let schema = self.batches[0].schema();
-        let mut remaining = Vec::new();
-        for (i, batch) in self.batches.iter().enumerate().skip(self.batch) {
-            let start = if i == self.batch { self.row } else { 0 };
-            remaining.push(batch.slice(start, batch.num_rows() - start));
+    /// The batches not fetched yet, the first without the rows fetched of it.
+    fn unfetched(&mut self) -> VecDeque<RecordBatch> {
+        let mut batches = std::mem::take(&mut self.batches);
+        if let Some(first) = batches.front_mut() {
+            *first = first.slice(self.row, first.num_rows() - self.row);
         }
-        self.batch = self.batches.len();
         self.row = 0;
-        (schema, remaining)
+        batches
+    }
+
+    /// The rows not fetched yet, as record batches of their schema, waiting for a streaming query to give them all;
+    /// fetching then has nothing left.
+    fn take_remaining(&mut self, py: Python<'_>) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
+        let mut remaining = Vec::new();
+        while self.front(py)?.is_some() {
+            remaining.extend(self.unfetched());
+        }
+        Ok((self.schema.clone(), remaining))
+    }
+
+    /// A reader of the rows not fetched yet, in batches of `rows` rows, which reads a streaming query's as it gives
+    /// them; fetching then has nothing left.
+    fn take_reader(&mut self, rows: usize) -> stream::StreamReader {
+        stream::StreamReader {
+            schema: self.schema.clone(),
+            pending: self.unfetched(),
+            channel: self.channel.take(),
+            rows: rows.max(1),
+        }
     }
 }
 
@@ -99,9 +205,12 @@ pub(crate) const ARROW_BATCH_ROWS: usize = 1_000_000;
 #[pyclass(frozen, module = "pintail", name = "Connection")]
 pub struct PyConnection {
     database: Arc<Database>,
-    /// `None` once closed
-    connection: Mutex<Option<pintail::Connection>>,
+    /// `None` once closed; shared with the thread of a streaming query, which holds it while the query runs
+    connection: Arc<Mutex<Option<pintail::Connection>>>,
+    closed: std::sync::atomic::AtomicBool,
     result: Mutex<Option<ResultSet>>,
+    /// the query whose result streams, while its thread is there to join
+    stream: Mutex<Option<stream::ActiveStream>>,
     arraysize: AtomicUsize,
     /// what the connection's replacement scan reads Python objects from
     scans: Arc<ScanState>,
@@ -159,8 +268,10 @@ impl PyConnection {
         Self {
             interrupt,
             database,
-            connection: Mutex::new(Some(connection)),
+            connection: Arc::new(Mutex::new(Some(connection))),
+            closed: Default::default(),
             result: Mutex::new(None),
+            stream: Mutex::new(None),
             arraysize: AtomicUsize::new(1),
             scans,
         }
@@ -175,6 +286,23 @@ impl PyConnection {
         objects: Option<&HashMap<String, Py<PyAny>>>,
         work: impl FnOnce(&mut pintail::Connection) -> pintail::Result<T> + Send,
     ) -> PyResult<(pintail::Result<T>, Objects)> {
+        // a result still streaming holds the connection: it is read in first, for it to be there to fetch after
+        self.settle_stream(py)?;
+        self.begin_scans(py, objects);
+        let (outcome, signal) = self.run_interruptibly(py, work);
+        let captured = self.end_scans();
+        if let Some(signal) = signal {
+            return Err(signal);
+        }
+        match outcome {
+            Some(outcome) => Ok((outcome, captured)),
+            None => Err(error::programming(py, "Connection already closed")),
+        }
+    }
+
+    /// Lets the replacement scan read `objects` (a relation's), then the variables of the Python code that called
+    /// into the connection, while a statement binds.
+    fn begin_scans(&self, py: Python<'_>, objects: Option<&HashMap<String, Py<PyAny>>>) {
         // a call from Rust code pushes no frame: frame 0 is the caller's
         let frame = py
             .import("sys")
@@ -186,19 +314,121 @@ impl PyConnection {
             .map(|objects| objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect())
             .unwrap_or_default();
         *lock(&self.scans.captured) = Some(HashMap::new());
-        let (outcome, signal) = self.run_interruptibly(py, work);
+    }
+
+    /// Ends what [`Self::begin_scans`] began; gives the objects the scan found in the caller's variables.
+    fn end_scans(&self) -> Objects {
         let frame = lock(&self.scans.frame).take();
         let scoped = std::mem::take(&mut *lock(&self.scans.scoped));
         let captured = lock(&self.scans.captured).take().unwrap_or_default();
         scan::release(std::mem::take(&mut *lock(&self.scans.issued)));
         drop((frame, scoped));
+        captured
+    }
+
+    /// Stops the query of a result that is still streaming, if there is one, and waits for its thread, which then
+    /// lets go of the connection. A result read to its end is not affected; one that wasn't raises on its next fetch.
+    fn stop_stream(&self, py: Python<'_>) {
+        let active = lock(&self.stream).take();
+        if let Some(active) = active {
+            active.stop(py);
+            // a Ctrl-C while fetching interrupted it
+            self.interrupt.clear();
+        }
+    }
+
+    /// Reads in the rest of the result still streaming, if there is one, and lets its thread go: anything the
+    /// connection runs but a new `execute` (which drops the result) leaves the result to fetch. A result a record
+    /// batch reader took is the reader's, and closes.
+    fn settle_stream(&self, py: Python<'_>) -> PyResult<()> {
+        if lock(&self.stream).is_none() {
+            return Ok(());
+        }
+        let result = lock(&self.result).take();
+        let mut drained = Ok(());
+        if let Some(mut result) = result {
+            drained = result.drain(py);
+            let mut slot = lock(&self.result);
+            if slot.is_none() {
+                *slot = Some(result);
+            }
+        }
+        self.stop_stream(py);
+        drained
+    }
+
+    /// Runs `sql` on a thread of its own and keeps its result, which streams: as in C++ (`PendingQueryResult` run to
+    /// `IsResultReady`), this returns once the first chunk of rows is there, or the query is done, or it failed, and
+    /// the rest come as they are fetched. So a short query's errors are those of `execute`, and only a result too
+    /// large to buffer raises from a later fetch.
+    fn run_streaming(&self, py: Python<'_>, sql: &str, run: stream::Run) -> PyResult<()> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(error::programming(py, "Connection already closed"));
+        }
+        self.stop_stream(py);
+        *lock(&self.result) = None;
+        self.begin_scans(py, None);
+        let active = stream::start(self.connection.clone(), run);
+        let channel = active.channel.clone();
+        *lock(&self.stream) = Some(active);
+        // wait for the columns and the first rows; the replacement scan reads Python objects while the statement
+        // binds, which is before
+        let mut signal = None;
+        let mut columns = None;
+        let mut first = VecDeque::new();
+        let mut streaming = true;
+        let failed = loop {
+            match py.detach(|| channel.receive(SIGNAL_POLL)) {
+                stream::Received::Waiting => {
+                    if signal.is_none()
+                        && let Err(e) = py.check_signals()
+                    {
+                        self.interrupt.interrupt();
+                        signal = Some(e);
+                    }
+                }
+                stream::Received::Message(stream::Message::Columns(names, types, schema)) => {
+                    columns = Some((names, types, schema));
+                }
+                stream::Received::Message(stream::Message::Batch(batch)) => {
+                    first.push_back(batch);
+                    break None;
+                }
+                stream::Received::Message(stream::Message::Error(e)) => break Some(e),
+                stream::Received::Done | stream::Received::Closed => {
+                    streaming = false;
+                    break None;
+                }
+            }
+        };
+        self.end_scans();
         if let Some(signal) = signal {
+            self.stop_stream(py);
             return Err(signal);
         }
-        match outcome {
-            Some(outcome) => Ok((outcome, captured)),
-            None => Err(error::programming(py, "Connection already closed")),
+        if let Some(e) = failed {
+            self.stop_stream(py);
+            return Err(error::engine(py, &e, Some(sql)));
         }
+        if !streaming {
+            // done already: its thread is let go of now, not at the next statement
+            self.stop_stream(py);
+        }
+        // a statement without a result has no columns
+        if let Some((names, types, schema)) = columns {
+            *lock(&self.result) = Some(ResultSet {
+                names,
+                types,
+                schema,
+                batches: first,
+                row: 0,
+                channel: streaming.then_some(channel),
+                interrupt: Some(self.interrupt.clone()),
+                sql: sql.to_string(),
+                failed: None,
+            });
+        }
+        Ok(())
     }
 
     /// Runs `work` on a thread of its own while this one, without the GIL, waits for it, looking for Python
@@ -246,7 +476,14 @@ impl PyConnection {
 
     /// Runs `sql` with `parameters`, and keeps its result for fetching.
     fn run(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
-        self.run_many(py, sql, vec![parameters])
+        match parameters {
+            Parameters::None => self.run_streaming(py, sql, stream::Run::Sql(sql.to_string())),
+            Parameters::Positional(values) => {
+                self.run_streaming(py, sql, stream::Run::Prepared(sql.to_string(), values))
+            }
+            // the engine streams prepared statements with values by position only
+            Parameters::Named(_) => self.run_many(py, sql, vec![parameters]),
+        }
     }
 
     /// Runs `sql` with each of `parameters` in turn (prepared once), and keeps the last result for fetching.
@@ -300,14 +537,7 @@ impl PyConnection {
 
     /// The rows the last statement left to fetch, as Arrow record batches of `rows` rows.
     fn take_arrow(&self, py: Python<'_>, rows: usize) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
-        if lock(&self.connection).is_none() {
-            return Err(error::programming(py, "Connection already closed"));
-        }
-        let mut result = lock(&self.result);
-        let result = result
-            .as_mut()
-            .ok_or_else(|| error::programming(py, "No open result set: run a statement with execute() first"))?;
-        let (schema, batches) = result.take_remaining();
+        let (schema, batches) = self.with_result(py, |result| result.take_remaining(py))?;
         let batches = py
             .detach(|| arrow_io::rechunk(&schema, batches, rows))
             .map_err(|e| error::raise(py, "InvalidInputException", e.to_string()))?;
@@ -315,14 +545,31 @@ impl PyConnection {
     }
 
     fn fetch(&self, py: Python<'_>, limit: usize) -> PyResult<Vec<Py<PyAny>>> {
-        if lock(&self.connection).is_none() {
+        let t = PyTypes::new(py)?;
+        self.with_result(py, |result| result.fetch(&t, limit))
+    }
+
+    /// A reader of the rows the last statement left to fetch, in batches of `rows` rows, which reads a streaming
+    /// result as its query gives it.
+    fn take_reader(&self, py: Python<'_>, rows: usize) -> PyResult<stream::StreamReader> {
+        self.with_result(py, |result| Ok(result.take_reader(rows)))
+    }
+
+    /// Runs `work` on the result of the last statement. The result is out of its lock meanwhile, as fetching from a
+    /// streaming result waits without the GIL, and then goes back, unless a statement run meanwhile has its own.
+    fn with_result<T>(&self, py: Python<'_>, work: impl FnOnce(&mut ResultSet) -> PyResult<T>) -> PyResult<T> {
+        if self.closed.load(Ordering::Relaxed) {
             return Err(error::programming(py, "Connection already closed"));
         }
-        let mut result = lock(&self.result);
-        let result = result
-            .as_mut()
+        let mut result = lock(&self.result)
+            .take()
             .ok_or_else(|| error::programming(py, "No open result set: run a statement with execute() first"))?;
-        result.fetch(&PyTypes::new(py)?, limit)
+        let outcome = work(&mut result);
+        let mut slot = lock(&self.result);
+        if slot.is_none() {
+            *slot = Some(result);
+        }
+        outcome
     }
 }
 
@@ -477,7 +724,7 @@ impl PyConnection {
 
     /// A new connection to the same database, with its own transaction and result.
     fn cursor(&self, py: Python<'_>) -> PyResult<PyConnection> {
-        if lock(&self.connection).is_none() {
+        if self.closed.load(Ordering::Relaxed) {
             return Err(error::programming(py, "Connection already closed"));
         }
         let connection = self.database.connect().map_err(|e| error::engine(py, &e, None))?;
@@ -501,6 +748,8 @@ impl PyConnection {
 
     /// Closes the connection. The database closes with its last connection. Closing twice does nothing.
     fn close(&self, py: Python<'_>) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.stop_stream(py);
         let connection = lock(&self.connection).take();
         *lock(&self.result) = None;
         lock(&self.scans.registered).clear();
@@ -510,8 +759,7 @@ impl PyConnection {
     /// The rows not fetched yet as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.
     #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_record_batch<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
-        let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
-        PyRecordBatchReader::new(arrow_io::reader(schema, batches)).into_pyarrow(py)
+        PyRecordBatchReader::new(Box::new(self.take_reader(py, rows_per_batch)?)).into_pyarrow(py)
     }
 
     /// The rows not fetched yet as a `pyarrow.Table`.
@@ -540,6 +788,8 @@ impl PyConnection {
     /// The rows not fetched yet as a `polars.DataFrame`, read from the Arrow stream (no pyarrow needed).
     fn pl<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let polars = py.import("polars")?;
+        // all of it, read here: Polars reads a stream on threads of its own while this one keeps the GIL, which a
+        // query may need (a Python function)
         let (schema, batches) = self.take_arrow(py, ARROW_BATCH_ROWS)?;
         let stream = Bound::new(py, PyRecordBatchReader::new(arrow_io::reader(schema, batches)))?;
         polars.getattr("DataFrame")?.call1((stream,))
@@ -553,6 +803,8 @@ impl PyConnection {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyCapsule>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        // all of it, read here, as for `pl`: the stream's reader may read it on another thread while this one keeps
+        // the GIL; `fetch_record_batch` streams
         let (schema, batches) = self.take_arrow(py, ARROW_BATCH_ROWS)?;
         let stream = Bound::new(py, PyRecordBatchReader::new(arrow_io::reader(schema, batches)))?;
         stream.call_method1("__arrow_c_stream__", (requested_schema,))

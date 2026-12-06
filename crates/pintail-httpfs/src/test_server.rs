@@ -6,8 +6,12 @@
 //! (`ListObjectsV2`, a page at a time if asked), and with [`S3Credentials`] set every request must carry a valid
 //! AWS Signature Version 4, which it checks by rebuilding the signature from the request it got. It answers a request
 //! signed for another region than the bucket's with S3's 400 that names the bucket's.
+//!
+//! It takes writes as S3 does: a PUT of an object, a DELETE, and multipart uploads (`POST ?uploads`, a PUT of each
+//! part, `POST ?uploadId` to complete, `DELETE ?uploadId` to abort), with S3's 5 MiB minimum for every part but the
+//! last. A signed request's `x-amz-content-sha256` must be its body's.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,6 +24,9 @@ pub struct S3Credentials {
     pub secret: String,
     pub region: String,
 }
+
+/// A multipart upload begun: the object's path, and its parts by number.
+pub type Upload = (String, BTreeMap<u64, Vec<u8>>);
 
 /// What the server does, and what it was asked.
 #[derive(Debug, Default)]
@@ -41,6 +48,15 @@ pub struct Behaviour {
     pub gets: AtomicUsize,
     /// the bytes sent in bodies
     pub body_bytes: AtomicUsize,
+    /// the multipart uploads begun and neither completed nor aborted: by upload ID, the object's path and the parts
+    pub uploads: Mutex<HashMap<String, Upload>>,
+    /// the multipart uploads completed, and aborted
+    pub completed_uploads: AtomicUsize,
+    pub aborted_uploads: AtomicUsize,
+    /// the PUTs of whole objects
+    pub object_puts: AtomicUsize,
+    /// a part with this number gets 403 (0 for none)
+    pub refuse_part: AtomicUsize,
 }
 
 /// A running server; it stops with the process.
@@ -94,6 +110,7 @@ impl TestServer {
             };
             let mut range = None;
             let mut headers = Vec::new();
+            let mut content_length = 0usize;
             loop {
                 let mut header = String::new();
                 if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -110,8 +127,15 @@ impl TestServer {
                             Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
                         });
                     }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
                     headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
                 }
+            }
+            let mut body = vec![0; content_length];
+            if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
+                return;
             }
             let head = method == "HEAD";
             if head {
@@ -119,12 +143,13 @@ impl TestServer {
             } else {
                 self.behaviour.gets.fetch_add(1, Ordering::SeqCst);
             }
-            let response = match self.check_signature(&method, &path, &headers) {
+            let response = match self.check_signature(&method, &path, &headers, &body) {
                 Some(refusal) => refusal,
-                None => match path.split_once('?') {
-                    Some((bucket, query)) if !head && query.split('&').any(|p| p == "list-type=2") => {
+                None => match (method.as_str(), path.split_once('?')) {
+                    ("GET", Some((bucket, query))) if query.split('&').any(|p| p == "list-type=2") => {
                         self.list(bucket, query)
                     }
+                    ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, body),
                     _ => self.answer(head, &percent_decode(&path), range),
                 },
             };
@@ -151,7 +176,13 @@ impl TestServer {
     }
 
     /// With credentials set, the refusal of a request whose signature is not theirs; `None` to let it through.
-    fn check_signature(&self, method: &str, target: &str, headers: &[(String, String)]) -> Option<Vec<u8>> {
+    fn check_signature(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Option<Vec<u8>> {
         let credentials = self.behaviour.credentials.lock().unwrap().clone()?;
         let header = |name: &str| {
             headers
@@ -160,6 +191,10 @@ impl TestServer {
                 .map_or("", |(_, value)| value.as_str())
         };
         let refuse = || Some(Self::s3_error("403 Forbidden", "SignatureDoesNotMatch", "", ""));
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        if header("x-amz-content-sha256") != hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref()) {
+            return Some(Self::s3_error("400 Bad Request", "XAmzContentSHA256Mismatch", "", ""));
+        }
         let authorization = header("authorization");
         let Some(rest) = authorization.strip_prefix("AWS4-HMAC-SHA256 Credential=") else {
             return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
@@ -188,7 +223,6 @@ impl TestServer {
             canonical += &format!("\n{name}:{}", header(name));
         }
         canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
-        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let hmac = |key: &[u8], data: &str| {
             ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
                 .as_ref()
@@ -259,6 +293,108 @@ impl TestServer {
         .into_bytes();
         response.extend_from_slice(body.as_bytes());
         response
+    }
+
+    /// A PUT, POST or DELETE: of an object, or of a multipart upload.
+    fn write(&self, method: &str, target: &str, body: Vec<u8>) -> Vec<u8> {
+        let b = &self.behaviour;
+        let respond = |status: &str, extra: &str, body: &str| {
+            let mut response =
+                format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+            response.extend_from_slice(body.as_bytes());
+            response
+        };
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let path = percent_decode(path);
+        let parameter = |name: &str| {
+            query
+                .split('&')
+                .find_map(|p| {
+                    p.strip_prefix(&format!("{name}="))
+                        .or_else(|| (p == name).then_some(""))
+                })
+                .map(percent_decode)
+        };
+        let no_upload = || Self::s3_error("404 Not Found", "NoSuchUpload", "", "");
+        let mut uploads = b.uploads.lock().unwrap();
+        match (
+            method,
+            parameter("uploads"),
+            parameter("uploadId"),
+            parameter("partNumber"),
+        ) {
+            ("POST", Some(_), _, _) => {
+                let id = format!(
+                    "upload/{}",
+                    uploads.len() + b.completed_uploads.load(Ordering::SeqCst) + 1000
+                );
+                uploads.insert(id.clone(), (path.clone(), BTreeMap::new()));
+                respond(
+                    "200 OK",
+                    "",
+                    &format!(
+                        "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><Key>{path}</Key>\
+                         <UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                    ),
+                )
+            }
+            ("PUT", _, Some(id), Some(number)) => {
+                let number: u64 = number.parse().unwrap_or(0);
+                if b.refuse_part.load(Ordering::SeqCst) as u64 == number {
+                    return Self::s3_error("403 Forbidden", "AccessDenied", "", "");
+                }
+                let Some((_, parts)) = uploads.get_mut(&id) else {
+                    return no_upload();
+                };
+                parts.insert(number, body);
+                respond("200 OK", &format!("ETag: \"part{number}\"\r\n"), "")
+            }
+            ("POST", _, Some(id), _) => {
+                let Some((object, parts)) = uploads.remove(&id) else {
+                    return no_upload();
+                };
+                let request = String::from_utf8_lossy(&body);
+                let named: Vec<String> = request
+                    .split("<ETag>")
+                    .skip(1)
+                    .filter_map(|rest| Some(rest.split_once("</ETag>")?.0.to_string()))
+                    .collect();
+                let expected: Vec<String> = parts.keys().map(|number| format!("\"part{number}\"")).collect();
+                if named != expected || parts.keys().copied().ne(1..=parts.len() as u64) {
+                    return Self::s3_error("400 Bad Request", "InvalidPart", "", "");
+                }
+                if parts.values().rev().skip(1).any(|part| part.len() < 5 << 20) {
+                    return Self::s3_error("400 Bad Request", "EntityTooSmall", "", "");
+                }
+                self.files
+                    .lock()
+                    .unwrap()
+                    .insert(object, parts.into_values().flatten().collect());
+                b.completed_uploads.fetch_add(1, Ordering::SeqCst);
+                respond(
+                    "200 OK",
+                    "",
+                    "<CompleteMultipartUploadResult><ETag>\"whole\"</ETag></CompleteMultipartUploadResult>",
+                )
+            }
+            ("DELETE", _, Some(id), _) => {
+                if uploads.remove(&id).is_none() {
+                    return no_upload();
+                }
+                b.aborted_uploads.fetch_add(1, Ordering::SeqCst);
+                respond("204 No Content", "", "")
+            }
+            ("PUT", None, None, None) => {
+                b.object_puts.fetch_add(1, Ordering::SeqCst);
+                self.files.lock().unwrap().insert(path, body);
+                respond("200 OK", "ETag: \"v1\"\r\n", "")
+            }
+            ("DELETE", None, None, None) => {
+                self.files.lock().unwrap().remove(&path);
+                respond("204 No Content", "", "")
+            }
+            _ => Self::s3_error("400 Bad Request", "InvalidRequest", "", ""),
+        }
     }
 
     fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>) -> Vec<u8> {

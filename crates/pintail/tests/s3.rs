@@ -169,3 +169,210 @@ fn reads_s3_files_with_signed_requests() {
     drop((connection, database));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `COPY ... TO 's3://...'`: an object in one PUT, a large one by multipart upload, partitioned writes and OVERWRITE,
+/// and failures that leave no upload behind (docs/OBJECT_STORAGE_DESIGN.md, 4e).
+#[test]
+fn writes_s3_files_by_upload() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let b = &server.behaviour;
+    let pending = || b.uploads.lock().unwrap().len();
+    let stored = |key: &str| server.files.lock().unwrap().contains_key(&format!("/bucket/{key}"));
+
+    // a small file is one PUT
+    connection
+        .query("COPY (SELECT range AS i FROM range(1000)) TO 's3://bucket/out/small.csv'")
+        .unwrap();
+    assert_eq!(b.object_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/out/small.csv'"),
+        "499500"
+    );
+    connection
+        .query("COPY (SELECT range AS i, range::VARCHAR AS s FROM range(100000)) TO 's3://bucket/out/t.parquet'")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/out/t.parquet'"),
+        "4999950000"
+    );
+
+    // past 5 MiB, a multipart upload: parts of 5 MiB (S3's minimum), then the rest, completed
+    connection
+        .query("COPY (SELECT range AS i, 'row number ' || range AS s FROM range(400000)) TO 's3://bucket/out/big.csv'")
+        .unwrap();
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(pending(), 0);
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/out/big.csv'"),
+        "79999800000"
+    );
+
+    // partitioned: a file a directory, which must be empty without OVERWRITE
+    let partitioned = "COPY (SELECT range % 3 AS k, range AS v FROM range(30)) TO 's3://bucket/parts' \
+                       (FORMAT parquet, PARTITION_BY (k)";
+    connection.query(&format!("{partitioned})")).unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM glob('s3://bucket/parts/**')"),
+        "3"
+    );
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT sum(v) FROM read_parquet('s3://bucket/parts/*/*.parquet', hive_partitioning = true) WHERE k = 1"
+        ),
+        "145"
+    );
+    assert!(
+        error(&mut connection, &format!("{partitioned})"))
+            .contains("Directory \"s3://bucket/parts\" is not empty! Enable OVERWRITE option to overwrite files")
+    );
+    server.put("bucket/parts/stray.txt", b"x".to_vec());
+    connection.query(&format!("{partitioned}, OVERWRITE)")).unwrap();
+    assert!(!stored("parts/stray.txt"));
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM glob('s3://bucket/parts/**')"),
+        "3"
+    );
+
+    // a part S3 refuses: C++'s error, and the upload aborted
+    b.refuse_part.store(2, Ordering::SeqCst);
+    let failed = error(
+        &mut connection,
+        "COPY (SELECT range AS i, 'row number ' || range AS s FROM range(1000000)) TO 's3://bucket/out/fail.csv'",
+    );
+    assert!(
+        failed.starts_with(
+            "HTTP Error: HTTP PUT error uploading to 's3://bucket/out/fail.csv' (HTTP 403 Forbidden)\n\nAccessDenied"
+        ),
+        "{failed}"
+    );
+    b.refuse_part.store(0, Ordering::SeqCst);
+    assert_eq!(b.aborted_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(pending(), 0);
+    assert!(!stored("out/fail.csv"));
+
+    // a query that fails after parts went up: the file is dropped unfinished, and its upload aborted
+    let failed = error(
+        &mut connection,
+        "COPY (SELECT CASE WHEN range < 900000 THEN 'row number ' || range ELSE error('boom') END AS s \
+         FROM range(1000000)) TO 's3://bucket/out/boom.csv'",
+    );
+    assert!(failed.contains("boom"), "{failed}");
+    assert_eq!(pending(), 0);
+    assert!(!stored("out/boom.csv"));
+
+    // the uploader's limits
+    connection.query("SET s3_uploader_max_filesize = '1MB'").unwrap();
+    let failed = error(
+        &mut connection,
+        "COPY (SELECT range AS i FROM range(1000000)) TO 's3://bucket/out/limited.csv'",
+    );
+    assert!(
+        failed.contains("S3 upload exceeds the configured maximum file size of 1000000 bytes"),
+        "{failed}"
+    );
+    assert!(!stored("out/limited.csv"));
+    connection.query("SET s3_uploader_max_parts_per_file = 0").unwrap();
+    assert!(
+        error(&mut connection, "COPY (SELECT 1) TO 's3://bucket/out/x.csv'")
+            .contains("s3_uploader_max_parts_per_file must be between 1 and 10000")
+    );
+}
+
+/// `ATTACH 's3://...'` (docs/OBJECT_STORAGE_DESIGN.md, 4f): a database file read from object storage, read-only
+/// unless a mode is given, its blocks read with range requests: one C++ wrote, and a larger one.
+#[test]
+fn attaches_remote_database_files_read_only() {
+    let dir = std::env::temp_dir().join(format!("pintail-s3-attach-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("big.pintaildb");
+    {
+        let database = Database::open(local.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(
+                "CREATE TABLE t AS SELECT range AS i, 'value ' || range AS s FROM range(500000); \
+                 CREATE VIEW v AS SELECT count(*) AS n FROM t; CHECKPOINT",
+            )
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
+    let cpp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
+    server.put("bucket/db/cpp.db", std::fs::read(cpp).unwrap());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+
+    // C++'s file, of 16 KiB blocks
+    connection
+        .query("ATTACH 's3://bucket/db/cpp.db' AS cpp (TYPE PINTAILDB)")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT * FROM cpp.tbl"), "42");
+
+    // a larger one: no mode given is read-only
+    connection.query("ATTACH 's3://bucket/db/big.pintaildb' AS big").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM big.t WHERE s LIKE '%7'"),
+        "12500100000"
+    );
+    assert_eq!(text(&mut connection, "SELECT n FROM big.v"), "500000");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT readonly FROM pintaildb_databases() WHERE database_name = 'big'"
+        ),
+        "true"
+    );
+    assert!(
+        error(&mut connection, "INSERT INTO big.t VALUES (1, 'x')").contains("read-only"),
+        "a remote database takes no writes"
+    );
+    connection.query("DETACH big").unwrap();
+
+    // read-write is the file system's refusal; a missing file is C++'s error
+    assert!(
+        error(&mut connection, "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)")
+            .contains("Cannot open an HTTP file for both reading and writing")
+    );
+    assert_eq!(
+        error(&mut connection, "ATTACH 's3://bucket/db/none.pintaildb' AS none"),
+        "IO Error: Cannot open database \"s3://bucket/db/none.pintaildb\" in read-only mode: database does not exist"
+    );
+
+    // over plain HTTP too
+    let http = TestServer::start();
+    http.put("db/big.pintaildb", std::fs::read(&local).unwrap());
+    connection
+        .query(&format!("ATTACH '{}' AS web", http.url("db/big.pintaildb")))
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT count(*) FROM web.t"), "500000");
+    drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}

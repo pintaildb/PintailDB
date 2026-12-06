@@ -27,6 +27,12 @@ pub enum StreamItem {
 /// The error of a streaming query whose reader stopped reading.
 const READER_STOPPED: &str = "The reader of the query result stopped reading";
 
+/// The error a reader of a streaming query gives to stop it (from the callback of `query_stream`), which closes the
+/// result without failing the query's transaction.
+pub fn reader_stopped() -> Error {
+    Error::new(ErrorKind::Interrupt, READER_STOPPED)
+}
+
 /// Whether `error` is that of a streaming query whose reader stopped: the result was closed, not the query failed.
 /// It leaves the transaction as it was, as C++ cleans up a closed stream with `invalidate_transaction = false`.
 pub fn is_reader_stopped(error: &Error) -> bool {
@@ -47,8 +53,6 @@ impl ResultSender {
     /// Sends `item`, waiting while the reader has [`STREAM_BUFFER_CHUNKS`] chunks it hasn't read. An error once the
     /// reader is gone, which stops the query.
     pub fn send(&self, item: StreamItem) -> Result<()> {
-        self.0
-            .send(item)
-            .map_err(|_| Error::new(ErrorKind::Interrupt, READER_STOPPED))
+        self.0.send(item).map_err(|_| reader_stopped())
     }
 }

@@ -171,6 +171,32 @@ fn a_notebook_alone_opens_the_database_it_was_saved_with() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_database_alone_keeps_its_notebooks_next_to_it() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let database = dir.join("data/shop.pintail");
+    std::fs::write(&database, b"").unwrap();
+    let options = Options::try_parse_from(["pintail notebook".into(), database.clone()]).unwrap();
+    let startup = options.startup().unwrap();
+    assert_eq!(startup.folder, dir.join("data"));
+    assert_eq!(startup.database, Some(database.clone()));
+
+    // --dir wins, and so does the notebook's folder
+    let options =
+        Options::try_parse_from(["pintail notebook".into(), database.clone(), "--dir".into(), dir.clone()]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, dir);
+    let options = Options::try_parse_from(["pintail notebook".into(), database.clone(), dir.join("q.pnb")]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, dir);
+
+    // a data file is often read from elsewhere: the notebooks stay in the current folder
+    let csv = dir.join("data/trips.csv");
+    std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+    let options = Options::try_parse_from(["pintail notebook".into(), csv]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, std::fs::canonicalize(".").unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn notebooks_are_renamed_copied_and_deleted() {
     let dir = temp_dir();
@@ -320,5 +346,105 @@ async fn saves_at_the_same_time_from_one_version_let_one_through() {
         statuses.sort();
         assert_eq!(statuses, vec![200, 409, 409, 409], "round {round}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn history_and_untitled_are_kept_for_every_notebook() {
+    let dir = temp_dir();
+    let data = dir.join("data-folder");
+    let serve_one = |database: Database| {
+        let data = data.clone();
+        let dir = dir.clone();
+        async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = App::new(database, "db", TOKEN)
+                .unwrap()
+                .with_notebooks(&dir, None)
+                .unwrap()
+                .with_state(Some(data));
+            tokio::spawn(serve(Arc::new(app), listener, std::future::pending()));
+            address
+        }
+    };
+    let one = serve_one(Database::open_in_memory().unwrap()).await;
+    let (_, info) = request(one, "GET", "/api/info", None).await;
+    assert_eq!(info["keeps_state"], true);
+    let (status, empty) = request(one, "GET", "/api/history", None).await;
+    assert_eq!((status, empty["entries"].as_array().unwrap().len()), (200, 0));
+
+    // a run goes first, in place of an older run of the same SQL
+    for (sql, at) in [("SELECT 1", 1), ("SELECT 2", 2), ("SELECT 1", 3)] {
+        let entry = serde_json::json!({ "entry": { "sql": sql, "at": at, "ok": true, "notebook": null } });
+        let (status, _) = request(one, "POST", "/api/history", Some(entry)).await;
+        assert_eq!(status, 200);
+    }
+    let (status, _) = request(
+        one,
+        "PUT",
+        "/api/untitled",
+        Some(serde_json::json!({ "untitled": { "cells": [{ "id": "a", "kind": "sql", "source": "SELECT 9" }], "at": 5 } })),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // another notebook (another port) sees both
+    let two = serve_one(Database::open_in_memory().unwrap()).await;
+    let (_, history) = request(two, "GET", "/api/history", None).await;
+    let sqls: Vec<&str> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["sql"].as_str().unwrap())
+        .collect();
+    assert_eq!(sqls, ["SELECT 1", "SELECT 2"]);
+    let (_, untitled) = request(two, "GET", "/api/untitled", None).await;
+    assert_eq!(untitled["untitled"]["cells"][0]["source"], "SELECT 9");
+
+    // a list replaces it (one taken out, or cleared); what isn't a query is left out
+    let (_, kept) = request(
+        two,
+        "PUT",
+        "/api/history",
+        Some(serde_json::json!({ "entries": [{ "sql": "SELECT 2", "at": 2 }, { "nope": true }] })),
+    )
+    .await;
+    assert_eq!(kept["entries"].as_array().unwrap().len(), 1);
+    let (status, _) = request(
+        two,
+        "PUT",
+        "/api/untitled",
+        Some(serde_json::json!({ "untitled": null })),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (_, untitled) = request(one, "GET", "/api/untitled", None).await;
+    assert!(untitled["untitled"].is_null());
+    let (status, _) = request(
+        one,
+        "PUT",
+        "/api/untitled",
+        Some(serde_json::json!({ "untitled": { "x": 1 } })),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(data.join("history.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "the history is the user's alone");
+    }
+
+    // without a data folder the page keeps them, and the routes say so
+    let three = start(&dir, Database::open_in_memory().unwrap()).await;
+    let (_, info) = request(three, "GET", "/api/info", None).await;
+    assert_eq!(info["keeps_state"], false);
+    let (status, _) = request(three, "GET", "/api/history", None).await;
+    assert_eq!(status, 404);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -164,6 +164,7 @@ struct Config {
     compatibility_mode: bool,
     requester_pays: bool,
     user_project: String,
+    kms_key_id: String,
 }
 
 /// `S3AuthParams`: the provider, the credentials, where requests go and how URLs are addressed.
@@ -184,6 +185,8 @@ pub struct AuthParams {
     pub compatibility_mode: bool,
     pub requester_pays: bool,
     pub user_project: String,
+    /// `s3_kms_key_id`: uploads are encrypted with this KMS key (`x-amz-server-side-encryption`)
+    pub kms_key_id: String,
 }
 
 /// `EndpointIsAWS`.
@@ -240,11 +243,13 @@ impl AuthParams {
             compatibility_mode: false,
             requester_pays: false,
             user_project: String::new(),
+            kms_key_id: String::new(),
         };
         reader.text("region", "s3_region", &mut config.region);
         reader.text("key_id", "s3_access_key_id", &mut config.access_key_id);
         reader.text("secret", "s3_secret_access_key", &mut config.secret_access_key);
         reader.text("session_token", "s3_session_token", &mut config.session_token);
+        reader.text("kms_key_id", "s3_kms_key_id", &mut config.kms_key_id);
         reader.flag("use_ssl", "s3_use_ssl", &mut config.use_ssl);
         reader.flag(
             "s3_use_global_endpoint",
@@ -358,6 +363,7 @@ impl AuthParams {
             compatibility_mode: config.compatibility_mode,
             requester_pays: config.requester_pays,
             user_project: config.user_project,
+            kms_key_id: config.kms_key_id,
         })
     }
 
@@ -511,9 +517,39 @@ pub struct Request<'a> {
     pub query: &'a str,
     /// (`%Y%m%d`, `%Y%m%dT%H%M%SZ`); now when empty
     pub stamps: Option<(&'a str, &'a str)>,
+    /// the hex SHA-256 of the body; empty for none
+    pub payload_hash: &'a str,
+    /// `application/octet-stream` for a PUT or POST
+    pub content_type: &'a str,
+    /// `uses_kms_headers`: an upload (PUT of an object, or a multipart upload's start)
+    pub kms: bool,
 }
 
-/// `S3RequestUtil::CreateHeaders` of a request without a body: the headers to send with it, `Host` among them.
+impl<'a> Request<'a> {
+    /// A request without a body.
+    pub fn new(method: &'a str, host: &'a str, path: &'a str, query: &'a str) -> Self {
+        Self {
+            method,
+            host,
+            path,
+            query,
+            stamps: None,
+            payload_hash: "",
+            content_type: "",
+            kms: false,
+        }
+    }
+}
+
+/// `S3RequestUtil::GetPayloadHash`: the hex SHA-256 of a body, empty for an empty one.
+pub fn payload_hash(body: &[u8]) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    hex(ring::digest::digest(&ring::digest::SHA256, body).as_ref())
+}
+
+/// `S3RequestUtil::CreateHeaders`: the headers to send with a request, `Host` among them.
 pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     if params.route.provider == Provider::Gcs && !params.user_project.is_empty() {
@@ -526,6 +562,9 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
         AuthType::Bearer => {
             headers.push(("Authorization".into(), format!("Bearer {}", params.bearer_token)));
             headers.push(("Host".into(), request.host.to_string()));
+            if !request.content_type.is_empty() {
+                headers.push(("Content-Type".into(), request.content_type.into()));
+            }
         }
         AuthType::SigV4 => {
             let now;
@@ -536,21 +575,39 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
                     (now.0.as_str(), now.1.as_str())
                 }
             };
+            let payload_hash = if request.payload_hash.is_empty() {
+                EMPTY_PAYLOAD_HASH
+            } else {
+                request.payload_hash
+            };
             headers.push(("Host".into(), request.host.to_string()));
             headers.push(("x-amz-date".into(), datetime.to_string()));
-            headers.push(("x-amz-content-sha256".into(), EMPTY_PAYLOAD_HASH.into()));
+            headers.push(("x-amz-content-sha256".into(), payload_hash.into()));
             if !params.session_token.is_empty() {
                 headers.push(("x-amz-security-token".into(), params.session_token.clone()));
             }
+            if request.kms && !params.kms_key_id.is_empty() {
+                headers.push(("x-amz-server-side-encryption".into(), "aws:kms".into()));
+                headers.push((
+                    "x-amz-server-side-encryption-aws-kms-key-id".into(),
+                    params.kms_key_id.clone(),
+                ));
+            }
             if params.requester_pays && params.route.provider != Provider::Gcs {
                 headers.push(("x-amz-request-payer".into(), "requester".into()));
+            }
+            if !request.content_type.is_empty() {
+                headers.push(("content-type".into(), request.content_type.into()));
             }
             // every header is HTTPFS's own here, so none has its whitespace normalized
             let mut canonical: Vec<(String, &str)> = headers
                 .iter()
                 .filter(|(name, _)| {
                     let lower = name.to_ascii_lowercase();
-                    lower == "host" || lower.starts_with("x-amz-") || lower.starts_with("x-goog-")
+                    lower == "host"
+                        || lower == "content-type"
+                        || lower.starts_with("x-amz-")
+                        || lower.starts_with("x-goog-")
                 })
                 .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
                 .collect();
@@ -561,7 +618,7 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
             for (name, value) in &canonical {
                 canonical_request += &format!("\n{name}:{value}");
             }
-            canonical_request += &format!("\n\n{signed}\n{EMPTY_PAYLOAD_HASH}");
+            canonical_request += &format!("\n\n{signed}\n{payload_hash}");
             let scope = format!("{date}/{}/s3/aws4_request", params.region);
             let signature = signature_v4(params, &canonical_request, &scope, date, datetime);
             headers.push((
@@ -630,11 +687,8 @@ mod tests {
         let headers = create_headers(
             &params,
             &Request {
-                method: "GET",
-                host: "examplebucket.s3.amazonaws.com",
-                path: &url.encoded_path,
-                query: "",
                 stamps: Some(("20130524", "20130524T000000Z")),
+                ..Request::new("GET", "examplebucket.s3.amazonaws.com", &url.encoded_path, "")
             },
         );
         assert_eq!(header(&headers, "Host"), "examplebucket.s3.amazonaws.com");
@@ -652,13 +706,7 @@ mod tests {
         let params = AuthParams::resolve("s3://bucket/key", &NoOpener).unwrap();
         // no keys, no region: the global endpoint, unsigned
         assert_eq!(params.endpoint.host(), "s3.amazonaws.com");
-        let request = Request {
-            method: "GET",
-            host: "h",
-            path: "/key",
-            query: "",
-            stamps: None,
-        };
+        let request = Request::new("GET", "h", "/key", "");
         let headers = create_headers(&params, &request);
         assert_eq!(header(&headers, "Authorization"), "");
         let gcs = AuthParams {

@@ -752,6 +752,15 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
 }
 
 fn read_log(path: &Path) -> Result<Option<Vec<u8>>> {
+    let text = path.to_string_lossy();
+    if pintail_common::file_system::is_remote(&text) {
+        // the log of a remote database, if its file system has one (`FileExists`, then the whole of it)
+        use crate::execution::file_system as files;
+        return match files::file_stats(&text) {
+            Some(stats) if stats.size > 0 => files::read_file(&text, files::Compression::Uncompressed).map(Some),
+            _ => Ok(None),
+        };
+    }
     match std::fs::read(path) {
         Ok(data) if data.is_empty() => Ok(None),
         Ok(data) => Ok(Some(data)),
