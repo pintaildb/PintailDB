@@ -97,6 +97,8 @@
     document.getElementById(`tab-${uid}-${tab}`)?.focus();
   }
   let chartSpec = $state<ChartSpec | null>(opened?.chart ?? null);
+  // the table's columns hidden, by name
+  let hiddenColumns = $state<string[]>(opened?.hidden ?? []);
 
   // The name: edited in place in the header. The view the server made for it last, which a new name drops.
   let madeAs: string | null = null;
@@ -134,7 +136,7 @@
     keepView();
   }
   function keepView() {
-    const v: CellView = { ...(tab !== 'table' ? { tab } : {}), ...(chartSpec ? { chart: chartSpec } : {}) };
+    const v: CellView = { ...(tab !== 'table' ? { tab } : {}), ...(chartSpec ? { chart: chartSpec } : {}), ...(hiddenColumns.length ? { hidden: hiddenColumns } : {}) };
     onview?.(Object.keys(v).length ? v : undefined);
   }
   type PlanState = { kind: 'none' } | { kind: 'loading'; analyze: boolean } | { kind: 'text'; text: string; analyze: boolean; sql: string } | { kind: 'error'; message: string };
@@ -285,6 +287,7 @@
         summary: cell.query ? null : statementSummary(cell.table),
         chart: chartSpec,
         chartOpen: tab === 'chart',
+        hidden: hiddenColumns,
       };
     if (cell.kind === 'error') return { kind: 'error', message: `${cell.error.kind} Error: ${cell.error.message}` };
     if (cell.kind === 'cancelled') return { kind: 'stopped', message: 'Stopped.' };
@@ -680,7 +683,7 @@
         {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if tab === 'table' || (tab === 'chart' && !cell.query)}
-          <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight />
+          <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
           {#if cell.done && cell.table.numRows === 0}<p class="hint none">No rows.</p>{/if}
         {:else if tab === 'chart'}
           {#await chartView()}

@@ -2,7 +2,7 @@
   // An input cell: a value SQL cells read as `$name`. Text, a number, a date, true or false, or one of the values of
   // a query. Changing it runs the cells that read it again (the page does, through `oncommit`).
   import { onMount, tick } from 'svelte';
-  import { closeResult, run, type InputSpec } from './api.svelte';
+  import { closeResult, readChoices, run, type InputSpec } from './api.svelte';
   import { columnOf } from './format';
   import { cellName } from './notebook';
 
@@ -88,6 +88,9 @@
   let choices = $state<string[] | null>(null);
   let choiceProblem = $state<string | null>(null);
   let loading = $state(false);
+  // the query has more values than are listed
+  let more = $state(false);
+  const NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|FLOAT|REAL|DOUBLE|DECIMAL.*)$/;
   // svelte-ignore state_referenced_locally
   let sqlDraft = $state(spec.sql ?? '');
   const LIMIT = 1000;
@@ -99,6 +102,22 @@
     }
     loading = true;
     try {
+      // on a connection of their own, so a cell's open result stays open; a query of the notebook's temporary tables
+      // or views (which only its connection sees) runs there instead
+      const aside = await readChoices(sql);
+      if (aside.ok || !/does not exist/.test(aside.error.message)) {
+        if (!aside.ok) {
+          choiceProblem = aside.error.error;
+          choices = null;
+          return;
+        }
+        choices = aside.values;
+        more = aside.more;
+        choiceProblem = null;
+        const of: InputSpec['of'] = aside.type === 'DATE' ? 'date' : NUMERIC.test(aside.type) ? 'number' : 'text';
+        if (of !== spec.of || sql !== spec.sql) onspec({ type: 'choice', sql, of });
+        return;
+      }
       const outcome = await run(sql, `choices-${uid}-${Date.now()}`, LIMIT);
       if (!outcome.ok) {
         choiceProblem = outcome.error.error;
@@ -123,6 +142,7 @@
         }
       }
       choices = [...values];
+      more = !done;
       choiceProblem = null;
       const of: InputSpec['of'] = /^DATE$/.test(column.type) ? 'date' : column.numeric && !/E/i.test(choices.join('')) ? 'number' : 'text';
       if (of !== spec.of || sql !== spec.sql) onspec({ type: 'choice', sql, of });
@@ -238,7 +258,7 @@
         {#if draft && choices && !choices.includes(draft)}<option value={draft}>{draft} (not among the values)</option>{/if}
         {#each choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
       </select>
-      {#if choices && choices.length >= LIMIT}<span class="mute">the first {LIMIT} values</span>{/if}
+      {#if choices && more}<span class="mute">the first {choices.length} values</span>{/if}
     {:else if spec.type === 'boolean'}
       <label class="check">
         <input bind:this={control} type="checkbox" checked={draft === 'true'} onchange={(e) => commit(String((e.currentTarget as HTMLInputElement).checked))} />

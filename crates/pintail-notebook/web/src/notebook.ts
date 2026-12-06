@@ -128,6 +128,10 @@ export function cleanView(view: unknown): CellView | null {
       of: c.of,
     };
   }
+  if (Array.isArray(v.hidden)) {
+    const hidden = [...new Set(v.hidden.filter((n): n is string => typeof n === 'string'))];
+    if (hidden.length) out.hidden = hidden;
+  }
   return Object.keys(out).length ? out : null;
 }
 

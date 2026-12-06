@@ -109,6 +109,27 @@ pub struct Rewritten {
 /// `sql` with each `$name` of `names` (as a word of its own: not in a string, a comment or a quoted name) read from
 /// the variable of that name.
 pub fn rewrite(sql: &str, names: &[&str]) -> Rewritten {
+    replace(sql, names, |name| format!("getvariable('{name}')"))
+}
+
+/// `sql` with each `$name` of `params` written as its value's literal ([`literal`]), for a connection the inputs
+/// aren't set on; why not when a value isn't of its kind.
+pub fn inline(sql: &str, params: &[Param]) -> Result<String, String> {
+    let mut literals = Vec::with_capacity(params.len());
+    for param in params {
+        check_name(&param.name)?;
+        literals.push((param.name.as_str(), literal(param)?));
+    }
+    let names: Vec<&str> = literals.iter().map(|(n, _)| *n).collect();
+    Ok(replace(sql, &names, |name| {
+        let (_, value) = literals.iter().find(|(n, _)| *n == name).expect("a name of the list");
+        value.clone()
+    })
+    .text)
+}
+
+/// `sql` with each `$name` of `names` (a word of its own) written as `with(name)`.
+fn replace(sql: &str, names: &[&str], with: impl Fn(&str) -> String) -> Rewritten {
     let mut out = Rewritten {
         text: String::with_capacity(sql.len()),
         spans: Vec::new(),
@@ -132,7 +153,7 @@ pub fn rewrite(sql: &str, names: &[&str]) -> Rewritten {
         };
         let end = word.offset + word.text.len();
         out.text.push_str(&sql[copied..dollar.offset]);
-        let replacement = format!("getvariable('{name}')");
+        let replacement = with(name);
         out.spans.push((
             utf16(&out.text),
             utf16(&replacement),
@@ -224,5 +245,15 @@ mod tests {
         let last = out.text.rfind("getvariable").unwrap();
         assert_eq!(out.to_cell(last + 4, 1), (sql.rfind("$region").unwrap(), 7));
         assert_eq!(rewrite("SELECT 1", &["x"]).text, "SELECT 1");
+    }
+
+    #[test]
+    fn inline_writes_the_literal() {
+        let mut p = param(Kind::Text, Some("it's"));
+        p.name = "w".into();
+        assert_eq!(inline("SELECT $w, '$w'", &[p]).unwrap(), "SELECT 'it''s', '$w'");
+        let mut bad = param(Kind::Number, Some("1 OR 1=1"));
+        bad.name = "n".into();
+        assert!(inline("SELECT $n", &[bad]).is_err());
     }
 }

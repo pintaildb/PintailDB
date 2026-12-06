@@ -8,11 +8,12 @@
   import { onMount } from 'svelte';
   import { isolateHistory } from '@codemirror/commands';
   import { basicSetup } from 'codemirror';
-  import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
+  import { EditorView, keymap, Decoration, hoverTooltip, type DecorationSet } from '@codemirror/view';
   import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
   import { sql, schemaCompletionSource, PostgreSQL, SQLDialect } from '@codemirror/lang-sql';
   import { closeCompletion, completionStatus, ifNotIn, startCompletion, type CompletionContext, type CompletionSource } from '@codemirror/autocomplete';
   import { catalog } from './catalog.svelte';
+  import { currentInputs, type Param } from './api.svelte';
   import { completionNamespace, looseCompletions, quoter, ranked, type Loose } from './completion';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
@@ -128,12 +129,52 @@
     return (context: CompletionContext) => {
       const word = context.matchBefore(/[\w$]+/);
       if (!word && !context.explicit) return null;
+      // `$name` is an input's: the input source has those
+      if (word?.text.startsWith('$')) return null;
       const words = new Set(context.state.doc.toString().toLowerCase().match(/[\w$]+/g) ?? []);
       return { from: word ? word.from : context.pos, options: ranked(catalogSources(dialect).loose, words), validFor: /^[\w$]*$/ };
     };
   }
+  const shownValue = (p: Param) => (p.value === null ? 'NULL' : p.type === 'text' ? `'${p.value}'` : p.value);
+  /** The notebook's inputs after a `$`: `$region`, with its kind and value. */
+  function inputSource(context: CompletionContext) {
+    const word = context.matchBefore(/\$[A-Za-z_0-9]*$/);
+    if (!word) return null;
+    const inputs = currentInputs();
+    if (!inputs.length) return null;
+    return {
+      from: word.from,
+      options: inputs.map((p) => ({ label: `$${p.name}`, type: 'variable', detail: `${p.type} = ${shownValue(p)}`, boost: 10 })),
+      validFor: /^\$[\w]*$/,
+    };
+  }
+  /** Over `$name`: the input's value, or that no input has that name. */
+  const inputHover = hoverTooltip((view, pos) => {
+    const line = view.state.doc.lineAt(pos);
+    const at = pos - line.from;
+    for (const m of line.text.matchAll(/(?<![\w$])\$([A-Za-z_][A-Za-z0-9_]*)/g)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      if (at < start || at > end) continue;
+      const input = currentInputs().find((p) => p.name === m[1]);
+      return {
+        pos: line.from + start,
+        end: line.from + end,
+        above: true,
+        create: () => {
+          const dom = document.createElement('div');
+          dom.className = 'cm-input-hover';
+          dom.textContent = input ? `$${input.name} · ${input.type} = ${shownValue(input)}` : `No input is named $${m[1]}`;
+          return { dom };
+        },
+      };
+    }
+    return null;
+  });
   function sqlExtension(dialect: SQLDialect) {
     return [
+      inputHover,
+      dialect.language.data.of({ autocomplete: ifNotIn(['QuotedIdentifier', 'String', 'LineComment', 'BlockComment'], inputSource) }),
       sql({ dialect, upperCaseKeywords: true }),
       dialect.language.data.of({ autocomplete: (context: CompletionContext) => catalogSources(dialect).schemaSource(context) }),
       dialect.language.data.of({
@@ -192,6 +233,7 @@
     '.cm-sql-error': { textDecoration: 'underline wavy var(--err)', textUnderlineOffset: '3px', backgroundColor: 'var(--errbg)' },
     '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--sel) !important' },
     '.cm-tooltip': { backgroundColor: 'var(--bg)', border: '1px solid var(--line)' },
+    '.cm-input-hover': { font: '12.5px var(--mono)', padding: '3px 8px', color: 'var(--ink)' },
   });
 
   onMount(() => {

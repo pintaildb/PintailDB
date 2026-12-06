@@ -935,13 +935,13 @@ test('a range of cells copies as tab-separated text, the table as Markdown', asy
   await page.keyboard.press('Escape');
   await expect(grid.locator('.inrange')).toHaveCount(0);
 
-  await first.locator('.copy summary').click();
+  await first.locator('.copy:not(.columns) summary').click();
   await first.getByRole('button', { name: 'Table as Markdown' }).click();
   await expect(first.locator('.copied')).toContainText('Copied 3 rows as a Markdown table');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     '| id | txt | other |\n| --- | --- | --- |\n| 1 | a\\|b | NULL |\n| 2 | tab\there | x |\n| 3 | c | y |',
   );
-  await first.locator('.copy summary').click();
+  await first.locator('.copy:not(.columns) summary').click();
   await first.getByRole('button', { name: 'Table as tab-separated text' }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('id\ttxt\tother\n1\ta|b\t\n2\t"tab\there"\tx\n3\tc\ty');
 });
@@ -1196,4 +1196,131 @@ test('the notebook exports as an HTML report with its charts, or as Markdown', a
   expect(md).toContain('| shop | sold | note |\n| --- | --- | --- |\n| a | 10 | &lt;b&gt;x&lt;/b&gt; |\n| b | 20 | NULL |');
   expect(md).toContain('*1 row*\n\n| answer |');
   expect(md).not.toContain('SELECT');
+});
+
+test('the editor completes $ with the inputs and shows a value on hover; Save as gives a copy other values', async ({ page }) => {
+  for (const name of ['e2e-north', 'e2e-south']) rmSync(`${process.env.NOTEBOOK_DIR}/${name}.pnb`, { force: true });
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-north');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-north.pnb');
+  await page.getByRole('button', { name: '+ Input' }).first().click();
+  const input = cell(page, 0);
+  await input.getByRole('textbox', { name: 'Name of the input' }).fill('area');
+  await input.getByRole('textbox', { name: 'Name of the input' }).press('Enter');
+  await input.getByRole('textbox', { name: 'Value of $area' }).fill('north');
+  await input.getByRole('textbox', { name: 'Value of $area' }).press('Enter');
+  const sql = cell(page, 1);
+  await write(sql, 'SELECT $ar');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toContainText("$areatext = 'north'");
+  // the list is asked for again when the catalog is read (after the notebook opened): it takes keys once that settles
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Enter');
+  await expect(sql.locator('.cm-content')).toHaveText('SELECT $area');
+  await sql.locator('.cm-content').press('ControlOrMeta+Enter');
+  await expect(sql.locator('.row .td').first()).toHaveText('north');
+  // over the end of the line, where `$area` is
+  const line = sql.locator('.cm-line').first();
+  const at = await line.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const i = node.textContent!.indexOf('area');
+      if (i < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, i);
+      range.setEnd(node, i + 4);
+      const r = range.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    }
+    return null;
+  });
+  await page.mouse.move(at!.x, at!.y);
+  await expect(page.locator('.cm-input-hover')).toHaveText("$area · text = 'north'");
+
+  // a copy with another value: it runs with it, and the file has it
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Save as…' }).click();
+  await page.locator('#notebook-name').fill('e2e-south');
+  const value = page.getByRole('group', { name: 'Inputs in the copy' }).getByRole('textbox');
+  await expect(value).toHaveValue('north');
+  await value.fill('south');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.locator('.title')).toHaveText('e2e-south.pnb');
+  await expect(cell(page, 1).locator('.row .td').first()).toHaveText('south');
+  const file = (name: string) => JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/${name}.pnb`, 'utf8')).cells[0].source;
+  expect(file('e2e-south')).toBe('south');
+  expect(file('e2e-north')).toBe('north');
+});
+
+test('an input changed during Run all runs its cells after it, and choices leave an open result open', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'CREATE OR REPLACE TABLE q_kinds AS SELECT * FROM (VALUES (1), (2), (3)) t(k)');
+  await page.getByRole('button', { name: '+ Input' }).last().click();
+  const k = cell(page, 1);
+  await k.getByRole('textbox', { name: 'Name of the input' }).fill('k');
+  await k.getByRole('textbox', { name: 'Name of the input' }).press('Enter');
+  await k.getByRole('combobox', { name: 'Kind of $k' }).selectOption('choice');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const slow = cell(page, 2);
+  await write(slow, 'SELECT count(*) AS n FROM range(300000000)');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const reader = cell(page, 3);
+  await runIn(reader, 'SELECT $k * 100 AS hundred');
+  await expect(reader.locator('.row .td').first()).toHaveText('NULL');
+  // a result left open in a cell: reading the choices doesn't close it
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const big = cell(page, 4);
+  await runIn(big, 'SELECT range AS r FROM range(1000000)');
+  await expect(meta(big)).toContainText('rows so far');
+  await k.getByLabel('Values of').fill('SELECT k FROM q_kinds ORDER BY k');
+  await k.getByLabel('Values of').press('Enter');
+  const pick = k.getByRole('combobox', { name: 'Value of $k' });
+  await expect(pick.locator('option')).toHaveText(['(none)', '1', '2', '3']);
+  await big.getByRole('table').evaluate((grid) => (grid.scrollTop = grid.scrollHeight));
+  await expect(meta(big)).not.toContainText('5,000 rows so far');
+  await expect(big.locator('.err')).toHaveCount(0);
+
+  // during Run all, a new value waits its turn, then its cells run with it
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(slow.getByRole('button', { name: 'Stop the query' })).toBeVisible();
+  await pick.selectOption('2');
+  await expect(reader.locator('.row .td').first()).toHaveText('200', { timeout: 30_000 });
+});
+
+test('Run this and below runs from a cell on; hidden columns stay hidden and out of copies and reports', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await open(page);
+  const first = cell(page, 0);
+  await write(first, 'SELECT 1 AS one');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const second = cell(page, 1);
+  await write(second, "SELECT 2 AS a, 'secret' AS b, 3 AS c");
+  await second.hover();
+  await page.getByRole('button', { name: 'More for cell 2' }).click();
+  await page.getByRole('menuitem', { name: 'Run this and below' }).click();
+  await expect(second.locator('.row .td')).toHaveText(['2', 'secret', '3']);
+  await expect(meta(first)).toHaveCount(0);
+
+  await second.locator('.columns summary').click();
+  await second.getByRole('group', { name: 'Columns shown' }).getByLabel('b').uncheck();
+  await expect(second.locator('.columns summary')).toHaveText('Columns · 1 hidden');
+  await expect(second.locator('.row .td')).toHaveText(['2', '3']);
+  await page.keyboard.press('Escape');
+  await second.locator('.copy:not(.columns) summary').click();
+  await second.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('a\tc\n2\t3');
+  // kept over a run again, and in the report
+  await second.getByRole('button', { name: 'Run cell' }).click();
+  await expect(second.locator('.row .td')).toHaveText(['2', '3']);
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Export as a report…' }).click();
+  const downloading = page.waitForEvent('download');
+  await page.getByRole('dialog', { name: 'Export as a report' }).getByRole('button', { name: 'Export' }).click();
+  const html = readFileSync(await (await downloading).path(), 'utf8');
+  expect(html).not.toContain('<td>secret</td>');
+  expect(html).not.toContain('<th>b<span>');
+  expect(html).toContain('<td class="num">3</td>');
 });

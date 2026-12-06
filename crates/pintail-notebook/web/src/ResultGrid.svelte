@@ -19,8 +19,11 @@
     height?: number | null;
     /** how many columns are out of view to the right, for the cell to say */
     hiddenRight?: number;
+    /** the columns hidden, by name: kept by the cell, and in the notebook file */
+    hidden?: string[];
+    onhidden?: (names: string[]) => void;
   }
-  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0) }: Props = $props();
+  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0), hidden = [], onhidden }: Props = $props();
 
   const ROW = 28;
   const HEAD = 44;
@@ -40,6 +43,24 @@
   let viewWidth = $state(1200);
 
   const columns: Column[] = $derived(table.schema.fields.map(columnOf));
+  // a hidden column has no width and isn't drawn, copied or moved to; at least one column stays shown
+  const hiddenSet = $derived(new Set(hidden));
+  const isHidden = (ci: number) => hiddenSet.has(columns[ci]?.name);
+  const kept = $derived(columns.map((_, ci) => ci).filter((ci) => !isHidden(ci)));
+  const hiddenCount = $derived(columns.length - kept.length);
+  function setHidden(name: string, hide: boolean) {
+    const next = hide ? [...new Set([...hidden, name])] : hidden.filter((n) => n !== name);
+    if (columns.every((c) => next.includes(c.name))) return;
+    if (profiled !== null && columns[profiled]?.name === name && hide) profiled = null;
+    if (selected && columns[selected.column]?.name === name && hide) selected = null;
+    onhidden?.(next);
+  }
+  /** The visible column `steps` away from `ci` (towards the nearest end when there is none). */
+  function stepColumn(ci: number, steps: number): number {
+    const at = kept.indexOf(ci);
+    if (at < 0) return kept[0] ?? 0;
+    return kept[Math.max(0, Math.min(kept.length - 1, at + steps))];
+  }
   const rowCount = $derived(table.numRows);
   // where each chunk starts, to find a row's chunk
   const starts = $derived.by(() => {
@@ -188,7 +209,7 @@
   const filtering = $derived(filter !== '');
   const order = $derived.by((): number[] | null => {
     if (!filter) return sortOrder;
-    const wanted = filterColumn >= 0 && filterColumn < columns.length ? [filterColumn] : columns.map((_, i) => i);
+    const wanted = filterColumn >= 0 && filterColumn < columns.length ? [filterColumn] : kept;
     const keep = new Uint8Array(rowCount);
     table.batches.forEach((batch, chunk) => {
       const at = starts[chunk];
@@ -230,7 +251,7 @@
     return Math.round(Math.min(most, Math.max(72, longest * 7.6 + 26)));
   }
   const autoWidths = $derived(columns.map((_, ci) => measure(ci, Math.min(rowCount, 200), 380)));
-  const widths = $derived(columns.map((c, ci) => customWidths[c.name] ?? autoWidths[ci]));
+  const widths = $derived(columns.map((c, ci) => (isHidden(ci) ? 0 : (customWidths[c.name] ?? autoWidths[ci]))));
   let widthDrag: { x: number; from: number; name: string } | null = null;
   function gripDown(e: PointerEvent, ci: number) {
     if (e.button !== 0) return;
@@ -285,7 +306,7 @@
     for (let at = top; at <= bottom; at++) {
       const r = rowAt(at);
       const row: (string | null)[] = [];
-      for (let c = left; c <= right; c++) row.push(valueOf(c, r));
+      for (let c = left; c <= right; c++) if (!isHidden(c)) row.push(valueOf(c, r));
       out.push(row);
     }
     return out;
@@ -303,6 +324,27 @@
     }
     setTimeout(() => (copyNote = null), 2000);
   }
+  let columnsMenu = $state<HTMLDetailsElement>();
+  // the Columns menu, as the Copy menu: closes on a click elsewhere or Escape
+  $effect(() => {
+    const menu = columnsMenu;
+    if (!menu) return;
+    const away = (e: Event) => {
+      if (menu.open && !menu.contains(e.target as Node)) menu.open = false;
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && menu.open) {
+        e.stopPropagation();
+        menu.open = false;
+      }
+    };
+    window.addEventListener('pointerdown', away);
+    menu.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('pointerdown', away);
+      menu.removeEventListener('keydown', key);
+    };
+  });
   // the Copy menu closes on a click elsewhere or Escape
   $effect(() => {
     const menu = copyMenu;
@@ -327,7 +369,7 @@
   function copyTable(as: 'tsv' | 'markdown') {
     if (copyMenu) copyMenu.open = false;
     const n = Math.min(shownCount, MAX_COPY_ROWS);
-    const names = columns.map((c) => c.name);
+    const names = kept.map((ci) => columns[ci].name);
     const rows = block(0, n - 1, 0, columns.length - 1);
     const text = as === 'tsv' ? tsv([names, ...rows]) : markdownTable(names, rows);
     const cut = shownCount > n ? ` (the first ${fmt.format(n)})` : '';
@@ -350,7 +392,7 @@
     if (!picked) return;
     if (range) {
       const rows = block(range.top, range.bottom, range.left, range.right);
-      copyText(tsv(rows), `Copied ${rows.length} × ${range.right - range.left + 1} cells`);
+      copyText(tsv(rows), `Copied ${rows.length} × ${rows[0]?.length ?? 0} cells`);
       return;
     }
     try {
@@ -376,7 +418,7 @@
       e.preventDefault();
       const [dr, dc] = move[e.key];
       const from = e.shiftKey && extent ? extent : { at, column };
-      const to = [Math.max(0, Math.min(shownCount - 1, from.at + dr)), Math.max(0, Math.min(columns.length - 1, from.column + dc))] as const;
+      const to = [Math.max(0, Math.min(shownCount - 1, from.at + dr)), stepColumn(from.column, dc)] as const;
       if (e.shiftKey) extend(...to);
       else pick(...to);
     } else if (e.key === 'Enter') {
@@ -423,7 +465,7 @@
     while (c < widths.length && lefts[c] < scrollLeft + viewWidth) c++;
     return Math.min(widths.length, c + OVERSCAN_COLUMNS);
   });
-  const shownColumns = $derived(Array.from({ length: lastColumn - firstColumn }, (_, i) => firstColumn + i));
+  const shownColumns = $derived(Array.from({ length: lastColumn - firstColumn }, (_, i) => firstColumn + i).filter((ci) => !isHidden(ci)));
   // the height that shows every row
   const fit = $derived(HEAD + Math.max(shownCount, 1) * ROW + 2);
   const height = $derived(Math.min(fit, chosen ?? DEFAULT_HEIGHT));
@@ -468,7 +510,7 @@
   $effect(() => {
     const edge = scrollLeft + viewWidth - numberWidth + 1;
     let n = 0;
-    for (let c = lefts.length - 2; c >= 0 && lefts[c + 1] > edge; c--) n++;
+    for (let c = lefts.length - 2; c >= 0 && lefts[c + 1] > edge; c--) if (!isHidden(c)) n++;
     hiddenRight = n;
   });
 
@@ -512,6 +554,16 @@
   {/if}
   <span class="sp"></span>
   {#if copyNote}<span class="copied" role="status">{copyNote}</span>{/if}
+  <details class="copy columns" bind:this={columnsMenu}>
+    <summary aria-label={hiddenCount ? `Columns, ${hiddenCount} hidden` : 'Columns'}>Columns{#if hiddenCount}<span class="hid">{` · ${hiddenCount} hidden`}</span>{/if}</summary>
+    <div class="menu" role="group" aria-label="Columns shown">
+      {#each columns as c, ci (ci)}
+        <label class="col"><input type="checkbox" checked={!isHidden(ci)} disabled={!isHidden(ci) && kept.length === 1} onchange={(e) => setHidden(c.name, !e.currentTarget.checked)} /> <span>{c.name}</span><span class="type">{c.type}</span></label>
+      {/each}
+      {#if hiddenCount}<button type="button" class="all" onclick={() => onhidden?.([])}>Show all columns</button>{/if}
+      <p>Hidden columns aren't shown, copied, filtered on or put in a report; the notebook keeps which.</p>
+    </div>
+  </details>
   <details class="copy" bind:this={copyMenu}>
     <summary>Copy</summary>
     <div class="menu">
@@ -692,6 +744,13 @@
   .copy summary:hover { border-color: var(--ink); }
   .copy summary:focus-visible, .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .copy[open] { z-index: 6; }
+  .columns .hid { color: var(--mute); font-weight: 400; }
+  .columns .menu { max-height: 320px; overflow: auto; }
+  .columns .col { display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-size: 13px; cursor: pointer; border-radius: 6px; }
+  .columns .col:hover { background: var(--panel); }
+  .columns .col span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .columns .type { font: 11px var(--mono); color: var(--mute); }
+  .columns .col input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .copy .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 260px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .copy .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
   .copy .menu button:hover { background: var(--active); }

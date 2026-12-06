@@ -340,3 +340,53 @@ async fn a_peek_shows_the_first_rows_and_a_tables_count() {
     let missing = request(address, "GET", "/api/peek?database=memory&schema=main&name=nope", None).await;
     assert_eq!((missing.status, missing.header("x-sql-error")), (400, "true"));
 }
+
+#[tokio::test]
+async fn an_inputs_choices_are_read_on_a_connection_of_their_own() {
+    let address = start().await;
+    request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": "CREATE TABLE picks AS SELECT range % 3 AS n, range AS i FROM range(10)", "rows": 10 })),
+    )
+    .await;
+    // a result open on the notebook's connection
+    let open = request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": "SELECT * FROM range(100000)", "rows": 10 })),
+    )
+    .await;
+    let id = open.header("x-result-id").to_string();
+    let read = request(
+        address,
+        "POST",
+        "/api/values",
+        Some(serde_json::json!({
+            "sql": "SELECT n FROM picks WHERE i >= $low ORDER BY i",
+            "params": [{ "name": "low", "type": "number", "value": "4" }],
+        })),
+    )
+    .await
+    .json();
+    assert_eq!(read["values"], serde_json::json!(["1", "2", "0"]), "{read}");
+    assert_eq!(read["type"], "BIGINT");
+    assert_eq!(read["more"], false);
+    // the open result is still there to read
+    assert_eq!(
+        request(address, "GET", &format!("/api/results/{id}?rows=10"), None)
+            .await
+            .status,
+        200
+    );
+    let missing = request(
+        address,
+        "POST",
+        "/api/values",
+        Some(serde_json::json!({ "sql": "SELECT x FROM nope" })),
+    )
+    .await;
+    assert_eq!((missing.status, missing.header("x-sql-error")), (400, "true"));
+}
