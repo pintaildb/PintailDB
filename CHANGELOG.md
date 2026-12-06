@@ -24,7 +24,8 @@ suite.
   sorting and out-of-core spilling to the temporary directory.
 - The C++ baseline's database file format and write-ahead log: files written by the C++ baseline can be read, and
   checkpoints, compression (including ZSTD, ALP, Roaring and dictionary) and recovery follow C++.
-  Corrupt files are reported as C++ reports them.
+  Corrupt files are reported as C++ reports them. A database file open for writing is locked, so
+  another process can't open it at the same time ("Could not set lock on file"), as in the C++ baseline.
 - Parquet, CSV (with the C++ baseline's sniffer) and JSON reading and writing.
 - TPC-H and TPC-DS: `dbgen` / `dsdgen` (as `CALL` and in a FROM clause), `PRAGMA tpch(n)` /
   `PRAGMA tpcds(n)`, and their queries and answers. TPC-H at scale factor 10 ran at 0.58× of
@@ -33,6 +34,9 @@ suite.
 ### Interfaces
 
 - The `pintail` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
+- `pintail notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
+  results that scroll through millions of rows, charts, plans, export to CSV, Parquet or JSON
+  lines, and notebooks saved as `.pnb` files. See [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).
 - The Rust API (`pintail::Database`, `Connection`, prepared statements, appenders, user-defined
   scalar, aggregate and table functions, replacement scans).
 - The C++ baseline's C API (`pintaildb.h`, v1): all 548 functions, including prepared statements, appenders

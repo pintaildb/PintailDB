@@ -280,6 +280,8 @@ pub struct SingleFileBlockManager {
     state: Mutex<State>,
     /// of an encrypted file: how, with the key
     encryption: Option<FileEncryption>,
+    /// keeps other processes from writing the file while it is open here
+    _lock: std::sync::Arc<super::file_lock::FileLock>,
 }
 
 #[derive(Debug)]
@@ -299,6 +301,7 @@ impl SingleFileBlockManager {
     /// `LoadExistingDatabase`, up to the free list, which takes the metadata layer to read. `encryption` is what
     /// `ATTACH` gave to open an encrypted file with.
     pub fn open(path: &Path, read_only: bool, encryption: Option<&EncryptionRequest>) -> Result<Self> {
+        let lock = super::file_lock::lock(path, read_only)?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(!read_only)
@@ -352,6 +355,7 @@ impl SingleFileBlockManager {
                 metadata_blocks: std::collections::BTreeMap::new(),
             }),
             encryption,
+            _lock: lock,
         })
     }
 

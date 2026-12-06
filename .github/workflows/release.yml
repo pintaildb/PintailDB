@@ -1,6 +1,6 @@
 name: Release
 
-# A tag like v1.0.0 builds the shell and the C library for Linux and macOS and attaches them to a
+# A tag like v1.0.0 builds the shell (with the notebook's web app in it) and the C library for Linux and macOS and attaches them to a
 # GitHub release of that tag, with the release notes of its section of CHANGELOG.md.
 on:
   push:
@@ -8,6 +8,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # FacetViz (the notebook's charts), as in ci.yml's notebook-e2e job: web/package.json takes it from a checkout
+  # next to this one's folder (file:../../../../../facetviz)
+  FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
+  # the notebook's web app must be in the binary: build.rs fails without it rather than serve the fallback page
+  PINTAIL_NOTEBOOK_REQUIRE_WEB: "1"
   # The C++ baseline commit whose pintaildb.h the C library implements (as in ci.yml).
   CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
 
@@ -36,6 +41,21 @@ jobs:
           path: pintaildb
           sparse-checkout: src/include/duckdb.h
           sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build FacetViz next to the checkout
+        run: |
+          git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
+          cd "$GITHUB_WORKSPACE/../../facetviz"
+          git checkout --quiet "$FACETVIZ_REF"
+          npm ci --ignore-scripts
+          npm run build
+      - name: Build the notebook's web app
+        working-directory: crates/pintail-notebook/web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p pintail-cli -p pintail-capi

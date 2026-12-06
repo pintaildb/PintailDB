@@ -83,13 +83,76 @@ pub fn schema(database: &Database) -> pintail::Result<Schema> {
     Ok(Schema { tables, functions })
 }
 
-/// The last statement of `sql`, which the plan and the export are of.
+/// The last statement of `sql`, which the plan and the export are of, without the `;` that ends it.
 pub fn last_statement(database: &Database, sql: &str) -> pintail::Result<String> {
     let mut connection = database.connect()?;
-    connection
+    let statement = connection
         .extract_statements(sql)?
         .pop()
-        .ok_or_else(|| Error::new(ErrorKind::Parser, "there is no statement in the cell"))
+        .ok_or_else(|| Error::new(ErrorKind::Parser, "there is no statement in the cell"))?;
+    let mut text = statement.as_str();
+    loop {
+        let trimmed = text.trim_end().trim_end_matches(';');
+        if trimmed.len() == text.len() {
+            break;
+        }
+        text = trimmed;
+    }
+    Ok(text.to_string())
+}
+
+/// The first word of `statement`, upper-cased, after any comments and opening parentheses: `SELECT`, `INSERT`, ...
+pub fn first_keyword(statement: &str) -> String {
+    let mut rest = statement;
+    loop {
+        rest = rest.trim_start().trim_start_matches('(');
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+        } else if rest.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            continue;
+        } else {
+            break;
+        }
+    }
+    rest.chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_uppercase()
+}
+
+/// Whether `statement` is a query: one whose rows can be exported, and which `EXPLAIN ANALYZE` can run again without
+/// changing anything. Statements that change data or the catalog (INSERT, CREATE, SET, ...) are not.
+pub fn is_query(statement: &str) -> bool {
+    matches!(
+        first_keyword(statement).as_str(),
+        "SELECT"
+            | "WITH"
+            | "FROM"
+            | "VALUES"
+            | "TABLE"
+            | "DESCRIBE"
+            | "DESC"
+            | "SUMMARIZE"
+            | "SHOW"
+            | "PIVOT"
+            | "UNPIVOT"
+    )
+}
+
+/// The refusal of `what` (an export, or a plan that runs) for a statement that isn't a query.
+fn not_a_query(what: &str, statement: &str) -> Failure {
+    let keyword = first_keyword(statement);
+    let named = if keyword.is_empty() {
+        "this statement".to_string()
+    } else {
+        format!("a {keyword} statement")
+    };
+    Failure::Sql(Error::new(
+        ErrorKind::InvalidInput,
+        format!("{what} works on a query (SELECT, WITH, FROM, ...); the cell's last statement is {named}"),
+    ))
 }
 
 /// Runs `sql` on the kernel and reads its whole result.
@@ -105,7 +168,11 @@ pub fn run_to_end(kernel: &Kernel, sql: &str) -> Result<Vec<RecordBatch>, Failur
 
 /// The plan of `statement` (`EXPLAIN`, or `EXPLAIN ANALYZE`, which runs it) as the text tree the shell prints.
 pub fn explain(kernel: &Kernel, statement: &str, analyze: bool) -> Result<String, Failure> {
-    let sql = format!("EXPLAIN {}{statement}", if analyze { "ANALYZE " } else { "" });
+    // EXPLAIN ANALYZE runs the statement: an INSERT would insert again
+    if analyze && !is_query(statement) {
+        return Err(not_a_query("Explain analyze", statement));
+    }
+    let sql = format!("EXPLAIN {}\n{statement}\n", if analyze { "ANALYZE " } else { "" });
     let batches = run_to_end(kernel, &sql)?;
     let mut text = String::new();
     for batch in &batches {
@@ -143,7 +210,7 @@ impl Format {
         match self {
             Format::Csv => "csv",
             Format::Parquet => "parquet",
-            Format::Json => "json",
+            Format::Json => "jsonl",
         }
     }
 
@@ -183,17 +250,13 @@ pub struct Exports {
 
 impl Exports {
     pub fn new() -> std::io::Result<Self> {
+        sweep_old_folders();
         let dir = std::env::temp_dir().join(format!(
-            "pintail-notebook-{}-{}",
+            "{FOLDER_PREFIX}{}-{}",
             std::process::id(),
             crate::new_token().unwrap_or_default()
         ));
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        make_private_folder(&dir)?;
         Ok(Exports {
             dir,
             waiting: Mutex::new(HashMap::new()),
@@ -210,14 +273,29 @@ impl Exports {
         name: &str,
     ) -> Result<(String, u64), Failure> {
         self.forget_old();
+        if !is_query(statement) {
+            return Err(not_a_query("Export", statement));
+        }
         let ticket = crate::new_token().ok_or(Failure::Stopped)?;
+        // another server's sweep may have taken the folder of one that was idle a day
+        make_private_folder(&self.dir)
+            .map_err(|e| Failure::Sql(Error::new(ErrorKind::Io, format!("no folder for the export: {e}"))))?;
         let path = self.dir.join(format!("{ticket}.{}", format.extension()));
-        let quoted = path.display().to_string().replace('\'', "''");
-        let sql = format!("COPY ({statement}) TO '{quoted}' ({})", format.options());
+        let shown = path.display().to_string();
+        let quoted = shown.replace('\'', "''");
+        // on lines of its own, so a comment at the statement's end doesn't swallow the closing parenthesis
+        let sql = format!("COPY (\n{statement}\n) TO '{quoted}' ({})", format.options());
         if let Err(failure) = run_to_end(kernel, &sql) {
             // a COPY that failed or was stopped may have written part of the file
             let _ = std::fs::remove_file(&path);
-            return Err(failure);
+            return Err(match failure {
+                // the file's place is this process's business, not the cell's
+                Failure::Sql(mut e) => {
+                    e.message = e.message.replace(&shown, "the export file");
+                    Failure::Sql(e)
+                }
+                other => other,
+            });
         }
         let bytes = std::fs::metadata(&path)
             .map_err(|e| Failure::Sql(Error::new(ErrorKind::Io, format!("the export wrote no file: {e}"))))?
@@ -261,6 +339,46 @@ impl Exports {
 impl Drop for Exports {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The start of the names of the export folders, in the system's temporary folder.
+const FOLDER_PREFIX: &str = "pintail-notebook-";
+
+/// How old an export folder nothing has changed in is when a server starting removes it: one left by a server that
+/// was killed (a server stopped by a signal removes its own).
+const OLD_FOLDER: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn make_private_folder(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Removes the export folders of earlier servers that nothing has changed in for a day.
+fn sweep_old_folders() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(FOLDER_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_dir())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > OLD_FOLDER);
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 

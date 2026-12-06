@@ -45,16 +45,31 @@ pub fn locate(message: &str, sql: &str) -> Option<Located> {
         .filter(|s| source_line.contains(*s))
         .unwrap_or(snippet);
     let render_start = if begin == 0 { 0 } else { source_line.find(snippet)? };
-    // the carets' offset counts display columns from the start of the shown part; one column a character here
+    // the carets count display columns from the start of the shown part, as the engine measures them: two for a
+    // wide character (CJK, most emoji), none for a tab or a combining mark
     let width = caret_start.checked_sub(indicator + begin)?;
     let shown = &source_line[render_start..];
-    let error_byte = render_start + shown.char_indices().nth(width).map(|(i, _)| i).unwrap_or(shown.len());
+    let mut error_byte = shown.len();
+    let mut columns = 0;
+    for (i, c) in shown.char_indices() {
+        // an error is at the start of a token, never at a character of no width (a tab before it)
+        if columns >= width && char_width(c) > 0 {
+            error_byte = i;
+            break;
+        }
+        columns += char_width(c);
+    }
+    let error_byte = render_start + error_byte;
     let column = source_line[..error_byte].chars().count() + 1;
-    let length_bytes = source_line[error_byte..]
-        .char_indices()
-        .nth(caret_count)
-        .map(|(i, _)| i)
-        .unwrap_or(source_line.len() - error_byte);
+    let mut length_bytes = source_line.len() - error_byte;
+    let mut covered = 0;
+    for (i, c) in source_line[error_byte..].char_indices() {
+        if covered >= caret_count {
+            length_bytes = i;
+            break;
+        }
+        covered += char_width(c).max(1);
+    }
 
     // the offset in the SQL as given, \r\n counting as two
     let mut offset = 0;
@@ -81,6 +96,12 @@ pub fn locate(message: &str, sql: &str) -> Option<Located> {
         offset,
         length,
     })
+}
+
+/// The columns `c` takes where the engine shows a line of SQL under its error.
+fn char_width(c: char) -> usize {
+    let mut buffer = [0u8; 4];
+    pintail_common::render_width::render_width(c.encode_utf8(&mut buffer))
 }
 
 #[cfg(test)]
@@ -119,6 +140,27 @@ mod tests {
         let located = locate(message, sql).unwrap();
         assert_eq!((located.line, located.column), (2, 8));
         assert_eq!(located.offset, "SELECT 'é';\r\n".encode_utf16().count() + 7);
+    }
+
+    #[test]
+    fn wide_characters_and_tabs() {
+        // the engine's carets, as `with_error_location` draws them, for each
+        for (sql, at) in [
+            ("SELECT '日本語日本語', nope", "nope"),
+            ("SELECT '🦆🦆', nope", "nope"),
+            ("\tnope", "nope"),
+            ("SELECT\t\tnope", "nope"),
+        ] {
+            let position = sql.find(at).unwrap();
+            let mut error = pintail::Error::new(pintail::ErrorKind::Binder, "Bad!");
+            error.position = Some(position);
+            error.length = at.len();
+            let message = pintail::with_error_location(&error, sql).message;
+            let located = locate(&message, sql).unwrap_or_else(|| panic!("{sql:?}: {message}"));
+            assert_eq!(located.offset, sql[..position].encode_utf16().count(), "{sql:?}");
+            assert_eq!(located.length, at.len(), "{sql:?}");
+            assert_eq!(located.column, sql[..position].chars().count() + 1, "{sql:?}");
+        }
     }
 
     #[test]

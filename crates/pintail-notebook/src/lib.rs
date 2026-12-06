@@ -185,6 +185,13 @@ impl App {
     pub fn with_notebooks(mut self, folder: &FilePath, opened: Option<String>) -> std::io::Result<Self> {
         self.folder = notebooks::Folder::new(folder)?;
         self.opened = opened;
+        // a file a cell names by a relative path is looked for in the notebook folder (after the current one), so a
+        // notebook beside its data works wherever the server was started
+        let root = self.folder.root().display().to_string().replace('\'', "''");
+        let set = format!("SET file_search_path = '{root}'");
+        if explore::run_to_end(&self.kernel, &set).is_err() {
+            eprintln!("Relative file names will be looked for in the current folder only.");
+        }
         Ok(self)
     }
 }
@@ -208,6 +215,10 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     };
     let (database, name) = match &startup.database {
         Some(path) => match Database::open(path, options.read_only) {
+            // a CSV, Parquet or JSON file opens as views over it, in an in-memory database
+            Ok(database) if pintail::is_data_file(path) => {
+                (database, format!("in memory · views over {}", path.display()))
+            }
             Ok(database) => (database, path.display().to_string()),
             Err(error) => {
                 eprintln!("pintail notebook: cannot open {}: {error}", path.display());
@@ -278,10 +289,43 @@ async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
     if !options.no_browser && open_browser(&url).is_err() {
         eprintln!("Couldn't open a browser; open the URL above.");
     }
-    serve(app, listener, async {
-        let _ = tokio::signal::ctrl_c().await;
+    let stopping = app.clone();
+    serve(app, listener, async move {
+        stop_signal().await;
+        eprintln!("Stopping…");
+        // a query still running would keep its request, and the server, waiting: stop it
+        stopping.kernel.cancel();
+        stopping.kernel.close_open();
+        let exports = stopping.exports.dir().to_path_buf();
+        tokio::spawn(async move {
+            // a second signal stops at once
+            stop_signal().await;
+            let _ = std::fs::remove_dir_all(&exports);
+            std::process::exit(130);
+        });
     })
     .await
+}
+
+/// Ctrl+C, or (on Unix) the signal a `kill` or a closed terminal sends.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hangup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Serves the notebook on `listener` until `shutdown` completes.
@@ -305,7 +349,11 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/results/{id}", delete(close_result))
         .route("/cancel", post(cancel))
         .route("/notebooks", get(list_notebooks))
-        .route("/notebooks/{*path}", get(read_notebook).put(write_notebook))
+        .route(
+            "/notebooks/{*path}",
+            get(read_notebook).put(write_notebook).delete(delete_notebook),
+        )
+        .route("/rename", post(rename_notebook))
         .route("/schema", get(schema))
         .route("/explain", post(explain))
         .route("/export", post(export))
@@ -340,11 +388,21 @@ async fn list_notebooks(State(app): State<Arc<App>>) -> Response {
 
 /// `GET /api/notebooks/{path}`: a notebook and its version.
 async fn read_notebook(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
-    let read = tokio::task::spawn_blocking(move || app.folder.read(&path)).await;
+    let read = tokio::task::spawn_blocking(move || {
+        app.folder.read(&path).map(|(notebook, version)| {
+            let other = other_database(&app, &path, notebook.database.as_deref());
+            (notebook, version, other)
+        })
+    })
+    .await;
     match read {
-        Ok(Ok((notebook, version))) => {
-            Json(serde_json::json!({ "notebook": notebook, "version": version })).into_response()
-        }
+        Ok(Ok((notebook, version, other))) => Json(serde_json::json!({
+            "notebook": notebook,
+            "version": version,
+            // the database the notebook was saved with, when it isn't the one open
+            "other_database": other,
+        }))
+        .into_response(),
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "reading the notebook failed"),
     }
@@ -358,7 +416,8 @@ struct SaveRequest {
 }
 
 /// `PUT /api/notebooks/{path}` with `{"notebook", "base_version"}`: saves it if the file is still at that version;
-/// answers with the new version. The notebook records the open database, as a path from its own folder when it can.
+/// answers with the new version. A notebook keeps the database it records; one that records none (a new one, or one
+/// the page moves to the open database) records the open database, as a path from its own folder when it can.
 async fn write_notebook(
     State(app): State<Arc<App>>,
     Path(path): Path<String>,
@@ -372,7 +431,9 @@ async fn write_notebook(
         );
     }
     let written = tokio::task::spawn_blocking(move || {
-        notebook.database = Some(database_from(&app, &path));
+        if notebook.database.is_none() {
+            notebook.database = Some(database_from(&app, &path));
+        }
         app.folder.write(&path, &notebook, request.base_version.as_deref())
     })
     .await;
@@ -380,6 +441,66 @@ async fn write_notebook(
         Ok(Ok(version)) => Json(serde_json::json!({ "version": version })).into_response(),
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "saving the notebook failed"),
+    }
+}
+
+/// The database `recorded` by notebook `path`, when it isn't the open one.
+fn other_database(app: &App, path: &str, recorded: Option<&str>) -> Option<String> {
+    let recorded = recorded?;
+    let same = match (recorded, &app.database_file) {
+        (":memory:", None) => true,
+        (":memory:", Some(_)) | (_, None) => false,
+        (name, Some(open)) => {
+            let notebook_dir = app.folder.root().join(path);
+            let base = notebook_dir.parent().unwrap_or(app.folder.root());
+            std::fs::canonicalize(base.join(name)).is_ok_and(|file| &file == open)
+        }
+    };
+    (!same).then(|| recorded.to_string())
+}
+
+#[derive(Deserialize)]
+struct RenameRequest {
+    from: String,
+    to: String,
+    /// the version of `from` the page has; the rename is refused if the file changed since
+    base_version: String,
+    /// keep `from` (save a copy) instead of moving it
+    #[serde(default)]
+    copy: bool,
+}
+
+/// `POST /api/rename` with `{"from", "to", "base_version", "copy"}`: moves (or copies) a notebook to a new name in the
+/// folder; refused if `to` exists. Answers with the version of the file at `to`.
+async fn rename_notebook(State(app): State<Arc<App>>, Json(request): Json<RenameRequest>) -> Response {
+    let renamed = tokio::task::spawn_blocking(move || {
+        app.folder
+            .rename(&request.from, &request.to, &request.base_version, request.copy)
+    })
+    .await;
+    match renamed {
+        Ok(Ok(version)) => Json(serde_json::json!({ "version": version })).into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "renaming the notebook failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    version: String,
+}
+
+/// `DELETE /api/notebooks/{path}?version=v`: deletes the notebook, if the file is still at that version.
+async fn delete_notebook(
+    State(app): State<Arc<App>>,
+    Path(path): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Response {
+    let deleted = tokio::task::spawn_blocking(move || app.folder.delete(&path, &query.version)).await;
+    match deleted {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(refusal)) => refused(refusal),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "deleting the notebook failed"),
     }
 }
 
@@ -413,6 +534,7 @@ fn refused(refusal: notebooks::Refusal) -> Response {
         )
             .into_response(),
         Refusal::Invalid(message) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        Refusal::Exists => error(StatusCode::CONFLICT, "a notebook of that name is already there"),
         Refusal::Io(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -444,8 +566,19 @@ async fn check_host(State(allowed): State<Arc<Vec<String>>>, request: Request, n
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    // the page loads nothing from elsewhere: an image in a notebook someone sent can't call out
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
     response
 }
+
+/// What the page may load: its own files, and images and fonts that are data in the page; styles inline too
+/// (CodeMirror and the charts set them).
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; \
+     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 async fn require_token(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     if !has_token(request.headers(), &app.token) {
@@ -513,7 +646,6 @@ async fn explain(State(app): State<Arc<App>>, Json(request): Json<ExplainRequest
     let sql = request.sql;
     let worker = app.clone();
     let planned = {
-        let sql = sql.clone();
         tokio::task::spawn_blocking(move || -> Result<String, Failure> {
             let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
             explore::explain(&worker.kernel, &statement, request.analyze)
@@ -522,7 +654,8 @@ async fn explain(State(app): State<Arc<App>>, Json(request): Json<ExplainRequest
     };
     match planned {
         Ok(Ok(plan)) => Json(serde_json::json!({ "plan": plan })).into_response(),
-        other => failure_response(other.map(|r| r.map(|_| ())), &sql),
+        // the error is of the SQL wrapped around the statement, not of the cell as written: no place to mark
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
     }
 }
 
@@ -541,7 +674,6 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
     let sql = request.sql;
     let worker = app.clone();
     let written = {
-        let sql = sql.clone();
         let name = request.name.unwrap_or_else(|| "result".into());
         tokio::task::spawn_blocking(move || -> Result<(String, u64), Failure> {
             let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
@@ -553,7 +685,7 @@ async fn export(State(app): State<Arc<App>>, Json(request): Json<ExportRequest>)
         Ok(Ok((ticket, bytes))) => {
             Json(serde_json::json!({ "url": format!("/download/{ticket}"), "bytes": bytes })).into_response()
         }
-        other => failure_response(other.map(|r| r.map(|_| ())), &sql),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
     }
 }
 
@@ -598,6 +730,8 @@ const PAGE_ROWS: usize = 2_000;
 struct RunRequest {
     sql: String,
     rows: Option<usize>,
+    /// the page's name for this run, to stop it by (`/api/cancel`)
+    run: Option<String>,
 }
 
 /// `POST /api/run` with `{"sql": ..., "rows": n}`: runs the SQL and answers with the first rows of the last
@@ -611,9 +745,27 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     let worker = app.clone();
     let ran = {
         let sql = sql.clone();
-        tokio::task::spawn_blocking(move || worker.kernel.run(&sql, rows)).await
+        tokio::task::spawn_blocking(move || {
+            let page = worker.kernel.run_as(&sql, rows, request.run.as_deref())?;
+            // whether the rows are a query's, which can be charted, exported and planned again, or a statement's
+            // (`Count`, `Success`)
+            let query = explore::last_statement(&worker.database, &sql).is_ok_and(|s| explore::is_query(&s));
+            Ok((page, query))
+        })
+        .await
     };
-    page_response(ran, &sql)
+    match ran {
+        Ok(Ok((page, query))) => {
+            let mut response = arrow_response(&page);
+            response.headers_mut().insert(
+                "x-query",
+                HeaderValue::from_static(if query { "true" } else { "false" }),
+            );
+            response
+        }
+        Ok(Err(failure)) => failure_response(Ok(Err(failure)), Some(&sql)),
+        Err(e) => failure_response(Err(e), Some(&sql)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -625,7 +777,10 @@ struct PageRequest {
 async fn next_page(State(app): State<Arc<App>>, Path(id): Path<u64>, Query(request): Query<PageRequest>) -> Response {
     let rows = request.rows.unwrap_or(PAGE_ROWS);
     let read = tokio::task::spawn_blocking(move || app.kernel.page(id, rows)).await;
-    page_response(read, "")
+    match read {
+        Ok(Ok(page)) => arrow_response(&page),
+        other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
 }
 
 /// `DELETE /api/results/{id}`: closes a result the page no longer reads; its query stops.
@@ -634,21 +789,25 @@ async fn close_result(State(app): State<Arc<App>>, Path(id): Path<u64>) -> Statu
     StatusCode::NO_CONTENT
 }
 
-/// `POST /api/cancel`: stops the running query; its run answers with an `INTERRUPT` error.
-async fn cancel(State(app): State<Arc<App>>) -> StatusCode {
-    app.kernel.cancel();
+#[derive(Deserialize)]
+struct CancelRequest {
+    run: Option<String>,
+}
+
+/// `POST /api/cancel`, with `{"run": name}`: stops that run, running or waiting for its turn, and nothing else;
+/// without a body, stops the query that is running. The run answers with an `INTERRUPT` error.
+async fn cancel(State(app): State<Arc<App>>, body: axum::body::Bytes) -> StatusCode {
+    let run = serde_json::from_slice::<CancelRequest>(&body).ok().and_then(|r| r.run);
+    match run {
+        Some(run) => app.kernel.cancel_run(&run),
+        None => app.kernel.cancel(),
+    }
     StatusCode::NO_CONTENT
 }
 
-fn page_response(read: Result<Result<Page, Failure>, tokio::task::JoinError>, sql: &str) -> Response {
-    match read {
-        Ok(Ok(page)) => arrow_response(&page),
-        other => failure_response(other.map(|r| r.map(|_| ())), sql),
-    }
-}
-
-/// The answer to a kernel job that failed (or, never used, one that didn't).
-fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, sql: &str) -> Response {
+/// The answer to a kernel job that failed (or, never used, one that didn't). `sql` is the cell's SQL the error is
+/// to be placed in; `None` when the job ran other SQL (a page, or the cell's statement wrapped in EXPLAIN or COPY).
+fn failure_response(done: Result<Result<(), Failure>, tokio::task::JoinError>, sql: Option<&str>) -> Response {
     match done {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(Failure::Sql(e))) => sql_error(&e, sql),
@@ -697,9 +856,17 @@ fn arrow_response(page: &Page) -> Response {
 /// An engine error as JSON: its kind and message, and where in `sql` it is when the engine says (line and column
 /// from 1, and the offset and length in UTF-16 units, as the editor counts); the message then leaves out the `LINE`
 /// lines the shell shows, as the editor marks the place instead.
-fn sql_error(e: &pintail::Error, sql: &str) -> Response {
-    let located = location::locate(&e.message, sql);
-    let message = located.as_ref().map_or(e.message.as_str(), |l| l.message.as_str());
+fn sql_error(e: &pintail::Error, sql: Option<&str>) -> Response {
+    let located = sql.and_then(|sql| location::locate(&e.message, sql));
+    let message = match &located {
+        Some(l) => l.message.as_str(),
+        // the place is in SQL the page didn't write: leave out the lines that show it
+        None if sql.is_none() => e
+            .message
+            .rfind("\n\nLINE ")
+            .map_or(e.message.as_str(), |at| &e.message[..at]),
+        None => e.message.as_str(),
+    };
     let mut body = serde_json::json!({
         "error": format!("{} Error: {message}", e.kind.name()),
         "kind": e.kind.name(),
