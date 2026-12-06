@@ -1,6 +1,6 @@
 // The notebook from the browser: run, scroll, stop, save, explore, chart, export.
 import { expect, test } from '@playwright/test';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cell, meta, open, runIn, write } from './helpers';
 
 test('a query shows its rows, and an error its place', async ({ page }) => {
@@ -458,8 +458,13 @@ test('a notebook is renamed and deleted, and Untitled stays in the list', async 
 
   await page.getByRole('button', { name: 'Notebook menu' }).click();
   await page.getByRole('menuitem', { name: 'Rename…' }).click();
-  await page.locator('#notebook-name').fill('e2e-renamed.pnb');
-  await page.locator('#notebook-name').press('Enter');
+  // the name is there without .pnb, selected: what is typed takes its place
+  const name = page.locator('#notebook-name');
+  await expect(name).toHaveValue('e2e-moved/first');
+  expect(await name.evaluate((i: HTMLInputElement) => [i.selectionStart, i.selectionEnd])).toEqual([0, 'e2e-moved/first'.length]);
+  await page.keyboard.type('e2e-renamed');
+  await expect(name).toHaveValue('e2e-renamed');
+  await name.press('Enter');
   await expect(page.locator('.title')).toHaveText('e2e-renamed.pnb');
   await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toBeVisible();
   await expect(page.locator('.side').getByRole('button', { name: 'e2e-moved/first.pnb' })).toHaveCount(0);
@@ -471,6 +476,60 @@ test('a notebook is renamed and deleted, and Untitled stays in the list', async 
   await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toHaveCount(0);
   await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT 11 AS kept');
   await expect(page.locator('.side').getByRole('button', { name: 'Untitled (unsaved)' })).toBeVisible();
+});
+
+test('a refused link says so, stops retrying, and the new link saves the edits kept in the page', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-relink');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-relink.pnb');
+  // the server answers, but not to this page's token, as after a restart
+  let refused = 0;
+  await page.route('**/api/**', (route) => {
+    refused++;
+    return route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":"open the link printed in the terminal; it carries the token"}' });
+  });
+  await write(cell(page, 0), 'SELECT 8 AS kept_in_page');
+  await expect(page.getByRole('alert')).toContainText('started again, with a new link');
+  await expect(page.locator('.conn')).toHaveText('needs the new link');
+  await expect(page.locator('.save')).toHaveText('Not saved');
+  // no retries against a token that can't work
+  const tries = refused;
+  await page.waitForTimeout(4500);
+  expect(refused).toBe(tries);
+
+  // a link to another port is another page
+  const link = page.getByLabel('The link printed in the terminal');
+  await link.fill('http://127.0.0.1:1/?token=abcdefabcdefabcdef');
+  await page.getByRole('button', { name: 'Connect' }).click();
+  await expect(page.getByRole('alert')).toContainText('open it in the browser instead');
+  // the server takes the new link: the page goes on, and saves
+  await page.unroute('**/api/**');
+  await link.fill(process.env.NOTEBOOK_URL!);
+  await page.getByRole('button', { name: 'Connect' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect(page.locator('.conn')).not.toHaveText('needs the new link');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  const file = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-relink.pnb`, 'utf8'));
+  expect(file.cells[0].source).toBe('SELECT 8 AS kept_in_page');
+});
+
+test('the notebook list shows a notebook made outside the page', async ({ page }) => {
+  await open(page);
+  const side = page.locator('.side');
+  const file = `${process.env.NOTEBOOK_DIR}/e2e-from-disk.pnb`;
+  writeFileSync(file, JSON.stringify({ format: 'pintail-notebook/1', cells: [{ id: 'a', kind: 'sql', source: 'SELECT 1' }] }));
+  try {
+    // coming back to the page reads the folder again
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(side.getByRole('button', { name: 'e2e-from-disk.pnb' })).toBeVisible();
+    rmSync(file);
+    await side.getByRole('button', { name: 'Read the notebook list again' }).click();
+    await expect(side.getByRole('button', { name: 'e2e-from-disk.pnb' })).toHaveCount(0);
+  } finally {
+    rmSync(file, { force: true });
+  }
 });
 
 test('in a narrow window the sidebar is a drawer', async ({ page }) => {

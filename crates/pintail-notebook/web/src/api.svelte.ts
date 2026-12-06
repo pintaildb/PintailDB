@@ -25,7 +25,32 @@ function takeToken(): string | null {
   }
 }
 
-const token = takeToken();
+let token = takeToken();
+
+/**
+ * Takes the link (or the token alone) the terminal printed after `pintail notebook` started again: the page goes on
+ * with it, its edits kept. A link to another port is refused: that is another page, which this one can't become.
+ */
+export function useLink(text: string): { ok: true } | { ok: false; why: string } {
+  const pasted = text.trim();
+  let found: string | null = null;
+  try {
+    const url = new URL(pasted);
+    if (url.host !== window.location.host) return { ok: false, why: `That link is for ${url.host}; open it in the browser instead.` };
+    found = url.searchParams.get('token');
+  } catch {
+    found = /^[0-9a-f]{16,}$/i.test(pasted) ? pasted : null;
+  }
+  if (!found) return { ok: false, why: 'Paste the whole link the terminal printed, with ?token= in it.' };
+  token = found;
+  try {
+    sessionStorage.setItem(KEY, found);
+  } catch {
+    // storage refused: the token still works for this page
+  }
+  connection.refused = false;
+  return { ok: true };
+}
 
 export class ApiError extends Error {
   constructor(
@@ -36,11 +61,15 @@ export class ApiError extends Error {
   }
 }
 
-/** Whether the last request reached the server; the header shows it, and a banner when it is gone. */
-export const connection = $state({ online: true });
+/** Whether the last request reached the server; the header shows it, and a banner when it is gone. `refused`: it
+ * answered, but not to this page's token, as after `pintail notebook` started again (a new link, a new token). */
+export const connection = $state({ online: true, refused: false });
 
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
-  if (!token) throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
+  if (!token) {
+    connection.refused = true;
+    throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
+  }
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
@@ -52,6 +81,7 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
     throw new ApiError(0, 'The notebook server is not answering. Is `pintail notebook` still running?');
   }
   connection.online = true;
+  connection.refused = response.status === 401;
   return response;
 }
 

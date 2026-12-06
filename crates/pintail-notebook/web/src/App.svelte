@@ -12,6 +12,7 @@
     readNotebook,
     renameNotebook,
     saveNotebook,
+    useLink,
     type CellKind,
     type Info,
     type Listed,
@@ -63,6 +64,9 @@
   let stopAll = false;
   let dialog = $state<Dialog | null>(null);
   let dialogEl: HTMLDivElement | undefined = $state();
+  // the new link pasted after the server started again with a new token, and what was wrong with it
+  let newLink = $state('');
+  let newLinkError = $state('');
   let menuOpen = $state(false);
   let toast = $state<{ message: string; undo?: () => void } | null>(null);
   const narrowQuery = window.matchMedia('(max-width: 760px)');
@@ -145,7 +149,18 @@
     window.addEventListener('pagehide', cancelOnLeave);
     window.addEventListener('click', closeMenu);
     narrowQuery.addEventListener('change', narrowed);
+    // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and
+    // every half minute while it is in view
+    const relist = () => {
+      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) refreshList();
+    };
+    window.addEventListener('focus', relist);
+    document.addEventListener('visibilitychange', relist);
+    const relistTimer = setInterval(relist, 30_000);
     return () => {
+      window.removeEventListener('focus', relist);
+      document.removeEventListener('visibilitychange', relist);
+      clearInterval(relistTimer);
       unlisten();
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
@@ -176,6 +191,21 @@
       if (first === last) store.remove(LAST);
       openScratch();
     }
+  }
+
+  /** Goes on with the link the terminal printed after a restart: the page keeps its cells, and saves them. */
+  async function connectWithLink(e: SubmitEvent) {
+    e.preventDefault();
+    const taken = useLink(newLink);
+    if (!taken.ok) {
+      newLinkError = taken.why;
+      return;
+    }
+    newLink = '';
+    newLinkError = '';
+    if (conn.kind === 'ready') await reconnect();
+    else await start();
+    if (connection.refused) newLinkError = 'The server refused that link too: copy the last one the terminal printed.';
   }
 
   /** Retries the server after it stopped answering, and a save that failed meanwhile. */
@@ -330,7 +360,7 @@
   async function save(base?: string | null) {
     clearTimeout(saveTimer);
     if (!path) {
-      dialog = { kind: 'save-as', name: 'untitled.pnb', error: '' };
+      dialog = { kind: 'save-as', name: 'untitled', error: '' };
       return;
     }
     if (inFlight) {
@@ -375,8 +405,11 @@
       } else {
         saveState = 'error';
         saveError = (e as Error).message;
-        scheduleSave(retryMs);
-        retryMs = Math.min(retryMs * 2, 30000);
+        // a refused token doesn't get better by trying again: the banner asks for the new link
+        if (!(e instanceof ApiError && e.status === 401)) {
+          scheduleSave(retryMs);
+          retryMs = Math.min(retryMs * 2, 30000);
+        }
       }
     }
   }
@@ -414,8 +447,9 @@
 
   function nameDialog(kind: 'new' | 'save-as' | 'rename') {
     menuOpen = false;
+    // the name without .pnb, which the dialog shows after the field: typing replaces the name, not the extension
     const stem = path?.replace(/\.pnb$/, '') ?? 'untitled';
-    const name = kind === 'new' ? '' : kind === 'rename' ? (path ?? '') : `${path ? `${stem}-copy` : stem}.pnb`;
+    const name = kind === 'new' ? '' : kind === 'rename' ? stem : path ? `${stem}-copy` : stem;
     dialog = { kind, name, error: '' };
   }
 
@@ -426,7 +460,7 @@
   async function createAt(name: string, kind: 'new' | 'save-as') {
     const target = cleanPath(name);
     if (!target) {
-      nameError('A name like checks.pnb or reports/q1.pnb, inside the notebook folder.');
+      nameError('A name like checks, or reports/q1 for a folder, inside the notebook folder.');
       return;
     }
     if (kind === 'new') {
@@ -465,7 +499,7 @@
   async function renameTo(name: string) {
     const target = cleanPath(name);
     if (!target) {
-      nameError('A name like checks.pnb or reports/q1.pnb, inside the notebook folder.');
+      nameError('A name like checks, or reports/q1 for a folder, inside the notebook folder.');
       return;
     }
     if (!path || target === path) {
@@ -696,7 +730,12 @@
     const isOpen = !!dialog;
     if (isOpen && !hadDialog) {
       returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      tick().then(() => dialogEl?.querySelector<HTMLElement>('input, .pri, button')?.focus());
+      tick().then(() => {
+        const first = dialogEl?.querySelector<HTMLElement>('input, .pri, button');
+        first?.focus();
+        // a name to change is selected, so typing replaces it
+        if (first instanceof HTMLInputElement) first.select();
+      });
     } else if (!isOpen && hadDialog) {
       const back = returnFocus;
       returnFocus = null;
@@ -726,7 +765,7 @@
 
   const nextCount = () => ++counter;
   const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
-  const online = $derived(conn.kind === 'ready' && connection.online);
+  const online = $derived(conn.kind === 'ready' && connection.online && !connection.refused);
   const deletedOnDisk = $derived(saveState === 'conflict' && conflictVersion === null);
   const saveLabel = $derived(
     !path
@@ -794,10 +833,15 @@
       title="Theme: {theme.choice} (click for {nextTheme})">{themeIcon[theme.choice]}</button>
     <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
     {#if conn.kind === 'ready'}
-      <span class="conn" class:ok={online} class:bad={!online} title={online ? conn.info.database : 'The notebook server is not answering'}
-        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : 'not connected'}</span></span>
+      <span
+        class="conn"
+        class:ok={online}
+        class:bad={!online && !connection.refused}
+        class:warn={connection.refused}
+        title={online ? conn.info.database : connection.refused ? 'The server started again: it needs the new link' : 'The notebook server is not answering'}
+        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : connection.refused ? 'needs the new link' : 'not connected'}</span></span>
     {:else if conn.kind === 'error'}
-      <span class="conn bad"><span class="label">not connected</span></span>
+      <span class="conn" class:bad={!connection.refused} class:warn={connection.refused}><span class="label">{connection.refused ? 'needs the link' : 'not connected'}</span></span>
     {:else}
       <span class="conn"><span class="label">connecting…</span></span>
     {/if}
@@ -816,20 +860,33 @@
       history={ranList}
       onopen={(p) => (afterChoice(), open(p))}
       onnew={() => (afterChoice(), nameDialog('new'))}
+      onrefresh={refreshList}
       oninsert={insertFromHistory}
       onname={insertName}
     />
   {/if}
 
   <main class="cells" id="cells" tabindex="-1">
-    {#if conn.kind === 'ready' && !connection.online}
+    {#if connection.refused}
+      <div class="banner warn" role="alert">
+        <span>
+          <b>{conn.kind === 'ready' ? 'pintail notebook started again, with a new link.' : 'This page needs the link printed in the terminal.'}</b>
+          Paste the link it printed{path && saveState !== 'saved' ? '; your edits stay in this page until it is saved' : ''}.
+        </span>
+        <form class="link" onsubmit={connectWithLink}>
+          <input bind:value={newLink} placeholder="http://127.0.0.1:…/?token=…" aria-label="The link printed in the terminal" autocomplete="off" spellcheck="false" />
+          <button class="btn" type="submit">Connect</button>
+        </form>
+        {#if newLinkError}<p class="formerr">{newLinkError}</p>{/if}
+      </div>
+    {:else if conn.kind === 'ready' && !connection.online}
       <div class="banner" role="alert">
         <span><b>The notebook server isn't answering.</b> Is <code>pintail notebook</code> still running?{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
         <button class="btn" type="button" onclick={reconnect}>Retry</button>
       </div>
     {:else if saveState === 'error'}
       <div class="banner" role="alert">
-        <span><b>{path}</b> isn't saved: {saveError} It is tried again in a moment.</span>
+        <span><b>{path}</b> isn't saved: {saveError.replace(/\.?$/, '.')} It is tried again in a moment.</span>
         <button class="btn" type="button" onclick={() => save()}>Save now</button>
       </div>
     {/if}
@@ -859,7 +916,7 @@
         <button class="btn" type="button" onclick={useThisDatabase}>Use this database</button>
       </div>
     {/if}
-    {#if conn.kind === 'error'}
+    {#if conn.kind === 'error' && !connection.refused}
       <div class="err"><b>Can't reach the notebook server.</b> {conn.message} <button class="btn" type="button" onclick={start}>Retry</button></div>
     {:else if loaded}
       {#key generation}
@@ -1001,7 +1058,10 @@
         <h2 id="dialog-title">{{ new: 'New notebook', 'save-as': 'Save notebook as', rename: 'Rename notebook' }[d.kind]}</h2>
         <form onsubmit={(e) => (e.preventDefault(), d.kind === 'rename' ? renameTo(d.name) : createAt(d.name, d.kind))}>
           <label for="notebook-name">Name, in {conn.kind === 'ready' ? conn.info.notebook_dir : 'the notebook folder'}</label>
-          <input id="notebook-name" bind:value={d.name} placeholder="checks.pnb" autocomplete="off" />
+          <div class="named">
+            <input id="notebook-name" bind:value={d.name} placeholder="checks, or reports/q1" autocomplete="off" spellcheck="false" />
+            <span class="ext" aria-hidden="true">.pnb</span>
+          </div>
           {#if d.error}<p class="formerr">{d.error}</p>{/if}
           <div class="actions">
             <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
@@ -1041,6 +1101,9 @@
   .conn.ok::before { background: #14a35a; }
   .conn.bad { color: var(--err); }
   .conn.bad::before { background: var(--err); }
+  /* the server answers, but wants the new link: amber, not the red of a server gone */
+  .conn.warn { color: light-dark(#8a5a00, #ffc46b); }
+  .conn.warn::before { background: light-dark(#d18b00, #ffb02e); }
   .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
@@ -1071,6 +1134,11 @@
   .add button:hover { color: var(--ink); border-color: var(--ink); }
   .banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--errbg); color: var(--err); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; overflow-wrap: anywhere; }
   .banner.info { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
+  .banner.warn { background: light-dark(#fff6e5, #2a2112); color: var(--ink); border: 1px solid light-dark(#f0d29a, #5a4520); }
+  .banner .link { display: flex; gap: 8px; flex: 1 1 340px; }
+  .banner .link input { flex: 1; min-width: 0; font: 13px var(--mono); padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  .banner .link input:focus { outline: 2px solid var(--kw); }
+  .banner .formerr { flex-basis: 100%; margin: 0; }
   .banner span { flex: 1; min-width: 20ch; }
   .err { background: var(--errbg); color: var(--err); border-radius: 8px; padding: 12px 14px; }
   .status { grid-column: 1 / -1; display: flex; gap: 16px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
@@ -1084,6 +1152,10 @@
   .dialog label { display: block; font-size: 13px; color: var(--mute); margin-bottom: 6px; overflow-wrap: anywhere; }
   .dialog input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
   .dialog input:focus { outline: 2px solid var(--kw); }
+  /* the name, then .pnb, which isn't typed */
+  .named { display: flex; align-items: center; gap: 6px; }
+  .named input { flex: 1; min-width: 0; }
+  .ext { font: 15px Inter, system-ui, sans-serif; color: var(--mute); }
   .dialog td { padding: 5px 10px 5px 0; vertical-align: top; font-size: 14px; }
   kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
   .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }

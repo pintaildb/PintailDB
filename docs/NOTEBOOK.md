@@ -21,7 +21,8 @@ write, nor at all while the notebook writes to it, and is told "Could not set lo
 folder, so a notebook finds its files wherever it was started from.
 
 The command prints a link with a token and opens it in your browser. Keep the terminal open while you work; Ctrl+C
-stops the notebook. Options:
+stops the notebook. Started again, it prints a new link with a new token: a page still open from before says so, and
+takes the new link pasted into it, keeping the edits it has not saved yet. Options:
 
 | Option | |
 |---|---|
@@ -126,9 +127,11 @@ While you type, the editor offers table names, column names (after `t.`, the col
 
 ## Notebook files
 
-New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1.pnb` makes the folder too.
+New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1` makes the folder too (the
+`.pnb` is added).
 Edits are saved a second after you stop typing. The **⋯** menu has **Save as…** (a copy under a new name, which
-stays open), **Rename…** and **Delete…**. The sidebar lists the folder's notebooks, newest first.
+stays open), **Rename…** and **Delete…**. The sidebar lists the folder's notebooks, newest first; it reads the folder
+again when you come back to the page, every half minute, and with ↻, so notebooks made elsewhere show.
 
 A `.pnb` file is JSON:
 

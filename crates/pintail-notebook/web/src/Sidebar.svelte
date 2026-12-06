@@ -14,11 +14,13 @@
     history: Ran[];
     onopen: (path: string) => void;
     onnew: () => void;
+    /** read the folder's notebooks again */
+    onrefresh: () => void;
     oninsert: (sql: string) => void;
     /** a table or column name, for the cell being edited */
     onname: (text: string) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, oninsert, onname }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onname }: Props = $props();
 
   let filter = $state('');
   const shown = $derived(
@@ -40,7 +42,10 @@
 <aside class="side">
   <div class="head">
     <h2>Notebooks</h2>
-    <button class="small" type="button" onclick={onnew}>New</button>
+    <span class="tools">
+      <button class="small icon" type="button" onclick={onrefresh} aria-label="Read the notebook list again" title="Read the folder again (it is also read when you come back to the page)">↻</button>
+      <button class="small" type="button" onclick={onnew}>New</button>
+    </span>
   </div>
   <p class="dir" title={dir}>{dir}</p>
   <ul class="list">
@@ -93,4 +98,6 @@
   input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); margin-bottom: 8px; }
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .small:hover { border-color: var(--ink); }
+  .tools { display: flex; gap: 4px; }
+  .small.icon { padding: 3px 7px; }
 </style>
