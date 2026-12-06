@@ -2,6 +2,7 @@
   // A SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error). The notebook runs it
   // through `run()` too (Run all), and moves on after a run through `onran`.
   import type { Table } from 'apache-arrow';
+  import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
   import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type ExportFormat, type SqlError } from './api.svelte';
@@ -42,6 +43,10 @@
   // svelte-ignore state_referenced_locally
   let text = $state(source);
   let count = $state<number | null>(null);
+  // when the cell last ran, shown in its header
+  let ranAt = $state<number | null>(null);
+  let root: HTMLDivElement | undefined = $state();
+  let metaLine: HTMLDivElement | undefined = $state();
   let editor: Editor;
   // later pages grow, so scrolling far into millions of rows takes tens of requests, not thousands
   let pageRows = 5000;
@@ -114,6 +119,7 @@
       return true;
     }
     count = nextCount();
+    ranAt = Date.now();
     exportNote = null;
     if (plan.kind === 'text' && plan.sql !== text) plan = { kind: 'none' };
     pageRows = 5000;
@@ -140,12 +146,24 @@
       if (outcome.ok) {
         const p = outcome.page;
         cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, sql, query: p.query };
-        remember({ sql, at: Date.now(), ok: true, rows: p.table.numRows, more: !p.done, ms: p.elapsedMs, notebook });
+        // a statement is remembered by what it did ("10,066 rows changed"), not by the one row that says so
+        const summary = p.query ? null : statementSummary(p.table);
+        remember({
+          sql,
+          at: Date.now(),
+          ok: true,
+          ...(summary ? { summary: summary.replace(/^Done · /, '').replace(/^Done$/, 'done') } : { rows: p.table.numRows, more: !p.done }),
+          ms: p.elapsedMs,
+          notebook,
+        });
+        reveal();
         return true;
       }
       const elapsedMs = Date.now() - started;
-      cell = outcome.error.kind === 'INTERRUPT' ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs };
-      remember({ sql, at: Date.now(), ok: false, ms: elapsedMs, notebook });
+      const stoppedHere = outcome.error.kind === 'INTERRUPT';
+      cell = stoppedHere ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs };
+      remember({ sql, at: Date.now(), ok: false, stopped: stoppedHere, ms: elapsedMs, notebook });
+      reveal();
       return false;
     } catch (e) {
       cell = { kind: 'failed', message: (e as Error).message };
@@ -162,6 +180,13 @@
     if (cell.kind === 'cancelled') return 'Stopped';
     if (cell.kind === 'failed') return cell.message;
     return null;
+  }
+
+  /** Brings the start of the result into view when the run ends, if you are still in this cell (a run near the
+   * bottom of the page would land out of sight); not when you have moved on to another. */
+  async function reveal() {
+    await tick();
+    if (metaLine && root?.contains(document.activeElement)) metaLine.scrollIntoView({ block: 'nearest' });
   }
 
   /** Stops this cell's run: takes it out of the line while it waits, or stops its query. */
@@ -304,25 +329,27 @@
 
   const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
   const fmt = new Intl.NumberFormat();
+  const clockTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   const ms = (n: number) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`);
 </script>
 
-<div class="sql">
+<div class="sql" bind:this={root}>
   <div class="chead">
     {#if cell.kind === 'running' || cell.kind === 'queued'}
       <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title="Stop">■</button>
     {:else}
       <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
     {/if}
-    <span class="tag">SQL</span>
-    <span class="count">[{count ?? ' '}]</span>
+    {#if count !== null && ranAt !== null}
+      <span class="count" title="Run {count} of this page">Ran {clockTime.format(ranAt)}</span>
+    {/if}
   </div>
 
   <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
 
   {#if cell.kind !== 'idle'}
     <div class="result">
-      <div class="meta" aria-live="polite">
+      <div class="meta" aria-live="polite" bind:this={metaLine}>
         {#if cell.kind === 'queued'}
           <span class="spin"></span> Queued: waits for the cell running before it
         {:else if cell.kind === 'running'}
@@ -431,13 +458,14 @@
 
 <style>
   .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--mute); }
-  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--mint); color: #0b0c0c; cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
+  /* the blue of the selected cell: one accent in the cell */
+  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: light-dark(#ffffff, #0b0c0c); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
   .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
-  .tag { border: 1px solid var(--line); border-radius: 6px; padding: 0 7px; }
-  .count { font-variant-numeric: tabular-nums; min-width: 3ch; }
+  .count { font-variant-numeric: tabular-nums; font-size: 12px; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
-  .meta { font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  /* scrolled to after a run with a few rows of the result under it */
+  .meta { scroll-margin-bottom: 160px; scroll-margin-top: 64px; font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

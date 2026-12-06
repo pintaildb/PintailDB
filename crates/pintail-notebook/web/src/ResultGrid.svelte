@@ -4,7 +4,7 @@
   // the result is done. Once the scrollbar stands for the rows in proportion, a scrollbar left at the bottom would
   // ask for more forever: then each scroll asks for one page at most, and a button for the next.
   import type { Table } from 'apache-arrow';
-  import { columnOf, type Column } from './format';
+  import { columnOf, real, type Column } from './format';
 
   interface Props {
     table: Table;
@@ -61,6 +61,57 @@
     return columns[column].text(data, row - starts[chunk]);
   }
 
+  // How a column of numbers shows in the grid (the text the chart and the tooltip read stays as it is): a REAL or
+  // DOUBLE column with the same number of decimals on every row, as many as its values need once rounded to 12
+  // significant digits (3,151,307.81, not 3151307.81000001; a REAL to its shortest text), and the thousands of floats and decimals grouped.
+  // Integers aren't grouped: they are often ids and years.
+  const MAX_DECIMALS = 10;
+  const decimalsOf = $derived.by(() =>
+    columns.map((c, ci): number | null => {
+      if (!c.float) return null;
+      let most = 0;
+      for (let r = 0; r < Math.min(rowCount, 200); r++) {
+        const chunk = chunkOf(r);
+        const data = table.batches[chunk].data.children[ci];
+        const at = r - starts[chunk];
+        if (!data.getValid(at)) continue;
+        const v = c.float(data, at);
+        if (!Number.isFinite(v) || v === 0) continue;
+        // too big or too small for plain decimals: shown as the engine writes them
+        if (Math.abs(v) >= 1e15 || Math.abs(v) < 1e-6) return null;
+        const text = c.single ? real(v) : String(Number(v.toPrecision(12)));
+        if (text.includes('e')) return null;
+        most = Math.max(most, text.split('.')[1]?.length ?? 0);
+      }
+      return Math.min(most, MAX_DECIMALS);
+    }),
+  );
+  const numberFormats = $derived(
+    decimalsOf.map((d) => (d === null ? null : new Intl.NumberFormat(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }))),
+  );
+  const grouping = new Intl.NumberFormat();
+  const groupSign = grouping.formatToParts(1000).find((p) => p.type === 'group')?.value ?? ',';
+  const decimalSign = grouping.formatToParts(1.5).find((p) => p.type === 'decimal')?.value ?? '.';
+
+  /** what the grid shows for a value: `text`, with the column's decimals and grouping for numbers */
+  function shown(column: number, row: number): string | null {
+    const raw = text(column, row);
+    if (raw === null) return null;
+    const c = columns[column];
+    const format = numberFormats[column];
+    if (format && c.float) {
+      const chunk = chunkOf(row);
+      const v = c.float(table.batches[chunk].data.children[column], row - starts[chunk]);
+      return Number.isFinite(v) ? format.format(v) : raw;
+    }
+    if (c.decimal) {
+      const [whole, fraction] = raw.split('.');
+      const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, groupSign);
+      return fraction === undefined ? grouped : `${grouped}${decimalSign}${fraction}`;
+    }
+    return raw;
+  }
+
   /** the value in full, for its tooltip */
   function fullText(column: number, row: number): string {
     const full = columns[column].full;
@@ -74,7 +125,7 @@
     const sample = Math.min(rowCount, 200);
     return columns.map((c, ci) => {
       let longest = Math.max(c.name.length, c.type.length * 0.85);
-      for (let r = 0; r < sample; r++) longest = Math.max(longest, (text(ci, r) ?? 'NULL').length);
+      for (let r = 0; r < sample; r++) longest = Math.max(longest, (shown(ci, r) ?? 'NULL').length);
       return Math.round(Math.min(380, Math.max(72, longest * 7.6 + 26)));
     });
   });
@@ -154,8 +205,8 @@
           <div class="gap" style:width="{lefts[firstColumn]}px"></div>
           {#each shownColumns as ci (ci)}
             {@const c = columns[ci]}
-            {@const value = text(ci, r)}
-            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" aria-colindex={ci + 2} title={c.full ? fullText(ci, r) : (value ?? 'NULL')}>
+            {@const value = shown(ci, r)}
+            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" aria-colindex={ci + 2} title={c.full || c.decimal ? fullText(ci, r) : (value ?? 'NULL')}>
               {value ?? 'NULL'}
             </div>
           {/each}
@@ -172,7 +223,7 @@
 {/if}
 
 <style>
-  .grid { overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
+  .grid { width: fit-content; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
   .grid:focus-visible { border-color: var(--ink); }
   .inner { position: relative; }
   .head { position: sticky; top: 0; z-index: 2; display: flex; background: var(--panel); border-bottom: 1px solid var(--line); }

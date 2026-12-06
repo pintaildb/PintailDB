@@ -26,6 +26,12 @@ export interface Column {
   text: CellText;
   /** the value in full, for its tooltip, where `text` shortens it (a DOUBLE's last digits) */
   full?: CellText;
+  /** a REAL's or DOUBLE's value, for the grid to show with the column's own number of decimals */
+  float?: (data: Data, index: number) => number;
+  /** a REAL: its digits past float32's are noise */
+  single?: boolean;
+  /** a DECIMAL: exact text the grid groups the thousands of */
+  decimal?: boolean;
 }
 
 const pad = (n: number | bigint, width = 2) => String(n).padStart(width, '0');
@@ -108,7 +114,7 @@ function special(v: number): string | null {
 }
 
 /** A REAL with the fewest digits that read back as the same float32. */
-function real(v: number): string {
+export function real(v: number): string {
   const s = special(v);
   if (s !== null) return s;
   for (let p = 1; p < 9; p++) {
@@ -167,7 +173,9 @@ function hex(bytes: Uint8Array): string {
   return out;
 }
 
-function textOf(type: DataType): { numeric: boolean; text: CellText; full?: CellText } {
+type Shown = { numeric: boolean; text: CellText; full?: CellText };
+
+function textOf(type: DataType): Shown {
   if (DataType.isInt(type)) {
     return { numeric: true, text: (d, i) => String(d.values[i]) };
   }
@@ -278,7 +286,7 @@ function byName(type: string): { numeric: boolean; text: CellText } | null {
 
 export function columnOf(field: Field): Column {
   const type = field.metadata.get('pintail.type') ?? String(field.type);
-  const shown: { numeric: boolean; text: CellText; full?: CellText } = byName(type) ?? textOf(field.type);
+  const shown: Shown = byName(type) ?? textOf(field.type);
   const full = shown.full;
   return {
     name: field.name,
@@ -286,5 +294,8 @@ export function columnOf(field: Field): Column {
     numeric: shown.numeric,
     text: (d, i) => (d.getValid(i) ? shown.text(d, i) : null),
     full: full && ((d, i) => (d.getValid(i) ? full(d, i) : null)),
+    float: DataType.isFloat(field.type) ? (d, i) => Number(d.values[i]) : undefined,
+    single: DataType.isFloat(field.type) && field.type.precision !== Precision.DOUBLE,
+    decimal: DataType.isDecimal(field.type),
   };
 }

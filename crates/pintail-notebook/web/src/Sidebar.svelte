@@ -26,6 +26,15 @@
   );
   const when = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const oneLine = (sql: string) => sql.replace(/\s+/g, ' ').trim();
+  const count = new Intl.NumberFormat();
+  /** what the run gave: its rows, what a statement did, stopped, or error */
+  function outcome(r: Ran): string {
+    if (r.stopped) return 'stopped';
+    if (!r.ok) return 'error';
+    if (r.summary) return r.summary;
+    if (r.rows === undefined) return 'done';
+    return `${count.format(r.rows)}${r.more ? '+' : ''} ${r.rows === 1 && !r.more ? 'row' : 'rows'}`;
+  }
 </script>
 
 <aside class="side">
@@ -57,8 +66,8 @@
     {#each shown.slice(0, 100) as r (r.at + r.sql)}
       <li>
         <button type="button" onclick={() => oninsert(r.sql)} title="Add as a new cell:&#10;{r.sql}">
-          <span class="q" class:bad={!r.ok}>{oneLine(r.sql)}</span>
-          <span class="when">{when.format(r.at)}{r.ok && r.rows !== undefined ? ` · ${r.rows}${r.more ? '+' : ''} ${r.rows === 1 && !r.more ? 'row' : 'rows'}` : r.ok ? '' : ' · error'}</span>
+          <span class="q" class:bad={!r.ok && !r.stopped}>{oneLine(r.sql)}</span>
+          <span class="when">{when.format(r.at)} · {outcome(r)}</span>
         </button>
       </li>
     {:else}
