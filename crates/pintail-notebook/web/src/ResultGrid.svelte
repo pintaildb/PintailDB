@@ -118,22 +118,158 @@
     return raw;
   }
 
+  /** the value in full (null for NULL): what is copied and opened */
+  function valueOf(column: number, row: number): string | null {
+    const full = columns[column].full;
+    if (!full) return text(column, row);
+    const chunk = chunkOf(row);
+    return full(table.batches[chunk].data.children[column], row - starts[chunk]);
+  }
   /** the value in full, for its tooltip */
   function fullText(column: number, row: number): string {
-    const full = columns[column].full;
-    if (!full) return text(column, row) ?? 'NULL';
-    const chunk = chunkOf(row);
-    return full(table.batches[chunk].data.children[column], row - starts[chunk]) ?? 'NULL';
+    return valueOf(column, row) ?? 'NULL';
   }
 
-  // widths from the head and the first rows, in px
-  const widths = $derived.by(() => {
-    const sample = Math.min(rowCount, 200);
-    return columns.map((c, ci) => {
-      let longest = Math.max(c.name.length, c.type.length * 0.85);
-      for (let r = 0; r < sample; r++) longest = Math.max(longest, (shown(ci, r) ?? 'NULL').length);
-      return Math.round(Math.min(380, Math.max(72, longest * 7.6 + 26)));
+  // Sorting, in the page: the rows loaded so far, by one column; NULL last either way. `order` maps the row
+  // shown at a place to the row of the result.
+  let sort = $state<{ column: number; descending: boolean } | null>(null);
+  const order = $derived.by((): number[] | null => {
+    if (!sort || sort.column >= columns.length) return null;
+    const { column, descending } = sort;
+    const c = columns[column];
+    const keys: Array<number | string | null> = new Array(rowCount);
+    table.batches.forEach((batch, chunk) => {
+      const data = batch.data.children[column];
+      for (let i = 0; i < batch.numRows; i++) {
+        let key: number | string | null = null;
+        if (data.getValid(i)) {
+          if (c.float) key = c.float(data, i);
+          else {
+            const t = c.text(data, i);
+            const n = c.numeric && t !== null ? Number(t) : NaN;
+            key = Number.isNaN(n) ? t : n;
+          }
+        }
+        keys[starts[chunk] + i] = key;
+      }
     });
+    const by = descending ? -1 : 1;
+    return Array.from({ length: rowCount }, (_, i) => i).sort((a, b) => {
+      const x = keys[a];
+      const y = keys[b];
+      if (x === null || y === null) return x === y ? a - b : x === null ? 1 : -1;
+      const d = x < y ? -1 : x > y ? 1 : 0;
+      return d === 0 ? a - b : d * by;
+    });
+  });
+  /** the row of the result shown at place `at` */
+  const rowAt = (at: number) => (order ? order[at] : at);
+  /** none, then up, then down, then none again */
+  function sortBy(column: number) {
+    selected = null;
+    if (sort?.column !== column) sort = { column, descending: false };
+    else if (!sort.descending) sort = { column, descending: true };
+    else sort = null;
+  }
+
+  // widths from the head and the first rows, in px; or as dragged by the header's edge, by column name, so a run
+  // again keeps them
+  let customWidths = $state<Record<string, number>>({});
+  function measure(ci: number, rows: number, most: number): number {
+    const c = columns[ci];
+    let longest = Math.max(c.name.length + (sort?.column === ci ? 2 : 0), c.type.length * 0.85);
+    for (let r = 0; r < rows; r++) longest = Math.max(longest, (shown(ci, r) ?? 'NULL').length);
+    return Math.round(Math.min(most, Math.max(72, longest * 7.6 + 26)));
+  }
+  const autoWidths = $derived(columns.map((_, ci) => measure(ci, Math.min(rowCount, 200), 380)));
+  const widths = $derived(columns.map((c, ci) => customWidths[c.name] ?? autoWidths[ci]));
+  let widthDrag: { x: number; from: number; name: string } | null = null;
+  function gripDown(e: PointerEvent, ci: number) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    widthDrag = { x: e.clientX, from: widths[ci], name: columns[ci].name };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function gripMove(e: PointerEvent) {
+    if (widthDrag) customWidths[widthDrag.name] = Math.round(Math.max(48, Math.min(1200, widthDrag.from + e.clientX - widthDrag.x)));
+  }
+  /** a double-click on the edge: as wide as the loaded values need (up to 2,000 rows looked at), at most 900 px */
+  function fitWidth(ci: number) {
+    customWidths[columns[ci].name] = measure(ci, Math.min(rowCount, 2000), 900);
+  }
+
+  // The cell picked with a click or the arrows (its place, not its row of the result): ⌘C copies its value, Enter
+  // opens it in full under the table.
+  let selected = $state<{ at: number; column: number } | null>(null);
+  let opened = $state(false);
+  let copied = $state(false);
+  let grid = $state<HTMLDivElement>();
+  const picked = $derived(selected && selected.at < rowCount && selected.column < columns.length ? selected : null);
+  function pick(at: number, column: number) {
+    selected = { at, column };
+    reveal(at, column);
+  }
+  /** Scrolls the grid so a cell is in view, below the head and right of the row numbers. */
+  function reveal(at: number, column: number) {
+    if (!grid) return;
+    if (!proportional) {
+      const top = at * ROW;
+      const view = grid.clientHeight - HEAD;
+      if (top < grid.scrollTop) grid.scrollTop = top;
+      else if (top + ROW > grid.scrollTop + view) grid.scrollTop = top + ROW - view;
+    }
+    const view = grid.clientWidth - numberWidth;
+    if (lefts[column] < grid.scrollLeft) grid.scrollLeft = lefts[column];
+    else if (lefts[column + 1] > grid.scrollLeft + view) grid.scrollLeft = lefts[column + 1] - view;
+  }
+  async function copy() {
+    if (!picked) return;
+    try {
+      await navigator.clipboard.writeText(valueOf(picked.column, rowAt(picked.at)) ?? '');
+      copied = true;
+      setTimeout(() => (copied = false), 1500);
+    } catch {
+      copied = false;
+    }
+  }
+  function gridKeys(e: KeyboardEvent) {
+    if (!picked) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'c' && !window.getSelection()?.toString()) {
+      e.preventDefault();
+      copy();
+      return;
+    }
+    if (mod || e.altKey) return;
+    const { at, column } = picked;
+    const move: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
+    if (move[e.key]) {
+      e.preventDefault();
+      const [dr, dc] = move[e.key];
+      pick(Math.max(0, Math.min(rowCount - 1, at + dr)), Math.max(0, Math.min(columns.length - 1, column + dc)));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      opened = true;
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      if (opened) opened = false;
+      else selected = null;
+    }
+  }
+  /** The opened value: JSON (and lists of numbers or text written as JSON) pretty-printed, anything else as it is. */
+  const openedText = $derived.by(() => {
+    if (!picked || !opened) return '';
+    const v = valueOf(picked.column, rowAt(picked.at));
+    if (v === null) return 'NULL';
+    if (/^\s*[[{]/.test(v)) {
+      try {
+        return JSON.stringify(JSON.parse(v), null, 2);
+      } catch {
+        // a STRUCT or a MAP as PintailDB writes them isn't JSON: as it is
+      }
+    }
+    return v;
   });
   const fmt = new Intl.NumberFormat();
   const numberWidth = $derived(Math.max(44, fmt.format(rowCount).length * 8 + 22));
@@ -215,12 +351,15 @@
 
 <div class="wrap">
 <div class="frame">
-<!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End) -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End), and
+     moves the picked cell with the arrows; its cells are picked with a click and need no focus of their own -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <div
   class="grid"
   style:height="{height}px"
+  bind:this={grid}
   bind:clientWidth={viewWidth}
+  onkeydown={gridKeys}
   onscroll={(e) => {
     const grid = e.currentTarget as HTMLElement;
     if (grid.scrollTop !== scrollTop) scrolled = true;
@@ -234,20 +373,50 @@
       <div class="gap" style:width="{lefts[firstColumn]}px"></div>
       {#each shownColumns as ci (ci)}
         {@const c = columns[ci]}
-        <div class="th" class:right={c.numeric} style:width="{widths[ci]}px" role="columnheader" aria-colindex={ci + 2} title="{c.name} {c.type}">
-          <span class="name">{c.name}</span><span class="type">{c.type}</span>
+        {@const sorted = sort?.column === ci ? (sort.descending ? 'descending' : 'ascending') : 'none'}
+        <div class="th" class:right={c.numeric} style:width="{widths[ci]}px" role="columnheader" aria-colindex={ci + 2} aria-sort={sorted}>
+          <button
+            type="button"
+            class="sortby"
+            title="{c.name} {c.type} · sort the loaded rows ({sorted === 'none' ? 'up' : sorted === 'ascending' ? 'down' : 'back to the order of the result'})"
+            onclick={() => sortBy(ci)}>
+            <span class="name">{#if sorted !== 'none'}<span class="arrow" aria-hidden="true">{sorted === 'ascending' ? '↑' : '↓'}</span>{/if}{c.name}</span><span class="type">{c.type}</span>
+          </button>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="grip"
+            title="Drag to resize · double-click to fit"
+            onpointerdown={(e) => gripDown(e, ci)}
+            onpointermove={gripMove}
+            onpointerup={() => (widthDrag = null)}
+            onpointercancel={() => (widthDrag = null)}
+            ondblclick={() => fitWidth(ci)}></div>
         </div>
       {/each}
     </div>
     <div class="rows" style:transform="translateY({offset}px)">
-      {#each visible as r (r)}
-        <div class="row" role="row" aria-rowindex={r + 2} style:height="{ROW}px">
+      {#each visible as at (at)}
+        {@const r = rowAt(at)}
+        <div class="row" role="row" aria-rowindex={at + 2} style:height="{ROW}px">
+          <!-- the row's number in the result, which a sort keeps -->
           <div class="num" style:width="{numberWidth}px" role="rowheader" aria-colindex="1">{fmt.format(r + 1)}</div>
           <div class="gap" style:width="{lefts[firstColumn]}px"></div>
           {#each shownColumns as ci (ci)}
             {@const c = columns[ci]}
             {@const value = shown(ci, r)}
-            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" aria-colindex={ci + 2} title={c.full || c.decimal ? fullText(ci, r) : (value ?? 'NULL')}>
+            {@const on = picked?.at === at && picked.column === ci}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
+            <div
+              class="td"
+              class:right={c.numeric}
+              class:null={value === null}
+              class:picked={on}
+              style:width="{widths[ci]}px"
+              role="cell"
+              aria-colindex={ci + 2}
+              title={c.full || c.decimal ? fullText(ci, r) : (value ?? 'NULL')}
+              onclick={() => pick(at, ci)}
+              ondblclick={() => ((selected = { at, column: ci }), (opened = true))}>
               {value ?? 'NULL'}
             </div>
           {/each}
@@ -279,6 +448,30 @@
     onkeydown={handleKeys}></div>
 {/if}
 </div>
+{#if sort && order}
+  <div class="more" role="status">
+    Sorted by {columns[sort.column].name} {sort.descending ? '↓' : '↑'} in the page, {done ? `all ${fmt.format(rowCount)} rows` : `the ${fmt.format(rowCount)} rows loaded so far`}.
+    <button type="button" onclick={() => ((sort = null), (selected = null))}>Clear sort</button>
+  </div>
+{/if}
+{#if picked}
+  <div class="more pick" aria-live="polite">
+    {#if copied}Copied.{:else}{columns[picked.column].name}, row {fmt.format(rowAt(picked.at) + 1)} · ⌘/Ctrl+C copies · Enter opens · Esc{/if}
+  </div>
+{/if}
+{#if picked && opened}
+  <div class="value" role="region" aria-label="The value of {columns[picked.column].name}, row {rowAt(picked.at) + 1}">
+    <div class="vhead">
+      <b>{columns[picked.column].name}</b><span class="type">{columns[picked.column].type}</span><span>row {fmt.format(rowAt(picked.at) + 1)}</span>
+      <span class="sp"></span>
+      <button type="button" onclick={copy}>{copied ? 'Copied' : 'Copy'}</button>
+      <button type="button" aria-label="Close the value" onclick={() => ((opened = false), grid?.focus())}>✕</button>
+    </div>
+    <!-- a long value scrolls: it takes focus so the keyboard can scroll it -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <pre tabindex="0" class:null={openedText === 'NULL'}>{openedText}</pre>
+  </div>
+{/if}
 {#if !done && proportional}
   <div class="more">
     {fmt.format(rowCount)} rows loaded; scroll down or ask for more.
@@ -297,8 +490,25 @@
   .row { display: flex; border-bottom: 1px solid var(--line); }
   .row:hover { background: var(--active); }
   .th, .td, .num { flex: none; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .th { display: flex; flex-direction: column; justify-content: center; border-right: 1px solid var(--line); }
-  .th.right { align-items: flex-end; }
+  .th { position: relative; padding: 0; border-right: 1px solid var(--line); }
+  .sortby { all: unset; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; width: 100%; height: 100%; padding: 0 10px; cursor: pointer; }
+  .th.right .sortby { align-items: flex-end; }
+  .sortby:hover .name { text-decoration: underline; text-decoration-color: var(--mute); }
+  .sortby:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
+  .arrow { color: var(--cell-on-bar); margin-right: 4px; }
+  /* the header's right edge: drag to resize the column */
+  .grip { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: col-resize; touch-action: none; }
+  .grip:hover { background: var(--cell-on-line); }
+  .td { cursor: cell; }
+  .td.picked { box-shadow: inset 0 0 0 2px var(--cell-on-bar); background: var(--cell-on-tint); }
+  .value { margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 13px; }
+  .vhead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+  .vhead .sp { flex: 1; }
+  .vhead button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+  .value pre { margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; outline: none; }
+  .value pre.null { color: var(--mute); font-style: italic; }
+  .value pre:focus-visible { box-shadow: inset 0 0 0 2px var(--kw); }
+  .pick { font-size: 12px; }
   .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .type { font: 11px var(--mono); color: var(--mute); }
   .td { line-height: 28px; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); }

@@ -66,7 +66,15 @@ An error underlines its place in the cell and says the line and column.
 
 The **Table** tab shows the rows, ten at a time to start: drag the handle under the table to make it taller (or
 focus it and use the arrow keys), double-click it to fit the rows. The cell keeps that height when it runs again.
-When columns are out of view, a shadow marks that edge and the line above says "(scroll →)". Only the rows and columns in view are drawn, and more rows are fetched as you
+When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
+
+Click a column's name to sort by it, again to reverse, a third time for the result's order. The sort is of the rows
+loaded in the page (all of them once the result is done; the line under the table says which), NULL last; the
+row numbers stay the result's. Drag the right edge of a column's header to make it wider or narrower, double-click
+it to fit the values. Click a value to pick it: the arrows move, Ctrl/⌘+C copies the value in full, Enter (or a
+double-click) opens it under the table, with JSON pretty-printed; Escape closes it.
+
+Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
 load millions of rows into the browser. Each column shows its type; NULL is shown in italics. A DOUBLE or REAL
 column shows the same number of decimals on every row, as many as its values need once rounded to 12 significant

@@ -259,6 +259,64 @@ test('a result starts ten rows high, grows by its handle, and says when columns 
   await expect(first.locator('.edge.left')).toHaveClass(/on/);
 });
 
+test('the loaded rows sort by a header, a column widens by its edge, a value is copied and opened', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(
+    first,
+    `SELECT * FROM (VALUES (1, 'pear', 3.5, '{"a": 1, "b": [2, 3]}'), (2, 'apple', NULL, 'x'), (3, 'fig', 1.25, 'y')) t(id, fruit, price, doc)`,
+  );
+  const grid = first.getByRole('table');
+  const firstCell = (column: number) => grid.locator('.row').first().locator('.td').nth(column);
+  const header = (name: string) => grid.getByRole('columnheader', { name: new RegExp(name) });
+
+  // sort: up, down, back; NULL stays last; the row numbers are the result's
+  await header('fruit').getByRole('button').click();
+  await expect(header('fruit')).toHaveAttribute('aria-sort', 'ascending');
+  await expect(firstCell(1)).toHaveText('apple');
+  await expect(grid.locator('.row').first().locator('.num')).toHaveText('2');
+  await expect(first.getByRole('status')).toContainText('Sorted by fruit ↑ in the page, all 3 rows');
+  await header('price').getByRole('button').click();
+  await header('price').getByRole('button').click();
+  await expect(header('price')).toHaveAttribute('aria-sort', 'descending');
+  await expect(firstCell(2)).toHaveText('3.50');
+  await expect(grid.locator('.row').last().locator('.td').nth(2)).toHaveText('NULL');
+  await header('price').getByRole('button').click();
+  await expect(header('price')).toHaveAttribute('aria-sort', 'none');
+  await expect(firstCell(1)).toHaveText('pear');
+
+  // resize a column by dragging its header's edge; a double-click fits it
+  const th = header('fruit');
+  const before = (await th.boundingBox())!.width;
+  const grip = (await th.locator('.grip').boundingBox())!;
+  await page.mouse.move(grip.x + 3, grip.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(grip.x + 123, grip.y + 10, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(async () => (await th.boundingBox())!.width).toBeGreaterThan(before + 100);
+  await th.locator('.grip').dblclick();
+  await expect.poll(async () => (await th.boundingBox())!.width).toBeLessThan(before + 20);
+
+  // pick a cell, move with the arrows, copy it, open it
+  await firstCell(0).click();
+  await expect(firstCell(0)).toHaveClass(/picked/);
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
+  await expect(firstCell(3)).toHaveClass(/picked/);
+  await page.keyboard.press('ControlOrMeta+c');
+  await expect(first.locator('.pick')).toContainText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('{"a": 1, "b": [2, 3]}');
+  await page.keyboard.press('Enter');
+  const value = first.getByRole('region', { name: /The value of doc, row 1/ });
+  await expect(value.locator('pre')).toHaveText('{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}');
+  await page.keyboard.press('Escape');
+  await expect(value).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(grid.locator('.picked')).toHaveCount(0);
+});
+
 test('the ⋯ menu changes, duplicates, clears and deletes a cell; a running cell shows it', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);
