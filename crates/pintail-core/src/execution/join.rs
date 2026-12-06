@@ -1885,6 +1885,8 @@ impl PhysicalJoin {
             return Ok(None);
         };
         loop {
+            // a partition's probe can give nothing for chunk after chunk, which the pipeline would not see
+            pintail_common::interrupt::check()?;
             if source.active.is_none() {
                 let pending = match &mut source.pending {
                     Some(pending) => pending,
@@ -2115,6 +2117,9 @@ impl PhysicalJoin {
             return Ok((result, OperatorResult::NeedMoreInput));
         }
         loop {
+            // a join that does not give its pairs (SEMI, ANTI, MARK) goes through all of them for one input chunk
+            // here: the query can stop between vectors of them
+            pintail_common::interrupt::check()?;
             let (left, right) = if let Some(index) = &build.range {
                 self.next_range_pairs(index, probe)
             } else if self.conditions.is_empty() {
@@ -2504,6 +2509,7 @@ impl PhysicalJoin {
         for row in candidates {
             let mut start = 0;
             while start < total {
+                pintail_common::interrupt::check()?;
                 let run = (total - start).min(pintail_common::STANDARD_VECTOR_SIZE);
                 let mut columns = Self::rows_of(&left, vec![row as u32; run]).columns().to_vec();
                 columns

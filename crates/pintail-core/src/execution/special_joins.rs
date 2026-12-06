@@ -529,6 +529,8 @@ impl PhysicalOperator for PhysicalMarkJoin {
         let rows = self.rows.lock();
         let mut output = DataChunk::new(&self.types);
         for row in 0..input.len() {
+            // each row goes through all build rows
+            pintail_common::interrupt::check()?;
             let mut values = row_values(input, row);
             values.push(match self.mark(input, row, &rows)? {
                 Some(found) => Value::boolean(found),
@@ -690,6 +692,7 @@ impl PhysicalOperator for PhysicalDelimJoin {
         let mut distinct = ColumnDataCollection::new(types);
         let mut seen = RowKeySet::default();
         for index in 0..left.chunk_count() {
+            pintail_common::interrupt::check()?;
             let chunk = left.chunk(index);
             let columns = self
                 .join
@@ -730,6 +733,8 @@ impl PhysicalOperator for PhysicalDelimJoin {
         let source = state.downcast_mut::<DelimJoinSource>().expect("delim join state");
         let left = self.left.lock();
         while source.chunk < left.chunk_count() {
+            // the join can give nothing for chunk after chunk, which the pipeline would not see
+            pintail_common::interrupt::check()?;
             let (output, result) = self
                 .join
                 .execute_stateful(left.chunk(source.chunk), &mut source.state)?;
