@@ -5,10 +5,10 @@
   import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type ExportFormat, type SqlError } from './api.svelte';
+  import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { remember } from './history';
-  import { newId } from './notebook';
+  import { cleanView, newId } from './notebook';
   import { busy, inTurn } from './turns';
 
   interface Props {
@@ -28,8 +28,13 @@
     foldSource?: boolean;
     foldOutput?: boolean;
     onfold?: (part: 'source' | 'output', folded: boolean) => void;
+    /** the tab and chart picked, as the file keeps them; read when the cell is made */
+    view?: CellView;
+    onview?: (view: CellView | undefined) => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview }: Props = $props();
+  // svelte-ignore state_referenced_locally
+  const opened = cleanView(view);
 
   type CellState =
     | { kind: 'idle' }
@@ -59,7 +64,7 @@
   let pageRows = 5000;
 
   // the result's tabs, and what the Chart and Plan tabs hold; they stay as they are over a run again
-  let tab = $state<'table' | 'chart' | 'plan'>('table');
+  let tab = $state<'table' | 'chart' | 'plan'>(opened?.tab ?? 'table');
   // ties each tab to its panel
   const uid = Math.random().toString(36).slice(2, 10);
   const tabOrder = ['table', 'chart', 'plan'] as const;
@@ -73,10 +78,20 @@
       e.key === 'ArrowRight' ? (at + 1) % n : e.key === 'ArrowLeft' ? (at + n - 1) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
     if (next < 0) return;
     e.preventDefault();
-    tab = order[next];
+    pickTab(order[next]);
     document.getElementById(`tab-${uid}-${tab}`)?.focus();
   }
-  let chartSpec = $state<ChartSpec | null>(null);
+  let chartSpec = $state<ChartSpec | null>(opened?.chart ?? null);
+  /** Shows a tab, and tells the notebook, which keeps it in the file. */
+  function pickTab(next: typeof tab) {
+    if (next === tab) return;
+    tab = next;
+    keepView();
+  }
+  function keepView() {
+    const v: CellView = { ...(tab !== 'table' ? { tab } : {}), ...(chartSpec ? { chart: chartSpec } : {}) };
+    onview?.(Object.keys(v).length ? v : undefined);
+  }
   type PlanState = { kind: 'none' } | { kind: 'loading'; analyze: boolean } | { kind: 'text'; text: string; analyze: boolean; sql: string } | { kind: 'error'; message: string };
   let plan = $state<PlanState>({ kind: 'none' });
   let exporting = $state<ExportFormat | null>(null);
@@ -481,7 +496,7 @@
                 aria-controls="panel-{uid}"
                 tabindex={tab === id ? 0 : -1}
                 class:on={tab === id}
-                onclick={() => (tab = id as typeof tab)}
+                onclick={() => pickTab(id as typeof tab)}
                 onkeydown={tabKeys}>{label}</button>
             {/each}
           </div>
@@ -510,7 +525,7 @@
           {#await chartView()}
             <p class="hint">Loading the chart…</p>
           {:then { default: ChartView }}
-            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => (chartSpec = s)} onloadall={loadAll} />
+            <ChartView table={cell.table} done={cell.done || cell.closed} loading={loadingMore} spec={chartSpec} onspec={(s) => ((chartSpec = s), keepView())} onloadall={loadAll} />
           {:catch e}
             <pre class="err">Can't load the chart: {(e as Error).message}</pre>
           {/await}

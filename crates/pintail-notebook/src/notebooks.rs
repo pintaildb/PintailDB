@@ -37,6 +37,10 @@ pub struct Cell {
     /// what of the cell is folded away in the page; left out of the file when nothing is
     #[serde(default, skip_serializing_if = "Collapsed::is_none")]
     pub collapsed: Collapsed,
+    /// how the page shows a SQL cell's result (the tab open, the chart's columns and kind): the page's to read, kept
+    /// as it was written; left out when the result shows as it does by default
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The parts of a cell folded away: its source, its output (a SQL cell's result).
@@ -275,6 +279,12 @@ impl Folder {
 pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
     let mut notebook: Notebook =
         serde_json::from_slice(bytes).map_err(|e| Refusal::Invalid(format!("not a notebook file: {e}")))?;
+    for cell in &mut notebook.cells {
+        // an empty view is the default one
+        if cell.view.as_ref().is_some_and(serde_json::Map::is_empty) {
+            cell.view = None;
+        }
+    }
     if notebook.format != FORMAT {
         return Err(Refusal::Invalid(format!(
             "a notebook of format {:?}; this version reads {FORMAT}",
@@ -413,6 +423,7 @@ mod tests {
                 kind: CellKind::Sql,
                 source: source.into(),
                 collapsed: Collapsed::default(),
+                view: None,
             }],
         }
     }
@@ -495,5 +506,28 @@ mod tests {
         let written = serde_json::to_string(&read).unwrap();
         assert!(written.contains(r#""collapsed":{"output":true}"#), "{written}");
         assert_eq!(written.matches("collapsed").count(), 1, "{written}");
+    }
+
+    #[test]
+    fn a_view_is_kept_as_written_and_left_out_when_none() {
+        let view = r#"{"tab":"chart","chart":{"x":0,"y":[1],"aggregate":"sum","kind":"line","of":"a\u0000b"}}"#;
+        let read = parse(
+            format!(
+                r#"{{"format":"pintail-notebook/1","cells":[{{"id":"a","kind":"sql","source":"SELECT 1","view":{view}}},{{"id":"b","kind":"sql","source":"SELECT 2","view":{{}}}}]}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let kept = read.cells[0].view.as_ref().unwrap();
+        assert_eq!(kept["tab"], "chart");
+        assert_eq!(kept["chart"]["y"][0], 1);
+        assert_eq!(read.cells[1].view, None);
+        let written = serde_json::to_string(&read).unwrap();
+        assert_eq!(written.matches("\"view\"").count(), 1, "{written}");
+        // a view that isn't an object is not a notebook file
+        assert!(
+            parse(br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"sql","source":"","view":"chart"}]}"#)
+                .is_err()
+        );
     }
 }

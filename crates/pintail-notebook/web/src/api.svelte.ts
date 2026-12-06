@@ -1,6 +1,7 @@
 // The notebook server's API. The token comes once in the URL the terminal prints (`?token=`); it is kept in
 // sessionStorage, taken out of the address bar, and sent as a bearer token on every request.
 
+import type { ChartSpec } from './chart';
 import { tableFromIPC, type Table } from 'apache-arrow';
 
 const KEY = 'pintail-notebook-token';
@@ -222,6 +223,13 @@ export interface NotebookCell {
   source: string;
   /** what is folded away in the page: the SQL, the result */
   collapsed?: { source?: boolean; output?: boolean };
+  /** how a SQL cell's result shows: the tab open (Table when missing), the chart picked (suggested when missing) */
+  view?: CellView;
+}
+
+export interface CellView {
+  tab?: 'chart' | 'plan';
+  chart?: ChartSpec;
 }
 
 export interface NotebookFile {
@@ -394,6 +402,21 @@ export async function getUntitled(): Promise<Untitled | null> {
 }
 
 /** Keeps the Untitled notebook; null forgets it. */
+/** The data files a cell reads by name, which a drop on the page takes. */
+export const DATA_FILES = ['csv', 'tsv', 'parquet', 'json', 'jsonl', 'ndjson'];
+
+/** Copies a data file dropped on the page into the notebook folder; answers the name a cell reads it by there (the
+ * file's own, or `name-2.csv` when another file has that name). */
+export async function addFile(file: File): Promise<string> {
+  const response = await send(`/files/${encodeURIComponent(file.name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  if (!response.ok) throw await failure(response);
+  return ((await response.json()) as { name: string }).name;
+}
+
 export async function putUntitled(untitled: Untitled | null): Promise<void> {
   const response = await send('/untitled', {
     method: 'PUT',

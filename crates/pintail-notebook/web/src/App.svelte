@@ -4,6 +4,8 @@
   import {
     ApiError,
     Conflict,
+    DATA_FILES,
+    addFile,
     cancelOnLeave,
     connection,
     deleteNotebook,
@@ -163,6 +165,11 @@
     window.addEventListener('pagehide', cancelOnLeave);
     window.addEventListener('pagehide', untitledOnLeave);
     window.addEventListener('click', closeMenu);
+    // capture: a file dropped on an editor would else go into its text
+    window.addEventListener('dragenter', dragEnter, true);
+    window.addEventListener('dragover', dragOver, true);
+    window.addEventListener('dragleave', dragLeave, true);
+    window.addEventListener('drop', dropFiles, true);
     narrowQuery.addEventListener('change', narrowed);
     // notebooks made or deleted outside the page (another editor, git pull), and queries run in another notebook,
     // show when you come back to it, and every half minute while it is in view
@@ -186,6 +193,10 @@
       window.removeEventListener('pagehide', cancelOnLeave);
       window.removeEventListener('pagehide', untitledOnLeave);
       window.removeEventListener('click', closeMenu);
+      window.removeEventListener('dragenter', dragEnter, true);
+      window.removeEventListener('dragover', dragOver, true);
+      window.removeEventListener('dragleave', dragLeave, true);
+      window.removeEventListener('drop', dropFiles, true);
       narrowQuery.removeEventListener('change', narrowed);
     };
   });
@@ -783,6 +794,56 @@
     refs[cell.id]?.run?.();
   }
 
+  // A data file dragged over the page: dropped, it is copied into the notebook folder and a cell after the one you are
+  // in reads it. The browser gives the file's bytes, not where it is on disk.
+  let dropping = $state(false);
+  let dragDepth = 0;
+  const carriesFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+  function dragEnter(e: DragEvent) {
+    if (!carriesFiles(e)) return;
+    dragDepth++;
+    dropping = true;
+  }
+  function dragOver(e: DragEvent) {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = conn.kind === 'ready' ? 'copy' : 'none';
+  }
+  function dragLeave(e: DragEvent) {
+    if (!carriesFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (!dragDepth) dropping = false;
+  }
+  async function dropFiles(e: DragEvent) {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepth = 0;
+    dropping = false;
+    if (conn.kind !== 'ready') return;
+    const files = [...(e.dataTransfer?.files ?? [])];
+    const extension = (f: File) => f.name.slice(f.name.lastIndexOf('.') + 1).toLowerCase();
+    const taken = files.filter((f) => f.name.includes('.') && DATA_FILES.includes(extension(f)));
+    const left = files.length - taken.length;
+    if (!taken.length) {
+      showToast(`Drop a CSV, TSV, Parquet or JSON file to query it${left ? '; that is not one' : ''}.`);
+      return;
+    }
+    for (const file of taken) {
+      showToast(`Copying ${file.name} into the notebook folder…`);
+      try {
+        const name = await addFile(file);
+        showToast(name === file.name ? `${name} is in the notebook folder.` : `Kept as ${name}: another ${file.name} is in the notebook folder.`);
+        await queryTable(`SELECT * FROM '${name}' LIMIT 100`);
+      } catch (err) {
+        showToast(`Can't take ${file.name}: ${(err as Error).message}`);
+        return;
+      }
+    }
+    if (left) showToast(`${left} ${left === 1 ? 'file was' : 'files were'} left out: only CSV, TSV, Parquet and JSON files are queried.`);
+  }
+
   /** A name from the schema tree goes into the SQL cell being edited, or into a new one. */
   function insertName(text: string) {
     const cell = focused ? cells.find((c) => c.id === focused) : undefined;
@@ -1042,6 +1103,9 @@
     />
   {/if}
 
+  {#if dropping}
+    <div class="dropping" aria-hidden="true"><p>Drop a CSV, Parquet or JSON file to query it</p></div>
+  {/if}
   <main class="cells" id="cells" tabindex="-1">
     {#if connection.refused}
       <div class="banner warn" role="alert">
@@ -1104,6 +1168,11 @@
               foldOutput={!!cell.collapsed?.output}
               onfold={(part, folded) => {
                 cell.collapsed = { ...cell.collapsed, [part]: folded };
+                changed();
+              }}
+              view={cell.view}
+              onview={(v) => {
+                cell.view = v;
                 changed();
               }}
               onrunning={(r) => {
@@ -1328,6 +1397,8 @@
   .banner span { flex: 1; min-width: 20ch; }
   .err { background: var(--errbg); color: var(--err); border-radius: 8px; padding: 12px 14px; }
   .status { grid-column: 1 / -1; display: flex; gap: 16px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
+  .dropping { position: fixed; inset: 8px; z-index: 30; pointer-events: none; border: 2px dashed var(--cell-on-bar); border-radius: 14px; background: color-mix(in srgb, var(--cell-on-tint) 70%, transparent); display: grid; place-items: center; }
+  .dropping p { margin: 0; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; font-size: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }
   /* the accent on the toast's dark (light, in dark mode) background: kept readable in both */
   .toast button { background: none; border: 0; color: light-dark(#7fe3b8, #0b6b45); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }

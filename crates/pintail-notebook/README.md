@@ -67,7 +67,8 @@ editor completes table and column names (after `t.` the columns of `t`) and func
 
 A result has three tabs:
 
-- **Table**: the rows.
+- **Table**: the rows. **Filter rows** keeps the loaded rows whose text has what is typed, in any column or one;
+  a header sorts them. Both work on the rows in the page, not by running SQL again.
 - **Chart**: a FacetViz chart of the rows the cell has loaded. Pick the x column, one or more number columns, a
   column to split into one series per value, an aggregate over equal x values (sum, avg, count, min, max, or none),
   and the kind (column, bar, line, area, scatter, pie; auto picks a line for dates, columns for text). A series is
@@ -75,6 +76,14 @@ A result has three tabs:
   of the result first (up to 1,000,000 rows). FacetViz is loaded the first time a chart is shown.
 - **Plan**: `EXPLAIN` of the cell's last statement, or `EXPLAIN ANALYZE`, which runs it again and shows the time and
   rows of each operator.
+
+The tab open and the chart picked are kept in the notebook file as the cell's `view` (opaque to the server, checked
+by the page when it reads it).
+
+A data file dragged onto the page (CSV, TSV, Parquet, JSON) is sent to `PUT /api/files/{name}`, which writes it
+into the notebook folder (under a hidden name first, then linked to its own name, or `name-2.csv` when that is
+taken by other bytes, so nothing is written over); a new cell then runs `SELECT * FROM 'name' LIMIT 100`. The
+browser gives a dropped file's bytes, never its path, so a copy is the only way the server can read it.
 
 **Export** writes the whole result of the cell's last statement to CSV (with a header), Parquet or JSON lines with
 `COPY`, in a folder of the server's own under the system's temporary folder (mode 700). The browser fetches the file
@@ -189,6 +198,7 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `PUT /api/history` `{"entries"}` | keeps this list (one taken out, cleared, or moved from a browser); the list |
 | `GET /api/untitled` | the Untitled notebook as last kept (`{"untitled": {"cells", "at"}}`, or `null`) |
 | `PUT /api/untitled` `{"untitled"}` | keeps it; `null` forgets it |
+| `PUT /api/files/{name}` | the body, a CSV, TSV, Parquet or JSON file, kept in the notebook folder (at most 4 GiB); `{"name"}`, the name it has there |
 | `GET /download/{ticket}` | an export, as an attachment, once; the ticket is the secret, as a link can't send the token |
 | anything else | a file of the web app; a path without an extension gets `index.html` |
 

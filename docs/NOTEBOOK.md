@@ -72,6 +72,11 @@ The **Table** tab shows the rows, ten at a time to start: drag the handle under 
 focus it and use the arrow keys), double-click it to fit the rows. The cell keeps that height when it runs again.
 When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
 
+**Filter rows** above the table keeps the rows that have what you type (upper and lower case alike), in any column
+or the one picked beside it; NULL never matches. Like the sort, it looks through the rows loaded in the page: the
+line under the table says how many of them match, with **Load more** while the result has more rows. Escape clears
+it.
+
 Click a column's name to sort by it, again to reverse, a third time for the result's order. The sort is of the rows
 loaded in the page (all of them once the result is done; the line under the table says which), NULL last; the
 row numbers stay the result's. Drag the right edge of a column's header to make it wider or narrower, double-click
@@ -109,6 +114,10 @@ chart says when. When the result isn't all loaded, sums and counts are of the ro
 the chart says so. **Load all rows** fetches the rest of the result first (up to 1,000,000 rows). For more than
 that, aggregate in SQL and chart the result. Series keep their colours when the theme changes.
 
+The notebook file keeps the tab a cell has open (Chart or Plan) and the chart you picked, so the cell shows them
+again when it runs after the notebook is opened. A chart picked for other columns than the result has now is left
+for the one suggested.
+
 The **Plan** tab shows the plan of the cell's last statement. **Explain** plans it, and **Explain analyze** runs it
 again and shows the time and rows of each step.
 
@@ -116,6 +125,15 @@ again and shows the time and rows of each step.
 (`.jsonl`). It runs the statement again with `COPY`, so it isn't limited to the rows on screen. Only a query
 (SELECT, FROM, VALUES, WITH, SHOW, DESCRIBE, SUMMARIZE, PIVOT) has rows to export, chart or explain analyze; a
 statement such as INSERT shows its row count.
+
+## Data files
+
+Drag a CSV, TSV, Parquet or JSON file from your desktop onto the page: it is copied into the notebook folder, and a
+new cell after the one you are in queries it, `SELECT * FROM 'sales.csv' LIMIT 100`, and runs. The browser hands the
+page a file's contents, not where it is on disk, which is why the notebook keeps a copy beside it: the notebook
+then reads it wherever it is opened. Dropping the same file again uses the copy there; another file of that name is
+kept as `sales-2.csv`. A file in the folder is never written over. The most taken is 4 GiB; for larger files, or to
+read a file where it is, write its path in a cell.
 
 ## Tables and completion
 
@@ -145,7 +163,11 @@ A `.pnb` file is JSON:
 {
   "format": "pintail-notebook/1",
   "database": "sales.db",
-  "cells": [{ "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } }]
+  "cells": [
+    { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
+    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t",
+      "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } }
+  ]
 }
 ```
 
@@ -153,7 +175,9 @@ The `database` is the one the notebook was saved with: a path relative to the no
 or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has another
 database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved; run
 the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
-is, and older files without it open unfolded.
+is, and older files without it open unfolded. A cell's `view` is the tab and chart it shows (see Results): columns by
+their place in the result, and `of` the column names they were picked for. It is left out when the cell shows its
+table as it does at first.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
 header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your

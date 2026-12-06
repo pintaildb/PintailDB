@@ -1,6 +1,7 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, NotebookCell, NotebookFile } from './api.svelte';
+import type { CellKind, CellView, NotebookCell, NotebookFile } from './api.svelte';
+import type { Aggregate, ChartKind, Stack } from './chart';
 
 export function newId(): string {
   const bytes = new Uint8Array(6);
@@ -18,12 +19,51 @@ export function toFile(cells: NotebookCell[], database: string | null = null): N
   return {
     format: 'pintail-notebook/1',
     database,
-    cells: cells.map(({ id, kind, source, collapsed }) => {
+    cells: cells.map(({ id, kind, source, collapsed, view }) => {
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
-      return Object.keys(folded).length ? { id, kind, source, collapsed: folded } : { id, kind, source };
+      const shown = kind === 'sql' ? cleanView(view) : null;
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}) };
     }),
   };
+}
+
+const AGGREGATES = ['none', 'sum', 'avg', 'count', 'min', 'max'];
+const KINDS = ['auto', 'column', 'bar', 'line', 'area', 'scatter', 'pie'];
+const STACKS = ['none', 'normal', 'percent'];
+
+/** A cell's view as far as it makes sense (a file may have been written by hand, or by a later version): the parts
+ * that don't are dropped, and null when nothing is left. */
+export function cleanView(view: unknown): CellView | null {
+  if (!view || typeof view !== 'object') return null;
+  const v = view as Record<string, unknown>;
+  const out: CellView = {};
+  if (v.tab === 'chart' || v.tab === 'plan') out.tab = v.tab;
+  const c = v.chart as Record<string, unknown> | undefined;
+  const place = (n: unknown) => Number.isInteger(n) && (n as number) >= 0;
+  if (
+    c &&
+    typeof c === 'object' &&
+    place(c.x) &&
+    Array.isArray(c.y) &&
+    c.y.every(place) &&
+    AGGREGATES.includes(c.aggregate as string) &&
+    KINDS.includes(c.kind as string) &&
+    typeof c.of === 'string' &&
+    (c.by === undefined || c.by === null || place(c.by)) &&
+    (c.stack === undefined || STACKS.includes(c.stack as string))
+  ) {
+    out.chart = {
+      x: c.x as number,
+      y: c.y as number[],
+      aggregate: c.aggregate as Aggregate,
+      kind: c.kind as ChartKind,
+      by: (c.by as number | null | undefined) ?? null,
+      ...(c.stack ? { stack: c.stack as Stack } : {}),
+      of: c.of,
+    };
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 /** A path the server takes: ends in .pnb, no leading slash, no `..`. */

@@ -14,7 +14,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use clap::Parser;
 use kernel::{Failure, Kernel, Page};
 use pintail::Database;
@@ -30,6 +30,7 @@ pub mod kernel;
 mod location;
 pub mod notebooks;
 pub mod state;
+mod upload;
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"));
@@ -375,6 +376,11 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/export", post(export))
         .route("/history", get(read_history).post(add_history).put(replace_history))
         .route("/untitled", get(read_untitled).put(keep_untitled))
+        // a data file is far larger than a notebook: its own limit, checked as it is written
+        .route(
+            "/files/{name}",
+            put(add_file).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "no such API route") })
         .route_layer(middleware::from_fn_with_state(app.clone(), require_token));
     Router::new()
@@ -393,6 +399,53 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
 
 /// The largest notebook a save may send.
 const MAX_NOTEBOOK_BYTES: usize = 16 * 1024 * 1024;
+
+/// `PUT /api/files/{name}`: keeps the body, a data file dropped on the page, in the notebook folder (see [`upload`]);
+/// answers `{"name": ...}`, the name a cell reads it by.
+async fn add_file(State(app): State<Arc<App>>, Path(name): Path<String>, body: axum::body::Body) -> Response {
+    if let Err(message) = upload::check_name(&name) {
+        return error(StatusCode::BAD_REQUEST, &message);
+    }
+    let dir = app.folder.root().to_path_buf();
+    let temporary = upload::temporary(&dir);
+    if let Err((status, message)) = write_body(&temporary, body).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return error(status, &message);
+    }
+    match tokio::task::spawn_blocking(move || upload::place(&dir, &temporary, &name)).await {
+        Ok(Ok(name)) => Json(serde_json::json!({ "name": name })).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("can't keep the file: {e}")),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "keeping the file failed"),
+    }
+}
+
+/// Writes a request's body to a new file, up to [`upload::MAX_BYTES`].
+async fn write_body(file: &FilePath, body: axum::body::Body) -> Result<(), (StatusCode, String)> {
+    use axum::body::HttpBody;
+    use tokio::io::AsyncWriteExt;
+    let failed = |e: std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("can't write the file: {e}"));
+    let mut out = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+        .await
+        .map_err(failed)?;
+    let mut body = std::pin::pin!(body);
+    let mut total = 0u64;
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let frame = frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the file didn't arrive whole: {e}")))?;
+        let Ok(data) = frame.into_data() else { continue };
+        total += data.len() as u64;
+        if total > upload::MAX_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("a file of at most {} GiB", upload::MAX_BYTES >> 30),
+            ));
+        }
+        out.write_all(&data).await.map_err(failed)?;
+    }
+    out.flush().await.map_err(failed)
+}
 
 /// `GET /api/notebooks`: the notebooks in the folder, newest first.
 async fn list_notebooks(State(app): State<Arc<App>>) -> Response {

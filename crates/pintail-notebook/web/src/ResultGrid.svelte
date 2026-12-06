@@ -133,7 +133,7 @@
   // Sorting, in the page: the rows loaded so far, by one column; NULL last either way. `order` maps the row
   // shown at a place to the row of the result.
   let sort = $state<{ column: number; descending: boolean } | null>(null);
-  const order = $derived.by((): number[] | null => {
+  const sortOrder = $derived.by((): number[] | null => {
     if (!sort || sort.column >= columns.length) return null;
     const { column, descending } = sort;
     const c = columns[column];
@@ -162,6 +162,48 @@
       return d === 0 ? a - b : d * by;
     });
   });
+  // Filtering, in the page too: the rows loaded whose text has the words typed in it, in any column or the one
+  // picked; case aside, NULL never matches. The typing settles for a moment before the rows are looked through.
+  let filterTyped = $state('');
+  let filter = $state('');
+  let filterColumn = $state(-1);
+  let filterTimer: ReturnType<typeof setTimeout> | undefined;
+  function typeFilter(value: string) {
+    filterTyped = value;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => setFilter(value), value ? 150 : 0);
+  }
+  function setFilter(value: string) {
+    clearTimeout(filterTimer);
+    filterTyped = value;
+    filter = value.trim().toLowerCase();
+    selected = null;
+    if (grid) grid.scrollTop = 0;
+  }
+  const filtering = $derived(filter !== '');
+  const order = $derived.by((): number[] | null => {
+    if (!filter) return sortOrder;
+    const wanted = filterColumn >= 0 && filterColumn < columns.length ? [filterColumn] : columns.map((_, i) => i);
+    const keep = new Uint8Array(rowCount);
+    table.batches.forEach((batch, chunk) => {
+      const at = starts[chunk];
+      for (const ci of wanted) {
+        const data = batch.data.children[ci];
+        const c = columns[ci];
+        for (let i = 0; i < batch.numRows; i++) {
+          if (keep[at + i] || !data.getValid(i)) continue;
+          const t = c.text(data, i);
+          if (t !== null && t.toLowerCase().includes(filter)) keep[at + i] = 1;
+        }
+      }
+    });
+    const out: number[] = [];
+    if (sortOrder) for (const r of sortOrder) keep[r] && out.push(r);
+    else for (let r = 0; r < rowCount; r++) if (keep[r]) out.push(r);
+    return out;
+  });
+  // the rows shown: all those loaded, or the ones the filter keeps
+  const shownCount = $derived(order ? order.length : rowCount);
   /** the row of the result shown at place `at` */
   const rowAt = (at: number) => (order ? order[at] : at);
   /** none, then up, then down, then none again */
@@ -205,7 +247,7 @@
   let opened = $state(false);
   let copied = $state(false);
   let grid = $state<HTMLDivElement>();
-  const picked = $derived(selected && selected.at < rowCount && selected.column < columns.length ? selected : null);
+  const picked = $derived(selected && selected.at < shownCount && selected.column < columns.length ? selected : null);
   function pick(at: number, column: number) {
     selected = { at, column };
     reveal(at, column);
@@ -247,7 +289,7 @@
     if (move[e.key]) {
       e.preventDefault();
       const [dr, dc] = move[e.key];
-      pick(Math.max(0, Math.min(rowCount - 1, at + dr)), Math.max(0, Math.min(columns.length - 1, column + dc)));
+      pick(Math.max(0, Math.min(shownCount - 1, at + dr)), Math.max(0, Math.min(columns.length - 1, column + dc)));
     } else if (e.key === 'Enter') {
       e.preventDefault();
       opened = true;
@@ -293,7 +335,7 @@
   });
   const shownColumns = $derived(Array.from({ length: lastColumn - firstColumn }, (_, i) => firstColumn + i));
   // the height that shows every row
-  const fit = $derived(HEAD + Math.max(rowCount, 1) * ROW + 2);
+  const fit = $derived(HEAD + Math.max(shownCount, 1) * ROW + 2);
   const height = $derived(Math.min(fit, chosen ?? DEFAULT_HEIGHT));
   // the tallest the handle makes it: every row, but no taller than the window
   const tallest = () => Math.max(MIN_HEIGHT, Math.min(fit, window.innerHeight - 120));
@@ -317,16 +359,16 @@
     e.preventDefault();
     resize(to);
   }
-  const bodyHeight = $derived(Math.min(rowCount * ROW, MAX_SCROLL));
+  const bodyHeight = $derived(Math.min(shownCount * ROW, MAX_SCROLL));
   // the row at the top of the view, fractional; one pixel a pixel until the rows outgrow MAX_SCROLL
   const topRow = $derived.by(() => {
-    if (rowCount * ROW <= MAX_SCROLL) return scrollTop / ROW;
+    if (shownCount * ROW <= MAX_SCROLL) return scrollTop / ROW;
     const view = height - HEAD;
     const range = Math.max(1, bodyHeight + HEAD - height);
-    return Math.min(1, scrollTop / range) * Math.max(0, rowCount - view / ROW);
+    return Math.min(1, scrollTop / range) * Math.max(0, shownCount - view / ROW);
   });
   const first = $derived(Math.max(0, Math.floor(topRow) - OVERSCAN));
-  const last = $derived(Math.min(rowCount, Math.ceil(topRow + height / ROW) + OVERSCAN));
+  const last = $derived(Math.min(shownCount, Math.ceil(topRow + height / ROW) + OVERSCAN));
   // where the first drawn row goes, so that row topRow sits at the top of the view
   const offset = $derived(scrollTop - (topRow - first) * ROW);
   const visible = $derived(Array.from({ length: Math.max(0, last - first) }, (_, i) => first + i));
@@ -340,9 +382,11 @@
     hiddenRight = n;
   });
 
-  const proportional = $derived(rowCount * ROW > MAX_SCROLL);
+  const proportional = $derived(shownCount * ROW > MAX_SCROLL);
   $effect(() => {
-    if (done || loading || last < rowCount - 400) return;
+    // a filter looks through the rows loaded: more are asked for with the button, not by scrolling, which could
+    // read the whole result looking for rows that match
+    if (done || loading || filtering || last < rowCount - 400) return;
     if (proportional && !scrolled) return;
     scrolled = false;
     onmore();
@@ -350,6 +394,30 @@
 </script>
 
 <div class="wrap">
+{#if rowCount > 1 || filtering}
+  <div class="filter" role="search">
+    <input
+      type="search"
+      placeholder="Filter rows"
+      aria-label="Filter the rows loaded"
+      value={filterTyped}
+      oninput={(e) => typeFilter(e.currentTarget.value)}
+      onkeydown={(e) => {
+        if (e.key === 'Escape' && filterTyped) {
+          e.preventDefault();
+          e.stopPropagation();
+          setFilter('');
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          setFilter(filterTyped);
+        }
+      }} />
+    <select aria-label="Filter in" value={filterColumn} onchange={(e) => ((filterColumn = Number(e.currentTarget.value)), (selected = null))}>
+      <option value={-1}>any column</option>
+      {#each columns as c, i (i)}<option value={i}>{c.name}</option>{/each}
+    </select>
+  </div>
+{/if}
 <div class="frame">
 <!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End), and
      moves the picked cell with the arrows; its cells are picked with a click and need no focus of their own -->
@@ -366,7 +434,7 @@
     scrollTop = grid.scrollTop;
     scrollLeft = grid.scrollLeft;
   }}
-  role="table" aria-label={label} aria-rowcount={rowCount + 1} aria-colcount={columns.length + 1} tabindex="0">
+  role="table" aria-label={label} aria-rowcount={shownCount + 1} aria-colcount={columns.length + 1} tabindex="0">
   <div class="inner" style:width="{totalWidth}px" style:height="{HEAD + bodyHeight}px">
     <div class="head" style:height="{HEAD}px" role="row" aria-rowindex="1">
       <div class="num" style:width="{numberWidth}px" role="columnheader" aria-colindex="1"><span class="sr">Row</span></div>
@@ -448,7 +516,14 @@
     onkeydown={handleKeys}></div>
 {/if}
 </div>
-{#if sort && order}
+{#if filtering}
+  <div class="more" role="status">
+    {fmt.format(shownCount)} of {done ? `the ${fmt.format(rowCount)} rows` : `the ${fmt.format(rowCount)} rows loaded so far`} {shownCount === 1 ? 'has' : 'have'} “{filterTyped.trim()}”{filterColumn >= 0 && filterColumn < columns.length ? ` in ${columns[filterColumn].name}` : ''}.
+    {#if !done}<button type="button" onclick={onmore} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button>{/if}
+    <button type="button" onclick={() => setFilter('')}>Clear filter</button>
+  </div>
+{/if}
+{#if sort && sortOrder}
   <div class="more" role="status">
     Sorted by {columns[sort.column].name} {sort.descending ? '↓' : '↑'} in the page, {done ? `all ${fmt.format(rowCount)} rows` : `the ${fmt.format(rowCount)} rows loaded so far`}.
     <button type="button" onclick={() => ((sort = null), (selected = null))}>Clear sort</button>
@@ -472,7 +547,7 @@
     <pre tabindex="0" class:null={openedText === 'NULL'}>{openedText}</pre>
   </div>
 {/if}
-{#if !done && proportional}
+{#if !done && proportional && !filtering}
   <div class="more">
     {fmt.format(rowCount)} rows loaded; scroll down or ask for more.
     <button type="button" onclick={onmore} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button>
@@ -480,7 +555,11 @@
 {/if}
 
 <style>
-  .wrap { width: fit-content; max-width: 100%; }
+  .wrap { width: fit-content; max-width: 100%; min-width: min(100%, 420px); }
+  .filter { display: flex; gap: 6px; margin-bottom: 6px; }
+  .filter input { flex: 1; min-width: 0; max-width: 320px; font: 13px Inter, system-ui, sans-serif; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  .filter select { font: 13px Inter, system-ui, sans-serif; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); max-width: 180px; }
+  .filter input:focus-visible, .filter select:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .frame { position: relative; }
   .grid { width: fit-content; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
   .grid:focus-visible { border-color: var(--ink); }

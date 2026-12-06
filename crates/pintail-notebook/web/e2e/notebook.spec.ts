@@ -752,3 +752,93 @@ test('a stopped query is not an error in History, and a statement says what it d
   await runIn(first, 'CREATE OR REPLACE TEMP TABLE h AS SELECT * FROM range(1234)');
   await expect(page.locator('.hist li').first()).toContainText('1,234 rows changed');
 });
+
+test('the file keeps the tab open and the chart picked, and opens with them', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-view');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-view.pnb');
+  const first = cell(page, 0);
+  await runIn(first, "SELECT * FROM (VALUES ('a', 1, 10), ('b', 2, 20), ('c', 3, 30)) t(k, n, m)");
+  await first.getByRole('tab', { name: 'Chart' }).click();
+  await first.getByRole('combobox', { name: 'Chart' }).selectOption('line');
+  await first.getByRole('button', { name: 'm', exact: true }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-view.pnb`;
+  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].view?.chart?.kind).toBe('line');
+  const view = JSON.parse(readFileSync(path, 'utf8')).cells[0].view;
+  expect(view.tab).toBe('chart');
+  expect(view.chart.y).toEqual([1, 2]);
+
+  // opened again and run: the Chart tab, a line of n and m
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-view.pnb');
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(first.getByRole('tab', { name: 'Chart' })).toHaveAttribute('aria-selected', 'true');
+  await expect(first.getByRole('combobox', { name: 'Chart' })).toHaveValue('line');
+  await expect(first.getByRole('button', { name: 'm', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  // back to Table: the tab is no longer kept, the chart still is
+  await first.getByRole('tab', { name: 'Table' }).click();
+  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].view?.tab ?? 'table').toBe('table');
+  expect(JSON.parse(readFileSync(path, 'utf8')).cells[0].view.chart.kind).toBe('line');
+});
+
+test('the filter box keeps the loaded rows that have the text, in any column or one', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT range AS n, CASE WHEN range % 10 = 3 THEN 'three' ELSE 'other' END AS word FROM range(100)");
+  const filter = first.getByRole('searchbox', { name: 'Filter the rows loaded' });
+  await filter.fill('THREE');
+  await expect(first.locator('.more[role=status]')).toContainText('10 of the 100 rows have “THREE”');
+  await expect(first.locator('.row').first().locator('.num')).toHaveText('4');
+  // in n only: 3, 13, 23, … 93, and 30 to 39
+  await first.getByRole('combobox', { name: 'Filter in' }).selectOption({ label: 'n' });
+  await filter.fill('3');
+  await expect(first.locator('.more[role=status]')).toContainText('19 of the 100 rows have “3” in n');
+  // with a sort: the matches in its order
+  await first.getByRole('button', { name: /^n BIGINT/ }).click();
+  await first.getByRole('button', { name: /^n BIGINT/ }).click();
+  await expect(first.locator('.row').first().locator('.num')).toHaveText('94');
+  await filter.press('Escape');
+  await expect(filter).toHaveValue('');
+  await expect(first.locator('.more[role=status]').filter({ hasText: 'have' })).toHaveCount(0);
+});
+
+test('a data file dropped on the page goes into the notebook folder and a cell reads it', async ({ page }) => {
+  await open(page);
+  const csv = 'city,people\nPune,7\nLeeds,8\n';
+  const drop = async (name: string, text: string) => {
+    const transfer = await page.evaluateHandle(
+      ([name, text]) => {
+        const t = new DataTransfer();
+        t.items.add(new File([text], name, { type: 'text/csv' }));
+        return t;
+      },
+      [name, text],
+    );
+    await page.locator('main#cells').dispatchEvent('dragenter', { dataTransfer: transfer });
+    await expect(page.locator('.dropping')).toBeVisible();
+    await page.locator('main#cells').dispatchEvent('drop', { dataTransfer: transfer });
+    await expect(page.locator('.dropping')).toHaveCount(0);
+  };
+  const cells = page.locator('section.cell');
+  const before = await cells.count();
+  await drop('e2e-cities.csv', csv);
+  await expect(cells).toHaveCount(before + 1);
+  const added = cells.filter({ hasText: "'e2e-cities.csv'" });
+  await expect(meta(added)).toContainText('2 rows');
+  await expect(added.locator('.cm-content')).toHaveText("SELECT * FROM 'e2e-cities.csv' LIMIT 100");
+  expect(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-cities.csv`, 'utf8')).toBe(csv);
+  // the same file again is read where it is; another of that name is kept beside it
+  await drop('e2e-cities.csv', csv);
+  await expect(cells).toHaveCount(before + 2);
+  await expect(cells.filter({ hasText: "'e2e-cities.csv'" })).toHaveCount(2);
+  await drop('e2e-cities.csv', 'city,people\nOslo,1\n');
+  await expect(page.locator('.toast')).toContainText('Kept as e2e-cities-2.csv');
+  await expect(meta(cells.filter({ hasText: "'e2e-cities-2.csv'" }))).toContainText('1 row');
+  // not a data file: said, and no cell
+  await drop('notes.txt', 'hello');
+  await expect(page.locator('.toast')).toContainText('Drop a CSV, TSV, Parquet or JSON file');
+  await expect(cells).toHaveCount(before + 3);
+});

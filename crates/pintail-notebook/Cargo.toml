@@ -17,7 +17,7 @@ pintail.workspace = true
 pintail-common.workspace = true
 clap.workspace = true
 ring.workspace = true
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs", "io-util"] }
 # an export streamed to the browser from its file
 tokio-util = { version = "0.7", features = ["io"] }
 serde = { version = "1", features = ["derive"] }

@@ -52,8 +52,10 @@ async fn request(
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream.write_all(body.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).await.unwrap();
+    // rows come as Arrow, not text
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
     let status = raw[9..12].parse().unwrap();
     let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
@@ -447,4 +449,62 @@ async fn history_and_untitled_are_kept_for_every_notebook() {
     let (status, _) = request(three, "GET", "/api/history", None).await;
     assert_eq!(status, 404);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Sends `body` as a file to `PUT /api/files/{name}`.
+async fn put_file(address: SocketAddr, name: &str, body: &[u8]) -> (u16, serde_json::Value) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "PUT /api/files/{name} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: \
+         application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        address.port(),
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).await.unwrap();
+    let status = raw[9..12].parse().unwrap();
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(serde_json::Value::Null))
+}
+
+#[tokio::test]
+async fn a_dropped_file_is_kept_in_the_folder_and_read_by_its_name() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    // larger than a notebook may be, which this route allows
+    let mut csv = String::from("n,word\n");
+    for i in 0..2_000_000 {
+        csv.push_str(&format!("{i},w{}\n", i % 7));
+    }
+    assert!(csv.len() > 16 * 1024 * 1024);
+    let (status, answer) = put_file(address, "big.csv", csv.as_bytes()).await;
+    assert_eq!((status, answer["name"].as_str()), (200, Some("big.csv")), "{answer}");
+    assert_eq!(std::fs::read_to_string(dir.join("big.csv")).unwrap(), csv);
+    // the same bytes again: the same file; others: the next name
+    let (_, again) = put_file(address, "big.csv", csv.as_bytes()).await;
+    assert_eq!(again["name"], "big.csv");
+    let (_, other) = put_file(address, "big.csv", b"n\n1\n").await;
+    assert_eq!(other["name"], "big-2.csv");
+    // a cell reads it by its name, from the notebook folder
+    let (status, _) = request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": "SELECT count(*) FROM 'big-2.csv'", "rows": 10, "run": "r1" })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    // only plain names of data files; no temporary file is left behind
+    for bad in ["notes.txt", ".hidden.csv", "..%2Fup.csv", "it's.csv"] {
+        let (status, _) = put_file(address, bad, b"x").await;
+        assert_eq!(status, 400, "{bad}");
+    }
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".part")), "{names:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
