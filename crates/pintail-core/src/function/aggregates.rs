@@ -2191,9 +2191,34 @@ enum ClusteredLayout {
 impl ClusteredRows {
     /// For rows `0..ids.len()` of groups `ids`, where there are few groups for the rows: none where there are more
     /// than a quarter as many as rows, or more than [`LOCAL_SUM_GROUPS`].
-    pub fn new(ids: &[usize], groups: usize) -> Option<Self> {
+    pub fn new<G: Copy + Into<usize>>(ids: &[G], groups: usize) -> Option<Self> {
         if groups == 0 || groups > LOCAL_SUM_GROUPS || groups * 4 > ids.len() {
             return None;
+        }
+        if groups <= DIRECT_GROUPS {
+            // the group of each row as a byte, counted in banks on the stack
+            let mut banks = [[0u32; DIRECT_GROUPS]; 4];
+            let mut direct = Vec::with_capacity(ids.len());
+            let mut four = ids.chunks_exact(4);
+            for ids in four.by_ref() {
+                for bank in 0..4 {
+                    let group = ids[bank].into() % DIRECT_GROUPS;
+                    banks[bank][group] += 1;
+                    direct.push(group as u8);
+                }
+            }
+            for &group in four.remainder() {
+                let group = group.into() % DIRECT_GROUPS;
+                banks[0][group] += 1;
+                direct.push(group as u8);
+            }
+            let counts = (0..groups)
+                .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+                .collect();
+            return Some(Self {
+                counts,
+                layout: ClusteredLayout::Direct(direct),
+            });
         }
         // counted in turn in one of four banks: rows of a group often come in runs, and an increment would otherwise
         // wait for the one of the row before
@@ -2206,22 +2231,15 @@ impl ClusteredRows {
         let mut four = ids.chunks_exact(4);
         for ids in four.by_ref() {
             for bank in 0..4 {
-                banks[bank][ids[bank]] += 1;
+                banks[bank][ids[bank].into()] += 1;
             }
         }
         for &group in four.remainder() {
-            banks[0][group] += 1;
+            banks[0][group.into()] += 1;
         }
         let counts: Vec<u32> = (0..groups)
             .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
             .collect();
-        if groups <= DIRECT_GROUPS {
-            let ids = ids.iter().map(|&group| group as u8).collect();
-            return Some(Self {
-                counts,
-                layout: ClusteredLayout::Direct(ids),
-            });
-        }
         let mut bounds = Vec::with_capacity(groups + 1);
         let mut next = vec![0u32; groups];
         let mut start = 0u32;
@@ -2233,6 +2251,7 @@ impl ClusteredRows {
         }
         let mut order = vec![0u32; ids.len()];
         for (row, &group) in ids.iter().enumerate() {
+            let group = group.into();
             order[next[group] as usize] = row as u32;
             next[group] += 1;
         }

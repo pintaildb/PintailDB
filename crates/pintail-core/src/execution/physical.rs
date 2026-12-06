@@ -1253,12 +1253,13 @@ impl PhysicalTableScan {
                 .map(|&position| {
                     let mut column = fetched[position].as_ref().expect("fetched above").range(start, count);
                     // a dictionary of a window's flat vector; one of row ids selects from a sequence, which holds
-                    // nothing
-                    if own
-                        && column
-                            .dictionary()
-                            .is_some_and(|(_, child)| child.vector_type() == pintail_common::vector::VectorType::Flat)
-                    {
+                    // nothing. Numbers the filters kept go into a flat vector of their own too, as C++'s
+                    // `BitpackingSelect` reads them: every operator above reads them as they are, not through the
+                    // selection
+                    if column.dictionary().is_some_and(|(_, child)| {
+                        child.vector_type() == pintail_common::vector::VectorType::Flat
+                            && (own || stored_as_number(child.physical_type()))
+                    }) {
                         column.flatten(count);
                     }
                     column
@@ -1269,6 +1270,15 @@ impl PhysicalTableScan {
         }
         Ok(())
     }
+}
+
+/// Whether values of `ty` are numbers of a fixed width (`Vector::number_bytes`).
+fn stored_as_number(ty: pintail_common::types::PhysicalType) -> bool {
+    use pintail_common::types::PhysicalType::*;
+    matches!(
+        ty,
+        Int8 | Int16 | Int32 | Int64 | Int128 | UInt8 | UInt16 | UInt32 | UInt64 | UInt128 | Float | Double
+    )
 }
 
 /// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
@@ -4830,9 +4840,9 @@ impl PhysicalAggregate {
         vectors: &[Vector],
         count: usize,
         state: &mut AggregateSinkState,
-    ) -> Result<Vec<usize>> {
+    ) -> Result<RowGroups> {
         if set.groups.is_empty() {
-            return Ok(vec![0; count]);
+            return Ok(RowGroups::wide(vec![0; count]));
         }
         // a state that has no group yet finds them in a table, when nothing needs their keys while rows come in
         if state.table.is_none()
@@ -4878,7 +4888,7 @@ impl PhysicalAggregate {
             };
             state.group_count = table.len();
             self.add_groups(set, vectors, count, new_rows, state)?;
-            return Ok(ids);
+            return Ok(RowGroups::wide(ids));
         }
         // the keys of the rows in one buffer: a row of a group there already makes no key of its own
         let keys = create_row_key_buffer(&columns, count)?;
@@ -4899,7 +4909,7 @@ impl PhysicalAggregate {
             ids.push(id);
         }
         self.add_groups(set, vectors, count, new_rows, state)?;
-        Ok(ids)
+        Ok(RowGroups::wide(ids))
     }
 
     /// Moves the groups of the table of `state` to their partitions in `parts` with their states, and starts
@@ -5044,7 +5054,7 @@ impl PhysicalAggregate {
         columns: &[&Vector],
         count: usize,
         state: &mut AggregateSinkState,
-    ) -> Result<Option<Vec<usize>>> {
+    ) -> Result<Option<RowGroups>> {
         const MAX_COMBINATIONS: usize = 1 << 16;
         let mut dictionaries = Vec::with_capacity(columns.len());
         let mut combinations = 1usize;
@@ -5120,7 +5130,16 @@ impl PhysicalAggregate {
             }
         }
         self.add_groups(set, vectors, count, new_rows, state)?;
-        Ok(Some(codes.into_iter().map(|code| group_of[code as usize]).collect()))
+        // of few groups, each row's as a byte, which is what adding a chunk's values by group reads
+        if state.group_count <= usize::from(u8::MAX) {
+            let group_of: Vec<u8> = group_of.iter().map(|&id| id as u8).collect();
+            return Ok(Some(RowGroups::narrow(
+                codes.into_iter().map(|code| group_of[code as usize]).collect(),
+            )));
+        }
+        Ok(Some(RowGroups::wide(
+            codes.into_iter().map(|code| group_of[code as usize]).collect(),
+        )))
     }
 
     fn aggregate_input(aggregate: &BoundAggregate, chunk: &DataChunk) -> Result<AggregateInput> {
@@ -6025,7 +6044,7 @@ impl PhysicalAggregate {
         states: &mut [AggregateSinkState],
     ) -> Result<()> {
         for (set, state) in self.grouping_sets.iter().zip(states.iter_mut()) {
-            let ids = self.find_groups(set, vectors, chunk.len(), state)?;
+            let found = self.find_groups(set, vectors, chunk.len(), state)?;
             // the rows of the aggregates without a filter are the same: made once, if one needs them
             let mut all_rows: Option<Vec<(usize, usize)>> = None;
             // the rows in the order of their groups, made once for the aggregates that add a group's values together
@@ -6045,7 +6064,10 @@ impl PhysicalAggregate {
                     }
                     let groups = state.states[i].len();
                     let clustered = clustered
-                        .get_or_insert_with(|| ClusteredRows::new(&ids, groups))
+                        .get_or_insert_with(|| match &found.narrow {
+                            Some(ids) => ClusteredRows::new(ids, groups),
+                            None => ClusteredRows::new(found.ids(), groups),
+                        })
                         .as_ref()
                         .filter(|_| !ungrouped);
                     if let Some(clustered) = clustered
@@ -6058,12 +6080,13 @@ impl PhysicalAggregate {
                     {
                         continue;
                     }
-                    let rows = all_rows.get_or_insert_with(|| ids.iter().copied().enumerate().collect());
+                    let rows = all_rows.get_or_insert_with(|| found.ids().iter().copied().enumerate().collect());
                     aggregate
                         .function
                         .update_list(input.input.as_ref(), chunk.len(), rows, &mut state.states[i])?;
                     continue;
                 }
+                let ids = found.ids();
                 let mut rows: Vec<(usize, usize)> = match &input.filtered {
                     Some(filtered) => filtered.iter().map(|&row| (row, ids[row])).collect(),
                     None => ids.iter().copied().enumerate().collect(),
@@ -6093,6 +6116,36 @@ impl PhysicalAggregate {
             }
         }
         Ok(())
+    }
+}
+
+/// The group of each row of a chunk. Of fewer than 256 groups, as a byte, which is all that adding the values of a
+/// chunk by group reads; the ids as `usize` are made from those when something needs them.
+struct RowGroups {
+    narrow: Option<Vec<u8>>,
+    wide: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl RowGroups {
+    fn wide(ids: Vec<usize>) -> Self {
+        Self {
+            narrow: None,
+            wide: std::cell::OnceCell::from(ids),
+        }
+    }
+
+    fn narrow(ids: Vec<u8>) -> Self {
+        Self {
+            narrow: Some(ids),
+            wide: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn ids(&self) -> &[usize] {
+        self.wide.get_or_init(|| {
+            let narrow = self.narrow.as_deref().unwrap_or_default();
+            narrow.iter().map(|&id| usize::from(id)).collect()
+        })
     }
 }
 

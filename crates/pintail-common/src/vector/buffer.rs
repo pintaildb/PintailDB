@@ -30,6 +30,29 @@ impl DataBuffer {
         }
     }
 
+    /// `count` values of `T`, value `i` being `value(i)`, written into new memory without zeroing it first: of a
+    /// vector whose every row is about to be written (`gather`).
+    pub(crate) fn from_fn<T: NativeType>(count: usize, mut value: impl FnMut(usize) -> T) -> Self {
+        let bytes = count * size_of::<T>();
+        let len = bytes.div_ceil(16);
+        let mut words: Vec<u128> = Vec::with_capacity(len);
+        let spare = words.spare_capacity_mut();
+        // the bytes of the last word past the values are zero, as every other buffer's
+        if let Some(last) = spare[..len].last_mut() {
+            last.write(0);
+        }
+        let out = spare.as_mut_ptr().cast::<T>();
+        for i in 0..count {
+            // SAFETY: the capacity is `len` words, 16-byte aligned, and `count * size_of::<T>()` bytes fit in them;
+            // `T` is POD with alignment <= 16 (`NativeType`), so `out + i` is in bounds and aligned for `T`.
+            unsafe { out.add(i).write(value(i)) };
+        }
+        // SAFETY: the words `0..len` are initialized: bytes `0..bytes` by the values just written, and the rest of
+        // the last word by the zero written before them.
+        unsafe { words.set_len(len) };
+        Self { words, bytes }
+    }
+
     pub(crate) fn as_slice<T: NativeType>(&self) -> &[T] {
         let len = self.bytes.checked_div(size_of::<T>()).unwrap_or(0);
         // SAFETY: `words` is 16-byte aligned (align_of::<u128>() == 16 on all supported
@@ -105,5 +128,25 @@ impl StringBuffer {
         if !refs.iter().any(|r| Arc::ptr_eq(r, other)) {
             refs.push(other.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DataBuffer;
+
+    #[test]
+    fn a_buffer_from_values_holds_them_and_zeroes_the_rest() {
+        for count in [0usize, 1, 2, 3, 5, 16, 17] {
+            let buffer = DataBuffer::from_fn::<i32>(count, |i| i as i32 * 3 - 7);
+            let values: Vec<i32> = (0..count).map(|i| i as i32 * 3 - 7).collect();
+            assert_eq!(buffer.as_slice::<i32>(), values.as_slice());
+            // the bytes of the last word past the values read as zero, as a zeroed buffer's
+            let mut grown = buffer.clone();
+            grown.grow(count.div_ceil(4) * 16);
+            assert!(grown.as_slice::<i32>()[count..].iter().all(|&v| v == 0));
+        }
+        let wide = DataBuffer::from_fn::<u128>(3, |i| u128::MAX - i as u128);
+        assert_eq!(wide.as_slice::<u128>(), &[u128::MAX, u128::MAX - 1, u128::MAX - 2]);
     }
 }
