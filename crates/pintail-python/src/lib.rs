@@ -7,6 +7,7 @@ mod convert;
 mod error;
 mod params;
 mod pytypes;
+mod relation;
 
 use arrow_io::ScanState;
 use pintail::arrow::datatypes::SchemaRef;
@@ -19,6 +20,9 @@ use pytypes::PyTypes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Python objects a query reads, by lowercase name.
+pub(crate) type Objects = HashMap<String, Py<PyAny>>;
 
 /// Rows per record batch of a fetched result.
 const BATCH_ROWS: usize = 2048;
@@ -86,7 +90,7 @@ impl ResultSet {
 }
 
 /// Rows per record batch of `fetch_record_batch` and the Arrow stream, by default (as in the C++ baseline).
-const ARROW_BATCH_ROWS: usize = 1_000_000;
+pub(crate) const ARROW_BATCH_ROWS: usize = 1_000_000;
 
 /// A connection to a PintailDB database, which is also its own DB-API cursor: `execute` runs a statement on it, and
 /// `fetchone` / `fetchmany` / `fetchall` give the rows of the last one.
@@ -153,9 +157,15 @@ impl PyConnection {
         }
     }
 
-    /// Runs `sql` (see [`Self::run_in`]) with the variables of the Python code that called into the connection in
-    /// reach of the replacement scan.
-    fn run(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
+    /// Runs `work` on the engine's connection without the GIL. While it runs, the replacement scan can read
+    /// `objects` (a relation's), then the variables of the Python code that called into the connection. Gives
+    /// back, with the outcome, the objects the scan found in those variables.
+    pub(crate) fn engine<T: Send>(
+        &self,
+        py: Python<'_>,
+        objects: Option<&HashMap<String, Py<PyAny>>>,
+        work: impl FnOnce(&mut pintail::Connection) -> pintail::Result<T> + Send,
+    ) -> PyResult<(pintail::Result<T>, Objects)> {
         // a call from Rust code pushes no frame: frame 0 is the caller's
         let frame = py
             .import("sys")
@@ -163,10 +173,76 @@ impl PyConnection {
             .ok()
             .map(Bound::unbind);
         *lock(&self.scans.frame) = frame;
-        let outcome = self.run_in(py, sql, parameters);
+        *lock(&self.scans.scoped) = objects
+            .map(|objects| objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect())
+            .unwrap_or_default();
+        *lock(&self.scans.captured) = Some(HashMap::new());
+        let outcome = py.detach(|| -> Option<pintail::Result<T>> {
+            let mut guard = lock(&self.connection);
+            guard.as_mut().map(work)
+        });
         let frame = lock(&self.scans.frame).take();
-        drop(frame);
-        outcome
+        let scoped = std::mem::take(&mut *lock(&self.scans.scoped));
+        let captured = lock(&self.scans.captured).take().unwrap_or_default();
+        drop((frame, scoped));
+        match outcome {
+            Some(outcome) => Ok((outcome, captured)),
+            None => Err(error::programming(py, "Connection already closed")),
+        }
+    }
+
+    /// Runs `sql` with `parameters`, and keeps its result for fetching.
+    fn run(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
+        self.run_many(py, sql, vec![parameters])
+    }
+
+    /// Runs `sql` with each of `parameters` in turn (prepared once), and keeps the last result for fetching.
+    fn run_many(&self, py: Python<'_>, sql: &str, parameters: Vec<Parameters>) -> PyResult<()> {
+        let (outcome, _) = self.engine(py, None, |connection| {
+            let mut statement = None;
+            let mut last = None;
+            for parameters in parameters {
+                let result = match parameters {
+                    Parameters::None => connection.query(sql)?,
+                    Parameters::Positional(values) => {
+                        let statement = match &statement {
+                            Some(statement) => statement,
+                            None => statement.insert(connection.prepare(sql)?),
+                        };
+                        connection.execute(statement, &values)?
+                    }
+                    Parameters::Named(values) => {
+                        let statement = match &statement {
+                            Some(statement) => statement,
+                            None => statement.insert(connection.prepare(sql)?),
+                        };
+                        connection.execute_named(statement, values)?
+                    }
+                };
+                last = Some(result);
+            }
+            last.map(|result| ResultSet::new(&result)).transpose()
+        })?;
+        match outcome {
+            Err(e) => {
+                *lock(&self.result) = None;
+                Err(error::engine(py, &e, Some(sql)))
+            }
+            Ok(result) => {
+                *lock(&self.result) = result;
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs `sql`, which takes no parameters, and drops its result; an error of kind `quiet` is not one.
+    fn run_ignoring(&self, py: Python<'_>, sql: &str, quiet: Option<ErrorKind>) -> PyResult<()> {
+        let (outcome, _) = self.engine(py, None, |connection| connection.query(sql).map(drop))?;
+        match outcome {
+            Err(e) if Some(e.kind) == quiet => Ok(()),
+            Err(e) => Err(error::engine(py, &e, Some(sql))),
+            Ok(()) => Ok(()),
+        }
     }
 
     /// The rows the last statement left to fetch, as Arrow record batches of `rows` rows.
@@ -185,54 +261,6 @@ impl PyConnection {
         Ok((schema, batches))
     }
 
-    /// Runs `sql` with `parameters` without holding the GIL, and keeps its result for fetching.
-    fn run_in(&self, py: Python<'_>, sql: &str, parameters: Parameters) -> PyResult<()> {
-        let outcome = py.detach(|| -> Result<pintail::Result<ResultSet>, &'static str> {
-            let mut guard = lock(&self.connection);
-            let connection = guard.as_mut().ok_or("Connection already closed")?;
-            Ok((|| {
-                let result = match parameters {
-                    Parameters::None => connection.query(sql)?,
-                    Parameters::Positional(values) => {
-                        let statement = connection.prepare(sql)?;
-                        connection.execute(&statement, &values)?
-                    }
-                    Parameters::Named(values) => {
-                        let statement = connection.prepare(sql)?;
-                        connection.execute_named(&statement, values)?
-                    }
-                };
-                ResultSet::new(&result)
-            })())
-        });
-        match outcome {
-            Err(message) => Err(error::programming(py, message)),
-            Ok(Err(e)) => {
-                *lock(&self.result) = None;
-                Err(error::engine(py, &e, Some(sql)))
-            }
-            Ok(Ok(result)) => {
-                *lock(&self.result) = Some(result);
-                Ok(())
-            }
-        }
-    }
-
-    /// Runs `sql`, which takes no parameters, and drops its result; an error of kind `quiet` is not one.
-    fn run_ignoring(&self, py: Python<'_>, sql: &str, quiet: Option<ErrorKind>) -> PyResult<()> {
-        let outcome = py.detach(|| -> Result<pintail::Result<()>, &'static str> {
-            let mut guard = lock(&self.connection);
-            let connection = guard.as_mut().ok_or("Connection already closed")?;
-            Ok(connection.query(sql).map(drop))
-        });
-        match outcome {
-            Err(message) => Err(error::programming(py, message)),
-            Ok(Err(e)) if Some(e.kind) == quiet => Ok(()),
-            Ok(Err(e)) => Err(error::engine(py, &e, Some(sql))),
-            Ok(Ok(())) => Ok(()),
-        }
-    }
-
     fn fetch(&self, py: Python<'_>, limit: usize) -> PyResult<Vec<Py<PyAny>>> {
         if lock(&self.connection).is_none() {
             return Err(error::programming(py, "Connection already closed"));
@@ -243,6 +271,64 @@ impl PyConnection {
             .ok_or_else(|| error::programming(py, "No open result set: run a statement with execute() first"))?;
         result.fetch(&PyTypes::new(py)?, limit)
     }
+}
+
+impl PyConnection {
+    /// A relation of the table function `function` over `paths` with `options` (`name := value`).
+    fn read_file(
+        slf: &Bound<'_, Self>,
+        function: &str,
+        paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<relation::PyRelation> {
+        let mut arguments = vec![sql_literal(paths)?];
+        if let Some(options) = options {
+            for (name, value) in options.iter() {
+                let name: String = name.extract()?;
+                arguments.push(format!("{} := {}", name, sql_literal(&value)?));
+            }
+        }
+        let relation = pintail::Relation::from_sql(format!("SELECT * FROM {function}({})", arguments.join(", ")));
+        relation::bind(slf.py(), slf, relation, relation::unnamed(), HashMap::new())
+    }
+}
+
+/// A Python value as a SQL literal: a string, number, boolean or `None`, or a list or dict of them.
+fn sql_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    use pyo3::types::{PyBool, PyFloat, PyInt, PyString};
+    if value.is_none() {
+        return Ok("NULL".to_owned());
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Ok(value.extract::<bool>()?.to_string());
+    }
+    if value.is_instance_of::<PyInt>() || value.is_instance_of::<PyFloat>() {
+        return value.str()?.extract();
+    }
+    if value.is_instance_of::<PyString>() {
+        let text: String = value.extract()?;
+        return Ok(format!("'{}'", text.replace('\'', "''")));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let fields = dict
+            .iter()
+            .map(|(k, v)| {
+                let key: String = k.str()?.extract()?;
+                Ok(format!("'{}': {}", key.replace('\'', "''"), sql_literal(&v)?))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(format!("{{{}}}", fields.join(", ")));
+    }
+    if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+        let items = value
+            .try_iter()?
+            .map(|item| sql_literal(&item?))
+            .collect::<PyResult<Vec<_>>>()?;
+        return Ok(format!("[{}]", items.join(", ")));
+    }
+    // a path such as pathlib.Path, by its text
+    let text: String = value.str()?.extract()?;
+    Ok(format!("'{}'", text.replace('\'', "''")))
 }
 
 #[pymethods]
@@ -270,10 +356,12 @@ impl PyConnection {
     ) -> PyResult<Bound<'py, Self>> {
         let py = slf.py();
         let t = PyTypes::new(py)?;
-        for item in parameters.try_iter()? {
-            let item = item?;
-            let parameters = Parameters::from_py(&t, Some(&item))?;
-            slf.get().run(py, query, parameters)?;
+        let parameters = parameters
+            .try_iter()?
+            .map(|item| Parameters::from_py(&t, Some(&item?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        if !parameters.is_empty() {
+            slf.get().run_many(py, query, parameters)?;
         }
         Ok(slf.clone())
     }
@@ -417,6 +505,164 @@ impl PyConnection {
         stream.call_method1("__arrow_c_stream__", (requested_schema,))
     }
 
+    /// Runs `query`. A query that returns rows (the last statement, when there are several) becomes a
+    /// `Relation`, bound now and run when its rows are asked for; any other statement runs now, and gives `None`.
+    fn sql(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
+        let py = slf.py();
+        let this = slf.get();
+        let (outcome, _) = this.engine(py, None, |c| c.extract_statements(query))?;
+        let mut statements = outcome.map_err(|e| error::engine(py, &e, Some(query)))?;
+        let Some(last) = statements.pop() else {
+            return Ok(None);
+        };
+        for statement in &statements {
+            this.run_ignoring(py, statement, None)?;
+        }
+        let (properties, _) = this.engine(py, None, |c| Ok(c.statement_properties(&last)))?;
+        let returns_rows = matches!(
+            properties.ok().flatten(),
+            Some(pintail::StatementProperties {
+                return_type: pintail::StatementReturnType::QueryResult,
+                ..
+            })
+        );
+        if !returns_rows {
+            this.run_ignoring(py, &last, None)?;
+            return Ok(None);
+        }
+        let relation = pintail::Relation::from_sql(last);
+        relation::bind(py, slf, relation, relation::unnamed(), HashMap::new()).map(Some)
+    }
+
+    /// The same as `sql`.
+    fn query(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query)
+    }
+
+    /// The same as `sql`.
+    fn from_query(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query)
+    }
+
+    /// The table or view `table_name` (`schema.name` for one in another schema) as a relation.
+    fn table(slf: &Bound<'_, Self>, table_name: &str) -> PyResult<relation::PyRelation> {
+        let (relation, alias) = match table_name.split_once('.') {
+            Some((schema, name)) => (pintail::Relation::table_in(schema, name), name),
+            None => (pintail::Relation::table(table_name), table_name),
+        };
+        relation::bind(slf.py(), slf, relation, alias.to_owned(), HashMap::new())
+    }
+
+    /// The same as `table`.
+    fn view(slf: &Bound<'_, Self>, view_name: &str) -> PyResult<relation::PyRelation> {
+        Self::table(slf, view_name)
+    }
+
+    /// A Python object that can be read as Arrow (pyarrow, pandas, Polars, ...) as a relation.
+    fn from_arrow(slf: &Bound<'_, Self>, arrow_object: Bound<'_, PyAny>) -> PyResult<relation::PyRelation> {
+        let py = slf.py();
+        if !arrow_io::readable(&arrow_object) {
+            let type_name = arrow_object.get_type().name()?;
+            return Err(error::not_supported(
+                py,
+                format!("A {type_name} can not be read as Arrow"),
+            ));
+        }
+        let alias = relation::unnamed();
+        let objects = HashMap::from([(alias.clone(), arrow_object.unbind())]);
+        relation::bind(py, slf, pintail::Relation::table(&alias), alias, objects)
+    }
+
+    /// The same as `from_arrow`, for a pandas DataFrame.
+    fn from_df(slf: &Bound<'_, Self>, df: Bound<'_, PyAny>) -> PyResult<relation::PyRelation> {
+        Self::from_arrow(slf, df)
+    }
+
+    /// The rows of the CSV file(s) `path_or_paths` as a relation; keyword arguments are `read_csv`'s options
+    /// (`header=True`, `delim="|"`, `columns={"a": "INTEGER"}`, ...).
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn read_csv(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<relation::PyRelation> {
+        Self::read_file(slf, "read_csv", path_or_paths, options)
+    }
+
+    /// The rows of the Parquet file(s) `path_or_paths` as a relation; keyword arguments are `read_parquet`'s
+    /// options.
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn read_parquet(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<relation::PyRelation> {
+        Self::read_file(slf, "read_parquet", path_or_paths, options)
+    }
+
+    /// The rows of the JSON file(s) `path_or_paths` as a relation; keyword arguments are `read_json`'s options.
+    #[pyo3(signature = (path_or_paths, **options))]
+    fn read_json(
+        slf: &Bound<'_, Self>,
+        path_or_paths: &Bound<'_, PyAny>,
+        options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<relation::PyRelation> {
+        Self::read_file(slf, "read_json", path_or_paths, options)
+    }
+
+    /// Adds the rows of `data` to the table `table_name`: an object that can be read as Arrow (pyarrow, pandas,
+    /// Polars, ...), whose columns go in order, or by name with `by_name`; or a list of row tuples. Returns the
+    /// connection.
+    #[pyo3(signature = (table_name, data, by_name = false))]
+    fn append<'py>(
+        slf: &Bound<'py, Self>,
+        table_name: &str,
+        data: &Bound<'py, PyAny>,
+        by_name: bool,
+    ) -> PyResult<Bound<'py, Self>> {
+        let py = slf.py();
+        let this = slf.get();
+        if arrow_io::readable(data) {
+            let (schema, batches) = arrow_io::read(py, data)?;
+            let (names, types, chunks) = arrow_io::rows(&schema, &batches).map_err(|e| error::engine(py, &e, None))?;
+            let by_name = if by_name { "BY NAME " } else { "" };
+            let sql = format!("INSERT INTO {table_name} {by_name}SELECT * FROM appended_data");
+            let chunks = Arc::try_unwrap(chunks).unwrap_or_else(|shared| (*shared).clone());
+            let (outcome, _) = this.engine(py, None, |c| {
+                c.append_query(&sql, "appended_data", names, types, chunks)
+            })?;
+            outcome.map_err(|e| error::engine(py, &e, Some(&sql)))?;
+            return Ok(slf.clone());
+        }
+        if by_name {
+            return Err(error::not_supported(
+                py,
+                "by_name needs data that can be read as Arrow, not rows",
+            ));
+        }
+        let t = PyTypes::new(py)?;
+        let rows = data
+            .try_iter()?
+            .map(|row| {
+                row?.try_iter()?
+                    .map(|value| params::to_value(&t, &value?))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let (outcome, _) = this.engine(py, None, |c| {
+            let mut appender = match table_name.split_once('.') {
+                Some((schema, table)) => c.appender_in(Some(schema), table)?,
+                None => c.appender(table_name)?,
+            };
+            for row in rows {
+                appender.append_row(row)?;
+            }
+            appender.close()
+        })?;
+        outcome.map_err(|e| error::engine(py, &e, None))?;
+        Ok(slf.clone())
+    }
+
     /// Makes `name` stand for `python_object` (a pandas, Polars or pyarrow object, or anything with an Arrow
     /// PyCapsule method) in this connection's queries, where no table or view has that name. Returns the
     /// connection.
@@ -496,6 +742,8 @@ fn setting_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
 
 #[pymodule]
 mod _pintail {
+    #[pymodule_export]
+    use super::relation::PyRelation;
     #[pymodule_export]
     use super::{PyConnection, connect};
 }

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as _version
 
-from pintail._pintail import Connection, connect
+from pintail._pintail import Connection, Relation, connect
 from pintail.exceptions import *  # noqa: F403
 from pintail.exceptions import __all__ as _exceptions
 
@@ -26,4 +26,4 @@ apilevel = "2.0"
 threadsafety = 1  # threads may share the module, not connections: use cursor() for a connection per thread
 paramstyle = "qmark"  # `?`; `$1` and `$name` (with a dict) work too
 
-__all__ = ["Connection", "connect", "apilevel", "threadsafety", "paramstyle", "__version__", *_exceptions]
+__all__ = ["Connection", "Relation", "connect", "apilevel", "threadsafety", "paramstyle", "__version__", *_exceptions]

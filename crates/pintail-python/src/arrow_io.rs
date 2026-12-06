@@ -50,12 +50,17 @@ pub fn reader(schema: SchemaRef, batches: Vec<RecordBatch>) -> Box<dyn RecordBat
 /// called `execute`, for the statement it runs.
 #[derive(Default)]
 pub struct ScanState {
+    /// what `register` named, by lowercase name
     pub registered: Mutex<HashMap<String, Py<PyAny>>>,
+    /// the objects a relation read when it was made, by lowercase name, while it runs
+    pub scoped: Mutex<HashMap<String, Py<PyAny>>>,
     pub frame: Mutex<Option<Py<PyAny>>>,
+    /// while `Some`, the objects found in the frame are kept here, so a relation can read them again later
+    pub captured: Mutex<Option<HashMap<String, Py<PyAny>>>>,
 }
 
 /// The rows a replacement scan reads in place of a table: column names, types and chunks.
-type Rows = (Vec<String>, Vec<LogicalType>, Arc<Vec<DataChunk>>);
+pub type Rows = (Vec<String>, Vec<LogicalType>, Arc<Vec<DataChunk>>);
 
 impl ScanState {
     /// The replacement scan for `name`: the rows of the Arrow-compatible Python object of that name, if there is
@@ -78,10 +83,14 @@ impl ScanState {
         Some(rows(&schema, &batches))
     }
 
-    /// The Python object `name` stands for: one `register` named (in any case), else a local, then a global, of
-    /// the calling frame, if it can be read as Arrow.
+    /// The Python object `name` stands for: one `register` named (in any case), else one the running relation
+    /// read when it was made, else a local, then a global, of the calling frame, if it can be read as Arrow.
     fn lookup<'py>(&self, py: Python<'py>, name: &str) -> Option<Bound<'py, PyAny>> {
-        if let Some(object) = lock(&self.registered).get(&name.to_lowercase()) {
+        let key = name.to_lowercase();
+        if let Some(object) = lock(&self.registered).get(&key) {
+            return Some(object.bind(py).clone());
+        }
+        if let Some(object) = lock(&self.scoped).get(&key) {
             return Some(object.bind(py).clone());
         }
         let frame = lock(&self.frame).as_ref()?.bind(py).clone();
@@ -92,6 +101,9 @@ impl ScanState {
             if let Ok(object) = variables.get_item(name)
                 && readable(&object)
             {
+                if let Some(captured) = lock(&self.captured).as_mut() {
+                    captured.insert(key, object.clone().unbind());
+                }
                 return Some(object);
             }
         }
@@ -101,7 +113,7 @@ impl ScanState {
 
 /// Whether `object` is something the scan reads: anything with an Arrow PyCapsule method (pyarrow tables, batches
 /// and readers, Polars and recent pandas frames), a pandas DataFrame, or a Polars LazyFrame.
-fn readable(object: &Bound<'_, PyAny>) -> bool {
+pub fn readable(object: &Bound<'_, PyAny>) -> bool {
     if object.hasattr("__arrow_c_stream__").unwrap_or(false) || object.hasattr("__arrow_c_array__").unwrap_or(false) {
         return true;
     }
@@ -148,7 +160,7 @@ pub fn read(py: Python<'_>, object: &Bound<'_, PyAny>) -> PyResult<(SchemaRef, V
 }
 
 /// Record batches as the rows a replacement scan gives.
-fn rows(schema: &SchemaRef, batches: &[RecordBatch]) -> pintail::Result<Rows> {
+pub fn rows(schema: &SchemaRef, batches: &[RecordBatch]) -> pintail::Result<Rows> {
     let names = schema.fields().iter().map(|f| f.name().clone()).collect();
     let types = schema
         .fields()

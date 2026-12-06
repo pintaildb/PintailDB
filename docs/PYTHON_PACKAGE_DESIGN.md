@@ -1,8 +1,9 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phases 1 and 2 (§7) are built, as phases 282 and 283 of the work:
+Status, 2026-12-06: phases 1 to 3 (§7) are built, as phases 282, 283 and 288 of the work:
 `crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
-(`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which.
+(`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
+`con.append` (the C++ baseline's API) in place of an appender object; §6 says why.
 
 ## 1. Goal
 
@@ -97,9 +98,9 @@ con.register("orders_view", orders)             # explicit name, outlives the lo
 import pyarrow.compute as pc
 con.create_function("first3", lambda s: pc.utf8_slice_codeunits(s, 0, 3), [str], str)
 
-# Bulk insert
-with con.appender("t") as app:
-    app.append_rows(rows)                       # or app.append_arrow(table)
+# Bulk insert: a dataframe (columns in order, or by_name=True) or a list of row tuples
+con.append("t", frame)
+con.append("t", [(1, "a"), (2, "b")])
 ```
 
 Every result object also implements the Arrow PyCapsule interface (`__arrow_c_stream__`), so any
@@ -172,6 +173,23 @@ single-threaded; the docs say so. A `side_effects=True` flag maps to a volatile 
 (`pintail.Error` → `DatabaseError` → `CatalogException`, `BinderException`, `ParserException`,
 `ConstraintException`, `ConversionException`, `InterruptException`, ...). Messages are the engine's,
 with `with_error_location`.
+
+**Relations.** `pintail.Relation` wraps `pintail::Relation` (SQL text) and its connection. It is bound
+when it is made (`prepare`), so a bad column fails then, and its column names and types are known
+without running it. Python objects the binding found in the caller's variables are kept with the
+relation and put in reach of the replacement scan whenever it runs, so a relation over a local
+dataframe still runs after that function returns. A relation runs on its connection but keeps its
+own result: `fetchone` / `fetchmany` read a pending result (run when there is none, dropped when
+used up); the other outputs run it again. A join keeps its FROM clause, so the filters, projection,
+aggregate or order right after it can name either side's columns by alias (`a.id`). `con.sql` runs
+statements that return no rows at once and gives `None`, as the C++ baseline does.
+
+**Bulk inserts.** `con.append(table, data, by_name=False)` (the C++ baseline's name) takes a dataframe, sent as
+Arrow chunks through `Connection::append_query` (`INSERT INTO t [BY NAME] SELECT * FROM
+appended_data`, so the columns are cast as an INSERT casts them), or a list of row tuples, which go
+through `pintail::Appender`. An appender object would hold the connection's lock between calls from
+Python, so there is none. `executemany` prepares its statement once and runs every row under one
+lock.
 
 ## 7. Phases
 
