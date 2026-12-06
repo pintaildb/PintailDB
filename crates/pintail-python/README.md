@@ -19,6 +19,12 @@ import polars as pl
 scores = pl.DataFrame({"i": [1, 2], "score": [10, 20]})
 con.execute("SELECT * FROM t JOIN scores USING (i)").pl()
 con.register("scores_view", scores)        # a name that outlives the variable
+
+# relations: queries built a step at a time, run when their rows are asked for
+rel = con.table("t").filter("i > 2").aggregate("i % 2 AS odd, count(*) AS n", "i % 2")
+rel.show()
+con.read_csv("data.csv", header=True).join(con.table("t"), "i").pl()
+con.append("t", scores.select("i"))         # bulk insert from a dataframe or a list of tuples
 ```
 
 ## Develop
