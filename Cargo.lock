@@ -2084,6 +2084,7 @@ dependencies = [
  "twox-hash",
  "unicode-normalization",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

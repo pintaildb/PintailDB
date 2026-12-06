@@ -1,0 +1,3 @@
+# Text files are checked out with LF everywhere, Windows included: the engine embeds data files with include_str!
+# (TPC-H's dists.dss, the TPC-H and TPC-DS queries and answers) and parses them by LF lines.
+* text=auto eol=lf
