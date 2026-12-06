@@ -44,7 +44,10 @@ fn cte_filter_pushdown_keeps_table_indexes_unique() {
         assert!(!indexes.is_empty(), "{query}: no table index in {json}");
         indexes.sort_unstable();
         let repeated: Vec<u64> = indexes.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
-        assert!(repeated.is_empty(), "{query}: table indexes {repeated:?} defined twice in {json}");
+        assert!(
+            repeated.is_empty(),
+            "{query}: table indexes {repeated:?} defined twice in {json}"
+        );
     }
     assert_eq!(value(&mut c, QUERIES[0]), "1");
     assert_eq!(value(&mut c, QUERIES[1]), "100");
