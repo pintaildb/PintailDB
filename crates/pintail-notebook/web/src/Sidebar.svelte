@@ -1,6 +1,6 @@
 <script lang="ts">
   // The notebooks in the folder, the tables and their columns, and the queries run in this browser.
-  import type { Listed } from './api';
+  import type { Listed } from './api.svelte';
   import type { Ran } from './history';
   import SchemaTree from './SchemaTree.svelte';
 
@@ -8,6 +8,9 @@
     dir: string;
     notebooks: Listed[];
     current: string | null;
+    /** list the Untitled notebook: it is open, or this browser keeps cells of it */
+    untitled: boolean;
+    onuntitled: () => void;
     history: Ran[];
     onopen: (path: string) => void;
     onnew: () => void;
@@ -15,7 +18,7 @@
     /** a table or column name, for the cell being edited */
     onname: (text: string) => void;
   }
-  let { dir, notebooks, current, history, onopen, onnew, oninsert, onname }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, oninsert, onname }: Props = $props();
 
   let filter = $state('');
   const shown = $derived(
@@ -32,12 +35,17 @@
   </div>
   <p class="dir" title={dir}>{dir}</p>
   <ul class="list">
+    {#if untitled}
+      <li>
+        <button type="button" class:active={current === null} onclick={onuntitled} title="Kept in this browser, not in a file">Untitled (unsaved)</button>
+      </li>
+    {/if}
     {#each notebooks as n (n.path)}
       <li>
         <button type="button" class:active={n.path === current} onclick={() => onopen(n.path)} title={n.path}>{n.path}</button>
       </li>
     {:else}
-      <li class="empty">No notebooks here yet.</li>
+      {#if !untitled}<li class="empty">No notebooks here yet.</li>{/if}
     {/each}
   </ul>
 
@@ -50,7 +58,7 @@
       <li>
         <button type="button" onclick={() => oninsert(r.sql)} title="Add as a new cell:&#10;{r.sql}">
           <span class="q" class:bad={!r.ok}>{oneLine(r.sql)}</span>
-          <span class="when">{when.format(r.at)}{r.ok && r.rows !== undefined ? ` · ${r.rows} ${r.rows === 1 ? 'row' : 'rows'}` : r.ok ? '' : ' · error'}</span>
+          <span class="when">{when.format(r.at)}{r.ok && r.rows !== undefined ? ` · ${r.rows}${r.more ? '+' : ''} ${r.rows === 1 && !r.more ? 'row' : 'rows'}` : r.ok ? '' : ' · error'}</span>
         </button>
       </li>
     {:else}

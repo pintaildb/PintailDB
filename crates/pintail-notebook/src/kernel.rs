@@ -6,9 +6,10 @@
 //! rows as it scrolls ([`Kernel::page`]). The connection stays inside that query until the result has been read to
 //! its end or closed, so one result is open at a time; running a cell closes the one before.
 
-use pintail::arrow::array::RecordBatch;
-use pintail::arrow::datatypes::{Field, Schema, SchemaRef};
-use pintail::{Connection, Database, Error, ErrorKind, InterruptHandle, StreamItem};
+use pintail::arrow::array::{Array, RecordBatch, RecordBatchOptions, UInt64Array};
+use pintail::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use pintail::{Connection, Database, Error, ErrorKind, InterruptHandle, LogicalTypeId, StreamItem};
+use pintail_common::types::TimeTz;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -326,19 +327,26 @@ impl Drop for Turn<'_> {
 /// The kernel thread: runs each job's SQL and sends its items, until the server drops the job sender.
 fn serve_jobs(mut connection: Connection, jobs: Receiver<Job>) {
     for job in jobs {
-        let mut columns: Option<(SchemaRef, Vec<pintail::LogicalType>)> = None;
+        // the schema the rows are made in, and the one the page gets
+        let mut columns: Option<(SchemaRef, SchemaRef, Vec<pintail::LogicalType>)> = None;
         let result = connection.query_stream(&job.sql, |item| {
             match item {
                 StreamItem::Columns { names, types } => {
-                    let schema = Arc::new(typed_schema(&names, &types));
+                    let made = Arc::new(pintail::arrow_schema_of(&names, &types));
+                    let schema = Arc::new(typed_schema(&made, &types));
                     send(&job.items, Item::Columns(schema.clone()))?;
-                    columns = Some((schema, types));
+                    columns = Some((made, schema, types));
                 }
                 StreamItem::Chunk(mut chunk) => {
-                    let Some((schema, types)) = &columns else {
+                    let Some((made, schema, types)) = &columns else {
                         return Err(Error::new(ErrorKind::Internal, "rows came before their columns"));
                     };
-                    let batch = pintail::chunk_batch(&mut chunk, schema, types)?;
+                    let batch = if types.iter().any(|ty| ty.id() == LogicalTypeId::TimeTz) {
+                        let batch = pintail::chunk_batch(&mut chunk, made, types)?;
+                        with_offsets(batch, &chunk, schema, types)?
+                    } else {
+                        pintail::chunk_batch(&mut chunk, schema, types)?
+                    };
                     send(&job.items, Item::Batch(batch))?;
                 }
             }
@@ -357,20 +365,52 @@ fn send(items: &SyncSender<Item>, item: Item) -> pintail::Result<()> {
 }
 
 /// The Arrow schema of the columns, each field carrying its PintailDB type as `pintail.type`, for the grid's
-/// column heads (Arrow has no VARCHAR or HUGEINT of its own).
-fn typed_schema(names: &[String], types: &[pintail::LogicalType]) -> Schema {
-    let schema = pintail::arrow_schema_of(names, types);
-    let fields: Vec<Field> = schema
+/// column heads (Arrow has no VARCHAR or HUGEINT of its own). A TIMETZ column goes as its 64 bits (UInt64): Arrow's
+/// TIME has no offset, so the export keeps only the time of day, and the page decodes both from the bits.
+fn typed_schema(made: &Schema, types: &[pintail::LogicalType]) -> Schema {
+    let fields: Vec<Field> = made
         .fields()
         .iter()
         .zip(types)
         .map(|(field, ty)| {
             let mut metadata = field.metadata().clone();
             metadata.insert("pintail.type".to_string(), ty.to_string());
-            field.as_ref().clone().with_metadata(metadata)
+            let field = field.as_ref().clone().with_metadata(metadata);
+            if ty.id() == LogicalTypeId::TimeTz {
+                field.with_data_type(DataType::UInt64)
+            } else {
+                field
+            }
         })
         .collect();
     Schema::new(fields)
+}
+
+/// `batch` with its TIMETZ columns as the bits of `chunk` (flat after `chunk_batch`), in `schema`.
+fn with_offsets(
+    batch: RecordBatch,
+    chunk: &pintail::DataChunk,
+    schema: &SchemaRef,
+    types: &[pintail::LogicalType],
+) -> pintail::Result<RecordBatch> {
+    let rows = batch.num_rows();
+    let mut arrays = batch.columns().to_vec();
+    for (index, ty) in types.iter().enumerate() {
+        if ty.id() == LogicalTypeId::TimeTz {
+            let bits: Vec<u64> = chunk.column(index).data::<TimeTz>()[..rows]
+                .iter()
+                .map(|t| t.0)
+                .collect();
+            let nulls = arrays[index].logical_nulls();
+            arrays[index] = Arc::new(UInt64Array::new(bits.into(), nulls));
+        }
+    }
+    RecordBatch::try_new_with_options(
+        schema.clone(),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))
 }
 
 /// A lock that a panicked holder doesn't make unusable: what it guards stays consistent between statements.

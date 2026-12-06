@@ -1,9 +1,9 @@
 <script lang="ts">
   // The tables and views, each with its columns. The filter finds tables and columns by name; a click puts the name
   // in the cell being edited, and "Query" adds a cell that selects from the table.
-  import type { SchemaTable } from './api';
+  import type { SchemaTable } from './api.svelte';
   import { catalog, refreshCatalog } from './catalog.svelte';
-  import { mainDatabase } from './completion';
+  import { mainDatabase, quoter } from './completion';
 
   interface Props {
     oninsert: (text: string) => void;
@@ -15,7 +15,8 @@
   let open = $state<Record<string, boolean>>({});
 
   const key = (t: SchemaTable) => `${t.database}.${t.schema}.${t.name}`;
-  const ident = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`);
+  // a name that is a keyword (`order`) or isn't plain lower case is quoted, so the SQL it makes runs
+  const ident = $derived(quoter(catalog.schema.keywords.reserved));
   const main = $derived(mainDatabase(catalog.schema.tables));
   function qualified(t: SchemaTable): string {
     if (t.database === main || t.database === 'temp') return t.schema === 'main' ? ident(t.name) : `${ident(t.schema)}.${ident(t.name)}`;

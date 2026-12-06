@@ -2,17 +2,21 @@
   // The notebook: its cells, the file it is saved in, and the sidebar of notebooks and history.
   import { onMount, tick } from 'svelte';
   import {
+    ApiError,
     Conflict,
-    cancel,
+    cancelOnLeave,
+    connection,
+    deleteNotebook,
     info,
     listNotebooks,
     readNotebook,
+    renameNotebook,
     saveNotebook,
     type CellKind,
     type Info,
     type Listed,
     type NotebookCell,
-  } from './api';
+  } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
   import { history as loadHistory, onHistory, type Ran } from './history';
   import MarkdownCell from './MarkdownCell.svelte';
@@ -22,36 +26,71 @@
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
-  type Refs = { run?: () => Promise<boolean>; focus: (at?: 'start' | 'end') => void; insert?: (text: string) => void };
+  type Refs = {
+    run?: () => Promise<boolean>;
+    stop?: () => void;
+    problem?: () => string | null;
+    focus: (at?: 'start' | 'end') => void;
+    insert?: (text: string) => void;
+  };
+  type Dialog =
+    | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string }
+    | { kind: 'delete'; error: string }
+    | { kind: 'leave'; error: string }
+    | { kind: 'keys' };
 
   let conn = $state<{ kind: 'loading' } | { kind: 'ready'; info: Info } | { kind: 'error'; message: string }>({ kind: 'loading' });
   let cells = $state<NotebookCell[]>([]);
   let path = $state<string | null>(null);
   let version = $state<string | null>(null);
+  // the database the notebook was saved with, which saves keep; null: the one open now
+  let recordedDb: string | null = null;
+  // set when that isn't the database open now: a banner says so
+  let otherDb = $state<string | null>(null);
   let saveState = $state<'saved' | 'unsaved' | 'saving' | 'error' | 'conflict'>('saved');
   let saveError = $state('');
-  let conflictVersion: string | null = null;
+  let conflictVersion = $state<string | null>(null);
+  // cells this browser kept of an earlier visit to the open notebook that never reached the file
+  let restorable = $state<NotebookCell[] | null>(null);
   let notebooks = $state<Listed[]>([]);
   let ranList = $state<Ran[]>(loadHistory());
   let focused = $state<string | null>(null);
   let autofocusId = $state<string | null>(null);
-  let runningCells = $state(0);
   let runAll = $state<{ at: number; total: number } | null>(null);
+  let runQueue: string[] = [];
   let stopAll = false;
-  let dialog = $state<{ kind: 'new' | 'save-as'; name: string; error: string } | { kind: 'keys' } | null>(null);
+  let dialog = $state<Dialog | null>(null);
+  let dialogEl: HTMLDivElement | undefined = $state();
+  let menuOpen = $state(false);
   let toast = $state<{ message: string; undo?: () => void } | null>(null);
-  let sidebarOpen = $state(store.get('pintail-notebook-sidebar', true));
+  const narrowQuery = window.matchMedia('(max-width: 760px)');
+  let narrow = $state(narrowQuery.matches);
+  let sidebarOpen = $state(!narrowQuery.matches && store.get('pintail-notebook-sidebar', true));
   let loaded = $state(false);
+  // the Untitled notebook has cells kept in this browser, so the sidebar lists it
+  let scratchKept = $state(false);
+  // the browser refused to keep the Untitled notebook (its storage is full)
+  let scratchLost = false;
   // goes up on every open or reload: the cells are built anew, as their editors read their text once
   let generation = $state(0);
   const refs: Record<string, Refs> = $state({});
+  // deleted cells, newest last; they belong to the notebook open at `generation`
+  let undos: { generation: number; undo: () => void }[] = [];
   let counter = 0;
   let edits = 0;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
+  // the save under way, and whether another was asked for meanwhile
+  let inFlight: Promise<void> | null = null;
+  let again = false;
+  // after a failed save, the wait before the next try; it doubles up to 30 s
+  let retryMs = 2000;
+  // answers the Leave dialog
+  let leaveAnswer: ((ok: boolean) => void) | null = null;
 
   const SCRATCH = 'pintail-notebook-scratch';
   const LAST = 'pintail-notebook-last';
+  const UNSAVED = 'pintail-notebook-unsaved:';
   const sample = 'SELECT range AS n, n * n AS square\nFROM range(10);';
 
   onMount(() => {
@@ -66,33 +105,83 @@
         e.preventDefault();
         runCells(0);
       } else if (e.key === 'Escape' && dialog) {
-        dialog = null;
+        e.preventDefault();
+        closeDialog();
+      } else if (e.key === 'Escape' && menuOpen) {
+        menuOpen = false;
+      } else if (e.key === 'Escape' && narrow && sidebarOpen) {
+        sidebarOpen = false;
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z' && !dialog && !editable(e.target) && undos.length) {
+        e.preventDefault();
+        undoDelete();
+      } else if (e.key === '?' && !mod && !dialog && !editable(e.target)) {
+        e.preventDefault();
+        dialog = { kind: 'keys' };
       }
     };
     const leaving = (e: BeforeUnloadEvent) => {
-      if (path && (saveState === 'unsaved' || saveState === 'saving')) e.preventDefault();
+      if ((path && saveState !== 'saved') || (!path && scratchLost)) e.preventDefault();
+    };
+    const narrowed = () => {
+      narrow = narrowQuery.matches;
+      sidebarOpen = !narrow && store.get('pintail-notebook-sidebar', true);
+    };
+    const closeMenu = (e: MouseEvent) => {
+      if (menuOpen && !(e.target as Element).closest?.('.menu-wrap')) menuOpen = false;
     };
     window.addEventListener('keydown', keys, true);
     window.addEventListener('beforeunload', leaving);
+    // a reload or a closed tab stops this page's queries, so the next page doesn't wait behind them
+    window.addEventListener('pagehide', cancelOnLeave);
+    window.addEventListener('click', closeMenu);
+    narrowQuery.addEventListener('change', narrowed);
     return () => {
       unlisten();
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
+      window.removeEventListener('pagehide', cancelOnLeave);
+      window.removeEventListener('click', closeMenu);
+      narrowQuery.removeEventListener('change', narrowed);
     };
   });
+
+  const editable = (target: EventTarget | null) =>
+    target instanceof Element && !!target.closest('input, textarea, select, [contenteditable="true"], .cm-editor');
 
   async function start() {
     try {
       const i = await info();
       conn = { kind: 'ready', info: i };
-      refreshCatalog();
-      await refreshList();
-      const last = store.get<string | null>(LAST, null);
-      if (i.notebook) await open(i.notebook, false);
-      else if (last && notebooks.some((n) => n.path === last)) await open(last, false);
-      else openScratch();
     } catch (e) {
       conn = { kind: 'error', message: (e as Error).message };
+      return;
+    }
+    refreshCatalog();
+    await refreshList();
+    scratchKept = hasScratch();
+    const last = store.get<string | null>(LAST, null);
+    const first = conn.info.notebook ?? (last && notebooks.some((n) => n.path === last) ? last : null);
+    if (!first || !(await open(first, false))) {
+      // a notebook that can't be read leaves the Untitled one open, not an empty page; the toast says why
+      if (first === last) store.remove(LAST);
+      openScratch();
+    }
+  }
+
+  /** Retries the server after it stopped answering, and a save that failed meanwhile. */
+  async function reconnect() {
+    try {
+      const i = await info();
+      if (conn.kind !== 'ready') {
+        conn = { kind: 'ready', info: i };
+        await start();
+        return;
+      }
+      refreshCatalog();
+      await refreshList();
+      if (path && (saveState === 'error' || saveState === 'unsaved')) await save();
+    } catch {
+      // the banner stays
     }
   }
 
@@ -104,6 +193,20 @@
     }
   }
 
+  function hasScratch(): boolean {
+    const kept = store.get<NotebookCell[] | null>(SCRATCH, null);
+    return !!kept?.some((c) => c.source.trim());
+  }
+
+  /** A new set of cells is shown: what was undoable or toasted was about the last. */
+  function fresh() {
+    generation += 1;
+    undos = [];
+    clearTimeout(toastTimer);
+    toast = null;
+    focused = null;
+  }
+
   function openScratch() {
     // the cells of the unsaved notebook live in this browser; Phase 1 kept one cell's text under another key
     const old = store.get<string | null>('pintail-notebook-draft', null);
@@ -111,72 +214,159 @@
     cells = kept?.length ? kept : [newCell('sql', typeof old === 'string' ? old : sample)];
     path = null;
     version = null;
+    recordedDb = null;
+    otherDb = null;
+    restorable = null;
     saveState = 'saved';
-    generation += 1;
+    scratchKept = true;
+    fresh();
     loaded = true;
   }
 
-  async function open(target: string, flush = true) {
-    if (flush) await flushSave();
+  /** Waits for the open notebook to be saved; when it can't be, asks whether to leave it anyway. */
+  async function canLeave(): Promise<boolean> {
+    await flushSave();
+    if (!path || saveState === 'saved') return true;
+    return new Promise((resolve) => {
+      leaveAnswer = resolve;
+      dialog = { kind: 'leave', error: '' };
+    });
+  }
+
+  async function answerLeave(choice: 'keep' | 'discard') {
+    if (choice === 'keep') {
+      if (saveState === 'conflict') await keepMine();
+      else await save();
+      if (saveState !== 'saved') {
+        if (dialog?.kind === 'leave') dialog.error = saveState === 'conflict' ? 'It changed on disk again.' : `Still not saved: ${saveError}`;
+        return;
+      }
+    } else if (path) {
+      clearTimeout(saveTimer);
+      store.remove(UNSAVED + path);
+    }
+    const answer = leaveAnswer;
+    leaveAnswer = null;
+    dialog = null;
+    answer?.(true);
+  }
+
+  function closeDialog() {
+    const answer = leaveAnswer;
+    leaveAnswer = null;
+    dialog = null;
+    answer?.(false);
+  }
+
+  function afterChoice() {
+    if (narrow) sidebarOpen = false;
+  }
+
+  /** Opens notebook `target`; false when it couldn't be read (a toast says why). */
+  async function open(target: string, leave = true): Promise<boolean> {
+    if (leave && !(await canLeave())) return false;
     try {
       const read = await readNotebook(target);
       cells = read?.notebook.cells.length ? read.notebook.cells : [newCell()];
       version = read?.version ?? null;
+      recordedDb = read?.notebook.database ?? null;
+      otherDb = read?.other_database ?? null;
       path = target;
       saveState = read ? 'saved' : 'unsaved';
+      const kept = store.get<NotebookCell[] | null>(UNSAVED + target, null);
+      restorable = kept && JSON.stringify(kept) !== JSON.stringify(cells) ? kept : null;
+      if (kept && !restorable) store.remove(UNSAVED + target);
       store.set(LAST, target);
-      generation += 1;
+      fresh();
       loaded = true;
       if (!read) scheduleSave();
+      return true;
     } catch (e) {
       showToast(`Couldn't open ${target}: ${(e as Error).message}`);
+      return false;
     }
   }
 
   function changed() {
     edits += 1;
     if (path) {
+      if (saveState === 'conflict') {
+        // nothing is saved over the other change until the banner is answered; this browser keeps the cells
+        store.set(UNSAVED + path, $state.snapshot(cells));
+        return;
+      }
       saveState = 'unsaved';
       scheduleSave();
     } else {
-      store.set(SCRATCH, cells);
+      const ok = store.set(SCRATCH, $state.snapshot(cells));
+      scratchKept = true;
+      if (!ok && !scratchLost) showToast("This browser's storage is full, so the Untitled notebook isn't kept. Save it as a file.");
+      scratchLost = !ok;
     }
   }
 
-  function scheduleSave() {
+  function scheduleSave(ms = 1000) {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 1000);
+    saveTimer = setTimeout(save, ms);
   }
 
   async function flushSave() {
     clearTimeout(saveTimer);
-    if (path && saveState === 'unsaved') await save();
+    if (inFlight) await inFlight;
+    if (path && (saveState === 'unsaved' || saveState === 'error')) await save();
   }
 
-  async function save(base: string | null = version) {
+  /** Saves the notebook; one save at a time, and a save asked for during one runs after it. */
+  async function save(base?: string | null) {
     clearTimeout(saveTimer);
     if (!path) {
       dialog = { kind: 'save-as', name: 'untitled.pnb', error: '' };
       return;
     }
-    if (saveState === 'conflict' && base === version) return;
+    if (inFlight) {
+      again = true;
+      return inFlight;
+    }
+    inFlight = (async () => {
+      let from = base;
+      do {
+        again = false;
+        await saveOnce(from === undefined ? version : from);
+        from = undefined;
+      } while (again && saveState === 'unsaved');
+    })();
+    try {
+      await inFlight;
+    } finally {
+      inFlight = null;
+    }
+  }
+
+  async function saveOnce(base: string | null) {
+    if (!path || (saveState === 'conflict' && base === version)) return;
     const at = edits;
     const target = path;
     saveState = 'saving';
     try {
-      const saved = await saveNotebook(target, toFile(cells), base);
+      const saved = await saveNotebook(target, toFile(cells, recordedDb), base);
       if (path !== target) return;
       version = saved;
+      retryMs = 2000;
+      store.remove(UNSAVED + target);
       saveState = edits === at ? 'saved' : 'unsaved';
       if (saveState === 'unsaved') scheduleSave();
       if (!notebooks.some((n) => n.path === target)) refreshList();
     } catch (e) {
+      if (path !== target) return;
+      store.set(UNSAVED + target, $state.snapshot(cells));
       if (e instanceof Conflict) {
         conflictVersion = e.version;
         saveState = 'conflict';
       } else {
         saveState = 'error';
         saveError = (e as Error).message;
+        scheduleSave(retryMs);
+        retryMs = Math.min(retryMs * 2, 30000);
       }
     }
   }
@@ -187,38 +377,144 @@
   }
 
   async function reload() {
-    if (path) await open(path, false);
+    if (!path) return;
+    store.remove(UNSAVED + path);
+    await open(path, false);
+  }
+
+  function restore() {
+    if (!restorable) return;
+    cells = restorable;
+    restorable = null;
+    fresh();
+    changed();
+  }
+
+  function dropRestorable() {
+    if (path) store.remove(UNSAVED + path);
+    restorable = null;
+  }
+
+  /** The notebook goes on with the database open now: its file will name that one. */
+  function useThisDatabase() {
+    recordedDb = null;
+    otherDb = null;
+    changed();
+  }
+
+  function nameDialog(kind: 'new' | 'save-as' | 'rename') {
+    menuOpen = false;
+    const stem = path?.replace(/\.pnb$/, '') ?? 'untitled';
+    const name = kind === 'new' ? '' : kind === 'rename' ? (path ?? '') : `${path ? `${stem}-copy` : stem}.pnb`;
+    dialog = { kind, name, error: '' };
+  }
+
+  function nameError(message: string) {
+    if (dialog && (dialog.kind === 'new' || dialog.kind === 'save-as' || dialog.kind === 'rename')) dialog.error = message;
   }
 
   async function createAt(name: string, kind: 'new' | 'save-as') {
     const target = cleanPath(name);
     if (!target) {
-      if (dialog && dialog.kind !== 'keys') dialog.error = 'A name like checks.pnb or reports/q1.pnb, inside the notebook folder.';
+      nameError('A name like checks.pnb or reports/q1.pnb, inside the notebook folder.');
       return;
     }
-    await flushSave();
-    const content = kind === 'new' ? [newCell()] : cells;
+    if (kind === 'new') {
+      // the notebook open now is left behind: saved first, or after asking
+      const shown = dialog;
+      const ok = await canLeave();
+      dialog = shown;
+      if (!ok) return;
+    }
+    const content = kind === 'new' ? [newCell()] : $state.snapshot(cells);
+    const database = kind === 'new' ? null : recordedDb;
     try {
-      const saved = await saveNotebook(target, toFile(content), null);
-      if (kind === 'save-as' && !path) store.set(SCRATCH, null);
+      const saved = await saveNotebook(target, toFile(content, database), null);
+      if (kind === 'save-as' && !path) {
+        store.remove(SCRATCH);
+        scratchKept = false;
+      }
       cells = content;
       path = target;
       version = saved;
+      recordedDb = database;
+      if (kind === 'new') otherDb = null;
+      restorable = null;
       saveState = 'saved';
       store.set(LAST, target);
       dialog = null;
+      fresh();
+      afterChoice();
       await refreshList();
       if (kind === 'new') focusCell(cells[0].id);
     } catch (e) {
-      if (dialog && dialog.kind !== 'keys') {
-        dialog.error = e instanceof Conflict ? `${target} already exists; open it from the list, or pick another name.` : (e as Error).message;
+      nameError(e instanceof Conflict ? `${target} already exists; open it from the list, or pick another name.` : (e as Error).message);
+    }
+  }
+
+  async function renameTo(name: string) {
+    const target = cleanPath(name);
+    if (!target) {
+      nameError('A name like checks.pnb or reports/q1.pnb, inside the notebook folder.');
+      return;
+    }
+    if (!path || target === path) {
+      dialog = null;
+      return;
+    }
+    await flushSave();
+    if (saveState !== 'saved' || !version) {
+      nameError("Save the notebook first: it isn't saved to its file now.");
+      return;
+    }
+    const from = path;
+    try {
+      const saved = await renameNotebook(from, target, version);
+      path = target;
+      version = saved;
+      store.set(LAST, target);
+      store.remove(UNSAVED + from);
+      dialog = null;
+      await refreshList();
+    } catch (e) {
+      nameError(e instanceof Conflict ? `${from} changed on disk; reload it first.` : (e as Error).message);
+    }
+  }
+
+  async function deleteOpen() {
+    if (!path) return;
+    clearTimeout(saveTimer);
+    if (inFlight) await inFlight;
+    const target = path;
+    try {
+      if (version) await deleteNotebook(target, version);
+      store.remove(UNSAVED + target);
+      if (store.get(LAST, null) === target) store.remove(LAST);
+      dialog = null;
+      await refreshList();
+      openScratch();
+      showToast(`Deleted ${target}.`);
+    } catch (e) {
+      if (dialog?.kind === 'delete') {
+        dialog.error = e instanceof Conflict ? `${target} changed on disk since it was opened; reload it first.` : (e as Error).message;
       }
     }
+  }
+
+  async function goUntitled() {
+    afterChoice();
+    if (path === null) return;
+    if (await canLeave()) openScratch();
   }
 
   async function focusCell(id: string, at: 'start' | 'end' = 'end') {
     await tick();
     refs[id]?.focus(at);
+  }
+
+  function focusNext(id: string, direction: 'up' | 'down') {
+    const index = cells.findIndex((c) => c.id === id) + (direction === 'up' ? -1 : 1);
+    if (index >= 0 && index < cells.length) focusCell(cells[index].id, direction === 'up' ? 'end' : 'start');
   }
 
   function addCell(index: number, kind: CellKind = 'sql', source = '') {
@@ -236,10 +532,33 @@
     const [removed] = cells.splice(index, 1);
     if (!cells.length) cells.push(newCell());
     changed();
-    showToast('Cell deleted', () => {
-      cells.splice(Math.min(index, cells.length), 0, removed);
-      changed();
+    undos.push({
+      generation,
+      undo: () => {
+        cells.splice(Math.min(index, cells.length), 0, removed);
+        changed();
+        focusCell(removed.id);
+      },
     });
+    deletedToast();
+  }
+
+  function deletedToast() {
+    const n = undos.length;
+    showToast(n === 1 ? 'Cell deleted' : `${n} cells deleted`, undoDelete);
+  }
+
+  /** Puts back the cell deleted last, if it is of the notebook open now. */
+  function undoDelete() {
+    const last = undos.pop();
+    if (!last || last.generation !== generation) {
+      undos = [];
+      toast = null;
+      return;
+    }
+    last.undo();
+    if (undos.length) deletedToast();
+    else toast = null;
   }
 
   function moveCell(id: string, by: -1 | 1) {
@@ -271,25 +590,36 @@
     }
   }
 
-  /** Runs the SQL cells from `from` up to (not including) `to`, in order; stops at the first that fails. */
+  /** Runs the SQL cells from `from` up to (not including) `to`, in order; stops at the first that fails. A cell
+   * running already is waited for: the runs queue. */
   async function runCells(from: number, to = cells.length) {
     if (runAll) return;
     const queue = cells.slice(from, to).filter((c) => c.kind === 'sql');
+    const gen = generation;
+    runQueue = queue.map((c) => c.id);
     stopAll = false;
-    for (let i = 0; i < queue.length && !stopAll; i++) {
+    for (let i = 0; i < queue.length && !stopAll && gen === generation; i++) {
       runAll = { at: i + 1, total: queue.length };
       const ok = await refs[queue[i].id]?.run?.();
-      if (!ok) break;
+      if (!ok && !stopAll && gen === generation) {
+        const at = cells.findIndex((c) => c.id === queue[i].id);
+        const why = refs[queue[i].id]?.problem?.();
+        showToast(`Run all stopped at cell ${at + 1}${why ? ` (${why})` : ''}.`);
+        focusCell(queue[i].id, 'start');
+        break;
+      }
     }
     runAll = null;
+    runQueue = [];
   }
 
   function stopRunning() {
     stopAll = true;
-    cancel();
+    for (const id of runQueue) refs[id]?.stop?.();
   }
 
   function insertFromHistory(sql: string) {
+    afterChoice();
     const index = focused ? cells.findIndex((c) => c.id === focused) : cells.length - 1;
     addCell(index + 1, 'sql', sql);
   }
@@ -298,25 +628,59 @@
   function insertName(text: string) {
     const cell = focused ? cells.find((c) => c.id === focused) : undefined;
     const insert = cell?.kind === 'sql' ? refs[cell.id]?.insert : undefined;
-    if (insert) insert(text);
-    else insertFromHistory(text);
+    if (insert) {
+      afterChoice();
+      insert(text);
+    } else insertFromHistory(text);
   }
 
   function showToast(message: string, undo?: () => void) {
     clearTimeout(toastTimer);
     toast = { message, undo };
-    toastTimer = setTimeout(() => (toast = null), 6000);
+    toastTimer = setTimeout(() => (toast = null), undo ? 8000 : 6000);
   }
 
   function toggleSidebar() {
     sidebarOpen = !sidebarOpen;
-    store.set('pintail-notebook-sidebar', sidebarOpen);
+    if (!narrow) store.set('pintail-notebook-sidebar', sidebarOpen);
   }
 
-  // a dialog that asks for a name puts the cursor in it
+  function skipToCells(e: MouseEvent) {
+    e.preventDefault();
+    const first = cells[0];
+    if (first) refs[first.id]?.focus('start');
+  }
+
+  // a dialog takes the focus while it is open (its first field or button), keeps it, and gives it back after
+  let returnFocus: HTMLElement | null = null;
+  let hadDialog = false;
   $effect(() => {
-    if (dialog && dialog.kind !== 'keys') tick().then(() => document.getElementById('notebook-name')?.focus());
+    const isOpen = !!dialog;
+    if (isOpen && !hadDialog) {
+      returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      tick().then(() => dialogEl?.querySelector<HTMLElement>('input, .pri, button')?.focus());
+    } else if (!isOpen && hadDialog) {
+      const back = returnFocus;
+      returnFocus = null;
+      tick().then(() => back?.isConnected && back.focus());
+    }
+    hadDialog = isOpen;
   });
+
+  function trapFocus(e: KeyboardEvent) {
+    if (e.key !== 'Tab' || !dialogEl) return;
+    const items = [...dialogEl.querySelectorAll<HTMLElement>('button:not(:disabled), input')];
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
   const themeIcon = { system: '◐', light: '☀', dark: '☾' };
@@ -324,10 +688,14 @@
 
   const nextCount = () => ++counter;
   const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+  const online = $derived(conn.kind === 'ready' && connection.online);
+  const deletedOnDisk = $derived(saveState === 'conflict' && conflictVersion === null);
   const saveLabel = $derived(
     !path
       ? 'Not saved to a file'
-      : { saved: 'Saved', unsaved: 'Edited', saving: 'Saving…', error: 'Not saved', conflict: 'Changed on disk' }[saveState],
+      : deletedOnDisk
+        ? 'Deleted on disk'
+        : { saved: 'Saved', unsaved: 'Edited', saving: 'Saving…', error: 'Not saved', conflict: 'Changed on disk' }[saveState],
   );
   const shortcuts = [
     ['Shift+Enter', 'Run the cell and go to the next (adds one at the end)'],
@@ -335,12 +703,16 @@
     ['Alt+Enter', 'Run the cell and add one below'],
     ['Ctrl/⌘+Shift+Enter', 'Run all cells'],
     ['Ctrl/⌘+S', 'Save'],
+    ['↑ / ↓ at the first or last line', 'Go to the cell above or below'],
+    ['Ctrl/⌘+Z (outside a cell)', 'Undo deleting a cell'],
     ['Escape', 'Show a Markdown cell you are editing'],
     ['Enter (on a Markdown cell)', 'Edit it'],
+    ['?', 'These shortcuts'],
   ];
 </script>
 
-<div class="app" class:closed={!sidebarOpen}>
+<div class="app" class:closed={!sidebarOpen} class:narrow>
+  <a class="skip" href="#cells" onclick={skipToCells}>Skip to the cells</a>
   <header class="bar">
     <button class="icon" type="button" onclick={toggleSidebar} aria-label="Show or hide the sidebar" aria-expanded={sidebarOpen}>☰</button>
     <strong class="title" title={path ?? 'Untitled'}>{path ?? 'Untitled'}</strong>
@@ -350,48 +722,107 @@
       <span class="progress">Running {runAll.at} of {runAll.total}</span>
       <button class="btn" type="button" onclick={stopRunning}>Stop</button>
     {:else}
-      <button class="btn" type="button" onclick={() => runCells(0)} disabled={!loaded || runningCells > 0} title="Ctrl/⌘+Shift+Enter">Run all</button>
+      <button class="btn" type="button" onclick={() => runCells(0)} disabled={!loaded} title="Ctrl/⌘+Shift+Enter">Run all</button>
     {/if}
     <button class="btn" type="button" onclick={() => save()} disabled={!loaded}>{path ? 'Save' : 'Save as…'}</button>
+    <div class="menu-wrap">
+      <button
+        class="icon"
+        type="button"
+        onclick={() => (menuOpen = !menuOpen)}
+        aria-label="Notebook menu"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        disabled={!loaded}>⋯</button>
+      {#if menuOpen}
+        <div class="menu" role="menu">
+          <button type="button" role="menuitem" onclick={() => nameDialog('save-as')}>Save as…</button>
+          {#if path}
+            <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
+            <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
+          {/if}
+          {#if narrow}
+            <button type="button" role="menuitem" onclick={() => chooseTheme(nextTheme)}>Theme: {theme.choice} (switch to {nextTheme})</button>
+            <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
+          {/if}
+        </div>
+      {/if}
+    </div>
     <button
-      class="icon"
+      class="icon wide"
       type="button"
       onclick={() => chooseTheme(nextTheme)}
       aria-label="Theme: {theme.choice}. Switch to {nextTheme}"
       title="Theme: {theme.choice} (click for {nextTheme})">{themeIcon[theme.choice]}</button>
-    <button class="icon" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts">?</button>
+    <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
     {#if conn.kind === 'ready'}
-      <span class="conn ok" title={conn.info.database}>{fileName(conn.info.database)}{conn.info.read_only ? ' · read-only' : ''}</span>
+      <span class="conn" class:ok={online} class:bad={!online} title={online ? conn.info.database : 'The notebook server is not answering'}
+        ><span class="label">{online ? `${fileName(conn.info.database)}${conn.info.read_only ? ' · read-only' : ''}` : 'not connected'}</span></span>
     {:else if conn.kind === 'error'}
-      <span class="conn bad">not connected</span>
+      <span class="conn bad"><span class="label">not connected</span></span>
     {:else}
-      <span class="conn">connecting…</span>
+      <span class="conn"><span class="label">connecting…</span></span>
     {/if}
   </header>
 
   {#if sidebarOpen && conn.kind === 'ready'}
+    {#if narrow}
+      <div class="drawer-scrim" role="presentation" onclick={() => (sidebarOpen = false)}></div>
+    {/if}
     <Sidebar
       dir={conn.info.notebook_dir}
       {notebooks}
       current={path}
+      untitled={path === null || scratchKept}
+      onuntitled={goUntitled}
       history={ranList}
-      onopen={(p) => open(p)}
-      onnew={() => (dialog = { kind: 'new', name: '', error: '' })}
+      onopen={(p) => (afterChoice(), open(p))}
+      onnew={() => (afterChoice(), nameDialog('new'))}
       oninsert={insertFromHistory}
       onname={insertName}
     />
   {/if}
 
-  <main class="cells">
-    {#if saveState === 'conflict'}
-      <div class="banner">
+  <main class="cells" id="cells" tabindex="-1">
+    {#if conn.kind === 'ready' && !connection.online}
+      <div class="banner" role="alert">
+        <span><b>The notebook server isn't answering.</b> Is <code>pintail notebook</code> still running?{path && saveState !== 'saved' ? ' Your edits are kept in this browser until they are saved.' : ''}</span>
+        <button class="btn" type="button" onclick={reconnect}>Retry</button>
+      </div>
+    {:else if saveState === 'error'}
+      <div class="banner" role="alert">
+        <span><b>{path}</b> isn't saved: {saveError} It is tried again in a moment.</span>
+        <button class="btn" type="button" onclick={() => save()}>Save now</button>
+      </div>
+    {/if}
+    {#if deletedOnDisk}
+      <div class="banner" role="alert">
+        <span><b>{path}</b> was deleted on disk.</span>
+        <button class="btn" type="button" onclick={keepMine}>Save it again</button>
+        <button class="btn" type="button" onclick={goUntitled}>Close it</button>
+      </div>
+    {:else if saveState === 'conflict'}
+      <div class="banner" role="alert">
         <span><b>{path}</b> changed on disk since it was opened.</span>
         <button class="btn" type="button" onclick={reload}>Reload it</button>
         <button class="btn" type="button" onclick={keepMine}>Keep mine</button>
       </div>
     {/if}
+    {#if restorable}
+      <div class="banner info">
+        <span>Edits to <b>{path}</b> that never reached its file are kept in this browser.</span>
+        <button class="btn" type="button" onclick={restore}>Restore them</button>
+        <button class="btn" type="button" onclick={dropRestorable}>Discard them</button>
+      </div>
+    {/if}
+    {#if otherDb && conn.kind === 'ready'}
+      <div class="banner info">
+        <span>This notebook was saved with <b>{otherDb}</b>; this session has <b>{conn.info.database}</b> open. Saving keeps <b>{fileName(otherDb)}</b> as its database.</span>
+        <button class="btn" type="button" onclick={useThisDatabase}>Use this database</button>
+      </div>
+    {/if}
     {#if conn.kind === 'error'}
-      <div class="err"><b>Can't reach the notebook server.</b> {conn.message}</div>
+      <div class="err"><b>Can't reach the notebook server.</b> {conn.message} <button class="btn" type="button" onclick={start}>Retry</button></div>
     {:else if loaded}
       {#key generation}
       {#each cells as cell, i (cell.id)}
@@ -399,16 +830,7 @@
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
         </div>
-        <section class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'}>
-          <div class="tools" role="toolbar" aria-label="Cell">
-            <button type="button" onclick={() => moveCell(cell.id, -1)} disabled={i === 0} aria-label="Move up" title="Move up">↑</button>
-            <button type="button" onclick={() => moveCell(cell.id, 1)} disabled={i === cells.length - 1} aria-label="Move down" title="Move down">↓</button>
-            <button type="button" onclick={() => toggleKind(cell.id)} title="Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}">{cell.kind === 'sql' ? 'MD' : 'SQL'}</button>
-            {#if cell.kind === 'sql'}
-              <button type="button" onclick={() => runCells(0, i)} disabled={i === 0 || !!runAll} title="Run the cells above">Run above</button>
-            {/if}
-            <button type="button" onclick={() => removeCell(cell.id)} aria-label="Delete cell" title="Delete">✕</button>
-          </div>
+        <section class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} aria-label="Cell {i + 1}">
           {#if cell.kind === 'sql'}
             <SqlCell
               bind:this={refs[cell.id]}
@@ -419,8 +841,8 @@
               onchange={(v) => ((cell.source = v), changed())}
               onran={(mode) => afterRun(cell.id, mode)}
               onfocus={() => (focused = cell.id)}
+              onleave={(d) => focusNext(cell.id, d)}
               onrunning={(r) => {
-                runningCells += r ? 1 : -1;
                 // a cell may have made or dropped tables: the tree and the completions follow
                 if (!r) refreshCatalog();
               }}
@@ -433,8 +855,19 @@
               onchange={(v) => ((cell.source = v), changed())}
               onran={(mode) => afterRun(cell.id, mode)}
               onfocus={() => (focused = cell.id)}
+              onleave={(d) => focusNext(cell.id, d)}
             />
           {/if}
+          <!-- after the cell, so Tab reaches Run and the editor first; it is shown at the top right all the same -->
+          <div class="tools" role="toolbar" aria-label="Cell {i + 1}">
+            <button type="button" onclick={() => moveCell(cell.id, -1)} disabled={i === 0} aria-label="Move up" title="Move up">↑</button>
+            <button type="button" onclick={() => moveCell(cell.id, 1)} disabled={i === cells.length - 1} aria-label="Move down" title="Move down">↓</button>
+            <button type="button" onclick={() => toggleKind(cell.id)} title="Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}">{cell.kind === 'sql' ? 'MD' : 'SQL'}</button>
+            {#if cell.kind === 'sql'}
+              <button type="button" onclick={() => runCells(0, i)} disabled={i === 0 || !!runAll} title="Run the cells above">Run above</button>
+            {/if}
+            <button type="button" onclick={() => removeCell(cell.id)} aria-label="Delete cell" title="Delete">✕</button>
+          </div>
         </section>
       {/each}
       {/key}
@@ -458,14 +891,15 @@
   <div class="toast" role="status">
     {toast.message}
     {#if toast.undo}
-      <button type="button" onclick={() => (toast?.undo?.(), (toast = null))}>Undo</button>
+      <button type="button" onclick={() => toast?.undo?.()}>Undo</button>
     {/if}
   </div>
 {/if}
 
 {#if dialog}
-  <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && (dialog = null)}>
-    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+  <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && closeDialog()}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1" bind:this={dialogEl} onkeydown={trapFocus}>
       {#if dialog.kind === 'keys'}
         <h2 id="dialog-title">Keyboard shortcuts</h2>
         <table>
@@ -475,17 +909,38 @@
             {/each}
           </tbody>
         </table>
-        <div class="actions"><button class="btn" type="button" onclick={() => (dialog = null)}>Close</button></div>
+        <div class="actions"><button class="btn" type="button" onclick={closeDialog}>Close</button></div>
+      {:else if dialog.kind === 'leave'}
+        <h2 id="dialog-title">{saveState === 'conflict' ? `${path} changed on disk` : `${path} isn't saved`}</h2>
+        <p>
+          {saveState === 'conflict'
+            ? 'Your edits would be lost. Keep mine writes them over the file; Discard leaves the file as it is on disk.'
+            : `Saving it failed${saveError ? `: ${saveError}` : '.'} Try again, or discard your edits.`}
+        </p>
+        {#if dialog.error}<p class="formerr">{dialog.error}</p>{/if}
+        <div class="actions">
+          <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+          <button class="btn" type="button" onclick={() => answerLeave('discard')}>Discard</button>
+          <button class="btn pri" type="button" onclick={() => answerLeave('keep')}>{saveState === 'conflict' ? 'Keep mine' : 'Try again'}</button>
+        </div>
+      {:else if dialog.kind === 'delete'}
+        <h2 id="dialog-title">Delete {path}?</h2>
+        <p>The file is removed from the notebook folder. This can't be undone.</p>
+        {#if dialog.error}<p class="formerr">{dialog.error}</p>{/if}
+        <div class="actions">
+          <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+          <button class="btn pri danger" type="button" onclick={deleteOpen}>Delete</button>
+        </div>
       {:else}
         {@const d = dialog}
-        <h2 id="dialog-title">{d.kind === 'new' ? 'New notebook' : 'Save notebook as'}</h2>
-        <form onsubmit={(e) => (e.preventDefault(), createAt(d.name, d.kind))}>
+        <h2 id="dialog-title">{{ new: 'New notebook', 'save-as': 'Save notebook as', rename: 'Rename notebook' }[d.kind]}</h2>
+        <form onsubmit={(e) => (e.preventDefault(), d.kind === 'rename' ? renameTo(d.name) : createAt(d.name, d.kind))}>
           <label for="notebook-name">Name, in {conn.kind === 'ready' ? conn.info.notebook_dir : 'the notebook folder'}</label>
           <input id="notebook-name" bind:value={d.name} placeholder="checks.pnb" autocomplete="off" />
           {#if d.error}<p class="formerr">{d.error}</p>{/if}
           <div class="actions">
-            <button class="btn" type="button" onclick={() => (dialog = null)}>Cancel</button>
-            <button class="btn pri" type="submit">{d.kind === 'new' ? 'Create' : 'Save'}</button>
+            <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+            <button class="btn pri" type="submit">{{ new: 'Create', 'save-as': 'Save', rename: 'Rename' }[d.kind]}</button>
           </div>
         </form>
       {/if}
@@ -496,27 +951,36 @@
 <style>
   .app { display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: 250px minmax(0, 1fr); height: 100%; }
   .app.closed { grid-template-columns: minmax(0, 1fr); }
-  .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
-  .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; }
+  .skip { position: absolute; left: 8px; top: -60px; z-index: 40; background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; }
+  .skip:focus { top: 8px; }
+  .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 51px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
+  .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; min-width: 4ch; flex-shrink: 1; }
   .save { font-size: 13px; color: var(--mute); white-space: nowrap; }
   .save.warn { color: var(--err); }
   .sp { flex: 1; }
-  .progress { font-size: 13px; color: var(--mute); }
-  .btn { font: 500 14px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 0 12px; height: 34px; cursor: pointer; white-space: nowrap; }
+  .progress { font-size: 13px; color: var(--mute); white-space: nowrap; }
+  .btn { font: 500 14px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; padding: 0 12px; height: 34px; cursor: pointer; white-space: nowrap; flex-shrink: 0; }
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .btn:disabled { opacity: 0.5; cursor: default; }
   .btn.pri { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .btn.pri.danger { background: var(--err); border-color: var(--err); color: #fff; }
   .btn:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
-  .icon { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; cursor: pointer; font-size: 15px; }
-  .conn { font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .icon { width: 34px; height: 34px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 8px; cursor: pointer; font-size: 15px; flex-shrink: 0; }
+  .icon:disabled { opacity: 0.5; cursor: default; }
+  .menu-wrap { position: relative; flex-shrink: 0; }
+  .menu { position: absolute; right: 0; top: 40px; z-index: 25; display: flex; flex-direction: column; min-width: 190px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.15); }
+  .menu button { text-align: left; border: 0; background: none; color: var(--ink); font: 14px Inter, system-ui, sans-serif; padding: 7px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+  .menu button:hover, .menu button:focus-visible { background: var(--active); outline: none; }
+  .conn { font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
   .conn::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
   .conn.ok::before { background: #14a35a; }
+  .conn.bad { color: var(--err); }
   .conn.bad::before { background: var(--err); }
-  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; }
+  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--ink); box-shadow: inset 3px 0 0 var(--mint); }
-  .cell > :global(*:not(.tools)) { border-radius: 10px; overflow: hidden; }
+  .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within { opacity: 1; }
   .tools button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 12px Inter, system-ui, sans-serif; height: 28px; min-width: 28px; padding: 0 6px; cursor: pointer; }
@@ -528,26 +992,36 @@
   .add button { border: 1px dashed var(--line); background: var(--bg); color: var(--mute); border-radius: 6px; font: 12px Inter, system-ui, sans-serif; padding: 2px 10px; cursor: pointer; }
   .add.end button { padding: 6px 14px; font-size: 13px; }
   .add button:hover { color: var(--ink); border-color: var(--ink); }
-  .banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--errbg); color: var(--err); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; }
-  .banner span { flex: 1; }
+  .banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--errbg); color: var(--err); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; overflow-wrap: anywhere; }
+  .banner.info { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
+  .banner span { flex: 1; min-width: 20ch; }
   .err { background: var(--errbg); color: var(--err); border-radius: 8px; padding: 12px 14px; }
   .status { grid-column: 1 / -1; display: flex; gap: 16px; padding: 6px 16px; border-top: 1px solid var(--line); background: var(--panel); font-size: 12.5px; color: var(--mute); flex-wrap: wrap; }
-  .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; }
-  .toast button { background: none; border: 0; color: var(--mint); font: 600 14px Inter, sans-serif; cursor: pointer; }
+  .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }
+  /* the accent on the toast's dark (light, in dark mode) background: kept readable in both */
+  .toast button { background: none; border: 0; color: light-dark(#7fe3b8, #0b6b45); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 30; padding: 16px; }
-  .dialog { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; width: min(460px, 100%); }
-  .dialog h2 { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; }
+  .dialog { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; width: min(460px, 100%); outline: none; }
+  .dialog h2 { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; overflow-wrap: anywhere; }
+  .dialog p { margin: 0 0 8px; font-size: 14px; }
   .dialog label { display: block; font-size: 13px; color: var(--mute); margin-bottom: 6px; overflow-wrap: anywhere; }
   .dialog input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
   .dialog input:focus { outline: 2px solid var(--kw); }
   .dialog td { padding: 5px 10px 5px 0; vertical-align: top; font-size: 14px; }
   kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
-  .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; }
-  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {
     .app { grid-template-columns: minmax(0, 1fr); }
-    .app :global(.side) { position: fixed; top: 51px; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 10; box-shadow: 0 0 0 100vmax rgb(0 0 0 / 0.25); }
-    .title { max-width: 18ch; }
+    .app :global(.side) { position: fixed; top: 51px; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 10; }
+    .bar { gap: 6px; padding: 0 8px; }
+    .title { max-width: none; }
+    .wide, .progress, .conn .label { display: none; }
+    .save { font-size: 12px; }
+  }
+  @media (max-width: 480px) {
+    .save { display: none; }
   }
   @media (prefers-reduced-motion: reduce) { .tools, .add { transition: none; } }
 </style>

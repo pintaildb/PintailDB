@@ -36,6 +36,9 @@ export class ApiError extends Error {
   }
 }
 
+/** Whether the last request reached the server; the header shows it, and a banner when it is gone. */
+export const connection = $state({ online: true });
+
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!token) throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
   let response: Response;
@@ -45,8 +48,10 @@ async function send(path: string, init: RequestInit = {}): Promise<Response> {
       headers: { ...init.headers, Authorization: `Bearer ${token}` },
     });
   } catch {
+    connection.online = false;
     throw new ApiError(0, 'The notebook server is not answering. Is `pintail notebook` still running?');
   }
+  connection.online = true;
   return response;
 }
 
@@ -89,6 +94,8 @@ export interface Page {
   table: Table;
   done: boolean;
   elapsedMs: number;
+  /** whether the rows are a query's (which can be charted, exported and planned again) or a statement's */
+  query: boolean;
 }
 
 export type Outcome = { ok: true; page: Page } | { ok: false; error: SqlError };
@@ -106,18 +113,27 @@ async function outcome(response: Response): Promise<Outcome> {
       table,
       done: response.headers.get('x-done') === 'true',
       elapsedMs: Number(response.headers.get('x-elapsed-ms') ?? 0),
+      query: response.headers.get('x-query') !== 'false',
     },
   };
 }
 
-/** Runs a cell's SQL; answers with its first `rows` rows or its error. */
-export async function run(sql: string, rows = 2000): Promise<Outcome> {
-  const response = await send('/run', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sql, rows }),
-  });
-  return outcome(response);
+// the runs this page has asked for and not had the answer to: stopped when the page goes away
+const active = new Set<string>();
+
+/** Runs a cell's SQL as run `runId` (which `cancel` stops it by); answers with its first `rows` rows or its error. */
+export async function run(sql: string, runId: string, rows = 2000): Promise<Outcome> {
+  active.add(runId);
+  try {
+    const response = await send('/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, rows, run: runId }),
+    });
+    return await outcome(response);
+  } finally {
+    active.delete(runId);
+  }
 }
 
 /** The next `rows` rows of an open result. A result that another run closed is an ApiError with status 410. */
@@ -129,8 +145,27 @@ export async function closeResult(id: number): Promise<void> {
   await send(`/results/${id}`, { method: 'DELETE' }).catch(() => undefined);
 }
 
-export async function cancel(): Promise<void> {
-  await send('/cancel', { method: 'POST' }).catch(() => undefined);
+/** Stops run `runId`, running or waiting for its turn; without one, the query running now, whoever's it is. */
+export async function cancel(runId?: string): Promise<void> {
+  await send('/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: runId ? JSON.stringify({ run: runId }) : '',
+  }).catch(() => undefined);
+}
+
+/** Stops this page's runs as it goes away (a reload, a closed tab), so the next page doesn't wait behind them. */
+export function cancelOnLeave() {
+  if (!token) return;
+  for (const runId of active) {
+    // keepalive: the request goes out though the page is closing
+    fetch('/api/cancel', {
+      method: 'POST',
+      keepalive: true,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run: runId }),
+    }).catch(() => undefined);
+  }
 }
 
 export type CellKind = 'sql' | 'markdown';
@@ -161,8 +196,11 @@ export async function listNotebooks(): Promise<Listed[]> {
 
 const notebookUrl = (path: string) => `/notebooks/${path.split('/').map(encodeURIComponent).join('/')}`;
 
-/** A notebook and its version; null when there is no such file yet. */
-export async function readNotebook(path: string): Promise<{ notebook: NotebookFile; version: string } | null> {
+/** A notebook and its version, and the database it was saved with when that isn't the open one; null when there is
+ * no such file yet. */
+export async function readNotebook(
+  path: string,
+): Promise<{ notebook: NotebookFile; version: string; other_database: string | null } | null> {
   const response = await send(notebookUrl(path));
   if (response.status === 404) return null;
   if (!response.ok) throw await failure(response);
@@ -188,6 +226,30 @@ export async function saveNotebook(path: string, notebook: NotebookFile, base: s
   return (await response.json()).version;
 }
 
+/** Moves (or with `copy`, copies) notebook `from` to `to`; answers with the version of `to`. A Conflict when `from`
+ * changed since `base`, an ApiError 409 when `to` is taken. */
+export async function renameNotebook(from: string, to: string, base: string, copy = false): Promise<string> {
+  const response = await send('/rename', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from, to, base_version: base, copy }),
+  });
+  if (response.status === 409) {
+    const body = await response.json().catch(() => ({}));
+    if ('version' in body) throw new Conflict(body.version ?? null);
+    throw new ApiError(409, body.error ?? 'A notebook of that name is already there.');
+  }
+  if (!response.ok) throw await failure(response);
+  return (await response.json()).version;
+}
+
+/** Deletes notebook `path`, if its file is still at `version`. */
+export async function deleteNotebook(path: string, version: string): Promise<void> {
+  const response = await send(`${notebookUrl(path)}?version=${encodeURIComponent(version)}`, { method: 'DELETE' });
+  if (response.status === 409) throw new Conflict((await response.json()).version ?? null);
+  if (!response.ok && response.status !== 404) throw await failure(response);
+}
+
 export interface SchemaColumn {
   name: string;
   type: string;
@@ -204,6 +266,8 @@ export interface SchemaTable {
 export interface Schema {
   tables: SchemaTable[];
   functions: string[];
+  /** the SQL keywords; `reserved` are those a name must be quoted to be */
+  keywords: { all: string[]; reserved: string[] };
 }
 
 /** The tables and views every connection sees, with their columns, and the function names. */

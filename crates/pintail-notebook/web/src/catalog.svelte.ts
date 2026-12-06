@@ -1,10 +1,10 @@
 // The catalog the page knows: read from the server at start and again after a cell runs, for the schema tree and
 // the editors' completions.
 
-import { schema as fetchSchema, type Schema } from './api';
+import { schema as fetchSchema, type Schema } from './api.svelte';
 
 export const catalog = $state<{ schema: Schema; loading: boolean; error: string | null }>({
-  schema: { tables: [], functions: [] },
+  schema: { tables: [], functions: [], keywords: { all: [], reserved: [] } },
   loading: false,
   error: null,
 });

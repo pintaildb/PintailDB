@@ -20,6 +20,15 @@ pub struct Schema {
     pub tables: Vec<Table>,
     /// the names of the functions, for autocomplete
     pub functions: Vec<String>,
+    pub keywords: Keywords,
+}
+
+/// The SQL keywords, for autocomplete and for quoting a name the page puts in a cell.
+#[derive(Serialize, Debug, Default)]
+pub struct Keywords {
+    pub all: Vec<String>,
+    /// those a table or column name has to be quoted to be (every category but `unreserved`)
+    pub reserved: Vec<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -80,7 +89,20 @@ pub fn schema(database: &Database) -> pintail::Result<Schema> {
         // operators (+, ~~) and the hidden helpers (__internal) are no names to complete
         .filter(|f| !f.starts_with("__") && f.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
         .collect();
-    Ok(Schema { tables, functions })
+    let keywords = connection.query("SELECT keyword_name, keyword_category FROM pintaildb_keywords() ORDER BY 1")?;
+    let mut words = Keywords::default();
+    for r in 0..keywords.row_count() {
+        let name = text(&keywords, 0, r);
+        if text(&keywords, 1, r) != "unreserved" {
+            words.reserved.push(name.clone());
+        }
+        words.all.push(name);
+    }
+    Ok(Schema {
+        tables,
+        functions,
+        keywords: words,
+    })
 }
 
 /// The last statement of `sql`, which the plan and the export are of, without the `;` that ends it.
@@ -92,13 +114,56 @@ pub fn last_statement(database: &Database, sql: &str) -> pintail::Result<String>
         .ok_or_else(|| Error::new(ErrorKind::Parser, "there is no statement in the cell"))?;
     let mut text = statement.as_str();
     loop {
-        let trimmed = text.trim_end().trim_end_matches(';');
+        let trimmed = text[..significant_end(text)].trim_end_matches(';');
         if trimmed.len() == text.len() {
             break;
         }
         text = trimmed;
     }
     Ok(text.to_string())
+}
+
+/// Where `sql` ends once the whitespace and comments after its last token are left out (`SELECT 1; -- done`).
+fn significant_end(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut end = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'-' if bytes.get(at + 1) == Some(&b'-') => {
+                at = sql[at..].find('\n').map_or(bytes.len(), |n| at + n);
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                at = sql[at + 2..].find("*/").map_or(bytes.len(), |n| at + 2 + n + 2);
+            }
+            quote @ (b'\'' | b'"') => {
+                // to the closing quote; a doubled quote inside is part of the text
+                at += 1;
+                while at < bytes.len() {
+                    if bytes[at] == quote {
+                        if bytes.get(at + 1) == Some(&quote) {
+                            at += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    at += 1;
+                }
+                at = (at + 1).min(bytes.len());
+                end = at;
+            }
+            c if c.is_ascii_whitespace() => at += 1,
+            _ => {
+                at += 1;
+                end = at;
+            }
+        }
+    }
+    // a multi-byte character ends past its first byte; `end` stays on a boundary as it follows a whole one
+    while !sql.is_char_boundary(end) {
+        end += 1;
+    }
+    end
 }
 
 /// The first word of `statement`, upper-cased, after any comments and opening parentheses: `SELECT`, `INSERT`, ...
@@ -406,7 +471,17 @@ fn file_stem(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::file_stem;
+    use super::{file_stem, significant_end};
+
+    #[test]
+    fn comments_after_the_statement_are_left_out() {
+        let cut = |sql: &str| sql[..significant_end(sql)].to_string();
+        assert_eq!(cut("SELECT 1;\n-- done\n"), "SELECT 1;");
+        assert_eq!(cut("SELECT 1 /* a */ ; /* b */"), "SELECT 1 /* a */ ;");
+        assert_eq!(cut("SELECT '--x' AS s -- y"), "SELECT '--x' AS s");
+        assert_eq!(cut("SELECT 'it''s'"), "SELECT 'it''s'");
+        assert_eq!(cut("SELECT 'é' -- ü"), "SELECT 'é'");
+    }
 
     #[test]
     fn download_names_are_plain() {

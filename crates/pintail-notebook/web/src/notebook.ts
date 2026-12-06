@@ -1,6 +1,6 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, NotebookCell, NotebookFile } from './api';
+import type { CellKind, NotebookCell, NotebookFile } from './api.svelte';
 
 export function newId(): string {
   const bytes = new Uint8Array(6);
@@ -12,8 +12,10 @@ export function newCell(kind: CellKind = 'sql', source = ''): NotebookCell {
   return { id: newId(), kind, source };
 }
 
-export function toFile(cells: NotebookCell[]): NotebookFile {
-  return { format: 'pintail-notebook/1', cells: cells.map(({ id, kind, source }) => ({ id, kind, source })) };
+/** The notebook as its file holds it. `database` is the one it was saved with, which a save keeps; null records the
+ * database open now (a new notebook, or one moved to this database). */
+export function toFile(cells: NotebookCell[], database: string | null = null): NotebookFile {
+  return { format: 'pintail-notebook/1', database, cells: cells.map(({ id, kind, source }) => ({ id, kind, source })) };
 }
 
 /** A path the server takes: ends in .pnb, no leading slash, no `..`. */
@@ -35,11 +37,20 @@ export const store = {
       return fallback;
     }
   },
-  set(key: string, value: unknown) {
+  /** false when the browser refused (its storage is full): the value then lives as long as the page */
+  set(key: string, value: unknown): boolean {
     try {
       localStorage.setItem(key, JSON.stringify(value));
+      return true;
     } catch {
-      // full or refused: the value lives as long as the page
+      return false;
+    }
+  },
+  remove(key: string) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // nothing kept to remove
     }
   },
 };
