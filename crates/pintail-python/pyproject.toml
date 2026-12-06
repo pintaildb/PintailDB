@@ -7,13 +7,27 @@ name = "pintaildb"
 description = "PintailDB: an in-process analytical SQL database"
 requires-python = ">=3.9"
 license = "MIT"
+license-files = ["LICENSE"]
+readme = "README.md"
+keywords = ["database", "sql", "olap", "analytics", "arrow"]
 dynamic = ["version"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Typing :: Typed",
     "Topic :: Database",
     "Topic :: Database :: Database Engines/Servers",
 ]
+
+[project.urls]
+Repository = "https://github.com/jmishra01/duckrs"
+Documentation = "https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON.md"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]

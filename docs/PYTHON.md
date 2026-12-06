@@ -1,0 +1,245 @@
+# PintailDB for Python
+
+The `pintaildb` package runs PintailDB inside your Python process: no server to start, and the database is a
+file (or memory). You import it as `pintail`. It follows the DB API 2.0 (PEP 249). Results come out as Python
+tuples, pyarrow tables, pandas or Polars dataframes, and dataframes in your program can be queried by their
+variable name.
+
+How the package is built, and why, is in [PYTHON_PACKAGE_DESIGN.md](PYTHON_PACKAGE_DESIGN.md).
+
+## Install
+
+```bash
+pip install pintaildb
+```
+
+There are wheels for Linux (x86_64, aarch64; glibc 2.28 or later), macOS (Apple silicon and Intel) and
+Windows (x64). Each one works with every CPython from 3.9 on. The package needs nothing else. pyarrow, pandas
+and Polars are optional: install the ones you use. Python functions in SQL need pyarrow.
+
+On another platform, pip builds the package from source. That needs a Rust toolchain (1.95 or later).
+
+## Connect and query
+
+```python
+import pintail
+
+con = pintail.connect()                  # a database in memory, gone when the process ends
+con = pintail.connect("sales.db")        # a database file, made if it isn't there
+con = pintail.connect("sales.db", read_only=True)
+con = pintail.connect(config={"threads": 4, "memory_limit": "2GB"})
+```
+
+A connection is a cursor too, as in the `pintaildb` package: `execute` returns the connection, so calls chain.
+
+```python
+con.execute("CREATE TABLE trips AS SELECT * FROM 'trips.parquet'")
+con.execute("SELECT count(*) FROM trips").fetchone()          # (1048576,)
+con.execute("SELECT * FROM trips LIMIT 3").fetchall()         # a list of tuples
+con.execute("SELECT * FROM trips").fetchmany(100)
+for row in con.execute("SELECT city, fare FROM trips"):
+    ...
+con.description                                               # names and types of the last result's columns
+```
+
+Parameters are `?` (a sequence) or `$name` (a mapping). They are sent as values, never pasted into the SQL:
+
+```python
+con.execute("SELECT * FROM trips WHERE city = ? AND fare > ?", ["Pune", 20.0])
+con.execute("SELECT * FROM trips WHERE city = $city", {"city": "Pune"})
+con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])   # prepared once
+```
+
+`con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
+
+### Types
+
+| SQL | Python |
+|---|---|
+| BOOLEAN | `bool` |
+| TINYINT … BIGINT, UTINYINT … UBIGINT, HUGEINT, UHUGEINT | `int` |
+| FLOAT, DOUBLE | `float` |
+| DECIMAL | `decimal.Decimal` |
+| VARCHAR, ENUM | `str` |
+| BLOB | `bytes` |
+| DATE | `datetime.date` (`infinity` is `date.max`, `-infinity` is `date.min`) |
+| TIME | `datetime.time` |
+| TIMESTAMP (and `_S`, `_MS`, `_NS`) | `datetime.datetime`, naive; nanoseconds are cut to microseconds |
+| TIMESTAMP WITH TIME ZONE | `datetime.datetime` in UTC |
+| INTERVAL | `datetime.timedelta` (a month is 30 days) |
+| UUID | `uuid.UUID` |
+| LIST, ARRAY | `list` |
+| STRUCT, MAP | `dict` |
+| UNION | the value of its member |
+| NULL | `None` |
+
+Parameters go the other way. `int` becomes BIGINT, or HUGEINT or UHUGEINT if it is too large. `list`/`tuple` become a
+LIST, and `dict` becomes a STRUCT. An aware `datetime` becomes TIMESTAMP WITH TIME ZONE.
+
+## Arrow, pandas and Polars
+
+Any result can come out as Arrow or a dataframe. It goes through Arrow, so the columns are not copied one value at a time:
+
+```python
+con.execute("SELECT * FROM trips").arrow()          # pyarrow.Table
+con.execute("SELECT * FROM trips").df()             # pandas.DataFrame
+con.execute("SELECT * FROM trips").pl()             # polars.DataFrame
+reader = con.execute("SELECT * FROM trips").fetch_record_batch(100_000)   # pyarrow.RecordBatchReader
+```
+
+A connection or relation also has `__arrow_c_stream__`, the Arrow PyCapsule interface. Libraries that take Arrow
+streams read it directly, for example `pyarrow.table(con.execute(...))` or `polars.DataFrame(rel)`.
+
+Dataframes go in the other way, by name. A query that names a table the database doesn't have looks for a Python
+variable of that name: a pandas or Polars DataFrame (or LazyFrame), a pyarrow Table, RecordBatch or RecordBatchReader,
+or anything else with `__arrow_c_stream__` or `__arrow_c_array__`.
+
+```python
+import polars as pl
+
+targets = pl.DataFrame({"city": ["Pune", "Delhi"], "target": [100, 300]})
+con.execute("""
+    SELECT city, count(*) AS trips, any_value(target) AS target
+    FROM trips JOIN targets USING (city)
+    GROUP BY city
+""").pl()
+```
+
+To give an object a name that lasts, register it: `con.register("targets", targets)`. Then
+`con.unregister("targets")` removes the name. pandas needs pyarrow to be read.
+
+## Relations
+
+A relation is a query built a step at a time. It runs only when you ask for its rows:
+
+```python
+rel = (
+    con.table("trips")
+    .filter("fare > 10")
+    .aggregate("city, avg(fare) AS avg_fare, count(*) AS n", "city")
+    .order("n DESC")
+    .limit(5)
+)
+rel.show()                    # prints a table
+rel.pl()                      # or fetchall(), arrow(), df(), ...
+rel.sql_query()               # the SQL it runs
+rel.explain()                 # its plan
+```
+
+| Start from | |
+|---|---|
+| `con.table(name)`, `con.view(name)` | a table or view |
+| `con.sql(query)` | a query (`None` for a statement without rows, which it runs) |
+| `con.from_arrow(obj)`, `con.from_df(df)` | a Python object |
+| `con.read_csv(path, **options)`, `con.read_parquet(...)`, `con.read_json(...)` | files; options as in the SQL functions, for example `header=True` |
+
+The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`, `distinct`, `join` (`how` is
+`inner`, `left`, `right`, `outer`, `semi` or `anti`; the condition is SQL, or a list of column names for `USING`),
+`cross`, `union`, `except_`, `intersect` and `set_alias`. `rel.column_name` is a relation of that column.
+
+A relation can be saved with `rel.create("table")`, `rel.insert_into("table")`, or `rel.create_view("name")`.
+
+## Loading data
+
+A file is read with SQL (`FROM 'data/*.parquet'`) or a relation (`con.read_parquet(...)`). For rows already in Python,
+`append` adds a dataframe, Arrow object or list of tuples to a table. It goes in one bulk insert, much faster than
+`executemany`:
+
+```python
+con.execute("CREATE TABLE cities (name VARCHAR, population INTEGER)")
+con.append("cities", [("Pune", 7), ("Delhi", 32)])
+con.append("cities", population_df, by_name=True)     # columns matched by name, not position
+```
+
+## Python functions in SQL
+
+```python
+def shout(s: str) -> str:
+    return s.upper() + "!"
+
+con.create_function("shout", shout)            # types from the annotations
+con.execute("SELECT shout(city) FROM trips").fetchall()
+
+con.create_function("half", lambda d: d / 2, ["DECIMAL(10,2)"], "DECIMAL(10,3)")   # or SQL type names
+con.create_function("lengths", lambda xs: [len(x) for x in xs], [list[str]], list[int])
+```
+
+A `native` function (the default) is called once per row with Python values. With `type="arrow"`, the function is
+called once per chunk of up to 2048 rows. It gets pyarrow arrays and returns one, which is much faster for
+anything pyarrow.compute can do:
+
+```python
+import pyarrow.compute as pc
+con.create_function("plus", lambda a, b: pc.add(a, b), [int, int], int, type="arrow")
+```
+
+The options:
+
+- **`null_handling`**: the default skips the function for NULL arguments and returns NULL. Pass `"special"` to
+  call it with `None`.
+- **`exception_handling`**: the default fails the query with the exception's message. Pass `"return_null"` to
+  make the row NULL instead.
+- **`side_effects=True`**: call the function for every row even when the arguments repeat, and never fold it into
+  a constant.
+
+The function holds Python's GIL while it runs, so Python functions don't run in parallel with each other. The rest
+of the query does.
+
+## Transactions
+
+Each statement commits on its own, unless you open a transaction:
+
+```python
+con.begin()
+con.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")
+con.execute("UPDATE accounts SET balance = balance + 10 WHERE id = 2")
+con.commit()             # or con.rollback()
+```
+
+`BEGIN`, `COMMIT` and `ROLLBACK` in SQL do the same.
+
+## Threads and stopping queries
+
+A query releases the GIL while it runs, so other Python threads keep going. One connection runs one statement at a
+time. For parallel queries, give each thread its own cursor: `con.cursor()` returns a new connection to the same
+database.
+
+Ctrl-C stops a running query: it raises `KeyboardInterrupt` within about 50 ms, and the connection stays usable.
+From another thread, `con.interrupt()` stops the query running on `con`.
+
+## Errors
+
+Errors are the PEP 249 classes, with subclasses for the engine's kinds of error. All of them are subclasses of
+`pintail.Error`:
+
+```python
+try:
+    con.execute("SELECT * FROM no_such_table")
+except pintail.CatalogException as e:      # a ProgrammingError
+    print(e)
+```
+
+| Class | Its PEP 249 parent | When |
+|---|---|---|
+| `ParserException` | `ProgrammingError` | the SQL doesn't parse |
+| `CatalogException` | `ProgrammingError` | a table, column or function that doesn't exist |
+| `BinderException` | `ProgrammingError` | a query that doesn't make sense, e.g. wrong types |
+| `InvalidInputException` | `ProgrammingError` | bad arguments, or an exception in a Python function |
+| `ConstraintException` | `IntegrityError` | a key or `NOT NULL` violated |
+| `ConversionException`, `OutOfRangeException`, `DivideByZeroException` | `DataError` | a value that doesn't fit |
+| `TransactionException`, `IOException`, `InterruptException`, `OutOfMemoryException` | `OperationalError` | the database couldn't do it |
+| `NotImplementedException` | `NotSupportedError` | a feature PintailDB doesn't have yet |
+
+## From the `pintaildb` package
+
+Code written for `pintaildb` mostly runs with the import changed. These are the differences:
+
+- `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. There is no module-level default connection
+  (`pintaildb.sql(...)`): make a connection.
+- Results are built in full when the query finishes, and then handed out. `fetch_record_batch` does not stream a
+  result bigger than memory.
+- Bulk inserts use `con.append(table, data)`, not an appender object. There is no `remove_function`.
+- There is no progress bar. pandas input goes through pyarrow.
+
+The import name `pintail` is also used by an unrelated PyPI package (`pintail`, a documentation site builder).
+Don't install both in one environment.

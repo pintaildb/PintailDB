@@ -1,7 +1,13 @@
 # pintaildb: PintailDB for Python
 
-PintailDB in-process from Python, through a DB API 2.0 (PEP 249) connection. Design and later phases:
-`docs/PYTHON_PACKAGE_DESIGN.md`.
+PintailDB in-process from Python, through a DB API 2.0 (PEP 249) connection.
+
+```bash
+pip install pintaildb
+```
+
+The full guide is [docs/PYTHON.md](https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON.md), and the design is
+[docs/PYTHON_PACKAGE_DESIGN.md](https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON_PACKAGE_DESIGN.md).
 
 ```python
 import pintail
@@ -48,3 +54,13 @@ pytest tests
 
 `maturin develop --release` for an optimized engine. `maturin build --release` makes a wheel in
 `../../target/wheels`; it is an abi3 wheel, one per platform for every CPython from 3.9.
+
+To check the stubs (`python/pintail/_pintail.pyi`) against the built module, as CI does:
+
+```bash
+pip install mypy
+python -m mypy.stubtest pintail --allowlist stubtest-allowlist.txt
+```
+
+CI (`.github/workflows/python.yml`) builds the wheels for Linux, macOS and Windows and tests each installed wheel
+under Python 3.9 and 3.13. A `v*` tag also publishes them to PyPI.
