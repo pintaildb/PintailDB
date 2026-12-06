@@ -12,7 +12,7 @@
 use super::buffer_manager::BufferManager;
 use super::compression::{
     COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_UNCOMPRESSED, DictFsstSegment, StringRows,
-    bitpacking_rows, scan_bitpacking_rows,
+    bitpacking_rows, scan_bitpacking_rows, select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -194,10 +194,11 @@ impl ColumnReader {
             return Err(corrupt("a scan past the rows of a row group"));
         }
         let first = self.next;
-        if let (Some(keep), Data::Fixed { .. }) = (keep, &self.data)
-            && keep.len() * 4 <= count
-        {
-            let vector = self.fixed_rows(first, keep)?;
+        if let (Some(keep), Data::Fixed { .. }) = (keep, &self.data) {
+            let vector = match keep.len() * 4 <= count {
+                true => self.fixed_rows(first, keep)?,
+                false => self.select_fixed(keep, first as u32)?,
+            };
             self.next += count;
             return Ok(vector);
         }
@@ -410,6 +411,63 @@ impl ColumnReader {
 }
 
 impl ColumnReader {
+    /// Of numbers, rows `rows` (ascending; row `row` is the group's row `row + delta`, wrapping), most of the rows
+    /// they span: a flat vector of them (`ColumnData::SelectVector`), each segment's rows written where they go, those
+    /// of a bit-packed segment as its groups are unpacked (`BitpackingSelect`).
+    fn select_fixed(&mut self, rows: &[u32], delta: u32) -> Result<Vector> {
+        let Data::Fixed { width, at, current, .. } = &mut self.data else {
+            unreachable!("a column of numbers");
+        };
+        let width = *width;
+        let row_of = |row: u32| row.wrapping_add(delta) as usize;
+        let mut vector = self.cache.take(&self.ty, rows.len().max(STANDARD_VECTOR_SIZE));
+        let target = vector.number_bytes_mut();
+        let mut from = 0;
+        while from < rows.len() {
+            if at.seek(&self.column, row_of(rows[from]))? {
+                *current = None;
+            }
+            let pointer = &self.column.pointers[at.segment];
+            let end = at.start + pointer.tuple_count;
+            let to = from + rows[from..].partition_point(|&row| row_of(row) < end);
+            let (local, local_delta) = (&rows[from..to], delta.wrapping_sub(at.start as u32));
+            let out = &mut target[from * width..to * width];
+            from = to;
+            let segment_now = match current {
+                Some(segment_now) => segment_now,
+                None => current.insert(FixedSegment::open(&self.buffer, pointer)?),
+            };
+            match segment_now {
+                FixedSegment::Constant(value) => {
+                    for slot in out.chunks_exact_mut(width) {
+                        slot.copy_from_slice(&value[..width]);
+                    }
+                }
+                FixedSegment::Uncompressed(block, offset) => {
+                    let values = &block[*offset..];
+                    for (slot, &row) in out.chunks_exact_mut(width).zip(local) {
+                        let at = row.wrapping_add(local_delta) as usize * width;
+                        slot.copy_from_slice(values.get(at..at + width).ok_or_else(|| {
+                            corrupted("Corrupted fixed-size segment: array count extends past the end of the segment")
+                        })?);
+                    }
+                }
+                FixedSegment::BitPacked(block, offset) => {
+                    select_bitpacking_rows(&block[*offset..], pointer.tuple_count, width, local, local_delta, out)?
+                }
+            }
+        }
+        if let Some(validity) = &self.validity {
+            for (position, &row) in rows.iter().enumerate() {
+                if !validity[row_of(row)] {
+                    vector.set_null(position, true);
+                }
+            }
+        }
+        self.cache.keep(&vector);
+        Ok(vector)
+    }
+
     /// Of numbers, rows `keep` (offsets from row `first` of the group, ascending) taken one by one, as few of them are
     /// wanted (`ColumnData::Select` of a `FetchRow` per row): a bit-packed row is read from its group, not the group
     /// decoded.
@@ -479,6 +537,12 @@ impl ColumnVectors for ColumnReader {
         self.next = window.start;
         if rows.len() == window.len() {
             return self.read(window.len(), None);
+        }
+        // most of the window's numbers: those rows selected as they are decoded, given as rows of the group
+        if matches!(self.data, Data::Fixed { .. }) && rows.len() * 4 > window.len() {
+            let vector = self.select_fixed(rows, 0)?;
+            self.next = window.end;
+            return Ok(vector);
         }
         let keep: Vec<u32> = rows.iter().map(|&row| row - window.start as u32).collect();
         self.read(window.len(), Some(keep))

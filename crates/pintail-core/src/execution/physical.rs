@@ -907,10 +907,6 @@ struct FilterConjunct<'a> {
 /// the group rather than all of it, and the filters' work per pass is spread over enough rows.
 const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 
-/// The bytes of the values of the columns only its output reads that a filtered scan reads at once for the rows a
-/// window keeps (at least a vector's worth of rows): a batch of the chunks it emits of them.
-const OUTPUT_BATCH_BYTES: usize = 1 << 19;
-
 /// Of how many rows of a window of a filtered scan fewer than one have to be kept for the chunks of the window to
 /// get their values as their own ([`PhysicalTableScan::filter_part`]).
 const OWN_ROWS_FRACTION: usize = 8;
@@ -1251,19 +1247,10 @@ impl PhysicalTableScan {
             field.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
             fetched[position] = Some(field);
         }
-        // the columns only the output reads, of a batch of the chunks at a time: with `fetch_by_chunk`, as many as
-        // [`OUTPUT_BATCH_BYTES`] holds of their values, so that a thread holds those rather than the values of all the
-        // rows the part keeps (C++ reads a vector at a time); otherwise all of them at once
+        // the columns only the output reads: with `fetch_by_chunk`, those of each chunk read for it, whose whole
+        // vectors it has, so that a thread holds no more than a chunk's values and a reader writes the rows of numbers
+        // where the chunk has them (C++ reads a vector at a time); otherwise all of them at once
         let late: Vec<usize> = output.iter().copied().filter(|&p| fetched[p].is_none()).collect();
-        let batch_rows = if fetch_by_chunk {
-            let row_bytes: usize = late
-                .iter()
-                .map(|&position| plan.unread[position].physical_type().size().max(1))
-                .sum();
-            (OUTPUT_BATCH_BYTES / row_bytes.max(1)).max(STANDARD_VECTOR_SIZE)
-        } else {
-            usize::MAX
-        };
         // rows that are few of a part of more than a vector (a window): the chunks get their values as their own, not
         // as slices of the part's vectors, each of which keeps all of the part's rows for as long as anything holds
         // the chunk, as a join build does (C++ scans a vector at a time, so a slice of it keeps 2048 rows). Of more
@@ -1272,24 +1259,25 @@ impl PhysicalTableScan {
         let chunks = output_chunks(&selection, fetch_by_chunk);
         let mut first = 0;
         while first < chunks.len() {
-            // the chunks of the batch: at least one, and those after it whose rows the batch holds
-            let batch_start = chunks[first].start;
-            let last = first
-                + chunks[first..]
-                    .partition_point(|chunk| chunk.end - batch_start <= batch_rows)
-                    .max(1);
-            let batch = batch_start..chunks[last - 1].end;
+            // the chunks of the batch: the one, or all of them
+            let last = if fetch_by_chunk { first + 1 } else { chunks.len() };
+            let batch = chunks[first].start..chunks[last - 1].end;
             let mut batch_columns: Vec<Option<Vector>> = vec![None; self.column_ids.len()];
             for &position in &late {
                 batch_columns[position] = Some(fetch(position, &selection[batch.clone()])?);
             }
+            let whole_batch = last - first == 1;
             for chunk in &chunks[first..last] {
                 let count = chunk.len();
                 let columns = output
                     .iter()
                     .map(|&position| {
-                        let mut column = match (&fetched[position], &batch_columns[position]) {
+                        let mut column = match (&fetched[position], &mut batch_columns[position]) {
                             (Some(vector), _) => vector.range(chunk.start, count),
+                            // a batch of the one chunk: its vectors as they are, not copied
+                            (None, batch_column @ Some(_)) if whole_batch => {
+                                batch_column.take().expect("matched as some")
+                            }
                             (None, Some(vector)) => vector.range(chunk.start - batch.start, count),
                             (None, None) => unreachable!("an output column is fetched for the part or the batch"),
                         };

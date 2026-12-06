@@ -583,6 +583,268 @@ pub fn scan_bitpacking_rows(
     Ok(())
 }
 
+/// The modes of a bitpacked segment's groups.
+const BITPACKING_CONSTANT: u32 = 2;
+const BITPACKING_CONSTANT_DELTA: u32 = 3;
+const BITPACKING_DELTA_FOR: u32 = 4;
+const BITPACKING_FOR: u32 = 5;
+
+/// The groups of [`METADATA_GROUP_SIZE`] rows of a bitpacked segment of `count` rows: each with its own mode, and a
+/// table at the end of the segment of where they are, last group first.
+struct BitpackedGroups<'a> {
+    segment: &'a [u8],
+    count: usize,
+    group_count: usize,
+    table_start: usize,
+}
+
+impl<'a> BitpackedGroups<'a> {
+    fn new(segment: &'a [u8], count: usize) -> Result<Self> {
+        const HEADER_SIZE: usize = 8;
+        let group_count = count.div_ceil(METADATA_GROUP_SIZE);
+        let metadata_end = u64_at(segment, 0, "the header of a bitpacked segment")? as usize;
+        let table_start = metadata_end
+            .checked_sub(group_count * 4)
+            .filter(|&start| start >= HEADER_SIZE)
+            .ok_or_else(|| corrupted("Corrupted bitpacking segment: offset is outside the segment"))?;
+        bytes(
+            segment,
+            table_start,
+            group_count * 4,
+            "the metadata of a bitpacked segment",
+        )?;
+        Ok(Self {
+            segment,
+            count,
+            group_count,
+            table_start,
+        })
+    }
+
+    fn entry(&self, index: usize) -> Result<(usize, u32)> {
+        let encoded = u32_at(
+            self.segment,
+            self.table_start + (self.group_count - 1 - index) * 4,
+            "bitpacking metadata",
+        )?;
+        Ok(((encoded & 0xFFFFFF) as usize, encoded >> 24))
+    }
+
+    /// The mode of group `index`, its bytes, and its rows.
+    fn group(&self, index: usize) -> Result<(u32, &'a [u8], usize)> {
+        const HEADER_SIZE: usize = 8;
+        let (offset, mode) = self.entry(index)?;
+        let end = if index + 1 < self.group_count {
+            self.entry(index + 1)?.0
+        } else {
+            self.table_start
+        };
+        if offset < HEADER_SIZE || offset > end || end > self.table_start {
+            return Err(corrupted(
+                "Corrupted bitpacking segment: group offsets do not describe a range in the data region",
+            ));
+        }
+        let rows = METADATA_GROUP_SIZE.min(self.count - index * METADATA_GROUP_SIZE);
+        Ok((mode, &self.segment[offset..end], rows))
+    }
+}
+
+/// `BitpackingSelect`: the values of rows `rows` (ascending; row `row` is the segment's row `row + delta`, wrapping)
+/// of a bitpacked segment of `count` values of `width` bytes, one after another into `out`. A FOR group is unpacked 32
+/// values at a time and only the rows wanted written, rather than all of them first and the rows taken from there.
+pub fn select_bitpacking_rows(
+    segment: &[u8],
+    count: usize,
+    width: usize,
+    rows: &[u32],
+    delta: u32,
+    out: &mut [u8],
+) -> Result<()> {
+    let at = |row: u32| row.wrapping_add(delta) as usize;
+    if rows.first().is_some_and(|&row| at(row) >= count)
+        || rows.last().is_some_and(|&row| at(row) >= count)
+        || out.len() < rows.len() * width
+    {
+        return Err(corrupt("rows past the rows of a bitpacked segment"));
+    }
+    let groups = BitpackedGroups::new(segment, count)?;
+    let number = |data: &[u8], at: usize| -> Result<u64> {
+        let mut value = [0; 8];
+        value[..width].copy_from_slice(bytes(data, at, width, "a value of a bitpacking group")?);
+        Ok(u64::from_le_bytes(value))
+    };
+    let mut scratch = Vec::new();
+    let mut first = 0;
+    while first < rows.len() {
+        let index = at(rows[first]) / METADATA_GROUP_SIZE;
+        let base = index * METADATA_GROUP_SIZE;
+        let taken = rows[first..].partition_point(|&row| at(row) < base + METADATA_GROUP_SIZE);
+        // the rows of this group, and what makes them rows from its start
+        let local = &rows[first..first + taken];
+        let local_delta = delta.wrapping_sub(base as u32);
+        let target = &mut out[first * width..(first + taken) * width];
+        first += taken;
+        let (mode, data, group_rows) = groups.group(index)?;
+        if width <= 8 {
+            match mode {
+                BITPACKING_CONSTANT => {
+                    let value = number(data, 0)?.to_le_bytes();
+                    for slot in target.chunks_exact_mut(width) {
+                        slot.copy_from_slice(&value[..width]);
+                    }
+                    continue;
+                }
+                BITPACKING_CONSTANT_DELTA => {
+                    let (frame, step) = (number(data, 0)?, number(data, width)?);
+                    for (slot, &row) in target.chunks_exact_mut(width).zip(local) {
+                        let row = row.wrapping_add(local_delta);
+                        let value = step.wrapping_mul(u64::from(row)).wrapping_add(frame);
+                        slot.copy_from_slice(&value.to_le_bytes()[..width]);
+                    }
+                    continue;
+                }
+                BITPACKING_FOR => {
+                    let frame = number(data, 0)?;
+                    let packed_width = number(data, width)? as usize;
+                    if packed_width > width * 8 {
+                        return Err(corrupted(
+                            "Corrupted bitpacking segment: bit width exceeds the physical type width",
+                        ));
+                    }
+                    if packed_width <= MAX_GROUP_WIDTH {
+                        let packed = data
+                            .get(width * 2..)
+                            .ok_or_else(|| out_of_bounds("a bitpacking group"))?;
+                        bytes(packed, 0, packed_size(group_rows, packed_width), "a bitpacking group")?;
+                        select_narrow(packed, packed_width, frame, local, local_delta, width, target);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // DELTA_FOR, whose values build on those before them, and values past 8 bytes: the group decoded, and the
+        // rows taken from it
+        scratch.clear();
+        scan_bitpacking_groups(segment, count, width, index..index + 1, &mut scratch)?;
+        for (slot, &row) in target.chunks_exact_mut(width).zip(local) {
+            let at = row.wrapping_add(local_delta) as usize * width;
+            slot.copy_from_slice(
+                scratch
+                    .get(at..at + width)
+                    .ok_or_else(|| corrupted("Corrupted bitpacking segment: a group has fewer values than its rows"))?,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The values of rows `rows` (ascending; row `row` is the group's row `row + delta`, wrapping) of a FOR group whose
+/// values are `packed_width` bits, the frame added, into `out` at their `width`: those of each run of 32 unpacked
+/// together.
+fn select_narrow(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    rows: &[u32],
+    delta: u32,
+    width: usize,
+    out: &mut [u8],
+) {
+    macro_rules! write_all {
+        ($ty:ty) => {{
+            const SIZE: usize = std::mem::size_of::<$ty>();
+            let (slots, _) = out.as_chunks_mut::<SIZE>();
+            let mut written = 0;
+            select_groups(packed, packed_width, rows, delta, move |start, values, kept| {
+                // `frame` the closure's own: a value it keeps in a register, not one read again past each store
+                if kept.len() == ALGORITHM_GROUP_SIZE {
+                    let run: &mut [[u8; SIZE]; ALGORITHM_GROUP_SIZE] = (&mut slots
+                        [written..written + ALGORITHM_GROUP_SIZE])
+                        .try_into()
+                        .expect("32 slots");
+                    for (slot, &value) in run.iter_mut().zip(values) {
+                        *slot = (value.wrapping_add(frame) as $ty).to_le_bytes();
+                    }
+                } else {
+                    for (slot, &row) in slots[written..written + kept.len()].iter_mut().zip(kept) {
+                        let value = values[(row.wrapping_add(delta) as usize - start) % ALGORITHM_GROUP_SIZE];
+                        *slot = (value.wrapping_add(frame) as $ty).to_le_bytes();
+                    }
+                }
+                written += kept.len();
+            });
+        }};
+    }
+    match width {
+        1 => write_all!(u8),
+        2 => write_all!(u16),
+        4 => write_all!(u32),
+        _ => write_all!(u64),
+    }
+}
+
+/// Calls `each` for each run of 32 packed values of `width` bits (at most [`MAX_GROUP_WIDTH`]) that has rows of
+/// `rows` (ascending; row `row` is value `row + delta`, wrapping): the run's first value, its values unpacked, and the
+/// rows of `rows` in it.
+fn select_groups(
+    data: &[u8],
+    width: usize,
+    rows: &[u32],
+    delta: u32,
+    mut each: impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
+) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => select_groups_of::<$width>(data, rows, delta, &mut each),)*
+                _ => unreachable!("a bit width past {MAX_GROUP_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37
+        38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57)
+}
+
+fn select_groups_of<const W: usize>(
+    data: &[u8],
+    rows: &[u32],
+    delta: u32,
+    each: &mut impl FnMut(usize, &[u64; ALGORITHM_GROUP_SIZE], &[u32]),
+) {
+    let at = |row: u32| row.wrapping_add(delta) as usize;
+    // as [`unpack_groups_of`]: the last runs read a copy with room for the 8 bytes past them
+    let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let mut padded = [0u8; ALGORITHM_GROUP_SIZE * MAX_GROUP_WIDTH / 8 + 8];
+    let mut values = [0u64; ALGORITHM_GROUP_SIZE];
+    let mut first = 0;
+    while first < rows.len() {
+        let start = at(rows[first]) / ALGORITHM_GROUP_SIZE * ALGORITHM_GROUP_SIZE;
+        // ascending and distinct: 32 rows from the run's first to its last are all of it
+        let taken = match rows.get(first + ALGORITHM_GROUP_SIZE - 1) {
+            Some(&last) if at(rows[first]) == start && at(last) == start + ALGORITHM_GROUP_SIZE - 1 => {
+                ALGORITHM_GROUP_SIZE
+            }
+            // at most 32 rows are in it
+            _ => {
+                let next = &rows[first..rows.len().min(first + ALGORITHM_GROUP_SIZE)];
+                next.partition_point(|&row| at(row) < start + ALGORITHM_GROUP_SIZE)
+            }
+        };
+        let at = start / ALGORITHM_GROUP_SIZE * group_bytes;
+        let group = match data.get(at..at + group_bytes + 8) {
+            Some(group) => group,
+            None => {
+                padded[..group_bytes].copy_from_slice(&data[at..at + group_bytes]);
+                &padded[..group_bytes + 8]
+            }
+        };
+        unpack_32::<W>(group, &mut values);
+        each(start, &values, &rows[first..first + taken]);
+        first += taken;
+    }
+}
+
 /// The groups `groups` of a bitpacked segment of `count` rows.
 fn scan_bitpacking_groups(
     segment: &[u8],
@@ -591,32 +853,11 @@ fn scan_bitpacking_groups(
     groups: std::ops::Range<usize>,
     out: &mut impl ByteSink,
 ) -> Result<()> {
-    const HEADER_SIZE: usize = 8;
-    const CONSTANT: u32 = 2;
-    const CONSTANT_DELTA: u32 = 3;
-    const DELTA_FOR: u32 = 4;
-    const FOR: u32 = 5;
-
-    let group_count = count.div_ceil(METADATA_GROUP_SIZE);
-    let metadata_end = u64_at(segment, 0, "the header of a bitpacked segment")? as usize;
-    let table_start = metadata_end
-        .checked_sub(group_count * 4)
-        .filter(|&start| start >= HEADER_SIZE)
-        .ok_or_else(|| corrupted("Corrupted bitpacking segment: offset is outside the segment"))?;
-    bytes(
-        segment,
-        table_start,
-        group_count * 4,
-        "the metadata of a bitpacked segment",
-    )?;
-    let group = |index: usize| -> Result<(usize, u32)> {
-        let encoded = u32_at(
-            segment,
-            table_start + (group_count - 1 - index) * 4,
-            "bitpacking metadata",
-        )?;
-        Ok(((encoded & 0xFFFFFF) as usize, encoded >> 24))
-    };
+    const CONSTANT: u32 = BITPACKING_CONSTANT;
+    const CONSTANT_DELTA: u32 = BITPACKING_CONSTANT_DELTA;
+    const DELTA_FOR: u32 = BITPACKING_DELTA_FOR;
+    const FOR: u32 = BITPACKING_FOR;
+    let segment_groups = BitpackedGroups::new(segment, count)?;
 
     let bits = width * 8;
     let mask = if bits == 128 { u128::MAX } else { (1 << bits) - 1 };
@@ -627,19 +868,7 @@ fn scan_bitpacking_groups(
     };
 
     for index in groups {
-        let (offset, mode) = group(index)?;
-        let end = if index + 1 < group_count {
-            group(index + 1)?.0
-        } else {
-            table_start
-        };
-        if offset < HEADER_SIZE || offset > end || end > table_start {
-            return Err(corrupted(
-                "Corrupted bitpacking segment: group offsets do not describe a range in the data region",
-            ));
-        }
-        let data = &segment[offset..end];
-        let rows = METADATA_GROUP_SIZE.min(count - index * METADATA_GROUP_SIZE);
+        let (mode, data, rows) = segment_groups.group(index)?;
         let mut push = |value: u128| out.push(&(value & mask).to_le_bytes()[..width]);
         match mode {
             CONSTANT => {

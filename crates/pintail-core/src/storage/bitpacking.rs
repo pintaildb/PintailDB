@@ -388,6 +388,77 @@ mod tests {
     const BIGINT: Kind = Kind { width: 8, signed: true };
 
     #[test]
+    fn selected_rows_read_as_the_segment_decoded() {
+        use crate::storage::compression::{scan_bitpacking, select_bitpacking_rows};
+        let rows = 5000;
+        let columns: Vec<(&str, Vec<i64>)> = vec![
+            ("constant", vec![-7; rows]),
+            ("constant delta", (0..rows as i64).map(|i| 3 * i - 1000).collect()),
+            ("delta for", (0..rows as i64).map(|i| i * 1000 + i % 3).collect()),
+            ("for, 4 bits", (0..rows as i64).map(|i| (i * 7919) % 13).collect()),
+            (
+                "for, 31 bits",
+                (0..rows as i64).map(|i| (i * 2654435761) % 1_500_000_000 - 7).collect(),
+            ),
+            (
+                "for, 57 bits",
+                (0..rows as i64)
+                    .map(|i| (i * 2654435761) % (1 << 56) - (1 << 55))
+                    .collect(),
+            ),
+            (
+                "for, 64 bits",
+                (0..rows as i64)
+                    .map(|i| if i % 2 == 0 { i64::MIN + i } else { i64::MAX - i })
+                    .collect(),
+            ),
+        ];
+        let selections: Vec<(&str, Vec<u32>)> = vec![
+            ("all", (0..rows as u32).collect()),
+            (
+                "all but every 70th",
+                (0..rows as u32).filter(|row| row % 70 != 5).collect(),
+            ),
+            ("every 3rd", (0..rows as u32).step_by(3).collect()),
+            ("the edges of the groups", vec![0, 31, 32, 2047, 2048, 4095, 4096, 4999]),
+            ("none", vec![]),
+        ];
+        let mut modes = std::collections::BTreeSet::new();
+        for width in [1usize, 2, 4, 8] {
+            let kind = Kind { width, signed: true };
+            for (name, values) in &columns {
+                // the values in the type's range
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()[..width].to_vec()).collect();
+                let Some(groups) = groups(&bytes, &vec![true; rows], kind, Mode::Auto, 262144) else {
+                    continue;
+                };
+                modes.extend(groups.iter().map(|group| group.mode));
+                let segments = segments(groups, 262144);
+                assert_eq!(segments.len(), 1, "{name}");
+                let (segment, count) = &segments[0];
+                let mut decoded = Vec::new();
+                scan_bitpacking(segment, *count, width, &mut decoded).unwrap();
+                for (selection, keep) in &selections {
+                    let mut selected = vec![0u8; keep.len() * width];
+                    select_bitpacking_rows(segment, *count, width, keep, 0, &mut selected).unwrap();
+                    // the same rows given as offsets from another row
+                    let shifted: Vec<u32> = keep.iter().map(|&row| row.wrapping_sub(100)).collect();
+                    let mut again = vec![0u8; keep.len() * width];
+                    select_bitpacking_rows(segment, *count, width, &shifted, 100, &mut again).unwrap();
+                    assert_eq!(again, selected);
+                    let expected: Vec<u8> = keep
+                        .iter()
+                        .flat_map(|&row| decoded[row as usize * width..(row as usize + 1) * width].to_vec())
+                        .collect();
+                    assert_eq!(selected, expected, "{name} of {width} bytes, {selection}");
+                }
+            }
+        }
+        let all = [MODE_CONSTANT, MODE_CONSTANT_DELTA, MODE_DELTA_FOR, MODE_FOR];
+        assert!(all.iter().all(|mode| modes.contains(mode)), "modes {modes:?}");
+    }
+
+    #[test]
     fn modes_as_cpp_chooses_them() {
         let valid = vec![true; 5];
         let constant = groups(&bytes_of(&[7; 5]), &valid, BIGINT, Mode::Auto, 262144).unwrap();
