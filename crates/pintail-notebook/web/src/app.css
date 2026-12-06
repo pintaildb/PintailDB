@@ -11,7 +11,9 @@
   /* the selected cell: a calm blue border, a stronger bar on its left, and a faint tint behind it */
   --cell-on-line: light-dark(#9dbbe8, #3d5a85);
   --cell-on-bar: light-dark(#3b6fd8, #7fb4ff);
-  --cell-on-tint: light-dark(#f4f8fe, #111a26);
+  --cell-on-tint: light-dark(#f4f8fe, #121820);
+  /* the line the cursor is on, a step off the tint so it shows */
+  --cell-on-cursor-line: light-dark(#e4ecf9, #1e2733);
   --kw: light-dark(#0050c8, #7fb4ff);
   --str: light-dark(#0a7a3b, #8be0ad);
   --num: light-dark(#9a3b00, #ffb37a);
