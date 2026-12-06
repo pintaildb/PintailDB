@@ -2206,6 +2206,15 @@ fn is_write(statement: &Statement) -> bool {
     }
 }
 
+/// `SET VARIABLE` / `RESET VARIABLE`: what they change is the session's own (`ClientConfig::user_variables`).
+fn sets_session_variable(statement: &Statement) -> bool {
+    use pintail_parser::ast::SetScope;
+    match statement {
+        Statement::SetVariable { scope, .. } | Statement::ResetVariable { scope, .. } => *scope == SetScope::Variable,
+        _ => false,
+    }
+}
+
 /// The name of the table (or other entry) a statement that `is_write` writes, as written.
 fn written_name(statement: &Statement) -> Option<&QualifiedName> {
     fn in_table(table: &pintail_parser::ast::TableRef) -> Option<&QualifiedName> {
@@ -4576,7 +4585,9 @@ impl ClientContext {
             }
         } else if self.nested {
             self.execute_statement(statement)
-        } else if matches!(statement, Statement::Select(_)) {
+        } else if matches!(statement, Statement::Select(_)) || sets_session_variable(statement) {
+            // a session variable is the connection's own, and its value is a query that only reads
+            // (`PhysicalSetVariable` modifies no database), so it doesn't wait on another connection's open result
             let _reading = db.statements.read();
             self.execute_statement(statement)
         } else if matches!(statement, Statement::Call(function) if checkpoint_call(function).is_some()) {
