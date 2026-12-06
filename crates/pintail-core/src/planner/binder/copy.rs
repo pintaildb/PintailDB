@@ -3472,14 +3472,10 @@ impl Binder<'_> {
                 crate::function::cast::cast_vector(&strings, &mut typed, 1, crate::function::cast::CastMode::Strict)?;
                 partitions.push(typed.get_value(0));
             }
-            let io = |e: std::io::Error| Error::new(ErrorKind::Io, format!("Cannot open file \"{file}\": {e}"));
-            let bytes = std::fs::read(&file).map_err(io)?;
-            let metadata = std::fs::metadata(&file).map_err(io)?;
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|since| since.as_micros() as i64)
+            // `ReadFileExecute`: through the file system, so `http(s)://` and `s3://` files read as local ones do
+            let bytes = file_system::read_file(&file, Compression::Uncompressed)?;
+            let modified = file_system::file_stats(&file)
+                .and_then(|stats| stats.last_modified)
                 .unwrap_or(0);
             let size = bytes.len() as i64;
             let content = if text {
