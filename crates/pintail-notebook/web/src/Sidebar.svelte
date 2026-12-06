@@ -203,8 +203,8 @@
   .list button { width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: inherit; padding: 6px 8px; border-radius: 6px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
   .list button:hover { background: var(--active); }
   .list button:focus-visible { outline: 2px solid var(--kw); }
-  /* the open notebook: the blue of the selected cell */
-  .list button.active { background: var(--cell-on-cursor-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); }
+  /* the open notebook: the blue tint of the selected cell */
+  .list button.active { background: var(--cell-on-cursor-line); }
   .nb button { display: flex; align-items: baseline; gap: 6px; }
   /* the name takes what it needs; the folder gets what is left, so it is cut first */
   .nb .name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }

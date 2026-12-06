@@ -1291,9 +1291,6 @@
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
-  /* the selected cell's bar, above what the cell holds: an inset shadow was painted over by the editor's current line;
-     a running cell's bar pulses in its place */
-  .cell.on:not(.running)::after { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 10px 0 0 10px; background: var(--cell-on-bar); z-index: 2; pointer-events: none; }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
@@ -1304,10 +1301,11 @@
   .more .menu .danger { color: var(--err); display: flex; justify-content: space-between; gap: 16px; }
   .more .menu .key { color: var(--mute); font-size: 12px; }
   .more .menu button:disabled { color: var(--mute); cursor: default; background: none; }
-  /* a cell whose query runs: its left bar pulses, so it shows when scrolled to; still under reduced motion */
-  .cell.running::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 10px 0 0 10px; background: var(--cell-on-bar); z-index: 2; animation: pulse 1.4s ease-in-out infinite; pointer-events: none; }
-  @keyframes pulse { 50% { opacity: 0.25; } }
-  @media (prefers-reduced-motion: reduce) { .cell.running::before { animation: none; } }
+  /* a cell whose query runs: its border, the same width all round, pulses blue, so it shows when scrolled to; still
+     under reduced motion */
+  .cell.running { border-color: var(--cell-on-bar); animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { border-color: var(--line); } }
+  @media (prefers-reduced-motion: reduce) { .cell.running { animation: none; } }
   .tools > button, .more > button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 13px Inter, system-ui, sans-serif; height: 30px; min-width: 30px; padding: 0 8px; cursor: pointer; }
   .tools > button:disabled { opacity: 0.4; cursor: default; }
   .tools > button:hover:not(:disabled), .more > button:hover { border-color: var(--ink); }

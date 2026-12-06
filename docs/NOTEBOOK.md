@@ -54,7 +54,7 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Enter on a Markdown cell | edit it |
 | ? | list these keys |
 
-`?` in the header lists them too. While a query runs, the bar on its cell's left pulses and the cell shows the time;
+`?` in the header lists them too. While a query runs, its cell's border pulses blue and the cell shows the time;
 **Stop** (■) ends it.
 
 The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
