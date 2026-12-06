@@ -52,6 +52,26 @@ con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)]
 
 `con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
 
+### Big results
+
+A result streams while its query runs. `execute` returns once the first rows are ready, and `fetchone`, `fetchmany`,
+iteration and `fetch_record_batch` read the rest as the query makes them, so a result larger than memory can be read
+through. The query waits while its reader falls behind, holding only a few chunks. An error the query hits later is
+raised by the fetch that reaches it.
+
+```python
+con.execute("SELECT * FROM 'events/*.parquet'")
+while rows := con.fetchmany(100_000):
+    ...
+```
+
+One connection has one open result. Running another statement with `execute` drops the rows of the open result not
+fetched yet and stops its query (a record batch reader of it then raises an error). Other uses of the connection, such
+as `con.sql(...)` or a transaction call, read the open result in first, so it can still be fetched afterwards. To read
+two results at once, use a cursor for each: `con.cursor()`.
+
+`arrow()`, `df()`, `pl()` and `__arrow_c_stream__` build the whole result. So does a query with `$name` parameters.
+
 ### Types
 
 | SQL | Python |
@@ -242,8 +262,6 @@ Code written for `pintaildb` mostly runs with the import changed. These are the 
 
 - `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. There is no module-level default connection
   (`pintaildb.sql(...)`): make a connection.
-- Results are built in full when the query finishes, and then handed out. `fetch_record_batch` does not stream a
-  result bigger than memory.
 - Bulk inserts use `con.append(table, data)`, not an appender object. There is no `remove_function`.
 - There is no progress bar. pandas input goes through pyarrow.
 

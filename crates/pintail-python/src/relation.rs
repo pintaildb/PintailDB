@@ -165,7 +165,7 @@ impl PyRelation {
     }
 
     fn take_arrow(&self, py: Python<'_>, rows: usize) -> PyResult<(SchemaRef, Vec<RecordBatch>)> {
-        let (schema, batches) = self.take(py)?.take_remaining();
+        let (schema, batches) = self.take(py)?.take_remaining(py)?;
         let batches = py
             .detach(|| arrow_io::rechunk(&schema, batches, rows))
             .map_err(|e| error::raise(py, "InvalidInputException", e.to_string()))?;

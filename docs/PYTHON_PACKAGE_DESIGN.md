@@ -1,6 +1,7 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phases 1 to 6 (§7) are built, as phases 282, 283, 288, 290, 293 and 299 of the work:
+Status, 2026-12-06: phases 1 to 6 (§7) are built, as phases 282, 283, 288, 290, 293 and 299 of the work, and results
+stream while their query runs since phase 313 (§6, Results out):
 `crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
 `con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
@@ -152,12 +153,28 @@ longer to stop: an engine limit, not the binding's. The engine doesn't track pro
 `enable_progress_bar` settings are accepted and do nothing), so there is no progress callback or
 `query_progress()` yet.
 
-**Results out.** `execute` returns a result object without fetching. Then (as built in phase 283,
-the result is gathered by `execute` and these export its rows not fetched yet; streaming while the
-query runs, through `execute_arrow_stream`, is still to do):
-- `arrow()` / `fetch_record_batch()` / `__arrow_c_stream__` use `Connection::execute_arrow_stream` /
-  `query_arrow_stream`, which give one `RecordBatch` per chunk while the query runs. The batches are
+**Results out.** `execute` returns once the query has its first rows, as C++'s `StreamQueryResult`
+does (built in phase 313; up to phase 283's version the result was gathered in full by `execute`):
+- The query runs on a thread of its own (`stream.rs`), through `Connection::query_stream` /
+  `execute_stream`, which hold the connection while the result is open. Each chunk becomes a
+  `RecordBatch` and goes through a channel of 4 batches, so a reader that falls behind holds the
+  query back. Fetches wait on the channel with the GIL released, and check for Ctrl-C every 50 ms.
+- `execute` waits for the columns and the first batch (or the end, or an error), so a short
+  query's error is raised by `execute`, and a later one by the fetch that reaches it.
+- The connection runs one statement at a time. A new `execute` closes the channel: the query's next
+  send fails with `pintail::reader_stopped()`, which ends it without failing its transaction (C++
+  closes a pending result the same way; an interrupt would fail the transaction). Any other use of
+  the connection (a relation, `begin`, `commit`, `register`, ...) first reads the open result in,
+  so it stays fetchable.
+- `fetch_record_batch()` gives a reader of the batches still to come. It never takes the GIL: pyarrow
+  reads it with the GIL released, and a query with a Python function needs the GIL meanwhile.
+  `arrow()`, `df()`, `pl()` and `__arrow_c_stream__` read the whole result first, because Polars
+  reads an Arrow stream on a thread of its own while its caller holds the GIL. The batches are
   exported through the Arrow C stream interface (`FFI_ArrowArrayStream`) without copying.
+- `$name` parameters go through `run_many`, which isn't streamed; their results are built in full.
+- Measured on 50M rows × 3 BIGINT (debug build): `fetch_record_batch` read to the end used +0.99 GB
+  built in full and +0.10 GB streamed (6.3 s and 8.7 s: the channel limits how far ahead the
+  workers run); `fetchmany` read to the end used +0.34 GB built in full and +0.04 GB streamed.
 - `df()` is `arrow().to_pandas()`, `pl()` is `polars.from_arrow(...)`, done in the Python layer.
 - `fetchone` / `fetchall` convert from Arrow arrays in Rust, a column at a time, to Python objects.
   No per-row `Value` (`CLAUDE.md` §2): this path is cold, but it is the one people benchmark.
