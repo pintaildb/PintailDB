@@ -9,7 +9,7 @@
   import 'facetviz/series/scatter';
   import 'facetviz/series/pie';
   import { theme } from './theme.svelte';
-  import { axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec } from './chart';
+  import { PALETTE, axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec } from './chart';
 
   interface Props {
     table: Table;
@@ -42,16 +42,19 @@
       return;
     }
     const p = plotted;
-    const x = current.x;
+    const x = columns[current.x].name;
+    const y0 = current.y.length ? columns[current.y[0]].name : '';
     const options: ChartOptions = {
       chart: { type: p.type, height: 360, animation: false },
       theme: theme.dark ? 'dark' : 'light',
+      // one palette for both themes, so a series keeps its colour when the theme changes
+      colors: PALETTE,
       xAxis:
         p.axis === 'text'
           ? { type: 'category', categories: p.categories, title: { text: x } }
           : { type: p.axis === 'time' ? 'datetime' : 'linear', title: { text: x } },
       yAxis: {
-        title: { text: p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? current.y[0] : `${current.aggregate}(${current.y[0]})`) : '' },
+        title: { text: p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '' },
         labels: { formatter: (v) => (typeof v === 'number' ? compact.format(v) : String(v)) },
       },
       legend: { enabled: p.series.length > 1 || p.type === 'pie' },
@@ -64,23 +67,36 @@
   function set(change: Partial<ChartSpec>) {
     if (!current) return;
     const next = { ...current, ...change };
-    if (change.x) {
+    if (change.x !== undefined) {
+      const x = change.x;
       // a column across isn't also plotted up, nor split by
-      next.y = next.y.filter((y) => y !== change.x);
+      next.y = next.y.filter((y) => y !== x);
       if (!next.y.length && next.aggregate !== 'count') {
-        const other = columns.find((c) => c.numeric && c.name !== change.x);
-        if (other) next.y = [other.name];
+        const other = columns.findIndex((c, i) => c.numeric && i !== x);
+        if (other >= 0) next.y = [other];
         else next.aggregate = 'count';
       }
-      if (next.by === change.x) next.by = null;
+      if (next.by === x) next.by = null;
+    }
+    if (next.kind === 'pie') {
+      // a pie is the slices of one column: not split, one Y
+      next.by = null;
+      next.y = next.y.slice(0, 1);
     }
     onspec(next);
   }
-  function toggleY(name: string) {
+  function toggleY(index: number) {
     if (!current) return;
-    const y = current.y.includes(name) ? current.y.filter((n) => n !== name) : current.by ? [name] : [...current.y, name];
+    const one = !!current.by || current.kind === 'pie';
+    const y = current.y.includes(index) ? current.y.filter((n) => n !== index) : one ? [index] : [...current.y, index];
     set({ y, aggregate: !y.length ? 'count' : current.aggregate === 'count' ? 'none' : current.aggregate });
   }
+  // a name twice in the result gets its place after it, to tell the two apart
+  const labels = $derived(
+    columns.map((c, i) => (columns.some((o, j) => j !== i && o.name === c.name) ? `${c.name} (${i + 1})` : c.name)),
+  );
+  // totals of the rows loaded so far differ from the result's: said above the chart, not in small print
+  const partial = $derived(!done && !!current && current.aggregate !== 'none');
 
   const aggregates: Aggregate[] = ['none', 'sum', 'avg', 'count', 'min', 'max'];
   const kinds: ChartKind[] = ['auto', 'column', 'bar', 'line', 'area', 'scatter', 'pie'];
@@ -92,23 +108,27 @@
   <div class="controls">
     <label>
       <span>X</span>
-      <select value={current.x} onchange={(e) => set({ x: e.currentTarget.value })}>
-        {#each columns as c (c.name)}<option value={c.name}>{c.name} · {axisOf(c)}</option>{/each}
+      <select value={current.x} onchange={(e) => set({ x: Number(e.currentTarget.value) })}>
+        {#each columns as c, i (i)}<option value={i}>{labels[i]} · {axisOf(c)}</option>{/each}
       </select>
     </label>
     <div class="ys" role="group" aria-label="Y columns">
       <span>Y</span>
-      {#each columns.filter((c) => c.numeric && c.name !== current.x) as c (c.name)}
-        <button type="button" class="chip" class:on={current.y.includes(c.name)} aria-pressed={current.y.includes(c.name)} onclick={() => toggleY(c.name)}>{c.name}</button>
+      {#each columns.map((c, i) => ({ c, i })).filter(({ c, i }) => c.numeric && i !== current.x) as { i } (i)}
+        <button type="button" class="chip" class:on={current.y.includes(i)} aria-pressed={current.y.includes(i)} onclick={() => toggleY(i)}>{labels[i]}</button>
       {:else}
         <span class="none">no number columns</span>
       {/each}
     </div>
     <label>
       <span>Split by</span>
-      <select value={current.by ?? ''} onchange={(e) => set({ by: e.currentTarget.value || null, y: current.y.slice(0, 1) })}>
+      <select
+        value={current.by ?? ''}
+        disabled={current.kind === 'pie'}
+        title={current.kind === 'pie' ? 'A pie is not split' : undefined}
+        onchange={(e) => set({ by: e.currentTarget.value === '' ? null : Number(e.currentTarget.value), y: current.y.slice(0, 1) })}>
         <option value="">nothing</option>
-        {#each columns.filter((c) => c.name !== current.x && !c.numeric) as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
+        {#each columns.map((c, i) => ({ c, i })).filter(({ c, i }) => i !== current.x && !c.numeric) as { i } (i)}<option value={i}>{labels[i]}</option>{/each}
       </select>
     </label>
     <label>
@@ -126,6 +146,12 @@
   </div>
 {/if}
 
+{#if partial}
+  <p class="warn" role="note">
+    These are the {current?.aggregate === 'count' ? 'counts' : `${current?.aggregate}s`} of the {fmt.format(table.numRows)} rows loaded so far, not of the whole result.
+    <button type="button" class="link" onclick={onloadall} disabled={loading}>{loading ? 'Loading…' : 'Load all rows'}</button>
+  </p>
+{/if}
 {#if 'error' in plotted}
   <p class="empty">{plotted.error}</p>
 {:else}
@@ -134,7 +160,7 @@
 
 <p class="note">
   Charted from the {fmt.format(table.numRows)} rows loaded{done ? '' : ', not the whole result'}{!('error' in plotted) && plotted.notes.length ? `; ${plotted.notes.join('; ')}` : ''}.
-  {#if !done}
+  {#if !done && !partial}
     <button type="button" class="link" onclick={onloadall} disabled={loading}>{loading ? 'Loading…' : 'Load all rows'}</button>
   {/if}
 </p>
@@ -151,6 +177,9 @@
   .none { color: var(--mute); }
   .chart { height: 360px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .empty { color: var(--mute); font-size: 13px; padding: 24px 0; text-align: center; border: 1px dashed var(--line); border-radius: 8px; margin: 0; }
+  .warn { font-size: 13px; color: var(--ink); background: var(--errbg); border-radius: 8px; padding: 8px 12px; margin: 0 0 8px; }
+  .warn .link { color: var(--err); font-weight: 600; }
+  select:disabled { opacity: 0.5; }
   .note { font-size: 12.5px; color: var(--mute); margin: 6px 2px 0; }
   .link { border: 0; background: none; color: var(--kw); cursor: pointer; font: inherit; padding: 0; text-decoration: underline; }
 </style>

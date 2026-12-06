@@ -8,14 +8,20 @@ export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'min' | 'max';
 export type ChartKind = 'auto' | 'column' | 'bar' | 'line' | 'area' | 'scatter' | 'pie';
 export type Axis = 'numeric' | 'time' | 'text';
 
+/** The columns by their place in the result, as two may have the same name (`SELECT 1 a, 2 a`). */
 export interface ChartSpec {
-  x: string;
-  y: string[];
+  x: number;
+  y: number[];
   aggregate: Aggregate;
   kind: ChartKind;
   /** a column whose values each get a series of their own */
-  by?: string | null;
+  by?: number | null;
+  /** the result's column names when the spec was made: a run again keeps it while they stay the same */
+  of: string;
 }
+
+/** The series colours: the same in the light and the dark theme, each readable on both backgrounds. */
+export const PALETTE = ['#3b6fd8', '#e0683c', '#1f9d6c', '#c2448f', '#8a62d0', '#c49a1c', '#2a9fb5', '#d24a4a', '#6f8f2a', '#9b6a43', '#5f7da8', '#8c8c8c'];
 
 export interface Plotted {
   type: Exclude<ChartKind, 'auto'>;
@@ -82,16 +88,28 @@ function repeats(table: Table, index: number, column: Column): boolean {
   return false;
 }
 
-/** A first chart for a result: a date or text column across, the first number up, summed when x repeats. */
+/** Whether a column looks like a key (`id`, `order_id`, `idCustomer`): a sum of it means nothing. */
+export function isKey(column: Column): boolean {
+  return /^id$|_id$|^id_|Id$/i.test(column.name) || /^id[A-Z]/.test(column.name);
+}
+
+/** The names of the columns, which a spec is made for. */
+export function signature(columns: Column[]): string {
+  return columns.map((c) => c.name).join('\u0000');
+}
+
+/** A first chart for a result: a date or text column across, the first number up (not a key column, when there is
+ * another), summed when x repeats. */
 export function suggest(table: Table, columns: Column[], previous?: ChartSpec | null): ChartSpec | null {
-  const names = columns.map((c) => c.name);
-  if (previous && names.includes(previous.x) && previous.y.every((y) => names.includes(y)) && (!previous.by || names.includes(previous.by)))
-    return previous;
+  const of = signature(columns);
+  if (previous && previous.of === of) return previous;
   const x = columns.find((c) => axisOf(c) === 'time') ?? columns.find((c) => axisOf(c) === 'text') ?? columns[0];
   if (!x) return null;
-  const y = columns.filter((c) => c.numeric && c !== x).slice(0, 1).map((c) => c.name);
+  const numbers = columns.filter((c) => c.numeric && c !== x);
+  const first = numbers.find((c) => !isKey(c)) ?? numbers[0];
+  const y = first ? [columns.indexOf(first)] : [];
   const many = repeats(table, columns.indexOf(x), x);
-  return { x: x.name, y, aggregate: !y.length ? 'count' : many ? 'sum' : 'none', kind: 'auto', by: null };
+  return { x: columns.indexOf(x), y, aggregate: !y.length ? 'count' : many ? 'sum' : 'none', kind: 'auto', by: null, of };
 }
 
 /** Every `step`-th point, and the last, so at most `max`. */
@@ -125,17 +143,19 @@ export const MAX_LINES = 12;
 
 export function plot(table: Table, spec: ChartSpec): Plotted | { error: string } {
   const columns = columnsOf(table);
-  const xi = columns.findIndex((c) => c.name === spec.x);
-  if (xi < 0) return { error: `No column ${spec.x}.` };
+  const xi = spec.x;
+  if (!columns[xi]) return { error: 'There is no such column.' };
+  const xName = columns[xi].name;
   const axis = axisOf(columns[xi]);
-  const bi = spec.by ? columns.findIndex((c) => c.name === spec.by) : -1;
+  const pie = spec.kind === 'pie';
+  // a pie shows one series: the slices of one Y column, not split
+  const bi = !pie && spec.by != null && columns[spec.by] ? spec.by : -1;
   const aggregate = spec.aggregate;
-  const ys = spec.y
-    .map((name) => columns.findIndex((c) => c.name === name))
-    .filter((i) => i >= 0 && columns[i].numeric)
-    .slice(0, bi >= 0 ? 1 : MAX_SERIES);
-  if (!ys.length && aggregate !== 'count') return { error: 'Pick a number column to plot, or count the rows.' };
   const notes: string[] = [];
+  const wanted = spec.y.filter((i) => columns[i]?.numeric);
+  const ys = wanted.slice(0, bi >= 0 || pie ? 1 : MAX_SERIES);
+  if (pie && (wanted.length > 1 || (spec.by != null && columns[spec.by]))) notes.push('a pie shows one Y column, not split');
+  if (!ys.length && aggregate !== 'count') return { error: 'Pick a number column to plot, or count the rows.' };
   const xs = values(table, xi, columns[xi], axis);
   const yValues = ys.map((i) => values(table, i, columns[i], 'numeric') as Array<number | null>);
   const yNames = ys.map((i) => (aggregate === 'none' ? columns[i].name : `${aggregate}(${columns[i].name})`));
@@ -155,7 +175,7 @@ export function plot(table: Table, spec: ChartSpec): Plotted | { error: string }
     });
     lines = [...byValue].map(([name, rows]) => ({ name, rows }));
     if (lines.length > MAX_LINES) {
-      notes.push(`the first ${MAX_LINES} of ${lines.length} values of ${spec.by}`);
+      notes.push(`the first ${MAX_LINES} of ${lines.length} values of ${columns[bi].name}`);
       lines = lines.slice(0, MAX_LINES);
     }
   }
@@ -199,7 +219,7 @@ export function plot(table: Table, spec: ChartSpec): Plotted | { error: string }
     const order = keys.map(String);
     const shown = order.slice(0, MAX_CATEGORIES);
     const categories = keys.slice(0, MAX_CATEGORIES).map(label);
-    if (order.length > MAX_CATEGORIES) notes.push(`the first ${MAX_CATEGORIES} of ${order.length.toLocaleString()} values of ${spec.x}`);
+    if (order.length > MAX_CATEGORIES) notes.push(`the first ${MAX_CATEGORIES} of ${order.length.toLocaleString()} values of ${xName}`);
     return {
       type,
       axis: 'text',

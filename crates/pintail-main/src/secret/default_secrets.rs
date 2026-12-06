@@ -2,7 +2,8 @@
 // cpp-baseline/src/include/pintaildb/main/secret/default_secrets.hpp @ rust-port-baseline
 //
 //! The secret types and providers C++ core registers itself: the `http` type, with the `config`
-//! and `env` providers. Every other type (S3, Azure, Hugging Face, ...) lives in an extension.
+//! and `env` providers. Every other type lives in an extension; httpfs's S3 types are compiled in
+//! (`s3_secrets.rs`, feature `httpfs`).
 
 use super::key_value::KeyValueSecret;
 use pintail_common::types::LogicalType;
@@ -42,7 +43,7 @@ impl CreateSecretInput {
 pub struct CreateSecretFunction {
     pub secret_type: &'static str,
     pub provider: &'static str,
-    pub function: fn(&CreateSecretInput) -> KeyValueSecret,
+    pub function: fn(&CreateSecretInput) -> pintail_common::Result<KeyValueSecret>,
     /// `named_parameters`, in the order they are registered
     pub named_parameters: Vec<(&'static str, LogicalType)>,
 }
@@ -61,12 +62,17 @@ const HTTP_OPTIONS: [&str; 6] = [
 ];
 
 /// `CreateHTTPSecretFunctions::GetDefaultSecretTypes`.
+/// With the `httpfs` feature, the S3 types of the compiled-in extension follow.
 pub fn default_secret_types() -> Vec<SecretType> {
-    vec![SecretType {
+    #[allow(unused_mut)]
+    let mut types = vec![SecretType {
         name: "http",
         default_provider: "config",
         extension: "",
-    }]
+    }];
+    #[cfg(feature = "httpfs")]
+    types.extend(super::s3_secrets::secret_types());
+    types
 }
 
 /// `CreateHTTPSecretFunctions::GetDefaultSecretFunctions`.
@@ -84,7 +90,8 @@ pub fn default_secret_functions() -> Vec<CreateSecretFunction> {
             ("bearer_token", LogicalType::VARCHAR),
         ]
     };
-    vec![
+    #[allow(unused_mut)]
+    let mut functions = vec![
         CreateSecretFunction {
             secret_type: "http",
             provider: "config",
@@ -97,7 +104,10 @@ pub fn default_secret_functions() -> Vec<CreateSecretFunction> {
             function: create_http_secret_from_env,
             named_parameters: parameters(),
         },
-    ]
+    ];
+    #[cfg(feature = "httpfs")]
+    functions.extend(super::s3_secrets::secret_functions());
+    functions
 }
 
 /// `TryGetEnv`: the variable, or else its upper-case name.
@@ -119,7 +129,7 @@ fn fill_http_secret(secret: &mut KeyValueSecret, input: &CreateSecretInput) {
 
 /// `CreateHTTPSecretFunctions::CreateHTTPSecretFromEnv`: the proxy settings of the environment,
 /// which the options given override.
-fn create_http_secret_from_env(input: &CreateSecretInput) -> KeyValueSecret {
+fn create_http_secret_from_env(input: &CreateSecretInput) -> pintail_common::Result<KeyValueSecret> {
     let mut secret = KeyValueSecret::new(input.scope.clone(), &input.secret_type, &input.provider, &input.name);
     for key in ["http_proxy", "http_proxy_password", "http_proxy_username"] {
         if let Some(value) = try_get_env(key) {
@@ -127,12 +137,12 @@ fn create_http_secret_from_env(input: &CreateSecretInput) -> KeyValueSecret {
         }
     }
     fill_http_secret(&mut secret, input);
-    secret
+    Ok(secret)
 }
 
 /// `CreateHTTPSecretFunctions::CreateHTTPSecretFromConfig`.
-fn create_http_secret_from_config(input: &CreateSecretInput) -> KeyValueSecret {
+fn create_http_secret_from_config(input: &CreateSecretInput) -> pintail_common::Result<KeyValueSecret> {
     let mut secret = KeyValueSecret::new(input.scope.clone(), &input.secret_type, &input.provider, &input.name);
     fill_http_secret(&mut secret, input);
-    secret
+    Ok(secret)
 }

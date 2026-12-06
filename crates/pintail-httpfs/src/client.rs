@@ -254,11 +254,14 @@ async fn attempt(
             Method::Get => hyper::Method::GET,
         })
         .uri(target.path_and_query.as_str())
-        .header(hyper::header::HOST, target.authority.as_str())
         .header(
             hyper::header::USER_AGENT,
             concat!("pintail/", env!("CARGO_PKG_VERSION")),
         );
+    // a signed request (S3) gives the Host it signed, which is the URL's
+    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
+        request = request.header(hyper::header::HOST, target.authority.as_str());
+    }
     if !params.keep_alive {
         request = request.header(hyper::header::CONNECTION, "close");
     }

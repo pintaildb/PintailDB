@@ -68,6 +68,21 @@ pub trait FileOpener {
     fn setting(&self, _name: &str) -> Option<Value> {
         None
     }
+
+    /// `KeyValueSecretReader`: the client's secret whose scope matches `path` best, of the first of `types` that has
+    /// one for it.
+    fn secret(&self, _path: &str, _types: &[&str]) -> crate::Result<Option<SecretValues>> {
+        Ok(None)
+    }
+}
+
+/// A secret as a file system reads it (`KeyValueSecret`): its name, type and keys.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SecretValues {
+    pub name: String,
+    pub secret_type: String,
+    /// by key, lower case
+    pub values: Vec<(String, Value)>,
 }
 
 /// An opener with no client: every setting at its default.

@@ -4,9 +4,11 @@
   import type { Table } from 'apache-arrow';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type ExportFormat, type SqlError } from './api';
+  import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type ExportFormat, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { remember } from './history';
+  import { newId } from './notebook';
+  import { busy, inTurn } from './turns';
 
   interface Props {
     source: string;
@@ -19,15 +21,19 @@
     onran: (mode: RunMode) => void;
     onfocus: () => void;
     onrunning: (running: boolean) => void;
+    /** the cursor left the editor up or down, to the cell before or after */
+    onleave?: (direction: 'up' | 'down') => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave }: Props = $props();
 
   type CellState =
     | { kind: 'idle' }
+    | { kind: 'queued' }
     | { kind: 'running'; started: number }
-    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean }
+    // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
+    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean }
     | { kind: 'error'; error: SqlError; elapsedMs: number }
-    | { kind: 'cancelled'; elapsedMs: number }
+    | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
 
   let cell = $state<CellState>({ kind: 'idle' });
@@ -47,12 +53,15 @@
   const tabOrder = ['table', 'chart', 'plan'] as const;
   /** Arrow keys, Home and End move between the tabs, as the ARIA tabs pattern has it. */
   function tabKeys(e: KeyboardEvent) {
-    const at = tabOrder.indexOf(tab);
+    // a statement's result has no Chart tab
+    const order: readonly (typeof tab)[] = cell.kind === 'rows' && !cell.query ? ['table', 'plan'] : tabOrder;
+    const n = order.length;
+    const at = Math.max(0, order.indexOf(tab));
     const next =
-      e.key === 'ArrowRight' ? (at + 1) % 3 : e.key === 'ArrowLeft' ? (at + 2) % 3 : e.key === 'Home' ? 0 : e.key === 'End' ? 2 : -1;
+      e.key === 'ArrowRight' ? (at + 1) % n : e.key === 'ArrowLeft' ? (at + n - 1) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
     if (next < 0) return;
     e.preventDefault();
-    tab = tabOrder[next];
+    tab = order[next];
     document.getElementById(`tab-${uid}-${tab}`)?.focus();
   }
   let chartSpec = $state<ChartSpec | null>(null);
@@ -86,28 +95,52 @@
     editor?.insert(text);
   }
 
+  // the run under way (waiting or running), which a second Run joins rather than starts another
+  let current: Promise<boolean> | null = null;
+  // the server's name for it, to stop it by; and whether Stop was pressed while it waited
+  let runId: string | null = null;
+  let stopped = false;
+
   /** Runs the cell; true when it gave a result, false on an error or a stop. */
-  export async function run(): Promise<boolean> {
-    if (cell.kind === 'running') return false;
+  export function run(): Promise<boolean> {
+    if (current) return current;
+    current = runNow().finally(() => (current = null));
+    return current;
+  }
+
+  async function runNow(): Promise<boolean> {
     if (!text.trim()) {
       cell = { kind: 'idle' };
       return true;
     }
-    const started = Date.now();
-    now = started;
-    cell = { kind: 'running', started };
     count = nextCount();
     exportNote = null;
     if (plan.kind === 'text' && plan.sql !== text) plan = { kind: 'none' };
     pageRows = 5000;
-    onrunning(true);
     const sql = text;
+    const id = newId();
+    runId = id;
+    stopped = false;
+    let started = Date.now();
+    now = started;
+    cell = busy() ? { kind: 'queued' } : { kind: 'running', started };
+    onrunning(true);
     try {
-      const outcome = await runSql(sql);
+      const outcome = await inTurn(async () => {
+        if (stopped) return null;
+        started = Date.now();
+        now = started;
+        cell = { kind: 'running', started };
+        return runSql(sql, id);
+      });
+      if (outcome === null) {
+        cell = { kind: 'cancelled', elapsedMs: null };
+        return false;
+      }
       if (outcome.ok) {
         const p = outcome.page;
-        cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false };
-        remember({ sql, at: Date.now(), ok: true, rows: p.table.numRows, ms: p.elapsedMs, notebook });
+        cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, sql, query: p.query };
+        remember({ sql, at: Date.now(), ok: true, rows: p.table.numRows, more: !p.done, ms: p.elapsedMs, notebook });
         return true;
       }
       const elapsedMs = Date.now() - started;
@@ -118,7 +151,26 @@
       cell = { kind: 'failed', message: (e as Error).message };
       return false;
     } finally {
+      runId = null;
       onrunning(false);
+    }
+  }
+
+  /** What stopped the cell's last run, for Run all to say: "Binder Error", "Stopped", or null when it gave rows. */
+  export function problem(): string | null {
+    if (cell.kind === 'error') return `${cell.error.kind} Error`;
+    if (cell.kind === 'cancelled') return 'Stopped';
+    if (cell.kind === 'failed') return cell.message;
+    return null;
+  }
+
+  /** Stops this cell's run: takes it out of the line while it waits, or stops its query. */
+  export function stop() {
+    if (cell.kind === 'queued') {
+      stopped = true;
+      cell = { kind: 'cancelled', elapsedMs: null };
+    } else if (runId) {
+      cancel(runId);
     }
   }
 
@@ -138,7 +190,8 @@
       pageRows = Math.min(pageRows * 2, 100000);
       if (cell !== current) return;
       if (outcome.ok) {
-        cell = { ...current, table: current.table.concat(outcome.page.table), done: outcome.page.done };
+        // the time is the run's, up to the rows read now
+        cell = { ...current, table: current.table.concat(outcome.page.table), done: outcome.page.done, elapsedMs: outcome.page.elapsedMs };
       } else {
         cell = { kind: 'error', error: outcome.error, elapsedMs: current.elapsedMs };
       }
@@ -182,13 +235,17 @@
     if (cell.kind === 'rows' && !cell.done) cell = { ...cell, closed: true };
   }
 
+  // the SQL that made the result on screen, which the plan and the export are of; the editor may have moved on
+  const ranSql = $derived(cell.kind === 'rows' ? cell.sql : null);
+  const edited = $derived(ranSql !== null && ranSql !== text);
+
   async function showPlan(analyze: boolean) {
-    const sql = text;
+    const sql = ranSql ?? text;
     if (!sql.trim()) return;
     plan = { kind: 'loading', analyze };
     onrunning(true);
     try {
-      const outcome = await explain(sql, analyze);
+      const outcome = await inTurn(() => explain(sql, analyze));
       resultClosed();
       plan = outcome.ok
         ? { kind: 'text', text: outcome.plan, analyze, sql }
@@ -202,13 +259,15 @@
 
   async function download(format: ExportFormat) {
     if (exportMenu) exportMenu.open = false;
-    const sql = text;
+    if (!ranSql) return;
+    const sql = ranSql;
     exporting = format;
     exportNote = null;
     onrunning(true);
     try {
-      const name = (notebook ?? 'result').replace(/\.pnb$/, '').split('/').pop() ?? 'result';
-      const outcome = await exportResult(sql, format, name);
+      const stem = (notebook ?? 'result').replace(/\.pnb$/, '').split('/').pop() ?? 'result';
+      const name = count === null ? stem : `${stem}-${count}`;
+      const outcome = await inTurn(() => exportResult(sql, format, name));
       resultClosed();
       if (!outcome.ok) {
         exportNote = { ok: false, text: `${outcome.error.kind} Error: ${outcome.error.message}` };
@@ -230,6 +289,19 @@
     }
   }
 
+  /** What a statement's result says, when it is a count of rows changed or a success, not rows to show. */
+  function statementSummary(table: Table): string | null {
+    if (table.numCols === 0) return 'Done';
+    if (table.numCols !== 1 || table.numRows > 1) return null;
+    const field = table.schema.fields[0];
+    if (field.name === 'Count') {
+      const n = table.numRows ? Number(table.getChildAt(0)?.get(0) ?? 0) : 0;
+      return `Done · ${fmt.format(n)} ${n === 1 ? 'row' : 'rows'} changed`;
+    }
+    if (field.name === 'Success') return 'Done';
+    return null;
+  }
+
   const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
   const fmt = new Intl.NumberFormat();
   const ms = (n: number) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`);
@@ -237,8 +309,8 @@
 
 <div class="sql">
   <div class="chead">
-    {#if cell.kind === 'running'}
-      <button class="run stop" type="button" onclick={cancel} aria-label="Stop the query" title="Stop">■</button>
+    {#if cell.kind === 'running' || cell.kind === 'queued'}
+      <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title="Stop">■</button>
     {:else}
       <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
     {/if}
@@ -246,18 +318,25 @@
     <span class="count">[{count ?? ' '}]</span>
   </div>
 
-  <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} />
+  <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
 
   {#if cell.kind !== 'idle'}
     <div class="result">
       <div class="meta" aria-live="polite">
-        {#if cell.kind === 'running'}
+        {#if cell.kind === 'queued'}
+          <span class="spin"></span> Queued: waits for the cell running before it
+        {:else if cell.kind === 'running'}
           <span class="spin"></span> Running · {ms(now - cell.started)}
         {:else if cell.kind === 'rows'}
-          {#if cell.table.numCols === 0}
-            Done · {ms(cell.elapsedMs)}
+          {@const summary = cell.query ? null : statementSummary(cell.table)}
+          {#if summary}
+            {summary} · {ms(cell.elapsedMs)}
           {:else}
-            {fmt.format(cell.table.numRows)}{cell.done ? '' : '+'} {cell.table.numRows === 1 && cell.done ? 'row' : 'rows'}
+            {#if cell.done}
+              {fmt.format(cell.table.numRows)} {cell.table.numRows === 1 ? 'row' : 'rows'}
+            {:else}
+              <span title="The result has more rows; they load as you scroll">{fmt.format(cell.table.numRows)} rows so far</span>
+            {/if}
             · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'} · {ms(cell.elapsedMs)}
             {#if loadingMore}<span>· loading more…</span>{/if}
             {#if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
@@ -266,13 +345,14 @@
           {#if cell.error.line}Error at line {cell.error.line}, column {cell.error.column}{:else}Error{/if}
           · {ms(cell.elapsedMs)}
         {:else if cell.kind === 'cancelled'}
-          Stopped after {ms(cell.elapsedMs)}
+          {cell.elapsedMs === null ? 'Stopped before it ran' : `Stopped after ${ms(cell.elapsedMs)}`}
         {/if}
       </div>
-      {#if cell.kind === 'rows' && cell.table.numCols > 0}
+      {#if cell.kind === 'rows' && cell.table.numCols > 0 && !(!cell.query && statementSummary(cell.table))}
+        {@const tabsShown = cell.query ? tabOrder : (['table', 'plan'] as const)}
         <div class="tabs">
           <div role="tablist" aria-label="Result">
-            {#each [['table', 'Table'], ['chart', 'Chart'], ['plan', 'Plan']] as [id, label] (id)}
+            {#each tabsShown.map((t) => [t, t === 'table' ? 'Table' : t === 'chart' ? 'Chart' : 'Plan']) as [id, label] (id)}
               <button
                 type="button"
                 role="tab"
@@ -286,20 +366,26 @@
             {/each}
           </div>
           <span class="sp"></span>
+          {#if cell.query}
+            <details class="export" bind:this={exportMenu}>
+              <summary>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}</summary>
+              <div class="menu">
+                {#each [['csv', 'CSV'], ['parquet', 'Parquet'], ['json', 'JSON lines']] as [format, label] (format)}
+                  <button type="button" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
+                {/each}
+                <p>The whole result: the query runs again with COPY, so rows that change (random(), now(), a LIMIT without ORDER BY) may differ from these.</p>
+              </div>
+            </details>
+          {/if}
           {#if exportNote}<span class="exported" class:bad={!exportNote.ok}>{exportNote.text}</span>{/if}
-          <details class="export" bind:this={exportMenu}>
-            <summary>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}</summary>
-            <div class="menu">
-              {#each [['csv', 'CSV'], ['parquet', 'Parquet'], ['json', 'JSON lines']] as [format, label] (format)}
-                <button type="button" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
-              {/each}
-              <p>The whole result, run again with COPY.</p>
-            </div>
-          </details>
         </div>
+        {#if edited}
+          <p class="stale">The cell changed since it ran: the rows, the plan and an export are of the SQL that ran. Run it again for the new SQL.</p>
+        {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
-        {#if tab === 'table'}
+        {#if tab === 'table' || (tab === 'chart' && !cell.query)}
           <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} />
+          {#if cell.done && cell.table.numRows === 0}<p class="hint none">No rows.</p>{/if}
         {:else if tab === 'chart'}
           {#await chartView()}
             <p class="hint">Loading the chart…</p>
@@ -312,7 +398,12 @@
           <div class="plan">
             <div class="planbar">
               <button type="button" class="btn" onclick={() => showPlan(false)} disabled={plan.kind === 'loading'}>Explain</button>
-              <button type="button" class="btn" onclick={() => showPlan(true)} disabled={plan.kind === 'loading'} title="EXPLAIN ANALYZE runs the last statement again">Explain analyze</button>
+              <button
+                type="button"
+                class="btn"
+                onclick={() => showPlan(true)}
+                disabled={plan.kind === 'loading' || !cell.query}
+                title={cell.query ? 'EXPLAIN ANALYZE runs the last statement again' : 'Explain analyze would run the statement again (insert again, create again): it is for queries only'}>Explain analyze</button>
               <span class="hint">
                 {#if plan.kind === 'loading'}{plan.analyze ? 'Running with timings…' : 'Planning…'}
                 {:else if plan.kind === 'text'}{plan.analyze ? 'Run with timings (EXPLAIN ANALYZE)' : 'Plan (EXPLAIN)'} of the last statement
@@ -350,10 +441,17 @@
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
-  .tabs { display: flex; align-items: center; gap: 8px; margin: -2px 0 8px; font-size: 13px; }
+  .tabs { display: flex; align-items: center; gap: 8px; margin: -2px 0 8px; font-size: 13px; flex-wrap: wrap; }
+  [role='tablist'], .export { flex: none; }
+  summary { white-space: nowrap; }
+  .exported { flex-basis: 100%; order: 10; overflow-wrap: anywhere; }
+  .stale { margin: -2px 2px 8px; font-size: 12.5px; color: var(--mute); }
+  .none { margin: 6px 2px 0; }
   [role='tablist'] { display: flex; border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
   [role='tab'] { border: 0; background: none; color: var(--mute); font: 500 13px Inter, system-ui, sans-serif; padding: 3px 12px; border-radius: 6px; cursor: pointer; }
-  [role='tab'].on { background: var(--active); color: var(--ink); }
+  [role='tab'].on { background: var(--panel); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
+  [role='tab']:not(.on):hover { color: var(--ink); background: var(--panel); }
+  summary:hover { border-color: var(--ink); }
   [role='tab']:focus-visible, summary:focus-visible, .menu button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .sp { flex: 1; }
   .exported { color: var(--mute); }
@@ -362,7 +460,8 @@
   summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: 500 13px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); }
   summary::-webkit-details-marker { display: none; }
   summary::after { content: ' ▾'; color: var(--mute); }
-  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; min-width: 190px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
+  .export[open] { z-index: 6; }
+  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; max-width: min(320px, 80vw); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; min-width: 190px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
   .menu button:hover:not(:disabled) { background: var(--active); }
   .menu p { margin: 4px 10px 4px; font-size: 11.5px; color: var(--mute); }
@@ -371,6 +470,6 @@
   .btn:hover:not(:disabled) { border-color: var(--ink); }
   .hint { color: var(--mute); font-size: 12.5px; }
   .tree:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
-  .tree { margin: 0; font: 12px/1.35 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 520px; }
+  .tree { margin: 0; font: 12px/1.15 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; max-height: 520px; }
   .err { margin: 0; background: var(--errbg); color: var(--err); border-radius: 8px; padding: 10px 12px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

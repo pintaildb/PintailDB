@@ -17,6 +17,12 @@ pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamIte
 pub use pintail_core::planner::binder::Replacement;
 pub use pintail_main::MaterializedQueryResult as QueryResult;
 pub use pintail_main::with_error_location;
+
+/// Whether `path` is a data file (Parquet, CSV, JSON, compressed or not) that opens as views over it rather than as a
+/// database.
+pub fn is_data_file(path: &std::path::Path) -> bool {
+    pintail_core::storage::is_open_file(path)
+}
 pub use pintail_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintail_main::{TableDescription, TableDescriptionColumn};
 
@@ -63,6 +69,7 @@ pub mod profiling {
 }
 
 pub mod udf {
+    pub use pintail_common::vector::Vector;
     pub use pintail_core::function::udf::*;
     /// A bound expression, as a scalar function's bind sees its arguments (`pintaildb_expression`).
     pub use pintail_core::planner::expression::BoundExpr as Expression;
@@ -105,7 +112,7 @@ fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl 
     }
 }
 pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, record_batches};
-pub use arrow_import::{arrow_chunks, arrow_logical_type};
+pub use arrow_import::{arrow_chunks, arrow_into_vector, arrow_logical_type};
 mod relation;
 pub use relation::{JoinKind, Relation};
 

@@ -44,6 +44,15 @@ saved to `.pnb` files ([docs/NOTEBOOK.md](docs/NOTEBOOK.md)):
 target/release/pintail notebook my.db
 ```
 
+From Python, `pip install pintaildb` and `import pintail` (a DB API 2.0 connection, with results as Arrow,
+pandas or Polars, and dataframes queryable by name; [docs/PYTHON.md](docs/PYTHON.md)):
+
+```python
+import pintail
+con = pintail.connect("my.db")
+con.execute("SELECT sum(i) FROM range(10) t(i)").fetchone()
+```
+
 From Rust, add the `pintail` crate (by path or git for now) and:
 
 ```rust
@@ -155,6 +164,7 @@ duckrs/  (the checkout)
 ├── crates/pintail-cli/      # the pintail shell binary
 ├── crates/pintail-notebook/ # `pintail notebook`: the notebook web app (server + Svelte page)
 ├── crates/pintail-capi/     # the C++ baseline's C API (pintaildb.h) as libpintail_capi
+├── crates/pintail-python/   # the pintaildb Python package (PyO3, maturin)
 ├── crates/pintail-tpch/     # TPC-H dbgen, queries and answers
 ├── crates/pintail-tpcds/    # TPC-DS dsdgen, queries and answers
 ├── tools/sqllogictest/     # test runner + known_passing.txt
@@ -168,8 +178,9 @@ test it, from the bottom of the stack up:
 [`pintail-core`](crates/pintail-core/README.md),
 [`pintail-main`](crates/pintail-main/README.md),
 [`pintail`](crates/pintail/README.md),
-[`pintail-cli`](crates/pintail-cli/README.md) and
-[`pintail-notebook`](crates/pintail-notebook/README.md).
+[`pintail-cli`](crates/pintail-cli/README.md),
+[`pintail-notebook`](crates/pintail-notebook/README.md) and
+[`pintail-python`](crates/pintail-python/README.md).
 
 The runner expects the C++ baseline checkout at `../cpp-baseline` (override with `--baseline-root`). The port
 follows the C++ baseline commit `d4eea3f208d` (`CPP_BASELINE` in `.github/workflows/ci.yml`; moves are

@@ -189,3 +189,33 @@ async fn an_export_downloads_once() {
     assert_eq!(bad.status, 422);
     assert_eq!(request(address, "GET", "/download/0123", None).await.status, 404);
 }
+
+#[tokio::test]
+async fn an_export_takes_a_statement_with_a_semicolon_or_a_comment_after_it() {
+    let address = start().await;
+    for sql in [
+        "SELECT 42 AS x;",
+        "SELECT 42 AS x -- the answer",
+        "SELECT 42 AS x;\n-- done\n",
+    ] {
+        let made = request(
+            address,
+            "POST",
+            "/api/export",
+            Some(serde_json::json!({ "sql": sql, "format": "csv" })),
+        )
+        .await;
+        assert_eq!(made.status, 200, "{sql}: {}", String::from_utf8_lossy(&made.body));
+        let file = request(address, "GET", made.json()["url"].as_str().unwrap(), None).await;
+        assert_eq!(String::from_utf8_lossy(&file.body), "x\n42\n", "{sql}");
+    }
+    // a statement that isn't a query has no rows to export
+    let made = request(
+        address,
+        "POST",
+        "/api/export",
+        Some(serde_json::json!({ "sql": "CREATE TEMP TABLE e(x INT)", "format": "csv" })),
+    )
+    .await;
+    assert_eq!(made.status, 400, "{}", String::from_utf8_lossy(&made.body));
+}

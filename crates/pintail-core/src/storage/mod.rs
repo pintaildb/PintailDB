@@ -16,6 +16,7 @@ pub mod encode;
 pub mod encryption;
 pub mod external_file_cache;
 pub mod file_limits;
+pub mod file_lock;
 mod float_codecs;
 mod fsst;
 mod index_data;

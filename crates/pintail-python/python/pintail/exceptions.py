@@ -116,4 +116,33 @@ class InternalException(InternalError):
     pass
 
 
-__all__ = [name for name, value in list(globals().items()) if isinstance(value, type) and issubclass(value, Exception)]
+__all__ = [
+    "Warning",
+    "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
+    "CatalogException",
+    "BinderException",
+    "ParserException",
+    "InvalidInputException",
+    "PermissionException",
+    "DependencyException",
+    "ConstraintException",
+    "ConversionException",
+    "OutOfRangeException",
+    "DivideByZeroException",
+    "SequenceException",
+    "TransactionException",
+    "IOException",
+    "InterruptException",
+    "OutOfMemoryException",
+    "SerializationException",
+    "NotImplementedException",
+    "InternalException",
+]

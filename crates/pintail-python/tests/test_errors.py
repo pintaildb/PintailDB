@@ -53,3 +53,13 @@ def test_connection_usable_after_error(con):
     with pytest.raises(pintail.Error):
         con.execute("SELECT * FROM no_such_table")
     assert con.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_exceptions_exported():
+    import pintail.exceptions
+
+    for name in pintail.exceptions.__all__:
+        assert name in pintail.__all__
+        assert getattr(pintail, name) is getattr(pintail.exceptions, name)
+    classes = {n for n, v in vars(pintail.exceptions).items() if isinstance(v, type) and issubclass(v, Exception)}
+    assert classes == set(pintail.exceptions.__all__)

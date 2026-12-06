@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 pintail.workspace = true
+# the display width of characters, as the engine measures it under an error
+pintail-common.workspace = true
 clap.workspace = true
 ring.workspace = true
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs"] }

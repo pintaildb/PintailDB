@@ -8,7 +8,17 @@ pintail notebook                  # an in-memory database
 pintail notebook sales.db         # a database file
 pintail notebook report.pnb       # a notebook, with the database it was saved with
 pintail notebook sales.db q.pnb   # both
+pintail notebook trips.parquet    # a data file: in memory, with views over the file
 ```
+
+Given a data file (CSV, Parquet, JSON) instead of a database, the notebook opens an in-memory database with views
+over it (`file`, and one named after the file); the header says "in memory · views over trips.parquet". Tables you
+make there go when the notebook stops.
+
+A database file is locked while the notebook has it open, as it is in C++ baseline: another process can't open it to
+write, nor at all while the notebook writes to it, and is told "Could not set lock on file". Open it read-only
+(`--read-only`) in both to share it. Relative paths in the SQL (`FROM 'data.csv'`) are read from the notebook
+folder, so a notebook finds its files wherever it was started from.
 
 The command prints a link with a token and opens it in your browser. Keep the terminal open while you work; Ctrl+C
 stops the notebook. Options:
@@ -35,17 +45,28 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Alt+Enter | run the cell and add one below |
 | Ctrl/⌘+Shift+Enter | run all cells (stops at the first that fails) |
 | Ctrl/⌘+S | save |
+| ↑ / ↓ at the first or last line | go to the cell above or below |
+| Ctrl/⌘+Z outside a cell | undo deleting a cell (again for the one before) |
 | Escape | show a Markdown cell you are editing |
 | Enter on a Markdown cell | edit it |
+| ? | list these keys |
 
-`?` in the header lists them. While a query runs, its cell shows the time; **Stop** (■) ends it.
+`?` in the header lists them too. While a query runs, its cell shows the time; **Stop** (■) ends it.
+
+The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
+its Stop takes it out of the line without touching the query that runs. Run all during a run waits its turn. When
+Run all stops at a cell that fails, it says which and moves to that cell. Closing or reloading the page stops its
+queries.
 
 An error underlines its place in the cell and says the line and column.
 
 ## Results
 
-The **Table** tab shows the rows. Only the rows in view are drawn, and more are fetched as you scroll, so a
-result of millions of rows scrolls to its end. Each column shows its type; NULL is shown in italics.
+The **Table** tab shows the rows. Only the rows and columns in view are drawn, and more rows are fetched as you
+scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
+load millions of rows into the browser. Each column shows its type; NULL is shown in italics. Values show as the
+shell shows them: a DOUBLE to 15 significant digits (the full value on hover), a REAL as short as reads back the
+same, timestamps to their unit, `infinity` dates, BIT as bits and TIME WITH TIME ZONE with its offset.
 
 One result is open at a time. Running another cell (or its plan, or an export) closes the one before. Rows it
 had loaded stay, and scrolling past them then says to run it again.
@@ -53,21 +74,25 @@ had loaded stay, and scrolling past them then says to run it again.
 The **Chart** tab draws the rows the cell has loaded:
 
 - **X**: the column across. Dates and times make a time axis, text makes categories.
-- **Y**: one or more number columns.
+- **Y**: one or more number columns. The first number column that isn't a key (`id`, `…_id`) is picked to start.
 - **Split by**: a text column; each of its values gets a series of its own.
 - **Aggregate**: what to do with rows that share an x: sum, avg, count, min, max, or none (every row a point). It
   starts as sum when x repeats.
-- **Chart**: column, bar, line, area, scatter or pie; auto picks a line for dates and columns for text.
+- **Chart**: column, bar, line, area, scatter or pie; auto picks a line for dates and columns for text. A pie is
+  one Y column, not split.
 
 A series shows at most 5,000 points, evenly sampled, and a category axis its first 200 values; the line under the
-chart says when. **Load all rows** fetches the rest of the result first (up to 1,000,000 rows). For more than that,
-aggregate in SQL and chart the result.
+chart says when. When the result isn't all loaded, sums and counts are of the rows loaded so far, and a note above
+the chart says so. **Load all rows** fetches the rest of the result first (up to 1,000,000 rows). For more than
+that, aggregate in SQL and chart the result. Series keep their colours when the theme changes.
 
 The **Plan** tab shows the plan of the cell's last statement. **Explain** plans it, and **Explain analyze** runs it
 again and shows the time and rows of each step.
 
-**Export** saves the whole result of the cell's last statement as CSV (with a header), Parquet or JSON lines. It
-runs the statement again with `COPY`, so it isn't limited to the rows on screen.
+**Export** saves the whole result of the cell's last statement as CSV (with a header), Parquet or JSON lines
+(`.jsonl`). It runs the statement again with `COPY`, so it isn't limited to the rows on screen. Only a query
+(SELECT, FROM, VALUES, WITH, SHOW, DESCRIBE, SUMMARIZE, PIVOT) has rows to export, chart or explain analyze; a
+statement such as INSERT shows its row count.
 
 ## Tables and completion
 
@@ -79,8 +104,9 @@ While you type, the editor offers table names, column names (after `t.`, the col
 
 ## Notebook files
 
-New saves a notebook to a `.pnb` file in the notebook folder. Edits are saved a second after you stop typing.
-Save as copies it to a new name. The sidebar lists the folder's notebooks, newest first.
+New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1.pnb` makes the folder too.
+Edits are saved a second after you stop typing. The **⋯** menu has **Save as…** (a copy under a new name, which
+stays open), **Rename…** and **Delete…**. The sidebar lists the folder's notebooks, newest first.
 
 A `.pnb` file is JSON:
 
@@ -93,13 +119,17 @@ A `.pnb` file is JSON:
 ```
 
 The `database` is the one the notebook was saved with: a path relative to the notebook's folder, an absolute path,
-or `:memory:`. Opening the notebook alone opens that database. Results are not saved; run the notebook again
-(Run all) to see them.
+or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has another
+database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved; run
+the notebook again (Run all) to see them.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the page offers to
-reload the file or keep your cells.
+reload the file or keep your cells; if it was deleted, to save it again. A save that fails (the server stopped) is
+tried again, with a banner, and the edits are kept in the browser meanwhile; the page asks before you leave a
+notebook, or close the tab, with edits that aren't saved.
 
-A notebook not saved to a file yet (Untitled) is kept in the browser until you save it.
+A notebook not saved to a file yet (Untitled) is kept in the browser until you save it; the sidebar lists it as
+**Untitled (unsaved)**. When the browser's storage is full, the page says so.
 
 The sidebar's **History** lists the queries run in this browser; click one to add it as a cell.
 

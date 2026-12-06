@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `format` of the notebooks this version writes and reads.
 pub const FORMAT: &str = "pintail-notebook/1";
@@ -27,6 +29,8 @@ pub struct Notebook {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Cell {
+    /// unique in the notebook; a file without one, or with one twice, gets new ones when read
+    #[serde(default)]
     pub id: String,
     pub kind: CellKind,
     pub source: String,
@@ -60,19 +64,31 @@ pub enum Refusal {
     },
     /// the file isn't a notebook this version reads (422)
     Invalid(String),
+    /// a rename or copy to a name that is taken (409)
+    Exists,
     Io(std::io::Error),
 }
 
 /// The notebook folder.
 pub struct Folder {
     root: PathBuf,
+    /// held while a file is checked and changed, so two saves from the same version can't both win
+    changing: Mutex<()>,
 }
+
+/// Numbers the temporary files of saves, so two at once never share one.
+static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
 impl Folder {
     pub fn new(root: impl Into<PathBuf>) -> std::io::Result<Self> {
         Ok(Folder {
             root: std::fs::canonicalize(root.into())?,
+            changing: Mutex::new(()),
         })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn root(&self) -> &Path {
@@ -103,6 +119,8 @@ impl Folder {
     /// Writes `notebook` to `path` if the file is still at `base` (`None`: if there is no file yet); returns the new
     /// version. The file is written beside its place and moved there, so a reader never sees half of it.
     pub fn write(&self, path: &str, notebook: &Notebook, base: Option<&str>) -> Result<String, Refusal> {
+        let _changing = self.lock();
+        self.make_folders(path)?;
         let file = self.resolve(path)?;
         let current = match std::fs::read(&file) {
             Ok(bytes) => Some(version(&bytes)),
@@ -114,40 +132,90 @@ impl Folder {
         }
         let mut text = serde_json::to_string_pretty(notebook).map_err(|e| Refusal::Invalid(e.to_string()))?;
         text.push('\n');
-        let name = file
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let temporary = file.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-        std::fs::write(&temporary, text.as_bytes()).map_err(Refusal::Io)?;
-        if let Err(e) = std::fs::rename(&temporary, &file) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(Refusal::Io(e));
-        }
+        replace(&file, text.as_bytes())?;
         Ok(version(text.as_bytes()))
     }
 
-    /// The file of notebook `path`, checked to be inside the folder.
-    pub fn resolve(&self, path: &str) -> Result<PathBuf, Refusal> {
-        let relative = Path::new(path);
-        if !path.ends_with(".pnb") || path.len() <= ".pnb".len() {
-            return Err(Refusal::BadPath(format!("{path}: a notebook's name ends in .pnb")));
+    /// Moves notebook `from` to `to` (with `copy`, copies it), if `from` is still at version `base` and there is no
+    /// notebook at `to`; returns the version of `to`.
+    pub fn rename(&self, from: &str, to: &str, base: &str, copy: bool) -> Result<String, Refusal> {
+        let _changing = self.lock();
+        let source = self.resolve(from)?;
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refusal::Missing),
+            Err(e) => return Err(Refusal::Io(e)),
+        };
+        if version(&bytes) != base {
+            return Err(Refusal::Changed {
+                version: Some(version(&bytes)),
+            });
         }
-        for component in relative.components() {
-            match component {
-                Component::Normal(name) if !name.to_string_lossy().starts_with('.') => {}
-                _ => {
+        self.make_folders(to)?;
+        let target = self.resolve(to)?;
+        if target.exists() {
+            return Err(Refusal::Exists);
+        }
+        if copy {
+            replace(&target, &bytes)?;
+        } else {
+            std::fs::rename(&source, &target).map_err(Refusal::Io)?;
+        }
+        Ok(version(&bytes))
+    }
+
+    /// Deletes notebook `path`, if it is still at version `base`.
+    pub fn delete(&self, path: &str, base: &str) -> Result<(), Refusal> {
+        let _changing = self.lock();
+        let file = self.resolve(path)?;
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refusal::Missing),
+            Err(e) => return Err(Refusal::Io(e)),
+        };
+        if version(&bytes) != base {
+            return Err(Refusal::Changed {
+                version: Some(version(&bytes)),
+            });
+        }
+        std::fs::remove_file(&file).map_err(Refusal::Io)
+    }
+
+    /// Makes the folders notebook `path` is in, inside the root, where they aren't there yet. Each folder that is
+    /// there is checked to be inside the root (it may be a link), before anything is made in it.
+    fn make_folders(&self, path: &str) -> Result<(), Refusal> {
+        check_name(path)?;
+        let mut dir = self.root.clone();
+        let components: Vec<_> = Path::new(path).components().collect();
+        for component in &components[..components.len().saturating_sub(1)] {
+            dir.push(component.as_os_str());
+            match std::fs::canonicalize(&dir) {
+                Ok(real) if !real.starts_with(&self.root) => {
                     return Err(Refusal::BadPath(format!(
                         "{path}: not a path inside the notebook folder"
                     )));
                 }
+                Ok(real) => dir = real,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&dir).map_err(Refusal::Io)?;
+                }
+                Err(e) => return Err(Refusal::Io(e)),
             }
         }
+        Ok(())
+    }
+
+    /// The file of notebook `path`, checked to be inside the folder.
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, Refusal> {
+        check_name(path)?;
+        let relative = Path::new(path);
         let file = self.root.join(relative);
         // the folder it is in must exist and be inside the root once links are followed
         let parent = file.parent().ok_or_else(|| Refusal::BadPath(path.to_string()))?;
-        let real_parent =
-            std::fs::canonicalize(parent).map_err(|_| Refusal::BadPath(format!("{path}: no such folder")))?;
+        let real_parent = std::fs::canonicalize(parent).map_err(|_| {
+            let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+            Refusal::BadPath(format!("The folder {folder}/ doesn't exist."))
+        })?;
         if !real_parent.starts_with(&self.root) {
             return Err(Refusal::BadPath(format!(
                 "{path}: not a path inside the notebook folder"
@@ -167,7 +235,12 @@ impl Folder {
 
     /// `file` as a path inside the folder, if it is in it.
     pub fn relative(&self, file: &Path) -> Option<String> {
-        let parent = std::fs::canonicalize(file.parent()?).ok()?;
+        // a bare file name is in the current folder
+        let parent = match file.parent()? {
+            p if p.as_os_str().is_empty() => Path::new("."),
+            p => p,
+        };
+        let parent = std::fs::canonicalize(parent).ok()?;
         let inside = parent.strip_prefix(&self.root).ok()?.join(file.file_name()?);
         Some(
             inside
@@ -179,9 +252,10 @@ impl Folder {
     }
 }
 
-/// A notebook from the bytes of its file.
+/// A notebook from the bytes of its file. Cells without an id, or with one an earlier cell has (a file edited or
+/// merged by hand), get new ids, so the page can tell every cell apart.
 pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
-    let notebook: Notebook =
+    let mut notebook: Notebook =
         serde_json::from_slice(bytes).map_err(|e| Refusal::Invalid(format!("not a notebook file: {e}")))?;
     if notebook.format != FORMAT {
         return Err(Refusal::Invalid(format!(
@@ -189,7 +263,66 @@ pub fn parse(bytes: &[u8]) -> Result<Notebook, Refusal> {
             notebook.format
         )));
     }
+    let mut seen = std::collections::HashSet::new();
+    let taken: std::collections::HashSet<String> = notebook.cells.iter().map(|c| c.id.clone()).collect();
+    let mut next = 0;
+    for cell in &mut notebook.cells {
+        if cell.id.is_empty() || !seen.insert(cell.id.clone()) {
+            loop {
+                next += 1;
+                let id = format!("cell-{next}");
+                if !taken.contains(&id) && seen.insert(id.clone()) {
+                    cell.id = id;
+                    break;
+                }
+            }
+        }
+    }
     Ok(notebook)
+}
+
+/// Refuses a notebook path that isn't plain: it must end in `.pnb`, stay inside the folder (no `..`, no root, no
+/// hidden part), and have no control characters or backslashes in it.
+fn check_name(path: &str) -> Result<(), Refusal> {
+    if !path.ends_with(".pnb") || path.len() <= ".pnb".len() {
+        return Err(Refusal::BadPath(format!("{path}: a notebook's name ends in .pnb")));
+    }
+    if path.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(Refusal::BadPath(format!(
+            "{}: a notebook's name may not have control characters or \\ in it",
+            path.escape_debug()
+        )));
+    }
+    for component in Path::new(path).components() {
+        match component {
+            Component::Normal(name) if !name.to_string_lossy().starts_with('.') => {}
+            _ => {
+                return Err(Refusal::BadPath(format!(
+                    "{path}: not a path inside the notebook folder"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `file` beside it and moves them there, so a reader never sees half of them.
+fn replace(file: &Path, bytes: &[u8]) -> Result<(), Refusal> {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = file.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&temporary, bytes).map_err(Refusal::Io)?;
+    if let Err(e) = std::fs::rename(&temporary, file) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Refusal::Io(e));
+    }
+    Ok(())
 }
 
 /// The version of a file: the SHA-256 of its bytes, in hex.

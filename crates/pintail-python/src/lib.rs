@@ -8,6 +8,7 @@ mod error;
 mod params;
 mod pytypes;
 mod relation;
+mod udf;
 
 use arrow_io::ScanState;
 use pintail::arrow::datatypes::SchemaRef;
@@ -103,7 +104,12 @@ pub struct PyConnection {
     arraysize: AtomicUsize,
     /// what the connection's replacement scan reads Python objects from
     scans: Arc<ScanState>,
+    /// stops the query running on the connection (Ctrl-C, `interrupt()`)
+    interrupt: pintail::InterruptHandle,
 }
+
+/// How often a thread waiting for a query looks for Ctrl-C.
+const SIGNAL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -148,7 +154,9 @@ impl PyConnection {
         let scans = Arc::new(ScanState::default());
         let scan = scans.clone();
         connection.add_replacement_scan(move |name| scan.scan(name));
+        let interrupt = connection.interrupt_handle();
         Self {
+            interrupt,
             database,
             connection: Mutex::new(Some(connection)),
             result: Mutex::new(None),
@@ -177,18 +185,61 @@ impl PyConnection {
             .map(|objects| objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect())
             .unwrap_or_default();
         *lock(&self.scans.captured) = Some(HashMap::new());
-        let outcome = py.detach(|| -> Option<pintail::Result<T>> {
-            let mut guard = lock(&self.connection);
-            guard.as_mut().map(work)
-        });
+        let (outcome, signal) = self.run_interruptibly(py, work);
         let frame = lock(&self.scans.frame).take();
         let scoped = std::mem::take(&mut *lock(&self.scans.scoped));
         let captured = lock(&self.scans.captured).take().unwrap_or_default();
         drop((frame, scoped));
+        if let Some(signal) = signal {
+            return Err(signal);
+        }
         match outcome {
             Some(outcome) => Ok((outcome, captured)),
             None => Err(error::programming(py, "Connection already closed")),
         }
+    }
+
+    /// Runs `work` on a thread of its own while this one, without the GIL, waits for it, looking for Python
+    /// signals (Ctrl-C) every [`SIGNAL_POLL`]. A signal's handler raising (`KeyboardInterrupt`) interrupts the
+    /// query; once it has stopped, that exception is given back with the outcome.
+    fn run_interruptibly<T: Send>(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(&mut pintail::Connection) -> pintail::Result<T> + Send,
+    ) -> (Option<pintail::Result<T>>, Option<PyErr>) {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        // a receiver can't be shared, so the waits borrow it through a lock
+        let finished = Mutex::new(finished);
+        let mut signal = None;
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut guard = lock(&self.connection);
+                let outcome = guard.as_mut().map(work);
+                drop(guard);
+                let _ = done.send(());
+                outcome
+            });
+            loop {
+                let ended = py.detach(|| lock(&finished).recv_timeout(SIGNAL_POLL).is_ok());
+                if ended || worker.is_finished() {
+                    break;
+                }
+                if signal.is_none()
+                    && let Err(e) = py.check_signals()
+                {
+                    self.interrupt.interrupt();
+                    signal = Some(e);
+                }
+            }
+            match worker.join() {
+                Ok(outcome) => outcome,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        });
+        if signal.is_some() {
+            self.interrupt.clear();
+        }
+        (outcome, signal)
     }
 
     /// Runs `sql` with `parameters`, and keeps its result for fetching.
@@ -455,21 +506,21 @@ impl PyConnection {
     }
 
     /// The rows not fetched yet as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_record_batch<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
         PyRecordBatchReader::new(arrow_io::reader(schema, batches)).into_pyarrow(py)
     }
 
     /// The rows not fetched yet as a `pyarrow.Table`.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn arrow<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         let (schema, batches) = self.take_arrow(py, rows_per_batch)?;
         PyTable::try_new(batches, schema)?.into_pyarrow(py)
     }
 
     /// The same as `arrow`.
-    #[pyo3(signature = (rows_per_batch = ARROW_BATCH_ROWS))]
+    #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_arrow_table<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, rows_per_batch)
     }
@@ -661,6 +712,155 @@ impl PyConnection {
         })?;
         outcome.map_err(|e| error::engine(py, &e, None))?;
         Ok(slf.clone())
+    }
+
+    /// Makes the Python callable `function` the SQL scalar function `name`. `parameters` (a list) and
+    /// `return_type` are SQL types, as strings ("INTEGER") or Python types (`int`, `str`, `list[int]`, ...); left
+    /// out, they come from the function's annotations. `type="native"` calls it once per row with Python values,
+    /// `type="arrow"` once per chunk with a `pyarrow.Array` per argument. With `null_handling="default"` a row
+    /// with a NULL argument is NULL without a call (native functions); `"special"` calls the function anyway.
+    /// `exception_handling="return_null"` makes a row whose call raises NULL instead of failing the query.
+    /// `side_effects=True` makes it volatile: it is called for every row, never folded or cached. Results go
+    /// back through pyarrow, which must be installed. Returns the connection.
+    #[pyo3(signature = (
+        name, function, parameters = None, return_type = None, *, r#type = "native",
+        null_handling = "default", exception_handling = "default", side_effects = false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_function<'py>(
+        slf: &Bound<'py, Self>,
+        name: &str,
+        function: Bound<'py, PyAny>,
+        parameters: Option<Bound<'py, PyAny>>,
+        return_type: Option<Bound<'py, PyAny>>,
+        r#type: &str,
+        null_handling: &str,
+        exception_handling: &str,
+        side_effects: bool,
+    ) -> PyResult<Bound<'py, Self>> {
+        let py = slf.py();
+        let this = slf.get();
+        if !function.is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err("function must be callable"));
+        }
+        let kind = match r#type.to_lowercase().as_str() {
+            "native" => udf::Kind::Native,
+            "arrow" => udf::Kind::Arrow,
+            other => {
+                return Err(error::raise(
+                    py,
+                    "InvalidInputException",
+                    format!("Unknown UDF type \"{other}\": use \"native\" or \"arrow\""),
+                ));
+            }
+        };
+        let special_handling = match null_handling.to_lowercase().as_str() {
+            "default" => false,
+            "special" => true,
+            other => {
+                return Err(error::raise(
+                    py,
+                    "InvalidInputException",
+                    format!("Unknown null_handling \"{other}\": use \"default\" or \"special\""),
+                ));
+            }
+        };
+        let return_null_on_error = match exception_handling.to_lowercase().as_str() {
+            "default" => false,
+            "return_null" => true,
+            other => {
+                return Err(error::raise(
+                    py,
+                    "InvalidInputException",
+                    format!("Unknown exception_handling \"{other}\": use \"default\" or \"return_null\""),
+                ));
+            }
+        };
+        // types left out come from the annotations
+        let hints = if parameters.is_none() || return_type.is_none() {
+            Some(py.import("typing")?.call_method1("get_type_hints", (&function,))?)
+        } else {
+            None
+        };
+        let parameter_specs: Vec<Bound<'py, PyAny>> = match parameters {
+            Some(parameters) => parameters.try_iter()?.collect::<PyResult<_>>()?,
+            None => {
+                let signature = py.import("inspect")?.call_method1("signature", (&function,))?;
+                let hints = hints.as_ref().expect("hints were read");
+                let mut specs = Vec::new();
+                for name in signature.getattr("parameters")?.try_iter()? {
+                    let name = name?;
+                    let hint = hints.get_item(&name).map_err(|_| {
+                        pyo3::exceptions::PyTypeError::new_err(format!(
+                            "parameter {name} has no annotation: give the parameters' types"
+                        ))
+                    })?;
+                    specs.push(hint);
+                }
+                specs
+            }
+        };
+        let return_spec = match return_type {
+            Some(spec) => spec,
+            None => hints
+                .as_ref()
+                .expect("hints were read")
+                .get_item("return")
+                .map_err(|_| {
+                    pyo3::exceptions::PyTypeError::new_err("the function has no return annotation: give return_type")
+                })?,
+        };
+        let mut texts = parameter_specs
+            .iter()
+            .map(udf::type_text)
+            .collect::<PyResult<Vec<_>>>()?;
+        texts.push(udf::type_text(&return_spec)?);
+        // the engine reads the type names, as a CAST does
+        let sql = format!(
+            "SELECT {}",
+            texts
+                .iter()
+                .map(|t| format!("NULL::{t}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let (outcome, _) = this.engine(py, None, |c| {
+            let statement = c.prepare(&sql)?;
+            Ok(statement
+                .result_columns()
+                .map(|(_, types)| types.to_vec())
+                .unwrap_or_default())
+        })?;
+        let mut types = outcome.map_err(|e| error::engine(py, &e, Some(&sql)))?;
+        let return_type = types.pop().expect("the return type was read");
+        let function = Arc::new(udf::PythonFunction {
+            name: name.to_owned(),
+            function: function.unbind(),
+            kind,
+            return_type: return_type.clone(),
+            special_handling,
+            return_null_on_error,
+        });
+        let set = pintail::udf::ScalarUdfSet {
+            name: name.to_owned(),
+            functions: vec![pintail::udf::ScalarUdfOverload {
+                name: name.to_owned(),
+                arguments: types,
+                varargs: None,
+                return_type,
+                special_handling,
+                volatile: side_effects,
+                function: Arc::new(udf::Udf(function)),
+            }],
+        };
+        let (outcome, _) = this.engine(py, None, |c| c.register_scalar_functions(set))?;
+        outcome.map_err(|e| error::engine(py, &e, None))?;
+        Ok(slf.clone())
+    }
+
+    /// Stops the query running on this connection, from another thread; it fails with `InterruptException`.
+    fn interrupt(&self) {
+        self.interrupt.interrupt();
     }
 
     /// Makes `name` stand for `python_object` (a pandas, Polars or pyarrow object, or anything with an Arrow

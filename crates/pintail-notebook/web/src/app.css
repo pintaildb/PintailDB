@@ -8,6 +8,10 @@
   --active: light-dark(#f2f6f4, #161a19);
   --sel: light-dark(#cdeedb, #24443a);
   --mint: #b8f5d0;
+  /* the selected cell: a calm blue border, a stronger bar on its left, and a faint tint behind it */
+  --cell-on-line: light-dark(#9dbbe8, #3d5a85);
+  --cell-on-bar: light-dark(#3b6fd8, #7fb4ff);
+  --cell-on-tint: light-dark(#f4f8fe, #111a26);
   --kw: light-dark(#0050c8, #7fb4ff);
   --str: light-dark(#0a7a3b, #8be0ad);
   --num: light-dark(#9a3b00, #ffb37a);

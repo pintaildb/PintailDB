@@ -1,6 +1,8 @@
 <script lang="ts">
-  // The rows of a result, drawn only where they are in view, so millions scroll as smoothly as ten. Near the end of
-  // the rows it has, it asks for more (`onmore`) until the result is done.
+  // The rows of a result, drawn only where they are in view (rows and columns both), so millions of rows or a
+  // thousand columns scroll as smoothly as ten. Near the end of the rows it has, it asks for more (`onmore`) until
+  // the result is done. Once the scrollbar stands for the rows in proportion, a scrollbar left at the bottom would
+  // ask for more forever: then each scroll asks for one page at most, and a button for the next.
   import type { Table } from 'apache-arrow';
   import { columnOf, type Column } from './format';
 
@@ -18,11 +20,16 @@
   const HEAD = 44;
   const MAX_HEIGHT = 520;
   const OVERSCAN = 8;
+  const OVERSCAN_COLUMNS = 2;
   // browsers cap an element's height at about 16.7 million px (600,000 rows of 28 px); past MAX_SCROLL the scrollbar
   // stands for the rows in proportion instead of one pixel a pixel
   const MAX_SCROLL = 8_000_000;
 
   let scrollTop = $state(0);
+  let scrollLeft = $state(0);
+  // a scroll since the last page was asked for
+  let scrolled = $state(false);
+  let viewWidth = $state(1200);
 
   const columns: Column[] = $derived(table.schema.fields.map(columnOf));
   const rowCount = $derived(table.numRows);
@@ -54,6 +61,14 @@
     return columns[column].text(data, row - starts[chunk]);
   }
 
+  /** the value in full, for its tooltip */
+  function fullText(column: number, row: number): string {
+    const full = columns[column].full;
+    if (!full) return text(column, row) ?? 'NULL';
+    const chunk = chunkOf(row);
+    return full(table.batches[chunk].data.children[column], row - starts[chunk]) ?? 'NULL';
+  }
+
   // widths from the head and the first rows, in px
   const widths = $derived.by(() => {
     const sample = Math.min(rowCount, 200);
@@ -63,8 +78,27 @@
       return Math.round(Math.min(380, Math.max(72, longest * 7.6 + 26)));
     });
   });
-  const numberWidth = $derived(Math.max(44, String(rowCount).length * 8 + 22));
-  const totalWidth = $derived(numberWidth + widths.reduce((a, b) => a + b, 0));
+  const fmt = new Intl.NumberFormat();
+  const numberWidth = $derived(Math.max(44, fmt.format(rowCount).length * 8 + 22));
+  // where each column starts, after the row numbers
+  const lefts = $derived.by(() => {
+    const out = [0];
+    for (const w of widths) out.push(out[out.length - 1] + w);
+    return out;
+  });
+  const totalWidth = $derived(numberWidth + lefts[lefts.length - 1]);
+  // the columns in view, and a few either side
+  const firstColumn = $derived.by(() => {
+    let c = 0;
+    while (c < widths.length && lefts[c + 1] <= scrollLeft) c++;
+    return Math.max(0, c - OVERSCAN_COLUMNS);
+  });
+  const lastColumn = $derived.by(() => {
+    let c = firstColumn;
+    while (c < widths.length && lefts[c] < scrollLeft + viewWidth) c++;
+    return Math.min(widths.length, c + OVERSCAN_COLUMNS);
+  });
+  const shownColumns = $derived(Array.from({ length: lastColumn - firstColumn }, (_, i) => firstColumn + i));
   const height = $derived(Math.min(MAX_HEIGHT, HEAD + Math.max(rowCount, 1) * ROW + 2));
   const bodyHeight = $derived(Math.min(rowCount * ROW, MAX_SCROLL));
   // the row at the top of the view, fractional; one pixel a pixel until the rows outgrow MAX_SCROLL
@@ -80,21 +114,35 @@
   const offset = $derived(scrollTop - (topRow - first) * ROW);
   const visible = $derived(Array.from({ length: Math.max(0, last - first) }, (_, i) => first + i));
 
+  const proportional = $derived(rowCount * ROW > MAX_SCROLL);
   $effect(() => {
-    if (!done && !loading && last >= rowCount - 400) onmore();
+    if (done || loading || last < rowCount - 400) return;
+    if (proportional && !scrolled) return;
+    scrolled = false;
+    onmore();
   });
-
-  const fmt = new Intl.NumberFormat();
 </script>
 
 <!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End) -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<div class="grid" style:height="{height}px" onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)} role="table" aria-label={label} aria-rowcount={rowCount + 1} aria-colcount={columns.length + 1} tabindex="0">
+<div
+  class="grid"
+  style:height="{height}px"
+  bind:clientWidth={viewWidth}
+  onscroll={(e) => {
+    const grid = e.currentTarget as HTMLElement;
+    if (grid.scrollTop !== scrollTop) scrolled = true;
+    scrollTop = grid.scrollTop;
+    scrollLeft = grid.scrollLeft;
+  }}
+  role="table" aria-label={label} aria-rowcount={rowCount + 1} aria-colcount={columns.length + 1} tabindex="0">
   <div class="inner" style:width="{totalWidth}px" style:height="{HEAD + bodyHeight}px">
     <div class="head" style:height="{HEAD}px" role="row" aria-rowindex="1">
-      <div class="num" style:width="{numberWidth}px" role="columnheader"><span class="sr">Row</span></div>
-      {#each columns as c, ci}
-        <div class="th" class:right={c.numeric} style:width="{widths[ci]}px" role="columnheader" title="{c.name} {c.type}">
+      <div class="num" style:width="{numberWidth}px" role="columnheader" aria-colindex="1"><span class="sr">Row</span></div>
+      <div class="gap" style:width="{lefts[firstColumn]}px"></div>
+      {#each shownColumns as ci (ci)}
+        {@const c = columns[ci]}
+        <div class="th" class:right={c.numeric} style:width="{widths[ci]}px" role="columnheader" aria-colindex={ci + 2} title="{c.name} {c.type}">
           <span class="name">{c.name}</span><span class="type">{c.type}</span>
         </div>
       {/each}
@@ -102,10 +150,12 @@
     <div class="rows" style:transform="translateY({offset}px)">
       {#each visible as r (r)}
         <div class="row" role="row" aria-rowindex={r + 2} style:height="{ROW}px">
-          <div class="num" style:width="{numberWidth}px" role="rowheader">{fmt.format(r + 1)}</div>
-          {#each columns as c, ci}
+          <div class="num" style:width="{numberWidth}px" role="rowheader" aria-colindex="1">{fmt.format(r + 1)}</div>
+          <div class="gap" style:width="{lefts[firstColumn]}px"></div>
+          {#each shownColumns as ci (ci)}
+            {@const c = columns[ci]}
             {@const value = text(ci, r)}
-            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" title={value ?? 'NULL'}>
+            <div class="td" class:right={c.numeric} class:null={value === null} style:width="{widths[ci]}px" role="cell" aria-colindex={ci + 2} title={c.full ? fullText(ci, r) : (value ?? 'NULL')}>
               {value ?? 'NULL'}
             </div>
           {/each}
@@ -114,6 +164,12 @@
     </div>
   </div>
 </div>
+{#if !done && proportional}
+  <div class="more">
+    {fmt.format(rowCount)} rows loaded; scroll down or ask for more.
+    <button type="button" onclick={onmore} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button>
+  </div>
+{/if}
 
 <style>
   .grid { overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
@@ -133,5 +189,9 @@
   .td.null { color: var(--mute); font-style: italic; }
   .num { line-height: 28px; color: var(--mute); text-align: right; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); position: sticky; left: 0; background: var(--bg); z-index: 1; }
   .head .num { background: var(--panel); }
+  .gap { flex: none; }
+  .more { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--mute); padding: 6px 2px 0; }
+  .more button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .more button:disabled { opacity: 0.5; cursor: default; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

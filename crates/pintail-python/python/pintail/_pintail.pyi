@@ -1,10 +1,11 @@
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Optional, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Optional, Union, final
 
 from typing_extensions import Self
 
 _Parameters = Optional[Union[Sequence[Any], Mapping[str, Any]]]
 
+@final
 class Connection:
     arraysize: int
     @property
@@ -35,6 +36,19 @@ class Connection:
     def read_parquet(self, path_or_paths: Union[str, Sequence[str], Any], **options: Any) -> Relation: ...
     def read_json(self, path_or_paths: Union[str, Sequence[str], Any], **options: Any) -> Relation: ...
     def append(self, table_name: str, data: Any, by_name: bool = False) -> Self: ...
+    def create_function(
+        self,
+        name: str,
+        function: Callable[..., Any],
+        parameters: Optional[Sequence[Any]] = None,
+        return_type: Optional[Any] = None,
+        *,
+        type: str = "native",
+        null_handling: str = "default",
+        exception_handling: str = "default",
+        side_effects: bool = False,
+    ) -> Self: ...
+    def interrupt(self) -> None: ...
     def unregister(self, name: str) -> Self: ...
     def cursor(self) -> Connection: ...
     def begin(self) -> None: ...
@@ -46,6 +60,7 @@ class Connection:
     def __iter__(self) -> Self: ...
     def __next__(self) -> tuple[Any, ...]: ...
 
+@final
 class Relation:
     @property
     def alias(self) -> str: ...
