@@ -26,6 +26,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 pub mod explore;
+mod format;
 pub mod kernel;
 mod location;
 mod named;
@@ -374,6 +375,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/rename", post(rename_notebook))
         .route("/schema", get(schema))
         .route("/explain", post(explain))
+        .route("/format", post(format_sql))
         .route("/export", post(export))
         .route("/history", get(read_history).post(add_history).put(replace_history))
         .route("/untitled", get(read_untitled).put(keep_untitled))
@@ -446,6 +448,23 @@ async fn write_body(file: &FilePath, body: axum::body::Body) -> Result<(), (Stat
         out.write_all(&data).await.map_err(failed)?;
     }
     out.flush().await.map_err(failed)
+}
+
+#[derive(Deserialize)]
+struct FormatRequest {
+    sql: String,
+}
+
+/// `POST /api/format` `{"sql"}`: the SQL laid out ([`format`]), `{"sql"}`; 422 when it can't be formatted safely.
+async fn format_sql(Json(request): Json<FormatRequest>) -> Response {
+    match tokio::task::spawn_blocking(move || format::format(&request.sql)).await {
+        Ok(Some(sql)) => Json(serde_json::json!({ "sql": sql })).into_response(),
+        Ok(None) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this SQL can't be formatted without changing it",
+        ),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "formatting failed"),
+    }
 }
 
 /// `GET /api/notebooks`: the notebooks in the folder, newest first.

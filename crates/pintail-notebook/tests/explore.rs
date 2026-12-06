@@ -284,3 +284,20 @@ async fn a_named_cell_is_read_by_its_name_in_later_cells() {
     // a name that isn't plain is refused before anything runs
     assert_eq!(run_named(address, "SELECT 1", "no name", None).await.status, 400);
 }
+
+#[tokio::test]
+async fn format_lays_the_sql_out_and_keeps_its_tokens() {
+    let address = start().await;
+    let formatted = request(
+        address,
+        "POST",
+        "/api/format",
+        Some(serde_json::json!({ "sql": "select a, 'from' as b from t where x = 1 -- done" })),
+    )
+    .await;
+    assert_eq!(formatted.status, 200);
+    assert_eq!(
+        formatted.json()["sql"],
+        "SELECT a, 'from' AS b\nFROM t\nWHERE x = 1 -- done"
+    );
+}

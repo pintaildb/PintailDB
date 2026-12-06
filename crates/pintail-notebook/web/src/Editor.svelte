@@ -6,6 +6,7 @@
   // A CodeMirror 6 editor for a SQL or Markdown cell. Shift+Enter runs and moves on, Ctrl/Cmd+Enter runs and stays,
   // Alt+Enter runs and adds a cell below, Escape leaves; `mark` underlines an error's place.
   import { onMount } from 'svelte';
+  import { isolateHistory } from '@codemirror/commands';
   import { basicSetup } from 'codemirror';
   import { EditorView, keymap, Decoration, type DecorationSet } from '@codemirror/view';
   import { Compartment, EditorState, Prec, StateEffect, StateField } from '@codemirror/state';
@@ -38,14 +39,31 @@
     view.dom.scrollIntoView({ block: 'nearest' });
   }
 
-  /** Puts `text` in place of `from`..`to`, the cursor after it, and the focus in the editor. */
-  export function replace(from: number, to: number, text: string) {
+  /** Puts `text` in place of `from`..`to`, the cursor after it, and the focus in the editor (unless `focus` is false:
+   * Find's Replace keeps it in its box). */
+  export function replace(from: number, to: number, text: string, focus = true) {
     if (!view) return;
     const end = view.state.doc.length;
     from = Math.min(from, end);
     to = Math.min(Math.max(from, to), end);
     view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true });
-    view.focus();
+    if (focus) view.focus();
+  }
+
+  /** Selects `from`..`to` and scrolls it into view, leaving the focus where it is. */
+  export function select(from: number, to: number) {
+    if (!view) return;
+    const end = view.state.doc.length;
+    view.dispatch({ selection: { anchor: Math.min(from, end), head: Math.min(to, end) }, scrollIntoView: true });
+    view.dom.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** The whole text, put in place by one change (which Ctrl/⌘+Z undoes); the cursor stays near where it was. */
+  export function setText(text: string) {
+    if (!view || text === view.state.doc.toString()) return;
+    const at = Math.min(view.state.selection.main.head, text.length);
+    // a step of its own in the undo history, not joined to the typing just before it
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, selection: { anchor: at }, annotations: isolateHistory.of('full') });
   }
 
   /** Puts `text` in place of the selection, and the cursor after it. */

@@ -24,7 +24,8 @@
   import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanPath, newCell, store, toFile } from './notebook';
+  import { cleanPath, newCell, outlineOf, store, toFile } from './notebook';
+  import FindBar from './FindBar.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
@@ -38,6 +39,9 @@
     insert?: (text: string) => void;
     clear?: () => void;
     hasOutput?: () => boolean;
+    format?: () => Promise<string | null>;
+    revealText?: (from: number, to: number) => Promise<void>;
+    replaceText?: (from: number, to: number, text: string) => void;
   };
   type Dialog =
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string }
@@ -123,6 +127,9 @@
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
         save();
+      } else if (mod && e.shiftKey && e.code === 'KeyF' && !dialog) {
+        e.preventDefault();
+        openFind();
       } else if (mod && e.shiftKey && e.key === 'Enter') {
         e.preventDefault();
         runCells(0);
@@ -794,6 +801,49 @@
     refs[cell.id]?.run?.();
   }
 
+  // Find and replace in the cells: a bar at the top of the cells, Ctrl/⌘+Shift+F
+  let findOpen = $state(false);
+  let findInitial = $state('');
+  let findBar = $state<{ focus: () => Promise<void> }>();
+  async function openFind() {
+    menuOpen = false;
+    const picked = window.getSelection()?.toString() ?? '';
+    if (!findOpen) findInitial = picked.includes('\n') ? '' : picked.slice(0, 200);
+    findOpen = true;
+    await tick();
+    findBar?.focus();
+  }
+
+  // The outline in the sidebar, and the cell of it in view as the cells scroll
+  const outline = $derived(outlineOf(cells));
+  let inView = $state<string | null>(null);
+  let cellsPane = $state<HTMLElement>();
+  let viewFrame = 0;
+  function followScroll() {
+    cancelAnimationFrame(viewFrame);
+    viewFrame = requestAnimationFrame(() => {
+      if (!cellsPane || !outline.length) return (inView = null);
+      const top = cellsPane.getBoundingClientRect().top + 80;
+      let seen: string | null = outline[0].id;
+      for (const item of outline) {
+        const section = cellsPane.querySelector(`[data-cell="${item.id}"]`);
+        if (section && section.getBoundingClientRect().top <= top) seen = item.id;
+      }
+      inView = seen;
+    });
+  }
+  $effect(() => {
+    void outline;
+    followScroll();
+  });
+  async function jumpTo(id: string) {
+    if (narrow) sidebarOpen = false;
+    document.querySelector(`[data-cell="${id}"]`)?.scrollIntoView({ block: 'start' });
+    await tick();
+    refs[id]?.focus('start');
+    inView = id;
+  }
+
   // A data file dragged over the page: dropped, it is copied into the notebook folder and a cell after the one you are
   // in reads it. The browser gives the file's bytes, not where it is on disk.
   let dropping = $state(false);
@@ -932,6 +982,8 @@
     ['Alt+Enter', 'Run the cell and add one below'],
     ['Ctrl/⌘+Shift+Enter', 'Run all cells'],
     ['Ctrl/⌘+S', 'Save'],
+    ['Ctrl/⌘+Shift+F', 'Find and replace in every cell'],
+    ['Shift+Alt+F (in a SQL cell)', 'Format its SQL'],
     ['↑ / ↓ at the first or last line', 'Go to the cell above or below'],
     ['Ctrl/⌘+Z (outside a cell)', 'Undo deleting a cell'],
     ['Escape', 'Show a Markdown cell you are editing'],
@@ -1043,6 +1095,7 @@
               </button>
             {/each}
             <hr />
+            <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
           {/if}
         </div>
@@ -1100,13 +1153,19 @@
       oninsert={insertFromHistory}
       onquery={queryTable}
       onname={insertName}
+      {outline}
+      {inView}
+      onjump={jumpTo}
     />
   {/if}
 
   {#if dropping}
     <div class="dropping" aria-hidden="true"><p>Drop a CSV, Parquet or JSON file to query it</p></div>
   {/if}
-  <main class="cells" id="cells" tabindex="-1">
+  <main class="cells" id="cells" tabindex="-1" bind:this={cellsPane} onscroll={followScroll}>
+    {#if findOpen}
+      <FindBar bind:this={findBar} {cells} cell={(id) => refs[id]} initial={findInitial} onclose={() => (findOpen = false)} />
+    {/if}
     {#if connection.refused}
       <div class="banner warn" role="alert">
         <span>
@@ -1152,7 +1211,7 @@
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
         </div>
-        <section class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
+        <section data-cell={cell.id} class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
           {#if cell.kind === 'sql'}
             <SqlCell
               bind:this={refs[cell.id]}
@@ -1220,6 +1279,7 @@
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
                   {#if cell.kind === 'sql'}
+                    <button type="button" role="menuitem" onclick={() => fromMenu(() => refs[cell.id]?.format?.())}>Format SQL <span class="key">Shift+Alt+F</span></button>
                     <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
                   {/if}
                   <hr />

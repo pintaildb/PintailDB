@@ -75,6 +75,37 @@ export function cleanView(view: unknown): CellView | null {
   return Object.keys(out).length ? out : null;
 }
 
+/** A line of the notebook's outline: a Markdown heading (levels 1 to 3), or a named SQL cell, a level under the
+ * heading before it. */
+export interface OutlineItem {
+  id: string;
+  level: number;
+  text: string;
+  named: boolean;
+}
+
+/** The outline of `cells`: their Markdown headings (not those in code blocks) and their named SQL cells, in order. */
+export function outlineOf(cells: NotebookCell[]): OutlineItem[] {
+  const out: OutlineItem[] = [];
+  let level = 0;
+  for (const c of cells) {
+    if (c.kind === 'markdown') {
+      let fenced = false;
+      for (const line of c.source.split('\n')) {
+        if (/^\s{0,3}(```|~~~)/.test(line)) fenced = !fenced;
+        const m = fenced ? null : /^\s{0,3}(#{1,3})\s+(.+?)\s*#*\s*$/.exec(line);
+        if (m) {
+          level = m[1].length;
+          out.push({ id: c.id, level, text: m[2].replace(/[*_`]/g, ''), named: false });
+        }
+      }
+    } else if (c.name) {
+      out.push({ id: c.id, level: Math.min(level + 1, 4), text: c.name, named: true });
+    }
+  }
+  return out;
+}
+
 /** A path the server takes: ends in .pnb, no leading slash, no `..`. */
 export function cleanPath(name: string): string | null {
   let path = name.trim().replace(/\\/g, '/').replace(/^\/+/, '');

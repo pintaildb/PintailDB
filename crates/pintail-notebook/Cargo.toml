@@ -15,6 +15,8 @@ path = "src/main.rs"
 pintail.workspace = true
 # the display width of characters, as the engine measures it under an error
 pintail-common.workspace = true
+# the tokenizer, which Format SQL lays the tokens out by
+pintail-parser.workspace = true
 clap.workspace = true
 ring.workspace = true
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs", "io-util"] }

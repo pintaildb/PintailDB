@@ -2130,6 +2130,7 @@ dependencies = [
  "clap",
  "pintail",
  "pintail-common",
+ "pintail-parser",
  "ring",
  "serde",
  "serde_json",

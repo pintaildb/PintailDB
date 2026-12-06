@@ -1,5 +1,6 @@
 <script lang="ts">
   // A Markdown cell: shown rendered; double-click or Enter to edit, Shift+Enter or Escape to show it again.
+  import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import { renderMarkdown } from './markdown';
 
@@ -25,6 +26,24 @@
   export function focus(at: 'start' | 'end' = 'end') {
     if (editing) editor?.focus(at);
     else shown?.focus();
+  }
+
+  /** Opens the cell to edit and selects `from`..`to` of its text (a match Find moved to). */
+  export async function revealText(from: number, to: number) {
+    if (!editing) {
+      editing = true;
+      await tick();
+    }
+    editor?.select(from, to);
+  }
+
+  /** Puts `replacement` in place of `from`..`to` (Find's Replace). */
+  export function replaceText(from: number, to: number, replacement: string) {
+    if (editing && editor) editor.replace(from, to, replacement, false);
+    else {
+      text = text.slice(0, from) + replacement + text.slice(to);
+      onchange(text);
+    }
   }
 
   function finish(mode?: RunMode) {

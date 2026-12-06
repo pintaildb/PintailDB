@@ -407,6 +407,11 @@ export async function getUntitled(): Promise<Untitled | null> {
 }
 
 /** Keeps the Untitled notebook; null forgets it. */
+/** `sql` laid out: clauses on lines of their own, keywords in capitals; the tokens as they are. */
+export async function formatSql(sql: string): Promise<string> {
+  return (await json<{ sql: string }>('/format', { method: 'POST', body: JSON.stringify({ sql }) })).sql;
+}
+
 /** The data files a cell reads by name, which a drop on the page takes. */
 export const DATA_FILES = ['csv', 'tsv', 'parquet', 'json', 'jsonl', 'ndjson'];
 

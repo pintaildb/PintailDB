@@ -84,6 +84,10 @@ error's place in that script is moved back to its place in the cell's SQL. `forg
 dropped first. The answer's `x-view` header names the view made; the page adds it to the catalog the editors complete
 from, as `/api/schema` reads on a connection of its own and can't see the notebook's temporary views.
 
+**Format SQL** is done by the server (`src/format.rs`) with PintailDB's own tokenizer (`pintail-parser`, comments
+kept): it changes only the space between tokens and the case of a fixed list of keywords, and checks that the
+formatted SQL has the same tokens before it answers. Find and replace, and the Outline, are the page's own.
+
 The grid's column profile, its range copy and **Copy** work on the rows in the page.
 
 The tab open and the chart picked are kept in the notebook file as the cell's `view` (opaque to the server, checked
@@ -202,6 +206,7 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `GET /api/schema` | the tables and views with their columns, and the function names |
 | `POST /api/explain` `{"sql", "analyze"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
 | `POST /api/export` `{"sql", "format", "name"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
+| `POST /api/format` `{"sql"}` | the SQL laid out (`{"sql"}`); 422 when it can't be without changing its tokens |
 | `GET /api/history` | the queries run, newest first (`{"entries"}`) |
 | `POST /api/history` `{"entry"}` | puts a run first, in place of an older run of the same SQL; the list |
 | `PUT /api/history` `{"entries"}` | keeps this list (one taken out, cleared, or moved from a browser); the list |

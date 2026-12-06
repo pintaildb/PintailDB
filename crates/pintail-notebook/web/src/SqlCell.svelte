@@ -5,7 +5,7 @@
   import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
+  import { ApiError, cancel, explain, exportResult, formatSql, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { remember } from './history';
   import { cellName, cleanView, newId } from './notebook';
@@ -201,6 +201,43 @@
 
   export function insert(text: string) {
     editor?.insert(text);
+  }
+
+  /** Shows the SQL (unfolded) and selects `from`..`to` of it: a match Find moved to. */
+  export async function revealText(from: number, to: number) {
+    if (foldSource) {
+      onfold?.('source', false);
+      await tick();
+    }
+    editor?.select(from, to);
+  }
+
+  /** Puts `replacement` in place of `from`..`to` (Find's Replace); Ctrl/⌘+Z in the cell undoes it. */
+  export function replaceText(from: number, to: number, replacement: string) {
+    editor?.replace(from, to, replacement, false);
+  }
+
+  /** Lays the SQL out (see the server's format); null when done, else why not, which the header says a moment. */
+  let formatProblem = $state<string | null>(null);
+  export async function format(): Promise<string | null> {
+    if (!text.trim()) return null;
+    try {
+      const sql = await formatSql(text);
+      editor?.setText(sql);
+      formatProblem = null;
+      return null;
+    } catch (e) {
+      formatProblem = `Not formatted: ${(e as Error).message}`;
+      setTimeout(() => (formatProblem = null), 5000);
+      return formatProblem;
+    }
+  }
+  function formatKeys(e: KeyboardEvent) {
+    // Shift+Alt+F, by the key's place: Alt changes the letter on a Mac
+    if (e.shiftKey && e.altKey && !e.metaKey && !e.ctrlKey && e.code === 'KeyF') {
+      e.preventDefault();
+      format();
+    }
   }
 
   /** Takes the result away (not while it runs): the cell is as if it never ran. */
@@ -458,7 +495,8 @@
   const ms = (n: number) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`);
 </script>
 
-<div class="sql" bind:this={root}>
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="sql" bind:this={root} onkeydown={formatKeys}>
   <div class="chead">
     {#if cell.kind === 'running' || cell.kind === 'queued'}
       <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title={cell.kind === 'running' ? `Stop · running ${ms(now - cell.started)}` : 'Stop · queued'}>■</button>
@@ -518,6 +556,7 @@
         aria-label={name ? `Rename ${name}` : 'Name the result'}
         title={name ? `Later cells read this result with FROM ${name} (a temporary view of its last query). Click to rename; empty takes the name away` : 'Name the result, so later cells read it with FROM name'}>{#if name}<span class="as">as</span> {name}{:else}+ name{/if}</button>
     {/if}
+    {#if formatProblem}<span class="formatted" role="status">{formatProblem}</span>{/if}
     {#if count !== null && ranAt !== null}
       <span class="count" title="Run {count} of this page">Ran {clockTime.format(ranAt)}</span>
     {/if}
@@ -665,6 +704,7 @@
   .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
   .naming input.bad { border-color: var(--err); }
   .naming .problem { color: var(--err); font-size: 12px; }
+  .formatted { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
   /* scrolled to after a run with a few rows of the result under it */

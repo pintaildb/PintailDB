@@ -7,6 +7,8 @@
   import { store } from './notebook';
   import SchemaTree from './SchemaTree.svelte';
 
+  import type { OutlineItem } from './notebook';
+
   interface Props {
     dir: string;
     notebooks: Listed[];
@@ -24,12 +26,16 @@
     onquery: (sql: string) => void;
     /** a table or column name, for the cell being edited */
     onname: (text: string) => void;
+    /** the Markdown headings and named cells, in order; the one in view; going to one */
+    outline: OutlineItem[];
+    inView: string | null;
+    onjump: (id: string) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onquery, onname }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onquery, onname, outline, inView, onjump }: Props = $props();
 
   const FOLDED = 'pintail-notebook-folded';
-  type Section = 'notebooks' | 'tables' | 'history';
-  let folded = $state<Record<Section, boolean>>({ notebooks: false, tables: false, history: false, ...store.get(FOLDED, {}) });
+  type Section = 'notebooks' | 'outline' | 'tables' | 'history';
+  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, tables: false, history: false, ...store.get(FOLDED, {}) });
   function fold(section: Section) {
     folded[section] = !folded[section];
     store.set(FOLDED, $state.snapshot(folded));
@@ -134,6 +140,35 @@
   </section>
 
   <section>
+    <div class="head">
+      <h2>
+        <button class="fold" type="button" onclick={() => fold('outline')} aria-expanded={!folded.outline} aria-controls="side-outline">{@render chevron(folded.outline)}Outline</button>
+      </h2>
+    </div>
+    {#if !folded.outline}
+      <nav id="side-outline" aria-label="Outline">
+        <ul class="list outline">
+          {#each outline as item, i (item.id + i)}
+            <li>
+              <button
+                type="button"
+                class:active={item.id === inView}
+                aria-current={item.id === inView ? 'location' : undefined}
+                style:padding-left="{8 + (item.level - 1) * 12}px"
+                onclick={() => onjump(item.id)}
+                title={item.named ? `The cell named ${item.text}` : item.text}>
+                {#if item.named}<span class="as">as</span> <span class="named">{item.text}</span>{:else}<span class:top={item.level === 1}>{item.text}</span>{/if}
+              </button>
+            </li>
+          {:else}
+            <li class="empty">Headings of Markdown cells and named cells show here.</li>
+          {/each}
+        </ul>
+      </nav>
+    {/if}
+  </section>
+
+  <section>
     <SchemaTree oninsert={onname} {onquery} folded={folded.tables} onfold={() => fold('tables')} />
   </section>
 
@@ -213,6 +248,10 @@
   .nb .folder:not(:empty) { min-width: 4.5em; }
   .nb .age { flex: none; color: var(--mute); font-size: 11.5px; font-variant-numeric: tabular-nums; }
   .empty { color: var(--mute); font-size: 13px; padding: 4px 8px; }
+  .outline button { padding-top: 4px; padding-bottom: 4px; font-size: 13.5px; }
+  .outline .top { font-weight: 600; }
+  .outline .as { color: var(--mute); font-size: 12px; }
+  .outline .named { font: 12.5px var(--mono); }
   .hist .q { display: block; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; }
   .hist .q.bad { color: var(--err); }
   .hist .when { display: block; font-size: 11.5px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; }

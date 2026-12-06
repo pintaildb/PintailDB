@@ -48,6 +48,8 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Alt+Enter | run the cell and add one below |
 | Ctrl/⌘+Shift+Enter | run all cells (stops at the first that fails) |
 | Ctrl/⌘+S | save |
+| Ctrl/⌘+Shift+F | find and replace in every cell |
+| Shift+Alt+F in a SQL cell | format its SQL |
 | ↑ / ↓ at the first or last line | go to the cell above or below |
 | Ctrl/⌘+Z outside a cell | undo deleting a cell (again for the one before) |
 | Escape | show a Markdown cell you are editing |
@@ -69,6 +71,18 @@ again each time it is read, so `random()` or `now()` give new values there. Run 
 read it (Run all runs them in order). Renaming the cell, or taking its name away (empty), drops the old view at its
 next run. Names are letters, digits and `_`, not starting with a digit, and one cell each. The Tables list shows the
 views under `temp.main`. The notebook file keeps the names.
+
+**Format SQL** (Shift+Alt+F, or the cell's **⋯** menu) lays a cell's SQL out: keywords in capitals, each clause
+(`SELECT`, `FROM`, `WHERE`, `GROUP BY`, a join, …) on a line of its own, a long select list one item a line, long
+conditions one `AND` or `OR` a line, subqueries and CTEs indented, a blank line between statements. Strings, quoted
+names, comments and the names you wrote are left as they are: a keyword used as a name or a function (`range`,
+`left(s, 2)`) keeps its case. Ctrl/⌘+Z undoes it. SQL it can't lay out without changing it is left alone, and the
+header says so.
+
+**Find and replace** (Ctrl/⌘+Shift+F, or the notebook's **⋯** menu) looks through the text of every cell, SQL and
+Markdown, and says how many matches there are in how many cells. Enter goes to the next (opening a folded SQL or a
+Markdown cell to show it), Shift+Enter to the one before; **Aa** matches case. The chevron shows **Replace**, for
+the match shown, and **Replace all**. Each cell's Ctrl/⌘+Z undoes the replacements in it. Escape closes the bar.
 
 An error underlines its place in the cell and says the line and column. When it names what you may have meant
 ("Candidate bindings", "Did you mean"), a **Use** button puts that name in place of the one it didn't know. A cell
@@ -203,6 +217,9 @@ notebook, or close the tab, with edits that aren't saved.
 
 A notebook not saved to a file yet (Untitled) is kept until you save it (**Save as…** in the header); the sidebar
 lists it as **Untitled (unsaved)**.
+
+The sidebar's **Outline** lists the headings of the Markdown cells (`#` to `###`, not those in code blocks) and the
+named cells, in order; click one to go to its cell. The one at the top of the view is marked as you scroll.
 
 The sidebar's **History** lists the queries you have run, in any notebook; click one to add it as a cell. A query run
 in another notebook names it. × (or Delete on a focused entry) takes a query out; **Clear history** empties the list.

@@ -945,3 +945,66 @@ test('a range of cells copies as tab-separated text, the table as Markdown', asy
   await first.getByRole('button', { name: 'Table as tab-separated text' }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('id\ttxt\tother\n1\ta|b\t\n2\t"tab\there"\tx\n3\tc\ty');
 });
+
+test('the outline lists headings and named cells, and goes to one', async ({ page }) => {
+  await open(page);
+  // a Markdown cell with headings, before the SQL cell
+  await page.getByRole('button', { name: '+ Markdown' }).first().click();
+  const md = cell(page, 0);
+  const first = cell(page, 1);
+  await md.locator('.cm-content').pressSequentially('# Review\n\n```\n# not one\n```\n\n## Totals', { delay: 0 });
+  await md.locator('.cm-content').press('Escape');
+  await first.getByRole('button', { name: 'Name the result' }).click();
+  await first.getByRole('textbox', { name: "Name of the cell's result" }).fill('numbers');
+  await first.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  const outline = page.getByRole('navigation', { name: 'Outline' });
+  await expect(outline.getByRole('button')).toHaveText(['Review', 'Totals', /as\s+numbers/]);
+  await outline.getByRole('button', { name: /numbers/ }).click();
+  await expect(first.locator('.cm-content')).toBeFocused();
+  await expect(outline.getByRole('button', { name: /numbers/ })).toHaveAttribute('aria-current', 'location');
+});
+
+test('Find goes through the matches in every cell, and Replace changes them', async ({ page }) => {
+  await open(page);
+  await write(cell(page, 0), 'SELECT 1 AS apple');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await write(cell(page, 1), "SELECT 'Apple pie', 'apple' AS apple");
+  await page.keyboard.press('ControlOrMeta+Shift+f');
+  const find = page.getByRole('searchbox', { name: 'Find in cells' });
+  await expect(find).toBeFocused();
+  await find.fill('apple');
+  const count = page.getByRole('search', { name: 'Find in the notebook' }).getByRole('status');
+  await expect(count).toHaveText('1 of 4 · 2 cells');
+  await page.getByRole('button', { name: 'Match case' }).click();
+  await expect(count).toHaveText('1 of 3 · 2 cells');
+  await find.press('Enter');
+  await find.press('Enter');
+  await expect(count).toHaveText('2 of 3 · 2 cells');
+  // replace this one, then the rest
+  await page.getByRole('button', { name: 'Show Replace' }).click();
+  await page.getByRole('textbox', { name: 'Replace with' }).fill('pear');
+  await page.getByRole('button', { name: 'Replace', exact: true }).click();
+  await expect(cell(page, 1).locator('.cm-content')).toHaveText("SELECT 'Apple pie', 'pear' AS apple");
+  await expect(count).toHaveText(/of 2 · 2 cells/);
+  await page.getByRole('button', { name: 'Replace all' }).click();
+  await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT 1 AS pear');
+  await expect(cell(page, 1).locator('.cm-content')).toHaveText("SELECT 'Apple pie', 'pear' AS pear");
+  await expect(count).toHaveText('No matches');
+  await find.press('Escape');
+  await expect(find).toHaveCount(0);
+});
+
+test('Format SQL lays a cell out, and Ctrl/⌘+Z takes it back', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await write(first, "select a, b from (select 1 a, 2 b) t where a = 1 and b = 2");
+  await first.locator('.cm-content').press('Shift+Alt+KeyF');
+  await expect(first.locator('.cm-line')).toHaveText(['SELECT a, b', 'FROM (', '  SELECT 1 a, 2 b', ') t', 'WHERE a = 1 AND b = 2']);
+  await first.locator('.cm-content').press('ControlOrMeta+z');
+  await expect(first.locator('.cm-content')).toHaveText('select a, b from (select 1 a, 2 b) t where a = 1 and b = 2');
+  // from the cell's menu too
+  await first.hover();
+  await page.getByRole('button', { name: 'More for cell 1' }).click();
+  await page.getByRole('menuitem', { name: /Format SQL/ }).click();
+  await expect(first.locator('.cm-line').first()).toHaveText('SELECT a, b');
+});
