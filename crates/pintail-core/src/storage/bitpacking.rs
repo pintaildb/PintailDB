@@ -420,6 +420,8 @@ mod tests {
                 (0..rows as u32).filter(|row| row % 70 != 5).collect(),
             ),
             ("every 3rd", (0..rows as u32).step_by(3).collect()),
+            // fewer than one a run: read one by one
+            ("every 37th", (0..rows as u32).step_by(37).collect()),
             ("the edges of the groups", vec![0, 31, 32, 2047, 2048, 4095, 4096, 4999]),
             ("none", vec![]),
         ];
