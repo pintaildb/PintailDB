@@ -651,6 +651,47 @@ test('Query runs its cell, History forgets, the title renames, and a file change
   await runIn(cell(page, 0), 'DROP TABLE beh_t');
 });
 
+test('History and Untitled are kept by the server, for any port; what a browser kept moves there once', async ({ page, browser }) => {
+  await open(page);
+  await runIn(cell(page, 0), 'SELECT 41 AS kept_by_server');
+  await write(cell(page, 0), 'SELECT 42 AS untitled_kept');
+  const data = process.env.NOTEBOOK_DATA!;
+  const kept = (file: string) => {
+    try {
+      return readFileSync(`${data}/${file}`, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  await expect.poll(() => kept('untitled.json'), { timeout: 5000 }).toContain('untitled_kept');
+  expect(readFileSync(`${data}/history.json`, 'utf8')).toContain('kept_by_server');
+
+  // a browser that has nothing of its own (another origin: another port, or a free one) gets both from the server
+  const other = await browser.newContext();
+  const second = await other.newPage();
+  await open(second, { fresh: false });
+  await expect(cell(second, 0).locator('.cm-content')).toHaveText('SELECT 42 AS untitled_kept');
+  await expect(second.locator('.hist button.entry').first()).toContainText('SELECT 41 AS kept_by_server');
+  await other.close();
+
+  // a browser that kept History and Untitled itself, before the server did: they move to the server, newest first
+  const older = await browser.newContext();
+  await older.addInitScript(() => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem('pintail-notebook-history', JSON.stringify([{ sql: 'SELECT 7 AS from_the_browser', at: Date.now() + 60_000, ok: true, ms: 1, notebook: null }]));
+    localStorage.setItem('pintail-notebook-scratch', JSON.stringify({ cells: [{ id: 'b', kind: 'sql', source: 'SELECT 8 AS newer_here' }], at: Date.now() + 60_000 }));
+  });
+  const third = await older.newPage();
+  await open(third, { fresh: false });
+  await expect(cell(third, 0).locator('.cm-content')).toHaveText('SELECT 8 AS newer_here');
+  const sqls = third.locator('.hist .q');
+  await expect(sqls).toHaveText(['SELECT 7 AS from_the_browser', 'SELECT 41 AS kept_by_server']);
+  expect(await third.evaluate(() => [localStorage.getItem('pintail-notebook-history'), localStorage.getItem('pintail-notebook-scratch')])).toEqual([null, null]);
+  expect(readFileSync(`${data}/untitled.json`, 'utf8')).toContain('newer_here');
+  await older.close();
+});
+
 test('in a narrow window the sidebar is a drawer', async ({ page }) => {
   await page.setViewportSize({ width: 420, height: 800 });
   await open(page);

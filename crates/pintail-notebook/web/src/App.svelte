@@ -19,7 +19,8 @@
     type NotebookCell,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
-  import { history as loadHistory, onHistory, type Ran } from './history';
+  import { history as loadHistory, onHistory, refreshHistory, startHistory, type Ran } from './history';
+  import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanPath, newCell, store, toFile } from './notebook';
   import Sidebar from './Sidebar.svelte';
@@ -84,8 +85,10 @@
   let loaded = $state(false);
   // the Untitled notebook has cells kept in this browser, so the sidebar lists it
   let scratchKept = $state(false);
-  // the browser refused to keep the Untitled notebook (its storage is full)
+  // the browser refused to keep the Untitled notebook (its storage is full, and no server keeps it)
   let scratchLost = false;
+  // the Untitled notebook's cells as last kept (by the server, or this browser)
+  let untitledCells: NotebookCell[] | null = null;
   // goes up on every open or reload: the cells are built anew, as their editors read their text once
   let generation = $state(0);
   const refs: Record<string, Refs> = $state({});
@@ -106,7 +109,6 @@
   // answers the Leave dialog
   let leaveAnswer: ((ok: boolean) => void) | null = null;
 
-  const SCRATCH = 'pintail-notebook-scratch';
   const LAST = 'pintail-notebook-last';
   const UNSAVED = 'pintail-notebook-unsaved:';
   const sample = 'SELECT range AS n, n * n AS square\nFROM range(10);';
@@ -159,12 +161,17 @@
     window.addEventListener('beforeunload', leaving);
     // a reload or a closed tab stops this page's queries, so the next page doesn't wait behind them
     window.addEventListener('pagehide', cancelOnLeave);
+    window.addEventListener('pagehide', untitledOnLeave);
     window.addEventListener('click', closeMenu);
     narrowQuery.addEventListener('change', narrowed);
-    // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and
-    // every half minute while it is in view
+    // notebooks made or deleted outside the page (another editor, git pull), and queries run in another notebook,
+    // show when you come back to it, and every half minute while it is in view
     const relist = () => {
-      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) refreshList();
+      if (document.visibilityState === 'visible' && conn.kind === 'ready' && connection.online && !connection.refused) {
+        refreshList();
+        // another notebook of this user may have run queries meanwhile
+        refreshHistory();
+      }
     };
     window.addEventListener('focus', relist);
     document.addEventListener('visibilitychange', relist);
@@ -177,6 +184,7 @@
       window.removeEventListener('keydown', keys, true);
       window.removeEventListener('beforeunload', leaving);
       window.removeEventListener('pagehide', cancelOnLeave);
+      window.removeEventListener('pagehide', untitledOnLeave);
       window.removeEventListener('click', closeMenu);
       narrowQuery.removeEventListener('change', narrowed);
     };
@@ -195,6 +203,9 @@
     }
     refreshCatalog();
     await refreshList();
+    // History and the Untitled notebook: kept by the server for every notebook this user runs, when it can
+    await startHistory(!!conn.info.keeps_state);
+    untitledCells = (await loadUntitled(!!conn.info.keeps_state))?.cells ?? null;
     scratchKept = hasScratch();
     const last = store.get<string | null>(LAST, null);
     const first = conn.info.notebook ?? (last && notebooks.some((n) => n.path === last) ? last : null);
@@ -246,8 +257,7 @@
   }
 
   function hasScratch(): boolean {
-    const kept = store.get<NotebookCell[] | null>(SCRATCH, null);
-    return !!kept?.some((c) => c.source.trim());
+    return !!untitledCells?.some((c) => c.source.trim());
   }
 
   /** A new set of cells is shown: what was undoable or toasted was about the last. */
@@ -260,10 +270,9 @@
   }
 
   function openScratch() {
-    // the cells of the unsaved notebook live in this browser; Phase 1 kept one cell's text under another key
+    // Phase 1 kept one cell's text in this browser under another key
     const old = store.get<string | null>('pintail-notebook-draft', null);
-    const kept = store.get<NotebookCell[] | null>(SCRATCH, null);
-    cells = kept?.length ? kept : [newCell('sql', typeof old === 'string' ? old : sample)];
+    cells = untitledCells?.length ? untitledCells : [newCell('sql', typeof old === 'string' ? old : sample)];
     path = null;
     version = null;
     recordedDb = null;
@@ -350,7 +359,8 @@
       saveState = 'unsaved';
       scheduleSave();
     } else {
-      const ok = store.set(SCRATCH, $state.snapshot(cells));
+      untitledCells = $state.snapshot(cells);
+      const ok = keepUntitled(untitledCells);
       scratchKept = true;
       if (!ok && !scratchLost) showToast("This browser's storage is full, so the Untitled notebook isn't kept. Save it as a file.");
       scratchLost = !ok;
@@ -540,7 +550,8 @@
     try {
       const saved = await saveNotebook(target, toFile(content, database), null);
       if (kind === 'save-as' && !path) {
-        store.remove(SCRATCH);
+        untitledCells = null;
+        keepUntitled(null);
         scratchKept = false;
       }
       // saved as a copy because the file changed on disk: the edits kept for the old file are in the copy now

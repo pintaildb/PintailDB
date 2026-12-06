@@ -1,9 +1,20 @@
 import { expect, type Locator, type Page } from '@playwright/test';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 
-/** Opens the notebook page with the server's token; a new browser context starts on the scratch notebook. */
-export async function open(page: Page): Promise<void> {
+/** Forgets the History and the Untitled notebook the server keeps, so a test starts as on a first visit. */
+export function forgetState() {
+  const data = process.env.NOTEBOOK_DATA;
+  if (!data) throw new Error('NOTEBOOK_DATA is not set: run the tests with `npm run e2e`');
+  for (const file of ['history.json', 'untitled.json']) rmSync(join(data, file), { force: true });
+}
+
+/** Opens the notebook page with the server's token; each test starts on the sample Untitled notebook, with no
+ * History (the tests run one at a time). */
+export async function open(page: Page, { fresh = true } = {}): Promise<void> {
   const url = process.env.NOTEBOOK_URL;
   if (!url) throw new Error('NOTEBOOK_URL is not set: run the tests with `npm run e2e`');
+  if (fresh) forgetState();
   await page.goto(url);
   await expect(page.locator('section.cell').first()).toBeVisible();
 }

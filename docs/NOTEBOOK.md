@@ -162,11 +162,18 @@ cells differ. If the file was deleted, the choices are to save it again or close
 tried again, with a banner, and the edits are kept in the browser meanwhile; the page asks before you leave a
 notebook, or close the tab, with edits that aren't saved.
 
-A notebook not saved to a file yet (Untitled) is kept in the browser until you save it (**Save as…** in the header);
-the sidebar lists it as **Untitled (unsaved)**. When the browser's storage is full, the page says so.
+A notebook not saved to a file yet (Untitled) is kept until you save it (**Save as…** in the header); the sidebar
+lists it as **Untitled (unsaved)**.
 
-The sidebar's **History** lists the queries run in this browser; click one to add it as a cell. A query run in
-another notebook names it. × (or Delete on a focused entry) takes a query out; **Clear history** empties the list.
+The sidebar's **History** lists the queries you have run, in any notebook; click one to add it as a cell. A query run
+in another notebook names it. × (or Delete on a focused entry) takes a query out; **Clear history** empties the list.
+
+History and the Untitled notebook are kept on your computer, in your data folder: `~/Library/Application
+Support/pintail/notebook` on macOS, `~/.local/share/pintail/notebook` on Linux (or under `$XDG_DATA_HOME`),
+`%APPDATA%\pintail\notebook` on Windows; `PINTAIL_NOTEBOOK_DATA` names another. So every notebook you start sees
+them, whatever its port, and a restart doesn't lose them. Only you can read the folder: queries may hold what others
+shouldn't see. A page that kept them in the browser, as earlier versions did, moves them there the first time it
+opens. Without a home folder they stay in the browser.
 
 ## Appearance
 

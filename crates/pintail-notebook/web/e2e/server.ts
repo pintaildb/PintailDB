@@ -9,7 +9,12 @@ import { fileURLToPath } from 'node:url';
 export default async function setup(): Promise<() => Promise<void>> {
   const binary = process.env.PINTAIL_NOTEBOOK_BIN ?? resolve(dirname(fileURLToPath(import.meta.url)), '../../../../target/debug/pintail-notebook');
   const folder = mkdtempSync(join(tmpdir(), 'pintail-notebook-e2e-'));
-  const server = spawn(binary, ['--no-browser', '--port', '0', '--dir', folder], { stdio: ['ignore', 'pipe', 'pipe'] });
+  // the History and the Untitled notebook: a folder of the tests' own, not the user's data folder
+  const data = mkdtempSync(join(tmpdir(), 'pintail-notebook-e2e-data-'));
+  const server = spawn(binary, ['--no-browser', '--port', '0', '--dir', folder], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, PINTAIL_NOTEBOOK_DATA: data },
+  });
   let printed = '';
   const url = await new Promise<string>((ok, fail) => {
     const timer = setTimeout(() => fail(new Error(`the server printed no URL in 30 s:\n${printed}`)), 30_000);
@@ -28,8 +33,10 @@ export default async function setup(): Promise<() => Promise<void>> {
   });
   process.env.NOTEBOOK_URL = url;
   process.env.NOTEBOOK_DIR = folder;
+  process.env.NOTEBOOK_DATA = data;
   return async () => {
     server.kill();
     rmSync(folder, { recursive: true, force: true });
+    rmSync(data, { recursive: true, force: true });
   };
 }

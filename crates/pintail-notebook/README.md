@@ -39,14 +39,23 @@ from the notebook's folder when the database is under it, else absolute. Results
 
 The page saves a second after each edit. A save says which version of the file it was made from (its SHA-256), and
 the server refuses it if the file has changed since, for example in an editor: the page then offers to reload the
-file or keep its own cells. A notebook not saved to a file yet (Untitled) is kept in the browser until Save as.
+file or keep its own cells. A notebook not saved to a file yet (Untitled) is kept by the server until Save as (see
+below).
 Saves from one page go one at a time; the server also checks and replaces a file under one lock, so two saves from
 the same version can't both win.
 
 Keys: Shift+Enter runs a cell and goes to the next, Ctrl/⌘+Enter runs it and stays, Alt+Enter runs it and adds a
 cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the header lists them. Run all stops at the
-first cell that fails. The sidebar lists the folder's notebooks and the queries run in this browser (kept in its
-localStorage); a query from the list goes into a new cell.
+first cell that fails. The sidebar lists the folder's notebooks and the queries run; a query from the list goes into
+a new cell.
+
+The History and the Untitled notebook are the user's, not the browser's: localStorage is kept per origin, so a
+notebook on another port (or on a free one, when 8765 is taken) saw none of it. The server keeps them in the user's
+data folder (`src/state.rs`: `PINTAIL_NOTEBOOK_DATA`, else the platform's data folder, mode 700, files 600), shared
+by every notebook running, each write replacing a whole file. The page sends the Untitled cells half a second after a
+change; one it can't send waits in localStorage, and the newer of the two wins at the next start. What an earlier
+version kept in localStorage is moved to the server once. A server with no data folder (`keeps_state: false` in
+`/api/info`) leaves both to localStorage, as before.
 
 ## Exploring a result
 
@@ -118,8 +127,8 @@ server is on another port.
   millions of rows to its end, Stop during a run, a page, an export or a plan, closing an endless result, the token
   and `Host` checks, notebook files and conflicts, the schema, plans and exports.
 - `npm run e2e` in `web/`: the page in Chromium (Playwright), against the real server binary
-  (`target/debug/pintail-notebook`, or `PINTAIL_NOTEBOOK_BIN`) on an in-memory database and a temporary notebook
-  folder. Build the page and the binary first:
+  (`target/debug/pintail-notebook`, or `PINTAIL_NOTEBOOK_BIN`) on an in-memory database, a temporary notebook
+  folder and a temporary data folder (`PINTAIL_NOTEBOOK_DATA`), emptied before each test. Build the page and the binary first:
 
   ```bash
   cd crates/pintail-notebook/web
@@ -175,6 +184,11 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `GET /api/schema` | the tables and views with their columns, and the function names |
 | `POST /api/explain` `{"sql", "analyze"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
 | `POST /api/export` `{"sql", "format", "name"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
+| `GET /api/history` | the queries run, newest first (`{"entries"}`) |
+| `POST /api/history` `{"entry"}` | puts a run first, in place of an older run of the same SQL; the list |
+| `PUT /api/history` `{"entries"}` | keeps this list (one taken out, cleared, or moved from a browser); the list |
+| `GET /api/untitled` | the Untitled notebook as last kept (`{"untitled": {"cells", "at"}}`, or `null`) |
+| `PUT /api/untitled` `{"untitled"}` | keeps it; `null` forgets it |
 | `GET /download/{ticket}` | an export, as an attachment, once; the ticket is the secret, as a link can't send the token |
 | anything else | a file of the web app; a path without an extension gets `index.html` |
 

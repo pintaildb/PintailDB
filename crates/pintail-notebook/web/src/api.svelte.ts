@@ -112,6 +112,8 @@ export interface Info {
   notebook_dir: string;
   /** the notebook given on the command line, to show first */
   notebook: string | null;
+  /** the server keeps the History and the Untitled notebook, for every notebook this user runs; else the page does */
+  keeps_state?: boolean;
 }
 
 export async function info(): Promise<Info> {
@@ -357,4 +359,46 @@ export async function exportResult(sql: string, format: ExportFormat, name: stri
     }),
   );
   return answer.ok ? { ok: true, ...answer.body } : answer;
+}
+
+// The History and the Untitled notebook, kept by the server in the user's data folder (when `info().keeps_state`).
+
+async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await send(path, init.body ? { ...init, headers: { 'Content-Type': 'application/json' } } : init);
+  if (!response.ok) throw await failure(response);
+  return response.json();
+}
+
+export async function getHistory<T>(): Promise<T[]> {
+  return (await json<{ entries: T[] }>('/history')).entries;
+}
+
+/** Puts a run first; answers the list now kept. */
+export async function addHistory<T>(entry: T): Promise<T[]> {
+  return (await json<{ entries: T[] }>('/history', { method: 'POST', body: JSON.stringify({ entry }) })).entries;
+}
+
+/** Keeps `entries` as the whole list; answers the list now kept. */
+export async function putHistory<T>(entries: T[]): Promise<T[]> {
+  return (await json<{ entries: T[] }>('/history', { method: 'PUT', body: JSON.stringify({ entries }) })).entries;
+}
+
+export interface Untitled {
+  cells: NotebookCell[];
+  /** ms since 1970, when it was last changed */
+  at: number;
+}
+
+export async function getUntitled(): Promise<Untitled | null> {
+  return (await json<{ untitled: Untitled | null }>('/untitled')).untitled;
+}
+
+/** Keeps the Untitled notebook; null forgets it. */
+export async function putUntitled(untitled: Untitled | null): Promise<void> {
+  const response = await send('/untitled', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ untitled }),
+  });
+  if (!response.ok) throw await failure(response);
 }
