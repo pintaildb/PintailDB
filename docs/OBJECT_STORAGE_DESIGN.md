@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -120,7 +120,7 @@ pub trait FileHandle: Send + Sync {
 
 `pintail-main` registers the two file systems in each new instance's `VirtualFileSystem`, behind a cargo
 feature `httpfs`, on by default. C++ autoloads `httpfs` on the first remote path; here it is built in, so
-`LOAD httpfs` and `INSTALL httpfs` succeed and do nothing, as for the other built-in extensions. The secret
+`LOAD httpfs` and `INSTALL httpfs` succeed, and `LOAD` adds its settings (phase 281), as for ICU. The secret
 manager's `s3`, `r2` and `gcs` types (provider `config`) stop answering with the install hint.
 
 ### 4.3 The engine reads and writes through it
@@ -203,16 +203,39 @@ time zone and file-system delay. `disabled_filesystems` is given to `set_disable
 for later steps: COPY's writes and its directory checks (4e), the database file, WAL and temporary files (4f, and
 local-only), and the cache key of a Parquet footer (`canonicalize`, local paths only).
 
+**Done, 4c (phase 281):** `crates/pintail-httpfs` (about 1.2k lines) reads `http://` and `https://` files, ported
+from `pintaildb-httpfs` (cloned to `../cpp-baseline-httpfs` as the baseline). `client.rs` is the client of §4.2: a tokio
+runtime of two workers, `hyper` 1 over `tokio-rustls` (Mozilla's roots plus `ca_cert_file`), a pool of idle
+keep-alive connections per origin, a timeout per attempt, redirects (up to 10), and C++'s retries
+(`wait * backoff^tries`; 408, 418, 429 and 5xx other than 501, 505 and 511). `HttpFileSystem` sizes a file with
+HEAD, and when the server refuses HEAD, with a GET of `bytes=0-1` (C++'s fallback); it reads with range GETs, and
+keeps the whole body when a server answers a range with 200. Writes, and a `*` in a URL without
+`allow_asterisks_in_http_paths`, give C++'s errors, as do a missing file (`HTTP HEAD error on '...' (HTTP 404 Not
+Found)`) and a failing server (`status.rs` is C++'s table of status texts). The engine sends a remote path straight
+to the file system's `glob` and skips the existence checks of local paths. Each statement's thread, the pool's
+tasks and the Parquet opening threads carry the instance's file system and a `FileOpener` with the statement's
+settings (`StatementFiles`), so `SET http_retries` and `disabled_filesystems = 'HTTPFileSystem'` reach every read.
+The `http_*` settings and `force_download`, `auto_fallback_to_full_download`, `allow_asterisks_in_http_paths`,
+`enable_server_cert_verification` and `ca_cert_file` are added by `LOAD httpfs` or by the first `SET`/`RESET` of
+one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.rs` reads Parquet (a selective
+query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
+the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
+file (C++'s `http_metadata_cache`), and no ETag check between reads; `force_download` and
+`enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
+(`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
+does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
+none and installs none.
+
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
 needed first: the trait sits in `pintail-common`, below every module that uses it.
 
 ## 7. Open questions
 
-1. Port `httpfs` (recommended above) or wrap `object_store`? The cost of the first is SigV4, listing XML and
+1. Settled in phase 281: port `httpfs`. Port `httpfs` (recommended above) or wrap `object_store`? The cost of the first is SigV4, listing XML and
    multipart, about 2–3k lines; the cost of the second is matching the C++ baseline's settings and errors around a library
    that has its own.
-2. The `pintaildb-httpfs` source and tests: may it be fetched (a clone of a public GitHub repository) as the baseline
+2. Settled in phase 281: yes, cloned to `../cpp-baseline-httpfs`. The `pintaildb-httpfs` source and tests: may it be fetched (a clone of a public GitHub repository) as the baseline
    for 4c–4e?
 3. MinIO for the acceptance script: is its image already local, or may it be pulled?
 4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?

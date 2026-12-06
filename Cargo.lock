@@ -2015,6 +2015,7 @@ dependencies = [
  "libc",
  "pintail-common",
  "pintail-core",
+ "pintail-httpfs",
  "pintail-main",
 ]
 
@@ -2087,12 +2088,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-httpfs"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.13.0",
+ "pintail-common",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "pintail-main"
 version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
  "pintail-common",
  "pintail-core",
+ "pintail-httpfs",
  "pintail-parser",
  "pintail-tpcds",
  "pintail-tpch",

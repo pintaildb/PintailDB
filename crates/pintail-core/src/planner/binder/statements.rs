@@ -3004,6 +3004,7 @@ impl Binder<'_> {
                     .iter()
                     .any(|end| lower.ends_with(end))
                     && (crate::execution::file_system::has_glob(&full_path)
+                        || pintail_common::file_system::is_remote(&full_path)
                         || !crate::execution::file_system::glob_or_directory(&full_path, "csv").is_empty())
                 {
                     let call = ast::FunctionExpr::new(
@@ -3036,7 +3037,8 @@ impl Binder<'_> {
                 ]
                 .iter()
                 .any(|end| lower.ends_with(end))
-                    && !crate::execution::file_system::glob_or_directory(&full_path, "json").is_empty()
+                    && (pintail_common::file_system::is_remote(&full_path)
+                        || !crate::execution::file_system::glob_or_directory(&full_path, "json").is_empty())
                 {
                     let call = ast::FunctionExpr::new(
                         "read_json_auto",
@@ -3065,8 +3067,10 @@ impl Binder<'_> {
                     }
                     return self.bind_read_pintaildb(&call, &file_ref);
                 }
+                // a remote file is scanned whatever its file system says of it, whose errors the scan then gives
                 if lower.ends_with(".parquet")
-                    && !crate::execution::file_system::glob_or_directory(&full_path, "parquet").is_empty()
+                    && (pintail_common::file_system::is_remote(&full_path)
+                        || !crate::execution::file_system::glob_or_directory(&full_path, "parquet").is_empty())
                 {
                     // `ParquetScanReplacement`
                     let call = ast::FunctionExpr::new(
