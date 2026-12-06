@@ -154,7 +154,9 @@
     '&': { fontSize: '13.5px', backgroundColor: 'transparent', color: 'var(--ink)', scrollMarginTop: '64px', scrollMarginBottom: '24px' },
     '.cm-content': { fontFamily: 'var(--mono)', padding: '10px 0', caretColor: 'var(--ink)' },
     '.cm-gutters': { backgroundColor: 'transparent', border: 'none', color: 'var(--mute)' },
-    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--active)' },
+    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--cell-on-cursor-line)' },
+    // basicSetup draws its own cursor, black unless the theme is marked dark: give it the text colour
+    '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)', borderLeftWidth: '2px' },
     '&.cm-focused': { outline: 'none' },
     // the line the cursor is on shows only in the cell being edited
     '&:not(.cm-focused) .cm-activeLine, &:not(.cm-focused) .cm-activeLineGutter': { backgroundColor: 'transparent' },
