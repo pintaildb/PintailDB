@@ -6,6 +6,10 @@
 //! POSIX record lock, which belongs to the process, so the same file opened twice in one process doesn't conflict.
 //! Here the lock is an advisory whole-file lock ([`File::try_lock`]), which belongs to the open file instead; a
 //! process keeps one per file and every open of that file in the process shares it, which gives the same result.
+//!
+//! On Windows a lock is mandatory: a lock on the file's bytes would stop this process's own reads and writes through
+//! its other handles. There the lock covers one byte far past the end of any database file instead, as SQLite does,
+//! so it excludes other processes' locks without being in the way of I/O.
 
 use pintail_common::{Error, ErrorKind, Result};
 use std::collections::HashMap;
@@ -33,12 +37,7 @@ pub fn lock(path: &Path, read_only: bool) -> Result<Arc<FileLock>> {
         return Ok(lock);
     }
     let file = File::open(path).map_err(|e| Error::new(ErrorKind::Io, format!("{}: {e}", path.display())))?;
-    let locked = if read_only {
-        file.try_lock_shared()
-    } else {
-        file.try_lock()
-    };
-    match locked {
+    match try_lock(&file, read_only) {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             return Err(Error::new(
@@ -62,6 +61,52 @@ pub fn lock(path: &Path, read_only: bool) -> Result<Arc<FileLock>> {
     let lock = Arc::new(FileLock { _file: file });
     held.insert(key, Arc::downgrade(&lock));
     Ok(lock)
+}
+
+/// [`File::try_lock_shared`] when `shared`, else [`File::try_lock`].
+#[cfg(not(windows))]
+fn try_lock(file: &File, shared: bool) -> std::result::Result<(), std::fs::TryLockError> {
+    if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    }
+}
+
+/// The byte the lock covers on Windows: past the end of any file, so locking it doesn't block reads or writes.
+#[cfg(windows)]
+const LOCK_OFFSET: u64 = 1 << 62;
+
+/// `LockFileEx` on the one byte at [`LOCK_OFFSET`], without waiting: shared when `shared`, else exclusive.
+#[cfg(windows)]
+fn try_lock(file: &File, shared: bool) -> std::result::Result<(), std::fs::TryLockError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut flags = LOCKFILE_FAIL_IMMEDIATELY;
+    if !shared {
+        flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    }
+    // SAFETY: OVERLAPPED is plain data (integers, a pointer union and an event handle), for which all zeroes is the
+    // valid "no event" value.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.Anonymous.Anonymous.Offset = LOCK_OFFSET as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (LOCK_OFFSET >> 32) as u32;
+    // SAFETY: the handle is `file`'s, open for the whole call; `overlapped` lives on this stack frame for the whole
+    // call, and the file isn't opened for overlapped I/O, so LockFileEx completes before returning and keeps no
+    // pointer to it.
+    let ok = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut overlapped) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Err(std::fs::TryLockError::WouldBlock)
+    } else {
+        Err(std::fs::TryLockError::Error(error))
+    }
 }
 
 #[cfg(test)]

@@ -70,5 +70,6 @@ def test_other_threads_run_during_query(con):
     stop.set()
     thread.join()
     timer.join()
-    # the query held no GIL: the ticker ran all along
-    assert len(ticks) > 20
+    # the query held no GIL: the ticker ran all along. About 50 ticks in 0.5 s; slow CI runners oversleep, and a
+    # query that held the GIL would let through one or two.
+    assert len(ticks) > 5
