@@ -1042,6 +1042,20 @@ impl DiskTable {
         super::column_scan::ColumnReader::new(self.buffer.clone(), stored, &self.table.columns[column].ty, rows)
     }
 
+    /// `RowGroup::RegisterScanIO` and `Prefetch`: the blocks of `columns` in `group` read in runs before the scan
+    /// pins them one by one, for a remote file (the buffer manager does nothing for a local one).
+    fn prefetch(&self, group: usize, columns: &[usize]) -> Result<()> {
+        if !self.buffer.block_manager().is_remote() {
+            return Ok(());
+        }
+        let mut blocks = Vec::new();
+        for &column in columns {
+            column_blocks(&*self.persistent_column(group, column)?, &mut blocks);
+        }
+        self.buffer.prefetch(&mut blocks);
+        Ok(())
+    }
+
     fn persistent_column(&self, group: usize, column: usize) -> Result<Arc<PersistentColumn>> {
         self.loaded[group][column].store(true, Ordering::Relaxed);
         let cell = &self.columns[group][column].0;
@@ -1435,6 +1449,7 @@ impl TableSource for DiskTable {
     }
 
     fn read_group(&self, group: usize, columns: &[usize]) -> Result<DataChunk> {
+        self.prefetch(group, columns)?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         let mut vectors = Vec::with_capacity(columns.len());
         for &column in columns {
@@ -1460,6 +1475,7 @@ impl TableSource for DiskTable {
         if self.alive[group].is_some() {
             return Ok(None);
         }
+        self.prefetch(group, columns)?;
         let rows = self.table.row_groups[group].tuple_count as usize;
         let readers = columns
             .iter()
@@ -1476,6 +1492,7 @@ impl TableSource for DiskTable {
         if self.alive[group].is_some() {
             return Ok(None);
         }
+        self.prefetch(group, &[column])?;
         Ok(Some(Box::new(self.column_reader(group, column)?)))
     }
 

@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); remote block prefetch in phase 334. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -290,7 +290,7 @@ position, and closing a remote file written completes it (`FileSync`, S3's uploa
 attaches C++'s `block_size_16kb.db` and a 500,000-row database from the fake S3 and over HTTP;
 `crates/pintail-capi/tests/file_system.rs` covers local files and an S3 file written and read through the C API.
 Left: no prefetch or cache of remote blocks (C++'s external file cache, §7 question 5), so each block read is a
-request; the WAL is read whole; not yet run against MinIO.
+request (prefetch done in phase 334); the WAL is read whole; not yet run against MinIO.
 
 **Done, 4g (phase 319):** the server serves remote databases. `[[databases]]` (`name`, `path`, `read_only`) puts a
 database at a path of its own, local or remote, in place of `<data_dir>/<name>.db`; a remote one without
@@ -333,6 +333,18 @@ agent mode; exact DECIMAL amounts, not DOUBLE sums whose last digits depend on t
 `$PATH`; a cleanup that `set -e` cut short). The check of C++ reading the bucket is skipped while C++'s httpfs is
 not installed here.
 
+**Done, remote block prefetch (phase 334):** a scan of a remote database reads runs of adjacent blocks in one range
+request, as C++'s `StandardBufferManager::Prefetch` and `BatchRead` do for `RowGroup::RegisterScanIO`. Before a row
+group's columns are read, `TableData::prefetch` collects the persistent blocks of the columns the scan needs and
+`BufferManager::prefetch` drops those already in memory, sorts the rest into runs of adjacent ids of at most 32 MiB
+(`MAX_PREFETCH_RUN_SIZE`), and reads each run of two or more blocks with `BlockManager::read_blocks`, one `read_at`
+that is split and checked per block as `read_block` checks one; the blocks go into the pool as cached base-table
+blocks. Like C++ it is best effort: it stops at the first run that fails, or that the memory limit refuses, and the
+scan then reads those blocks one at a time. A local database is untouched. In `crates/pintail/tests/s3.rs` a
+1,000,000-row database of 30 blocks scanned over HTTP takes 21 GETs, where it took 35 before, and a second scan
+none. Left: the setting `storage_block_prefetch` exists but is not consulted (behaviour is always C++'s default,
+`REMOTE_ONLY`); no local disk cache of remote blocks (§7 question 5).
+
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
 needed first: the trait sits in `pintail-common`, below every module that uses it.
@@ -349,4 +361,4 @@ needed first: the trait sits in `pintail-common`, below every module that uses i
    which the script runs. MinIO for the acceptance script: is its image already local, or may it be pulled?
 4. Should the server allow `CREATE SECRET` by its users at all, or take credentials only from its own configuration?
 5. A remote database's blocks: through the external file cache only (C++), or also a local disk cache, for a
-   server that restarts often?
+   server that restarts often? (Phase 334 ported C++'s prefetch of adjacent blocks; a disk cache is still open.)
