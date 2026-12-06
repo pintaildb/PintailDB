@@ -907,6 +907,10 @@ struct FilterConjunct<'a> {
 /// the group rather than all of it, and the filters' work per pass is spread over enough rows.
 const FILTER_WINDOW: usize = 16 * STANDARD_VECTOR_SIZE;
 
+/// The bytes of the values of the columns only its output reads that a filtered scan reads at once for the rows a
+/// window keeps (at least a vector's worth of rows): a batch of the chunks it emits of them.
+const OUTPUT_BATCH_BYTES: usize = 1 << 19;
+
 /// Of how many rows of a window of a filtered scan fewer than one have to be kept for the chunks of the window to
 /// get their values as their own ([`PhysicalTableScan::filter_part`]).
 const OWN_ROWS_FRACTION: usize = 8;
@@ -975,7 +979,9 @@ impl PhysicalTableScan {
                     column => source.fetch_rows(group, column, selection),
                 }
             };
-            return self.filter_part(source, group, first_row, group_rows, part, ids, &plan, &mut fetch, emit);
+            return self.filter_part(
+                source, group, first_row, group_rows, part, ids, &plan, &mut fetch, false, emit,
+            );
         }
         for start in part.clone().step_by(FILTER_WINDOW) {
             let window = start..(start + FILTER_WINDOW).min(part.end);
@@ -999,7 +1005,14 @@ impl PhysicalTableScan {
                             readers[position] = source.column_vectors(group, column)?;
                         }
                         match &mut readers[position] {
-                            Some(reader) => reader.select(window.clone(), selection),
+                            // the vectors of the window that `selection` has rows of: the output's columns are read
+                            // a chunk of them at a time, which [`output_chunks`] makes of whole vectors
+                            Some(reader) => {
+                                let vector_of = |row: &u32| *row as usize / STANDARD_VECTOR_SIZE;
+                                let first = selection.first().map_or(0, vector_of) * STANDARD_VECTOR_SIZE;
+                                let last = selection.last().map_or(0, |row| vector_of(row) + 1) * STANDARD_VECTOR_SIZE;
+                                reader.select(first.max(window.start)..last.min(window.end), selection)
+                            }
                             None => source.fetch_rows_of_part(group, column, selection),
                         }
                     }
@@ -1014,6 +1027,7 @@ impl PhysicalTableScan {
                 ids,
                 &plan,
                 &mut fetch,
+                true,
                 emit,
             )?;
         }
@@ -1119,6 +1133,7 @@ impl PhysicalTableScan {
         ids: &RowIds,
         plan: &FilterPlan<'_>,
         fetch: &mut dyn FnMut(usize, &[u32]) -> Result<Vector>,
+        fetch_by_chunk: bool,
         emit: &mut dyn FnMut(DataChunk) -> Result<()>,
     ) -> Result<()> {
         // the vectors whose row ids the filters rule out are not read
@@ -1236,39 +1251,97 @@ impl PhysicalTableScan {
             field.slice(&SelectionVector::from_vec(selection.to_vec()), selection.len());
             fetched[position] = Some(field);
         }
-        for &position in &output {
-            if fetched[position].is_none() {
-                fetched[position] = Some(fetch(position, &selection)?);
-            }
-        }
+        // the columns only the output reads, of a batch of the chunks at a time: with `fetch_by_chunk`, as many as
+        // [`OUTPUT_BATCH_BYTES`] holds of their values, so that a thread holds those rather than the values of all the
+        // rows the part keeps (C++ reads a vector at a time); otherwise all of them at once
+        let late: Vec<usize> = output.iter().copied().filter(|&p| fetched[p].is_none()).collect();
+        let batch_rows = if fetch_by_chunk {
+            let row_bytes: usize = late
+                .iter()
+                .map(|&position| plan.unread[position].physical_type().size().max(1))
+                .sum();
+            (OUTPUT_BATCH_BYTES / row_bytes.max(1)).max(STANDARD_VECTOR_SIZE)
+        } else {
+            usize::MAX
+        };
         // rows that are few of a part of more than a vector (a window): the chunks get their values as their own, not
         // as slices of the part's vectors, each of which keeps all of the part's rows for as long as anything holds
         // the chunk, as a join build does (C++ scans a vector at a time, so a slice of it keeps 2048 rows). Of more
         // rows, the copies would cost more than the part's vectors they let go.
         let own = part.len() > STANDARD_VECTOR_SIZE && selection.len() * OWN_ROWS_FRACTION < part.len();
-        for start in (0..selection.len()).step_by(STANDARD_VECTOR_SIZE) {
-            let count = STANDARD_VECTOR_SIZE.min(selection.len() - start);
-            let columns = output
-                .iter()
-                .map(|&position| {
-                    let mut column = fetched[position].as_ref().expect("fetched above").range(start, count);
-                    // a dictionary of a window's flat vector; one of row ids selects from a sequence, which holds
-                    // nothing
-                    if own
-                        && column
-                            .dictionary()
-                            .is_some_and(|(_, child)| child.vector_type() == pintail_common::vector::VectorType::Flat)
-                    {
-                        column.flatten(count);
-                    }
-                    column
-                })
-                .collect();
-            let chunk = self.extract_fields(&output, DataChunk::from_columns(columns, count), &fields)?;
-            emit(self.mark_shredded(&output, chunk, Some((source, group))))?;
+        let chunks = output_chunks(&selection, fetch_by_chunk);
+        let mut first = 0;
+        while first < chunks.len() {
+            // the chunks of the batch: at least one, and those after it whose rows the batch holds
+            let batch_start = chunks[first].start;
+            let last = first
+                + chunks[first..]
+                    .partition_point(|chunk| chunk.end - batch_start <= batch_rows)
+                    .max(1);
+            let batch = batch_start..chunks[last - 1].end;
+            let mut batch_columns: Vec<Option<Vector>> = vec![None; self.column_ids.len()];
+            for &position in &late {
+                batch_columns[position] = Some(fetch(position, &selection[batch.clone()])?);
+            }
+            for chunk in &chunks[first..last] {
+                let count = chunk.len();
+                let columns = output
+                    .iter()
+                    .map(|&position| {
+                        let mut column = match (&fetched[position], &batch_columns[position]) {
+                            (Some(vector), _) => vector.range(chunk.start, count),
+                            (None, Some(vector)) => vector.range(chunk.start - batch.start, count),
+                            (None, None) => unreachable!("an output column is fetched for the part or the batch"),
+                        };
+                        // a dictionary of a window's flat vector; one of row ids selects from a sequence, which holds
+                        // nothing
+                        if own
+                            && column.dictionary().is_some_and(|(_, child)| {
+                                child.vector_type() == pintail_common::vector::VectorType::Flat
+                            })
+                        {
+                            column.flatten(count);
+                        }
+                        column
+                    })
+                    .collect();
+                let chunk = self.extract_fields(&output, DataChunk::from_columns(columns, count), &fields)?;
+                emit(self.mark_shredded(&output, chunk, Some((source, group))))?;
+            }
+            first = last;
         }
         Ok(())
     }
+}
+
+/// The chunks a filtered scan emits of the rows `selection` (ascending, of a group) that it keeps, as ranges of
+/// positions in it: a vector's worth of them each. `by_vector`, they start and end where the rows' vectors of the
+/// group do, as many vectors as fit, so that the output's columns read for one ([`PhysicalTableScan::filter_part`])
+/// decode whole vectors and no vector twice.
+fn output_chunks(selection: &[u32], by_vector: bool) -> Vec<std::ops::Range<usize>> {
+    if !by_vector {
+        return (0..selection.len())
+            .step_by(STANDARD_VECTOR_SIZE)
+            .map(|start| start..(start + STANDARD_VECTOR_SIZE).min(selection.len()))
+            .collect();
+    }
+    let vector_of = |position: usize| selection[position] as usize / STANDARD_VECTOR_SIZE;
+    let mut chunks = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    while end < selection.len() {
+        // the rows of the next vector; a vector has no more rows than a chunk
+        let vector = vector_of(end);
+        let vector_end = end + selection[end..].partition_point(|&row| row as usize / STANDARD_VECTOR_SIZE == vector);
+        if vector_end - start > STANDARD_VECTOR_SIZE {
+            chunks.push(start..end);
+            start = end;
+        }
+        end = vector_end;
+    }
+    if start < end {
+        chunks.push(start..end);
+    }
+    chunks
 }
 
 /// The rows of a group that `kept` (positions in `selection`, ascending) are. `selection` is ascending, so where it is
@@ -7260,4 +7333,49 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
         replaced |= replace_subtree(child, subtree);
     }
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_chunks_are_whole_vectors_of_kept_rows() {
+        const V: u32 = STANDARD_VECTOR_SIZE as u32;
+        // every row of two vectors, then a few of each of the next three, then all of a sixth but its first row
+        let mut selection: Vec<u32> = (0..2 * V).collect();
+        selection.extend([2 * V + 5, 3 * V + 1, 3 * V + 7, 4 * V]);
+        selection.extend(5 * V + 1..6 * V);
+        let chunks = output_chunks(&selection, true);
+        let full = 2 * STANDARD_VECTOR_SIZE;
+        assert_eq!(
+            chunks,
+            vec![
+                0..STANDARD_VECTOR_SIZE,
+                STANDARD_VECTOR_SIZE..full,
+                full..full + 4,
+                full + 4..selection.len()
+            ]
+        );
+        // each chunk is the rows of whole vectors: none has rows of the vector another has
+        for pair in chunks.windows(2) {
+            assert_ne!(
+                selection[pair[0].end - 1] / V,
+                selection[pair[1].start] / V,
+                "a vector split between chunks"
+            );
+        }
+        // a vector's worth of rows at most, and all the rows once
+        assert!(chunks.iter().all(|chunk| chunk.len() <= STANDARD_VECTOR_SIZE));
+        assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), selection.len());
+        // otherwise a vector's worth of rows each, wherever their vectors start
+        let by_rows = output_chunks(&selection, false);
+        assert_eq!(by_rows.len(), selection.len().div_ceil(STANDARD_VECTOR_SIZE));
+        assert!(
+            by_rows[..by_rows.len() - 1]
+                .iter()
+                .all(|chunk| chunk.len() == STANDARD_VECTOR_SIZE)
+        );
+        assert!(output_chunks(&[], true).is_empty());
+    }
 }
