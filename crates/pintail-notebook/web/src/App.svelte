@@ -1291,6 +1291,8 @@
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
+  /* the tint is for the SQL being edited: a result keeps the page's colour, so its table reads as on any page */
+  .cell.on :global(.result) { background: var(--bg); border-radius: 0 0 9px 9px; }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
   .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
