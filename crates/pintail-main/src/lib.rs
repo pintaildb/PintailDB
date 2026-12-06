@@ -170,6 +170,8 @@ pub struct AttachOptions {
     pub encryption: Option<storage::encryption::EncryptionRequest>,
     /// The memory of the database it is attached to, which it takes from too.
     buffer_pool: Option<Arc<storage::buffer_pool::BufferPool>>,
+    /// The file system a database opened on its own (not attached) reads its file with, which becomes its own.
+    file_system: Option<Arc<pintail_common::file_system::VirtualFileSystem>>,
 }
 
 /// `StorageOptions::SetEncryptionVersion`: the encryption version a new file gets. Version 1 needs v1.5.0, so an
@@ -378,6 +380,30 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
         }
         Ok(None)
     }
+
+    fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
+        Some(self.db.upgrade()?.file_system.remote_stats().clone())
+    }
+}
+
+/// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
+/// counters of its file system.
+struct FixedOpener {
+    settings: Vec<(String, Value)>,
+    stats: Arc<pintail_common::file_system::RemoteStats>,
+}
+
+impl pintail_common::file_system::FileOpener for FixedOpener {
+    fn setting(&self, name: &str) -> Option<Value> {
+        self.settings
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
+        Some(self.stats.clone())
+    }
 }
 
 /// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
@@ -516,6 +542,12 @@ impl DatabaseInstance {
     /// A database with what is in the file at `path`. Without a database there it stays in memory
     /// and goes away at the end, as all of them did before storage: a new file is not written yet.
     pub fn open_file(path: &Path, read_only: bool) -> Result<Arc<Self>> {
+        // a remote file opened outside a statement has no file system of a statement to read it with
+        if pintail_common::file_system::is_remote(&path.to_string_lossy())
+            && pintail_core::execution::file_system::current_file_system().is_none()
+        {
+            return Self::open_remote_file(path, read_only, Vec::new());
+        }
         let options = AttachOptions {
             read_only,
             block_size: None,
@@ -528,6 +560,31 @@ impl DatabaseInstance {
             ..AttachOptions::default()
         };
         Self::open_with(path, &options)
+    }
+
+    /// A database in the remote file `path` (`s3://`, `https://`, ...), read with a file system of its own and
+    /// `settings` (`s3_region`, `s3_access_key_id`, ...) in place of a client's: what a server opens with credentials
+    /// that its users' statements never see. The file's handle keeps them for the blocks it reads later.
+    pub fn open_remote_file(path: &Path, read_only: bool, settings: Vec<(String, Value)>) -> Result<Arc<Self>> {
+        use pintail_core::execution::file_system::{StatementFiles, with_file_system};
+        let file_system = new_file_system();
+        let opener = Arc::new(FixedOpener {
+            settings,
+            stats: file_system.remote_stats().clone(),
+        });
+        let options = AttachOptions {
+            read_only,
+            file_system: Some(file_system.clone()),
+            ..AttachOptions::default()
+        };
+        with_file_system(Some(StatementFiles { file_system, opener }), || {
+            Self::open_with(path, &options)
+        })
+    }
+
+    /// The counters of what this database's remote file systems read and wrote.
+    pub fn remote_stats(&self) -> &Arc<pintail_common::file_system::RemoteStats> {
+        self.file_system.remote_stats()
     }
 
     /// `open_file`, writing a new file in the storage version `version` (`storage_compatibility`
@@ -660,8 +717,13 @@ impl DatabaseInstance {
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut db = Self::with_file_access(None);
         db.name.clone_from(&name);
+        if let Some(file_system) = &options.file_system {
+            db.file_system = file_system.clone();
+        }
         match &options.settings {
             Some(settings) => db.settings = settings.clone(),
+            // a remote database's temporary files stay local, in the `.tmp` of a database in memory
+            None if pintail_common::file_system::is_remote(&path.to_string_lossy()) => {}
             // `DBConfig::SetDefaultTempDirectory`: the database file's path with `.tmp`
             None => settings::set_database_default(
                 "temp_directory",

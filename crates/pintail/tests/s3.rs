@@ -2,7 +2,7 @@
 //! (`pintail_httpfs::test_server`), which checks every request's signature: credentials from a secret and from the
 //! `s3_*` settings, a secret's scope, globs by listing (a page at a time), a region S3 corrects, and C++'s errors.
 
-use pintail::Database;
+use pintail::{Database, Value};
 use pintail_httpfs::test_server::{S3Credentials, TestServer};
 use std::sync::atomic::Ordering;
 
@@ -374,5 +374,78 @@ fn attaches_remote_database_files_read_only() {
         .unwrap();
     assert_eq!(text(&mut connection, "SELECT count(*) FROM web.t"), "500000");
     drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opens_remote_databases_with_their_own_credentials() {
+    let dir = std::env::temp_dir().join(format!("pintail-s3-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("sales.pintaildb");
+    {
+        let database = Database::open(local.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(100000); CHECKPOINT")
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("bucket/sales.pintaildb", std::fs::read(&local).unwrap());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let settings = vec![
+        ("s3_region".to_string(), Value::varchar("eu-west-1")),
+        (
+            "s3_endpoint".to_string(),
+            Value::varchar(format!("127.0.0.1:{}", server.port)),
+        ),
+        ("s3_use_ssl".to_string(), Value::boolean(false)),
+        ("s3_url_style".to_string(), Value::varchar("path")),
+        ("s3_access_key_id".to_string(), Value::varchar("key")),
+        ("s3_secret_access_key".to_string(), Value::varchar("secret")),
+    ];
+    let database = Database::open_remote("s3://bucket/sales.pintaildb", true, settings).unwrap();
+    assert!(database.is_read_only());
+    let mut connection = database.connect().unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM t"), "4999950000");
+    assert_eq!(text(&mut connection, "SELECT current_database()"), "sales");
+    // the database's credentials are its file's: a statement has none of them
+    connection
+        .query(&format!(
+            "SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+             SET s3_region = 'eu-west-1'",
+            server.port
+        ))
+        .unwrap();
+    let refused = error(&mut connection, "SELECT count(*) FROM 's3://bucket/sales.csv'");
+    // unsigned, the request is refused (the test server says 400 where S3 says 403)
+    assert!(
+        refused.contains("error reading 's3://bucket/sales.csv' (HTTP 4"),
+        "a statement reads S3 with its own credentials: {refused}"
+    );
+    let stats = database.remote_stats();
+    let ok = stats.requests_ok.load(Ordering::Relaxed);
+    assert!(ok >= 2, "a HEAD and the blocks: {ok}");
+    assert!(stats.bytes_read.load(Ordering::Relaxed) > 0);
+    assert!(
+        stats.requests_failed.load(Ordering::Relaxed) >= 1,
+        "the refused statement"
+    );
+    assert!(
+        error(&mut connection, "INSERT INTO t VALUES (1)").contains("read-only"),
+        "a remote database takes no writes"
+    );
+    // without credentials it is S3's refusal
+    assert!(Database::open_remote("s3://bucket/sales.pintaildb", true, Vec::new()).is_err());
+    // Database::open of a public HTTP file needs no settings
+    let http = TestServer::start();
+    http.put("sales.pintaildb", std::fs::read(&local).unwrap());
+    let web = Database::open(http.url("sales.pintaildb"), true).unwrap();
+    assert_eq!(text(&mut web.connect().unwrap(), "SELECT count(*) FROM t"), "100000");
+    drop((connection, database, web));
     let _ = std::fs::remove_dir_all(&dir);
 }

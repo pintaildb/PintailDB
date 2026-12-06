@@ -33,6 +33,18 @@ pub struct HttpParams {
     pub keep_alive: bool,
     /// `ca_cert_file`: CA certificates (PEM) trusted besides the Mozilla roots
     pub ca_cert_file: String,
+    /// the counters of the database whose client sends the requests
+    pub stats: Stats,
+}
+
+/// The counters a request is added to when it ends, if any; parameters that differ in them alone are the same.
+#[derive(Debug, Clone, Default)]
+pub struct Stats(pub Option<Arc<pintail_common::file_system::RemoteStats>>);
+
+impl PartialEq for Stats {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 impl Default for HttpParams {
@@ -45,6 +57,7 @@ impl Default for HttpParams {
             retry_backoff: 4.0,
             keep_alive: true,
             ca_cert_file: String::new(),
+            stats: Stats::default(),
         }
     }
 }
@@ -358,6 +371,13 @@ async fn request_with_retries(
                 Err(_) => true,
             };
         if !retry || tries >= params.retries {
+            if let Some(stats) = &params.stats.0 {
+                let (status, read) = match &result {
+                    Ok(response) => (Some(response.status), response.body.len() as u64),
+                    Err(_) => (None, 0),
+                };
+                stats.count(status, read, body.len() as u64, tries);
+            }
             return result;
         }
         // `HTTPUtil::Request`: wait `retry_wait_ms * retry_backoff ^ (tries - 1)` before the next try

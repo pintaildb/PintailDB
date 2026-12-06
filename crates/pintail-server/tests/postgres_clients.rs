@@ -30,6 +30,8 @@ fn test_config() -> Config {
         audit: None,
         tenants: Default::default(),
         oidc: None,
+        databases: Vec::new(),
+        s3: None,
         flight: None,
         users: vec![User {
             name: "alice".into(),
@@ -2443,4 +2445,175 @@ async fn token_users_log_in_with_oauthbearer() {
         connect_as(address, "alice", PASSWORD, "sales").await.is_err(),
         "locked out too"
     );
+}
+
+/// A database file of 100,000 rows in an S3 bucket of the test's own server, which takes the keys `key` and
+/// `secret`; the `[s3]` that reaches it, with those keys in a credentials file of mode `mode`; and the directory of
+/// both, of test `test`.
+fn remote_database(
+    test: &str,
+    mode: u32,
+) -> (
+    pintail_httpfs::test_server::TestServer,
+    pintail_server::config::S3,
+    PathBuf,
+) {
+    use pintail_httpfs::test_server::{S3Credentials, TestServer};
+    let dir = std::env::temp_dir().join(format!("pintail-server-s3-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sales.pintaildb");
+    {
+        let database = pintail::Database::open(&file, false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query("CREATE TABLE t AS SELECT range AS i FROM range(100000); CHECKPOINT")
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("bucket/sales.pintaildb", std::fs::read(&file).unwrap());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let credentials = dir.join("s3-credentials.toml");
+    std::fs::write(
+        &credentials,
+        "access_key_id = \"key\"\nsecret_access_key = \"secret\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let s3 = pintail_server::config::S3 {
+        region: Some("eu-west-1".into()),
+        endpoint: Some(format!("127.0.0.1:{}", server.port)),
+        url_style: Some("path".into()),
+        use_ssl: Some(false),
+        credentials_file: Some(credentials),
+    };
+    (server, s3, dir)
+}
+
+fn remote_entry(read_only: bool) -> pintail_server::config::DatabaseEntry {
+    pintail_server::config::DatabaseEntry {
+        name: "sales".into(),
+        path: "s3://bucket/sales.pintaildb".into(),
+        read_only,
+    }
+}
+
+#[tokio::test]
+async fn a_remote_database_is_served_read_only_with_the_servers_keys() {
+    let (s3_server, s3, dir) = remote_database("served", 0o600);
+    let mut config = test_config();
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let (server, address) = start_server(config).await;
+    let client = connect(address).await;
+    assert_eq!(
+        simple_rows(&client, "SELECT sum(i) FROM t").await,
+        vec![vec![Some("4999950000".to_string())]]
+    );
+    let error = client.simple_query("INSERT INTO t VALUES (1)").await.unwrap_err();
+    assert!(
+        error.as_db_error().unwrap().message().contains("read-only"),
+        "{error:?}"
+    );
+
+    let http = start_http(&server).await;
+    let (status, metrics) = super_metrics(http).await;
+    assert_eq!(status, 200);
+    assert!(
+        sample(
+            &metrics,
+            "pintail_remote_bytes_total{database=\"sales\",direction=\"read\"}"
+        ) > 0.0
+    );
+    assert!(
+        sample(
+            &metrics,
+            "pintail_remote_requests_total{database=\"sales\",outcome=\"ok\"}"
+        ) >= 2.0
+    );
+    // the one refusal: the HEAD of its log, which it has none of (404)
+    assert_eq!(
+        sample(
+            &metrics,
+            "pintail_remote_requests_total{database=\"sales\",outcome=\"error\"}"
+        ),
+        1.0
+    );
+    // a read-only database is not checkpointed at shutdown
+    let report = server.shutdown(Duration::from_millis(100)).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    drop(s3_server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn super_metrics(http_address: SocketAddr) -> (u16, String) {
+    http(http_address, "GET", "/metrics").await
+}
+
+#[tokio::test]
+async fn allow_remote_paths_off_keeps_statements_from_remote_files() {
+    let (s3_server, s3, dir) = remote_database("no-remote", 0o600);
+    let mut config = test_config();
+    config.external_access = true;
+    config.limits.allow_remote_paths = false;
+    config.databases = vec![remote_entry(true)];
+    config.s3 = Some(s3);
+    let address = start_with(config).await;
+    let client = connect(address).await;
+    // the server's own remote database reads on
+    assert_eq!(
+        simple_rows(&client, "SELECT count(*) FROM t").await,
+        vec![vec![Some("100000".to_string())]]
+    );
+    for sql in [
+        format!("SELECT * FROM '{}'", s3_server.url("x.csv")),
+        "SELECT * FROM 's3://bucket/x.csv'".to_string(),
+    ] {
+        let error = client.simple_query(&sql).await.unwrap_err();
+        let message = error.as_db_error().unwrap().message().to_string();
+        assert!(
+            message.contains("has been disabled by configuration"),
+            "{sql}: {message}"
+        );
+    }
+    // nor may a statement turn them back on
+    assert!(client.simple_query("SET disabled_filesystems = ''").await.is_err());
+    assert!(client.simple_query("SELECT * FROM 's3://bucket/x.csv'").await.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_databases_are_checked_at_start() {
+    let (_s3_server, s3, dir) = remote_database("checked", 0o644);
+    let mut config = test_config();
+    config.databases = vec![remote_entry(false)];
+    assert_eq!(
+        config.check().unwrap_err(),
+        "database \"sales\": a remote path (s3://bucket/sales.pintaildb) must have read_only = true"
+    );
+    config.databases = vec![remote_entry(true), remote_entry(true)];
+    assert_eq!(
+        config.check().unwrap_err(),
+        "database \"sales\" is listed twice in [[databases]]"
+    );
+    config.databases = vec![remote_entry(true)];
+    let credentials = s3.credentials_file.clone().unwrap();
+    config.s3 = Some(s3);
+    #[cfg(unix)]
+    assert_eq!(
+        config.check().unwrap_err(),
+        format!(
+            "s3.credentials_file {} may be read by others (mode 644): make it 0600",
+            credentials.display()
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

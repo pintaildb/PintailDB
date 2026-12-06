@@ -387,12 +387,11 @@ Until then: cap result size with a setting, and return an error past it.
 
 ## 9. Leaving room for later levels
 
-- **Object storage (Level 2):** designed in `OBJECT_STORAGE_DESIGN.md` (phase 268). File access in the engine is free functions today
-  (`execution/file_system.rs`: `read_range`, `read_file`, `glob`, ...), not a trait. Reading
-  Parquet/CSV from S3, and keeping database files on S3, needs a `FileSystem` trait in
-  `pintail-core/src/storage/` (or `pintail-common`) with local and remote implementations. That
-  is engine work on its own branch, not part of the server. The existing `secret/` module in
-  `pintail-main` (`CREATE SECRET`) is where S3 credentials would come from.
+- **Object storage (Level 2):** done, phases 269–319, as `OBJECT_STORAGE_DESIGN.md` designed it: the engine reads
+  and writes through a `FileSystem` trait (`pintail-common/src/file_system/`) with local, HTTP(S) and S3 file
+  systems, and the server serves remote databases read-only: `[[databases]]` with a remote `path`, `[s3]` with its
+  keys in a credentials file or the environment, `[limits] allow_remote_paths`, and the remote bytes and requests
+  of each database in `/metrics` (§4.4 and phase 4g there).
 - **Stateless compute:** a database registry that can open a database from a remote path, so a
   server can start anywhere.
 - **Distributed queries:** not planned. Nothing in this design blocks a coordinator built on top

@@ -74,6 +74,41 @@ pub trait FileOpener {
     fn secret(&self, _path: &str, _types: &[&str]) -> crate::Result<Option<SecretValues>> {
         Ok(None)
     }
+
+    /// The counters the remote file systems add the requests of this client to: those of its database.
+    fn remote_stats(&self) -> Option<std::sync::Arc<RemoteStats>> {
+        None
+    }
+}
+
+/// What a database's remote file systems did: bytes and requests over HTTP(S) and S3, counted as they end.
+#[derive(Debug, Default)]
+pub struct RemoteStats {
+    /// bytes of response bodies
+    pub bytes_read: std::sync::atomic::AtomicU64,
+    /// bytes of request bodies sent
+    pub bytes_written: std::sync::atomic::AtomicU64,
+    /// requests answered with a status below 400
+    pub requests_ok: std::sync::atomic::AtomicU64,
+    /// requests that failed: a status of 400 or more, or no answer, after their retries
+    pub requests_failed: std::sync::atomic::AtomicU64,
+    /// attempts made again (`http_retries`)
+    pub retries: std::sync::atomic::AtomicU64,
+}
+
+impl RemoteStats {
+    /// Counts a request that ended: its answer's status (none without one), the bytes it read and sent, and its
+    /// retries.
+    pub fn count(&self, status: Option<u16>, read: u64, written: u64, retries: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bytes_read.fetch_add(read, Relaxed);
+        self.bytes_written.fetch_add(written, Relaxed);
+        self.retries.fetch_add(retries, Relaxed);
+        match status {
+            Some(status) if status < 400 => self.requests_ok.fetch_add(1, Relaxed),
+            _ => self.requests_failed.fetch_add(1, Relaxed),
+        };
+    }
 }
 
 /// A secret as a file system reads it (`KeyValueSecret`): its name, type and keys.

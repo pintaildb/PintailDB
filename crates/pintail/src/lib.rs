@@ -7,6 +7,7 @@
 
 /// The Arrow crate the record batches of [`Connection::query_arrow`] are of.
 pub use ::arrow;
+pub use pintail_common::file_system::{RemoteStats, is_remote};
 pub use pintail_common::interrupt::InterruptHandle;
 pub use pintail_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp};
 pub use pintail_common::value::Value;
@@ -147,6 +148,22 @@ impl Database {
             path: Some(path.as_ref().to_path_buf()),
             read_only,
         })
+    }
+
+    /// Opens the remote database file `path` (`s3://`, `https://`, ...) with `settings` (`s3_region`,
+    /// `s3_access_key_id`, ...) given to that file alone: its blocks are read with them, while the statements run on
+    /// the database see only their own settings and secrets. [`Database::open`] of a remote path is this with none.
+    pub fn open_remote(path: &str, read_only: bool, settings: Vec<(String, Value)>) -> Result<Self> {
+        Ok(Self {
+            instance: DatabaseInstance::open_remote_file(Path::new(path), read_only, settings)?,
+            path: Some(PathBuf::from(path)),
+            read_only,
+        })
+    }
+
+    /// What the database's remote file systems read and wrote, and their requests, so far.
+    pub fn remote_stats(&self) -> Arc<RemoteStats> {
+        self.instance.remote_stats().clone()
     }
 
     /// [`Database::open`], making a new file in the storage version named `version` (e.g. `v1.0.0`),

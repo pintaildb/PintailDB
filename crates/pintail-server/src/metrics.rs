@@ -82,7 +82,12 @@ pub struct Gauges {
     pub uptime: Duration,
     /// the memory of each open database, as its engine reports it; empty if it could not be read in time
     pub memory: Vec<DatabaseMemory>,
+    /// what the remote file systems of each open database did, by its name
+    pub remote: Vec<(String, std::sync::Arc<pintail::RemoteStats>)>,
 }
+
+/// One of a database's remote counters, by its label.
+type RemoteCounter = fn(&pintail::RemoteStats) -> &AtomicU64;
 
 /// What a database's buffer pool holds (`pintaildb_memory()`), and its `memory_limit`.
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +270,40 @@ impl Metrics {
             "Bytes each open database evicted to its temporary files: what its queries spilled.",
             &per_database(|memory| Some(memory.temporary)),
         );
+        let remote = |samples: &[(&str, RemoteCounter)]| -> Vec<(String, String)> {
+            gauges
+                .remote
+                .iter()
+                .flat_map(|(database, stats)| {
+                    samples.iter().map(move |(label, counter)| {
+                        (
+                            format!("{{database=\"{database}\",{label}}}"),
+                            load(counter(stats)).to_string(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        metric(
+            "pintail_remote_bytes_total",
+            "counter",
+            "Bytes each open database read from and wrote to remote files (HTTP(S), S3), by direction.",
+            &remote(&[
+                ("direction=\"read\"", |stats| &stats.bytes_read),
+                ("direction=\"written\"", |stats| &stats.bytes_written),
+            ]),
+        );
+        metric(
+            "pintail_remote_requests_total",
+            "counter",
+            "Requests to remote files of each open database: ok (status below 400), error (a status of 400 or more, \
+             or no answer, after retries) and retried (attempts made again).",
+            &remote(&[
+                ("outcome=\"ok\"", |stats| &stats.requests_ok),
+                ("outcome=\"error\"", |stats| &stats.requests_failed),
+                ("outcome=\"retried\"", |stats| &stats.retries),
+            ]),
+        );
         let outcomes: Vec<_> = QueryOutcome::ALL
             .iter()
             .zip(&self.outcomes)
@@ -349,6 +388,7 @@ mod tests {
             databases: 1,
             uptime: Duration::from_secs(3),
             memory: Vec::new(),
+            remote: Vec::new(),
         }
     }
 
@@ -373,6 +413,27 @@ mod tests {
             "pintail_queries_total{outcome=\"rejected\"} 1",
             "pintail_sessions 2",
             "pintail_queries_running 1",
+        ] {
+            assert!(text.contains(&format!("{line}\n")), "{line} not in\n{text}");
+        }
+    }
+
+    #[test]
+    fn remote_counters_are_per_database() {
+        let stats = std::sync::Arc::new(pintail::RemoteStats::default());
+        stats.count(Some(206), 1000, 0, 2);
+        stats.count(Some(403), 50, 0, 0);
+        stats.count(None, 0, 10, 3);
+        let text = Metrics::default().render(&Gauges {
+            remote: vec![("sales".into(), stats)],
+            ..gauges()
+        });
+        for line in [
+            "pintail_remote_bytes_total{database=\"sales\",direction=\"read\"} 1050",
+            "pintail_remote_bytes_total{database=\"sales\",direction=\"written\"} 10",
+            "pintail_remote_requests_total{database=\"sales\",outcome=\"ok\"} 1",
+            "pintail_remote_requests_total{database=\"sales\",outcome=\"error\"} 2",
+            "pintail_remote_requests_total{database=\"sales\",outcome=\"retried\"} 5",
         ] {
             assert!(text.contains(&format!("{line}\n")), "{line} not in\n{text}");
         }
