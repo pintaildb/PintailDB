@@ -1,10 +1,9 @@
 <script lang="ts">
-  // The notebooks in the folder, the outline of the open one, and the tables and their columns. Each section folds by
-  // its heading; the page keeps which are folded.
+  // The notebooks in the folder and the outline of the open one. Each section folds by its heading; the page keeps
+  // which are folded. (The tables are in their own panel, on the right.)
   import { onMount } from 'svelte';
   import type { Listed } from './api.svelte';
   import { store } from './notebook';
-  import SchemaTree from './SchemaTree.svelte';
 
   import type { OutlineItem } from './notebook';
 
@@ -19,20 +18,16 @@
     onnew: () => void;
     /** read the folder's notebooks again */
     onrefresh: () => void;
-    /** a query of a table, to add as a cell and run */
-    onquery: (sql: string) => void;
-    /** a table or column name, for the cell being edited */
-    onname: (text: string) => void;
     /** the Markdown headings and named cells, in order; the one in view; going to one */
     outline: OutlineItem[];
     inView: string | null;
     onjump: (id: string) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, onquery, onname, outline, inView, onjump }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, outline, inView, onjump }: Props = $props();
 
   const FOLDED = 'pintail-notebook-folded';
-  type Section = 'notebooks' | 'outline' | 'tables';
-  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, tables: false, ...store.get(FOLDED, {}) });
+  type Section = 'notebooks' | 'outline';
+  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, ...store.get(FOLDED, {}) });
   function fold(section: Section) {
     folded[section] = !folded[section];
     store.set(FOLDED, $state.snapshot(folded));
@@ -135,10 +130,6 @@
         </ul>
       </nav>
     {/if}
-  </section>
-
-  <section>
-    <SchemaTree oninsert={onname} {onquery} folded={folded.tables} onfold={() => fold('tables')} />
   </section>
 </aside>
 

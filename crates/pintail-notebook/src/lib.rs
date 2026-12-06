@@ -377,6 +377,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/schema", get(schema))
         .route("/peek", get(peek))
         .route("/values", post(values))
+        .route("/profile", get(column_profile))
         .route("/explain", post(explain))
         .route("/format", post(format_sql))
         .route("/export", post(export))
@@ -803,6 +804,29 @@ async fn peek(State(app): State<Arc<App>>, Query(query): Query<PeekQuery>) -> Re
     .await;
     match peeked {
         Ok(Ok(peek)) => Json(peek).into_response(),
+        Ok(Err(e)) => sql_error(&e, None),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfileQuery {
+    database: String,
+    schema: String,
+    name: String,
+    column: String,
+}
+
+/// `GET /api/profile?database=&schema=&name=&column=`: a column's profile ([`explore::column_profile`]), read on a
+/// connection of its own; an error of the SQL as a run's is.
+async fn column_profile(State(app): State<Arc<App>>, Query(query): Query<ProfileQuery>) -> Response {
+    let database = app.database.clone();
+    let profiled = tokio::task::spawn_blocking(move || {
+        explore::column_profile(&database, &query.database, &query.schema, &query.name, &query.column)
+    })
+    .await;
+    match profiled {
+        Ok(Ok(profile)) => Json(profile).into_response(),
         Ok(Err(e)) => sql_error(&e, None),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the query thread failed"),
     }

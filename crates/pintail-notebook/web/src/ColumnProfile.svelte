@@ -1,23 +1,20 @@
 <script lang="ts">
-  // A column's profile under the result: NULLs, distinct values, min, max, mean, and a histogram of numbers or the
-  // commonest values. Of the rows the grid shows: those loaded, or those the filter keeps.
-  import type { Table } from 'apache-arrow';
-  import type { Column } from './format';
-  import { profile } from './profile';
+  // A column's profile: NULLs, distinct values, min, max, mean, and a histogram of numbers or the commonest values.
+  // Under a result, of the rows the grid shows (`profile.ts`); in the tables panel, of a table, worked out by the server.
+  import type { Profile } from './profile';
 
   interface Props {
-    table: Table;
-    ci: number;
-    column: Column;
-    /** the rows shown, by their place in the table; null: all of them */
-    rows: number[] | null;
+    p: Profile;
+    column: { name: string; type: string };
     /** what the rows are, for the line under the head ("the 5,000 rows loaded so far") */
     of: string;
-    onclose: () => void;
+    /** the distinct count is an estimate */
+    approx?: boolean;
+    /** without it, the profile has no head of its own (its place says whose it is) */
+    onclose?: () => void;
   }
-  let { table, ci, column, rows, of, onclose }: Props = $props();
+  let { p, column, of, approx = false, onclose }: Props = $props();
 
-  const p = $derived(profile(table, ci, column, rows));
   const fmt = new Intl.NumberFormat();
   const num = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 6 });
   const percent = (n: number) => (p.rows ? `${((100 * n) / p.rows).toFixed(n && n < p.rows / 1000 ? 2 : 1)}%` : '0%');
@@ -26,16 +23,20 @@
   const commonest = $derived(Math.max(1, ...p.top.map((t) => t.count), p.other));
 </script>
 
-<div class="profile" role="region" aria-label="Profile of {column.name}">
-  <div class="phead">
-    <b>{column.name}</b><span class="type">{column.type}</span><span class="of">{of}</span>
-    <span class="sp"></span>
-    <button type="button" aria-label="Close the profile" onclick={onclose}>✕</button>
-  </div>
+<div class="profile" class:bare={!onclose} role="region" aria-label="Profile of {column.name}">
+  {#if onclose}
+    <div class="phead">
+      <b>{column.name}</b><span class="type">{column.type}</span><span class="of">{of}</span>
+      <span class="sp"></span>
+      <button type="button" aria-label="Close the profile" onclick={onclose}>✕</button>
+    </div>
+  {:else}
+    <p class="of bare-of">{of}</p>
+  {/if}
   <dl class="stats">
     <div><dt>Rows</dt><dd>{fmt.format(p.rows)}</dd></div>
     <div><dt>NULL</dt><dd>{fmt.format(p.nulls)} <span class="mute">({percent(p.nulls)})</span></dd></div>
-    <div><dt>Distinct</dt><dd>{p.more ? '≥ ' : ''}{fmt.format(p.distinct)}</dd></div>
+    <div><dt>Distinct</dt><dd title={approx ? 'An estimate' : undefined}>{p.more ? '≥ ' : approx ? '≈ ' : ''}{fmt.format(p.distinct)}</dd></div>
     <div><dt>Min</dt><dd title={String(p.min ?? '')}>{shown(p.min)}</dd></div>
     <div><dt>Max</dt><dd title={String(p.max ?? '')}>{shown(p.max)}</dd></div>
     {#if p.mean !== null}<div><dt>Mean</dt><dd>{num.format(p.mean)}</dd></div>{/if}
@@ -76,6 +77,8 @@
 
 <style>
   .profile { margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 13px; max-width: 560px; }
+  .profile.bare { margin: 2px 0 6px; background: var(--bg); }
+  .bare-of { margin: 0; padding: 6px 10px 0; }
   .phead { display: flex; align-items: baseline; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
   .phead .sp { flex: 1; }
   .phead button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }

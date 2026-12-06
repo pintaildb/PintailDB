@@ -29,6 +29,7 @@
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
   import FindBar from './FindBar.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
+  import SchemaTree from './SchemaTree.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
   import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
@@ -92,6 +93,11 @@
   const narrowQuery = window.matchMedia('(max-width: 760px)');
   let narrow = $state(narrowQuery.matches);
   let sidebarOpen = $state(!narrowQuery.matches && store.get('pintail-notebook-sidebar', true));
+  // the tables panel, on the right: beside the cells in a wide window, else a drawer over them
+  const DATA = 'pintail-notebook-tables';
+  const dockQuery = window.matchMedia('(min-width: 1100px)');
+  let docked = $state(dockQuery.matches);
+  let dataOpen = $state(dockQuery.matches && store.get(DATA, true));
   let loaded = $state(false);
   // the Untitled notebook has cells kept in this browser, so the sidebar lists it
   let scratchKept = $state(false);
@@ -150,6 +156,9 @@
         document.getElementById(`more-${id}`)?.focus();
       } else if (e.key === 'Escape' && narrow && sidebarOpen) {
         sidebarOpen = false;
+      } else if (e.key === 'Escape' && !docked && dataOpen && !document.querySelector('.peek')) {
+        // (a table's first rows, open over the drawer, close first)
+        dataOpen = false;
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z' && !dialog && !editable(e.target) && undos.length) {
         e.preventDefault();
         undoDelete();
@@ -164,6 +173,10 @@
     const narrowed = () => {
       narrow = narrowQuery.matches;
       sidebarOpen = !narrow && store.get('pintail-notebook-sidebar', true);
+    };
+    const docking = () => {
+      docked = dockQuery.matches;
+      dataOpen = docked && store.get(DATA, true);
     };
     const closeMenu = (e: MouseEvent) => {
       const inside = (wrap: string) => !!(e.target as Element).closest?.(wrap);
@@ -184,6 +197,7 @@
     window.addEventListener('dragleave', dragLeave, true);
     window.addEventListener('drop', dropFiles, true);
     narrowQuery.addEventListener('change', narrowed);
+    dockQuery.addEventListener('change', docking);
     // notebooks made or deleted outside the page (another editor, git pull) show when you come back to it, and every
     // half minute while it is in view
     const relist = () => {
@@ -208,6 +222,7 @@
       window.removeEventListener('dragleave', dragLeave, true);
       window.removeEventListener('drop', dropFiles, true);
       narrowQuery.removeEventListener('change', narrowed);
+      dockQuery.removeEventListener('change', docking);
     };
   });
 
@@ -343,6 +358,7 @@
 
   function afterChoice() {
     if (narrow) sidebarOpen = false;
+    if (!docked) dataOpen = false;
   }
 
   /** Opens notebook `target`; false when it couldn't be read (a toast says why). */
@@ -968,6 +984,7 @@
           ]
         : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
+      { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
       ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
@@ -1091,6 +1108,14 @@
   function toggleSidebar() {
     sidebarOpen = !sidebarOpen;
     if (!narrow) store.set('pintail-notebook-sidebar', sidebarOpen);
+    // one drawer at a time
+    if (sidebarOpen && narrow && !docked) dataOpen = false;
+  }
+
+  function toggleData() {
+    dataOpen = !dataOpen;
+    if (docked) store.set(DATA, dataOpen);
+    if (dataOpen && narrow) sidebarOpen = false;
   }
 
   function skipToCells(e: MouseEvent) {
@@ -1171,7 +1196,10 @@
   ];
 </script>
 
-<div class="app" class:closed={!sidebarOpen} class:narrow>
+<div
+  class="app"
+  class:narrow
+  style:grid-template-columns="{sidebarOpen && !narrow ? '250px ' : ''}minmax(0, 1fr){dataOpen && docked && conn.kind === 'ready' ? ' 300px' : ''}">
   <a class="skip" href="#cells" onclick={skipToCells}>Skip to the cells</a>
   <header class="bar">
     <button class="icon" type="button" onclick={toggleSidebar} aria-label="Show or hide the sidebar" aria-expanded={sidebarOpen}>☰</button>
@@ -1302,6 +1330,8 @@
       {/if}
     </div>
     <button class="icon wide" type="button" onclick={() => (dialog = { kind: 'keys' })} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+    <button class="icon tables-toggle" class:on={dataOpen} type="button" onclick={toggleData} aria-label="Show or hide the tables" aria-expanded={dataOpen} title="Tables and columns"
+      ><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M1.75 6.25h12.5M1.75 9.75h12.5M6 6.25v7" fill="none" stroke="currentColor" stroke-width="1.2" /></svg></button>
     {#if conn.kind === 'ready'}
       <span
         class="conn"
@@ -1330,8 +1360,6 @@
       onopen={(p) => (afterChoice(), open(p))}
       onnew={() => (afterChoice(), nameDialog('new'))}
       onrefresh={refreshList}
-      onquery={queryTable}
-      onname={insertName}
       {outline}
       {inView}
       onjump={jumpTo}
@@ -1512,6 +1540,15 @@
     {/if}
   </main>
 
+  {#if dataOpen && conn.kind === 'ready'}
+    {#if !docked}
+      <div class="drawer-scrim" role="presentation" onclick={() => (dataOpen = false)}></div>
+    {/if}
+    <aside class="data" class:drawer={!docked} aria-label="Tables and columns">
+      <SchemaTree oninsert={insertName} onquery={queryTable} onclose={toggleData} />
+    </aside>
+  {/if}
+
   <footer class="status">
     {#if conn.kind === 'ready'}
       <span>PintailDB {conn.info.version}</span><span>{cells.length} {cells.length === 1 ? 'cell' : 'cells'}</span>
@@ -1625,8 +1662,11 @@
 {/if}
 
 <style>
-  .app { display: grid; grid-template-rows: auto 1fr auto; grid-template-columns: 250px minmax(0, 1fr); height: 100%; }
-  .app.closed { grid-template-columns: minmax(0, 1fr); }
+  .app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
+  /* the tables panel: the third column, or a drawer from the right */
+  .data { border-left: 1px solid var(--line); background: var(--panel); padding: 14px 12px; overflow-y: auto; font-size: 14px; min-width: 0; }
+  .data.drawer { position: fixed; top: 51px; bottom: 0; right: 0; width: min(340px, 90vw); z-index: 10; box-shadow: -8px 0 24px rgb(0 0 0 / 0.12); }
+  .tables-toggle.on { color: var(--cell-on-bar); }
   .skip { position: absolute; left: 8px; top: -60px; z-index: 40; background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; }
   .skip:focus { top: 8px; }
   .bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 51px; box-sizing: border-box; border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
@@ -1749,7 +1789,6 @@
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {
-    .app { grid-template-columns: minmax(0, 1fr); }
     .app :global(.side) { position: fixed; top: 51px; bottom: 0; left: 0; width: min(300px, 85vw); z-index: 10; }
     .bar { gap: 6px; padding: 0 8px; }
     .title { max-width: none; }

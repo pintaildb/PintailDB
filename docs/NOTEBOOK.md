@@ -204,14 +204,24 @@ read a file where it is, write its path in a cell.
 
 ## Tables and completion
 
-**Tables** in the sidebar lists the tables and views with their columns. Type in **Find a table or column** to
-filter by name. Tables are sorted by name, upper and lower case alike; with more than one schema, each has a heading of
+**Tables**, the panel on the right, lists the tables and views with their columns. The table-grid button in the
+header (or **Show the tables** in Commands) shows and hides it; the browser keeps which. In a window narrower than
+1100 pixels it is a drawer over the cells, which Escape or a click beside it closes. Type in **Find a table or
+column** to filter by name.
+
+A table shows its row count as the catalog keeps it (`1.2K rows`; hover for the exact count) and, opened, its comment.
+Each column shows its type, **PK** when it is part of the primary key and **UQ** when it is part of a unique one, and
+under it, when it has them, `not null`, its default and its comment. The bars beside a column profile it: the rows,
+NULLs, about how many values differ, the smallest and largest, the mean of numbers, and a histogram of numbers or the
+commonest values, worked out on a connection of its own (so a cell's open result stays open). A table of more than
+10 million rows is profiled from a sample of a million of them, and says so.
+ Tables are sorted by name, upper and lower case alike; with more than one schema, each has a heading of
 its own. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from the table
 (its first 100 rows) and runs it. The eye beside a table or view shows its first 10 rows (a table's with its row
 count) in a box beside the list, read on a connection of its own, without adding a cell; Escape or a click elsewhere
 closes it. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
 
-Each section of the sidebar (Notebooks, Outline, Tables) folds by its heading; the browser keeps which are folded.
+Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser keeps which are folded.
 
 While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
 
