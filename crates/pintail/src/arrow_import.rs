@@ -104,6 +104,22 @@ pub fn arrow_logical_type(ty: &DataType) -> Result<LogicalType> {
     })
 }
 
+/// The rows of `array` written into rows `0..` of `target`, a flat vector, as a user-defined function's result
+/// (`ArrowToPintailDB` of one column): read as [`arrow_logical_type`] gives, then cast as a SQL `CAST` would when that
+/// is not `target`'s type.
+pub fn arrow_into_vector(array: &ArrayRef, target: &mut Vector) -> Result<()> {
+    let count = array.len();
+    let ty = arrow_logical_type(array.data_type())?;
+    let read = column_vector(array, &ty)?;
+    let read = if &ty == target.logical_type() {
+        read
+    } else {
+        crate::cast_vector(&read, target.logical_type(), count)?
+    };
+    target.copy_range_from(&read, 0, count, 0, pintail_common::vector::StringCopy::Deep);
+    Ok(())
+}
+
 /// `ArrowToPintailDB`: the rows of `batch` as chunks of up to `STANDARD_VECTOR_SIZE` rows, each column of the type
 /// [`arrow_logical_type`] gives it.
 pub fn arrow_chunks(batch: &RecordBatch) -> Result<Vec<DataChunk>> {
@@ -925,5 +941,30 @@ mod tests {
     fn types_with_no_column_type_are_refused() {
         let error = arrow_logical_type(&DataType::Null).unwrap_err();
         assert!(error.to_string().contains("can not be read yet"), "{error}");
+    }
+
+    #[test]
+    fn arrays_written_into_vectors() {
+        use arrow::array::{Int32Array, StringArray};
+        use std::sync::Arc;
+        // the same type: copied
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+        let mut target = Vector::new(LogicalType::INTEGER, 3);
+        arrow_into_vector(&ints, &mut target).unwrap();
+        assert_eq!(target.get_value(0), crate::Value::integer(1));
+        assert!(target.get_value(1).is_null());
+        // another type: cast as SQL casts
+        let mut wider = Vector::new(LogicalType::BIGINT, 3);
+        arrow_into_vector(&ints, &mut wider).unwrap();
+        assert_eq!(wider.get_value(2), crate::Value::bigint(3));
+        let text: ArrayRef = Arc::new(StringArray::from(vec!["12345678-1234-5678-1234-567812345678"]));
+        let mut uuid = Vector::new(LogicalType::UUID, 1);
+        arrow_into_vector(&text, &mut uuid).unwrap();
+        assert_eq!(
+            uuid.get_value(0).try_to_string().unwrap(),
+            "12345678-1234-5678-1234-567812345678"
+        );
+        let bad: ArrayRef = Arc::new(StringArray::from(vec!["x"]));
+        assert!(arrow_into_vector(&bad, &mut Vector::new(LogicalType::INTEGER, 1)).is_err());
     }
 }

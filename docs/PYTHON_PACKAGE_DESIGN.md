@@ -1,9 +1,10 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phases 1 to 3 (§7) are built, as phases 282, 283 and 288 of the work:
+Status, 2026-12-06: phases 1 to 4 (§7) are built, as phases 282, 283, 288 and 290 of the work:
 `crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
-`con.append` (the C++ baseline's API) in place of an appender object; §6 says why.
+`con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
+callback: the engine doesn't track query progress yet (§6, The GIL).
 
 ## 1. Goal
 
@@ -134,10 +135,18 @@ The Arrow path uses the Arrow types `arrow_export.rs` already gives (`arrow_type
 object holds `Arc` handles, and is `Send` but used under a `Mutex` so two Python threads on one
 connection take turns (as in the C++ baseline). `con.cursor()` makes another `Connection` on the same database.
 
-**The GIL.** Every query runs inside `py.allow_threads`, so other Python threads run meanwhile.
-Before releasing the GIL the binding takes the connection's `interrupt_handle()`; a Ctrl-C
-(`PyErr_CheckSignals` polled from the waiting thread, or a `signal` handler set by the Python layer)
-calls it, and the query stops with an `InterruptException`.
+**The GIL.** Every engine call (`PyConnection::engine`) runs on a thread of its own, scoped to the
+call, while the calling thread waits without the GIL, so other Python threads run meanwhile. Every
+50 ms the waiting thread takes the GIL and runs `PyErr_CheckSignals`. When a signal handler raises
+(Ctrl-C's `KeyboardInterrupt`), it sets the connection's `InterruptHandle`, waits for the query to
+stop, clears the handle and raises the `KeyboardInterrupt`. `con.interrupt()` sets the handle from
+another thread; the query then fails with `InterruptException`. The engine looks at the handle
+between chunks of its pipelines and in its scans, so a scan, filter or aggregate stops within
+about 40 ms of the signal (measured in phase 290). An operator that produces many chunks from one
+input chunk (a cross product) doesn't look until it is done with that chunk, so it can take much
+longer to stop: an engine limit, not the binding's. The engine doesn't track progress (the
+`enable_progress_bar` settings are accepted and do nothing), so there is no progress callback or
+`query_progress()` yet.
 
 **Results out.** `execute` returns a result object without fetching. Then (as built in phase 283,
 the result is gathered by `execute` and these export its rows not fetched yet; streaming while the
@@ -164,10 +173,21 @@ once into Pintail's format before the scan. A later phase adds an `arrow_scan` t
 reads the stream batch by batch during execution (`Replacement::TableFunction`) and pushes down
 projections; that is when large dataframes stop being copied twice.
 
-**UDFs.** `create_function` registers a `udf::ScalarUdfSet` whose kernel turns the input vectors into
-Arrow arrays (`chunk_batch`), takes the GIL, calls the Python function once for the whole chunk,
-and reads the Arrow array it returns back into the result vector. The GIL makes Python UDFs
-single-threaded; the docs say so. A `side_effects=True` flag maps to a volatile function.
+**UDFs.** `create_function(name, function, parameters, return_type, *, type, null_handling,
+exception_handling, side_effects)` (PintailDB's signature) registers a `udf::ScalarUdfSet`. Types are SQL
+type strings or Python types (`int`, `str`, `list[int]`, ...), or come from the function's
+annotations; the engine reads the strings (`SELECT NULL::type`). The executor turns the argument
+chunk into Arrow (`chunk_batch`) and takes the GIL. A `native` function is called per row with
+Python values (rows with a NULL argument are NULL without a call, unless
+`null_handling="special"`); its results go to an Arrow array through `pyarrow.array`. An `arrow`
+function is called once per chunk with a `pyarrow.Array` per argument and returns an array. The
+Arrow result is written into the result vector by `pintail::arrow_into_vector` (added for this),
+which casts as SQL casts when the Arrow type reads as another SQL type. So UDFs need pyarrow. A
+Python exception fails the query (`InvalidInputException`, naming the exception), or makes the
+row NULL with `exception_handling="return_null"`. `side_effects=True` makes the function
+volatile. The GIL makes Python UDFs effectively single-threaded. The engine has no way to remove a
+function, so there is no `remove_function`; registering the same name and arguments again
+replaces it.
 
 **Errors.** Each `ErrorKind` maps to a Python exception class, under the PEP 249 hierarchy
 (`pintail.Error` → `DatabaseError` → `CatalogException`, `BinderException`, `ParserException`,
