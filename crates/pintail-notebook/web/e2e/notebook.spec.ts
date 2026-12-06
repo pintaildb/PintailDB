@@ -167,7 +167,7 @@ test('values show as the shell shows them', async ({ page }) => {
     first,
     "SELECT 0.1::REAL AS r, 300861.51::DOUBLE * 1 AS d, 'infinity'::DATE AS i, '101'::BIT AS b, TIMETZ '12:00:00+05:30' AS z, TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ns",
   );
-  for (const text of ['0.1', '300861.51', 'infinity', '101', '12:00:00+05:30', '2024-01-02 03:04:05.123456789']) {
+  for (const text of ['0.1', '300,861.51', 'infinity', '101', '12:00:00+05:30', '2024-01-02 03:04:05.123456789']) {
     await expect(first.getByRole('cell', { name: text, exact: true })).toBeVisible();
   }
 });
@@ -256,4 +256,48 @@ test('in a narrow window the sidebar is a drawer', async ({ page }) => {
   // the header stays one row
   const bar = await page.locator('header.bar').boundingBox();
   expect(bar!.height).toBeLessThanOrEqual(52);
+});
+
+test('a column of doubles shows its decimals once, grouped, and the full value on hover', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT * FROM (VALUES (3151307.8100000056::DOUBLE), (191.9::DOUBLE), (2.5::DOUBLE)) t(x)');
+  const total = first.getByRole('cell', { name: '3,151,307.81', exact: true });
+  await expect(total).toBeVisible();
+  await expect(total).toHaveAttribute('title', '3151307.8100000056');
+  await expect(first.getByRole('cell', { name: '191.90', exact: true })).toBeVisible();
+  await expect(first.getByRole('cell', { name: '2.50', exact: true })).toBeVisible();
+});
+
+test('Shift+Enter below a tall result scrolls to the new cell, and no completions pop up after a run', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await write(first, 'SELECT range AS n FROM range(500)');
+  await first.locator('.cm-content').press('Shift+Enter');
+  const next = cell(page, 1);
+  await expect(next.locator('.cm-content')).toBeFocused();
+  await expect(next.locator('.cm-content')).toBeInViewport();
+
+  await next.locator('.cm-content').pressSequentially('SELECT * FROM rang', { delay: 0 });
+  await next.locator('.cm-content').press('Escape');
+  await next.locator('.cm-content').press('ControlOrMeta+Enter');
+  await expect(meta(next)).toContainText('Error');
+  await page.waitForTimeout(500);
+  await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
+});
+
+test('a stopped query is not an error in History, and a statement says what it did', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await write(first, 'SELECT count(*) FROM range(1000000000000)');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('Running');
+  await first.getByRole('button', { name: 'Stop the query' }).click();
+  await expect(meta(first)).toContainText('Stopped after');
+  const latest = page.locator('.hist li').first();
+  await expect(latest).toContainText('stopped');
+  await expect(latest.locator('.q')).not.toHaveClass(/bad/);
+
+  await runIn(first, 'CREATE OR REPLACE TEMP TABLE h AS SELECT * FROM range(1234)');
+  await expect(page.locator('.hist li').first()).toContainText('1,234 rows changed');
 });

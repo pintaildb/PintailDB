@@ -11,6 +11,10 @@ export interface Ran {
   rows?: number;
   /** the result had more rows than were read */
   more?: boolean;
+  /** what a statement did, in place of rows: "10,066 rows changed", "done" */
+  summary?: string;
+  /** stopped with Stop: not an error */
+  stopped?: boolean;
   ms: number;
   notebook: string | null;
 }

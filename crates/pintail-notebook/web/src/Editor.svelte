@@ -34,6 +34,8 @@
     if (!view) return;
     view.focus();
     view.dispatch({ selection: { anchor: at === 'start' ? 0 : view.state.doc.length } });
+    // CodeMirror's focus doesn't scroll: a cell made below a tall result would take the typing out of sight
+    view.dom.scrollIntoView({ block: 'nearest' });
   }
 
   /** Puts `text` in place of the selection, and the cursor after it. */
@@ -148,7 +150,8 @@
   ]);
 
   const theme = EditorView.theme({
-    '&': { fontSize: '13.5px', backgroundColor: 'transparent', color: 'var(--ink)' },
+    // scrolled to with room for the cell's header above and a line below
+    '&': { fontSize: '13.5px', backgroundColor: 'transparent', color: 'var(--ink)', scrollMarginTop: '64px', scrollMarginBottom: '24px' },
     '.cm-content': { fontFamily: 'var(--mono)', padding: '10px 0', caretColor: 'var(--ink)' },
     '.cm-gutters': { backgroundColor: 'transparent', border: 'none', color: 'var(--mute)' },
     '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--active)' },
@@ -169,9 +172,9 @@
         extensions: [
           Prec.highest(
             keymap.of([
-              { key: 'Shift-Enter', run: (v) => (closeCompletion(v), onrun('next'), true) },
-              { key: 'Mod-Enter', run: (v) => (closeCompletion(v), onrun('stay'), true) },
-              { key: 'Alt-Enter', run: (v) => (closeCompletion(v), onrun('insert'), true) },
+              { key: 'Shift-Enter', run: (v) => (ran(v), onrun('next'), true) },
+              { key: 'Mod-Enter', run: (v) => (ran(v), onrun('stay'), true) },
+              { key: 'Alt-Enter', run: (v) => (ran(v), onrun('insert'), true) },
               { key: 'Escape', run: () => (onescape ? (onescape(), true) : false) },
             ]),
           ),
@@ -228,6 +231,12 @@
   // when you typed last, to ask again for completions that were made from the catalog before it changed
   let lastTyped = 0;
 
+  /** The cell runs: its list closes, and the catalog read after the run doesn't open it again. */
+  function ran(v: EditorView) {
+    closeCompletion(v);
+    lastTyped = 0;
+  }
+
   // completions shown while a word is typed are kept for the rest of the word: when the catalog changes while a
   // list is open, or while you are typing a word (a run made a table), ask again, so the new names show without
   // starting the word over. Otherwise nothing opens: a run's catalog read doesn't pop a list up by itself.
@@ -263,5 +272,5 @@
 <div class="editor" bind:this={host}></div>
 
 <style>
-  .editor { min-height: 72px; }
+  .editor { min-height: 44px; }
 </style>

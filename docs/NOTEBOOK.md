@@ -64,9 +64,14 @@ An error underlines its place in the cell and says the line and column.
 
 The **Table** tab shows the rows. Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
-load millions of rows into the browser. Each column shows its type; NULL is shown in italics. Values show as the
-shell shows them: a DOUBLE to 15 significant digits (the full value on hover), a REAL as short as reads back the
-same, timestamps to their unit, `infinity` dates, BIT as bits and TIME WITH TIME ZONE with its offset.
+load millions of rows into the browser. Each column shows its type; NULL is shown in italics. A DOUBLE or REAL
+column shows the same number of decimals on every row, as many as its values need once rounded to 12 significant
+digits, with thousands grouped (`3,151,307.81`); DECIMAL is grouped too. The full value shows on hover. Other values
+show as the shell shows them: timestamps to their unit, `infinity` dates, BIT as bits and TIME WITH TIME ZONE with
+its offset. A small result's table is only as wide as its columns.
+
+After a run, the cell's header says when it ran; the sidebar's History says how it ended (rows, rows changed,
+error or stopped).
 
 One result is open at a time. Running another cell (or its plan, or an export) closes the one before. Rows it
 had loaded stay, and scrolling past them then says to run it again.
