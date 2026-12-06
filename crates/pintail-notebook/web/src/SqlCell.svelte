@@ -7,7 +7,6 @@
   import ResultGrid from './ResultGrid.svelte';
   import { ApiError, cancel, explain, exportResult, formatSql, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
-  import { remember } from './history';
   import { cellName, cleanView, newId } from './notebook';
   import { setCellView } from './catalog.svelte';
   import { columnOf } from './format';
@@ -351,23 +350,12 @@
           setCellView(p.view, columns, madeAs);
           madeAs = p.view;
         }
-        // a statement is remembered by what it did ("10,066 rows changed"), not by the one row that says so
-        const summary = p.query ? null : statementSummary(p.table);
-        remember({
-          sql,
-          at: Date.now(),
-          ok: true,
-          ...(summary ? { summary: summary.replace(/^Done · /, '').replace(/^Done$/, 'done') } : { rows: p.table.numRows, more: !p.done }),
-          ms: p.elapsedMs,
-          notebook,
-        });
         reveal();
         return true;
       }
       const elapsedMs = Date.now() - started;
       const stoppedHere = outcome.error.kind === 'INTERRUPT';
       cell = stoppedHere ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs, sql };
-      remember({ sql, at: Date.now(), ok: false, stopped: stoppedHere, ms: elapsedMs, notebook });
       reveal();
       return false;
     } catch (e) {

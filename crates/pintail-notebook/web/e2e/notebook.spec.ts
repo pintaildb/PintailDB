@@ -579,7 +579,7 @@ test('the sidebar: names without .pnb, tables by name per schema, sections fold 
   }
 });
 
-test('Query runs its cell, History forgets, the title renames, and a file changed on disk offers a copy', async ({ page }) => {
+test('Query runs its cell, the title renames, and a file changed on disk offers a copy', async ({ page }) => {
   await open(page);
   const side = page.locator('.side');
   await runIn(cell(page, 0), 'CREATE OR REPLACE TABLE beh_t AS SELECT range AS n FROM range(3)');
@@ -610,24 +610,9 @@ test('Query runs its cell, History forgets, the title renames, and a file change
   await expect(page.locator('.title')).toHaveText('beh-two.pnb');
   await expect(side.getByRole('button', { name: /^beh-two\s/ })).toBeVisible();
 
-  // History says where a query ran when it isn't the open notebook; Delete and × take one out; Clear empties it
-  const hist = side.locator('.hist');
-  await expect(hist.locator('.in').first()).toHaveText('Untitled');
-  const entries = hist.locator('button.entry');
-  await expect(entries).toHaveCount(2);
-  await entries.first().focus();
-  await page.keyboard.press('Delete');
-  await expect(entries).toHaveCount(1);
-  await expect(entries.first()).toBeFocused();
-  await entries.first().hover();
-  await hist.getByRole('button', { name: 'Take out of History' }).click();
-  await expect(entries).toHaveCount(0);
+  // the sidebar keeps no list of queries run
+  await expect(side.getByRole('heading', { name: 'History' })).toHaveCount(0);
   await runIn(cell(page, 0), 'SELECT 1 AS mine');
-  await expect(entries).toHaveCount(1);
-  await expect(hist.locator('.in')).toHaveCount(0);
-  await side.getByRole('button', { name: 'Clear history' }).click();
-  await side.getByRole('button', { name: 'Clear', exact: true }).click();
-  await expect(hist).toContainText('Queries you run show here.');
 
   // the file changes on disk: the header's save state opens the choices, with what differs; the cells don't move
   await expect(page.locator('.save')).toHaveText('Saved');
@@ -651,9 +636,9 @@ test('Query runs its cell, History forgets, the title renames, and a file change
   await runIn(cell(page, 0), 'DROP TABLE beh_t');
 });
 
-test('History and Untitled are kept by the server, for any port; what a browser kept moves there once', async ({ page, browser }) => {
+test('Untitled is kept by the server, for any port; what a browser kept moves there once', async ({ page, browser }) => {
   await open(page);
-  await runIn(cell(page, 0), 'SELECT 41 AS kept_by_server');
+  await runIn(cell(page, 0), 'SELECT 41 AS not_kept');
   await write(cell(page, 0), 'SELECT 42 AS untitled_kept');
   const data = process.env.NOTEBOOK_DATA!;
   const kept = (file: string) => {
@@ -664,17 +649,18 @@ test('History and Untitled are kept by the server, for any port; what a browser 
     }
   };
   await expect.poll(() => kept('untitled.json'), { timeout: 5000 }).toContain('untitled_kept');
-  expect(readFileSync(`${data}/history.json`, 'utf8')).toContain('kept_by_server');
+  // queries run aren't kept
+  expect(kept('history.json')).toBe('');
 
-  // a browser that has nothing of its own (another origin: another port, or a free one) gets both from the server
+  // a browser that has nothing of its own (another origin: another port, or a free one) gets it from the server
   const other = await browser.newContext();
   const second = await other.newPage();
   await open(second, { fresh: false });
   await expect(cell(second, 0).locator('.cm-content')).toHaveText('SELECT 42 AS untitled_kept');
-  await expect(second.locator('.hist button.entry').first()).toContainText('SELECT 41 AS kept_by_server');
   await other.close();
 
-  // a browser that kept History and Untitled itself, before the server did: they move to the server, newest first
+  // a browser that kept Untitled itself, before the server did: it moves to the server; the History an older page kept
+  // there is removed
   const older = await browser.newContext();
   await older.addInitScript(() => {
     if (sessionStorage.getItem('seeded')) return;
@@ -685,10 +671,9 @@ test('History and Untitled are kept by the server, for any port; what a browser 
   const third = await older.newPage();
   await open(third, { fresh: false });
   await expect(cell(third, 0).locator('.cm-content')).toHaveText('SELECT 8 AS newer_here');
-  const sqls = third.locator('.hist .q');
-  await expect(sqls).toHaveText(['SELECT 7 AS from_the_browser', 'SELECT 41 AS kept_by_server']);
   expect(await third.evaluate(() => [localStorage.getItem('pintail-notebook-history'), localStorage.getItem('pintail-notebook-scratch')])).toEqual([null, null]);
   expect(readFileSync(`${data}/untitled.json`, 'utf8')).toContain('newer_here');
+  expect(kept('history.json')).toBe('');
   await older.close();
 });
 
@@ -737,7 +722,7 @@ test('Shift+Enter below a tall result scrolls to the new cell, and no completion
   await expect(page.locator('.cm-tooltip-autocomplete')).toHaveCount(0);
 });
 
-test('a stopped query is not an error in History, and a statement says what it did', async ({ page }) => {
+test('a stopped query is not an error, and a statement says what it did', async ({ page }) => {
   await open(page);
   const first = cell(page, 0);
   await write(first, 'SELECT count(*) FROM range(1000000000000)');
@@ -745,12 +730,10 @@ test('a stopped query is not an error in History, and a statement says what it d
   await expect(meta(first)).toContainText('Running');
   await first.getByRole('button', { name: 'Stop the query' }).click();
   await expect(meta(first)).toContainText('Stopped after');
-  const latest = page.locator('.hist li').first();
-  await expect(latest).toContainText('stopped');
-  await expect(latest.locator('.q')).not.toHaveClass(/bad/);
+  await expect(first.locator('pre.err')).toHaveCount(0);
 
   await runIn(first, 'CREATE OR REPLACE TEMP TABLE h AS SELECT * FROM range(1234)');
-  await expect(page.locator('.hist li').first()).toContainText('1,234 rows changed');
+  await expect(meta(first)).toContainText('1,234 rows changed');
 });
 
 test('the file keeps the tab open and the chart picked, and opens with them', async ({ page }) => {

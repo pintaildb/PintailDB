@@ -46,16 +46,16 @@ the same version can't both win.
 
 Keys: Shift+Enter runs a cell and goes to the next, Ctrl/⌘+Enter runs it and stays, Alt+Enter runs it and adds a
 cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the header lists them. Run all stops at the
-first cell that fails. The sidebar lists the folder's notebooks and the queries run; a query from the list goes into
-a new cell.
+first cell that fails. The sidebar lists the folder's notebooks, the open one's outline and the tables. Queries run
+aren't kept: a notebook's cells are its record. (`history.json` in the data folder, from an earlier version, is not
+read, and the page removes the list an earlier version kept in localStorage.)
 
-The History and the Untitled notebook are the user's, not the browser's: localStorage is kept per origin, so a
-notebook on another port (or on a free one, when 8765 is taken) saw none of it. The server keeps them in the user's
-data folder (`src/state.rs`: `PINTAIL_NOTEBOOK_DATA`, else the platform's data folder, mode 700, files 600), shared
+The Untitled notebook is the user's, not the browser's: localStorage is kept per origin, so a notebook on another
+port (or on a free one, when 8765 is taken) saw none of it. The server keeps it in the user's data folder (`src/state.rs`: `PINTAIL_NOTEBOOK_DATA`, else the platform's data folder, mode 700, files 600), shared
 by every notebook running, each write replacing a whole file. The page sends the Untitled cells half a second after a
 change; one it can't send waits in localStorage, and the newer of the two wins at the next start. What an earlier
 version kept in localStorage is moved to the server once. A server with no data folder (`keeps_state: false` in
-`/api/info`) leaves both to localStorage, as before.
+`/api/info`) leaves it to localStorage, as before.
 
 ## Exploring a result
 
@@ -209,9 +209,6 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `POST /api/explain` `{"sql", "analyze", "params"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
 | `POST /api/export` `{"sql", "format", "name", "params"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
 | `POST /api/format` `{"sql"}` | the SQL laid out (`{"sql"}`); 422 when it can't be without changing its tokens |
-| `GET /api/history` | the queries run, newest first (`{"entries"}`) |
-| `POST /api/history` `{"entry"}` | puts a run first, in place of an older run of the same SQL; the list |
-| `PUT /api/history` `{"entries"}` | keeps this list (one taken out, cleared, or moved from a browser); the list |
 | `GET /api/untitled` | the Untitled notebook as last kept (`{"untitled": {"cells", "at"}}`, or `null`) |
 | `PUT /api/untitled` `{"untitled"}` | keeps it; `null` forgets it |
 | `PUT /api/files/{name}` | the body, a CSV, TSV, Parquet or JSON file, kept in the notebook folder (at most 4 GiB); `{"name"}`, the name it has there |

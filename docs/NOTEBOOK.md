@@ -159,8 +159,7 @@ digits, with thousands grouped (`3,151,307.81`); DECIMAL is grouped too. The ful
 show as the shell shows them: timestamps to their unit, `infinity` dates, BIT as bits and TIME WITH TIME ZONE with
 its offset. A small result's table is only as wide as its columns.
 
-After a run, the cell's header says when it ran; the sidebar's History says how it ended (rows, rows changed,
-error or stopped).
+After a run, the cell's header says when it ran.
 
 One result is open at a time. Running another cell (or its plan, or an export) closes the one before. Rows it
 had loaded stay, and scrolling past them then says to run it again.
@@ -212,7 +211,7 @@ its own. Click a name to put it in the cell you are editing, or **Query** to add
 count) in a box beside the list, read on a connection of its own, without adding a cell; Escape or a click elsewhere
 closes it. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
 
-Each section of the sidebar (Notebooks, Tables, History) folds by its heading; the browser keeps which are folded.
+Each section of the sidebar (Notebooks, Outline, Tables) folds by its heading; the browser keeps which are folded.
 
 While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
 
@@ -286,15 +285,15 @@ lists it as **Untitled (unsaved)**.
 The sidebar's **Outline** lists the headings of the Markdown cells (`#` to `###`, not those in code blocks) and the
 named cells, in order; click one to go to its cell. The one at the top of the view is marked as you scroll.
 
-The sidebar's **History** lists the queries you have run, in any notebook; click one to add it as a cell. A query run
-in another notebook names it. × (or Delete on a focused entry) takes a query out; **Clear history** empties the list.
+The notebook doesn't keep a list of the queries you run: a notebook's cells are its record. (A `history.json` that an
+earlier version left in the data folder is not read; you can delete it.)
 
-History and the Untitled notebook are kept on your computer, in your data folder: `~/Library/Application
+The Untitled notebook is kept on your computer, in your data folder: `~/Library/Application
 Support/pintail/notebook` on macOS, `~/.local/share/pintail/notebook` on Linux (or under `$XDG_DATA_HOME`),
 `%APPDATA%\pintail\notebook` on Windows; `PINTAIL_NOTEBOOK_DATA` names another. So every notebook you start sees
-them, whatever its port, and a restart doesn't lose them. Only you can read the folder: queries may hold what others
-shouldn't see. A page that kept them in the browser, as earlier versions did, moves them there the first time it
-opens. Without a home folder they stay in the browser.
+it, whatever its port, and a restart doesn't lose it. Only you can read the folder: the cells may hold what others
+shouldn't see. A page that kept it in the browser, as earlier versions did, moves it there the first time it opens.
+Without a home folder it stays in the browser.
 
 ## Appearance
 

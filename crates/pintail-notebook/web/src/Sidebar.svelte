@@ -1,9 +1,8 @@
 <script lang="ts">
-  // The notebooks in the folder, the tables and their columns, and the queries run in this browser. Each section
-  // folds by its heading; the page keeps which are folded.
-  import { onMount, tick } from 'svelte';
+  // The notebooks in the folder, the outline of the open one, and the tables and their columns. Each section folds by
+  // its heading; the page keeps which are folded.
+  import { onMount } from 'svelte';
   import type { Listed } from './api.svelte';
-  import { clearHistory, forget, type Ran } from './history';
   import { store } from './notebook';
   import SchemaTree from './SchemaTree.svelte';
 
@@ -16,12 +15,10 @@
     /** list the Untitled notebook: it is open, or this browser keeps cells of it */
     untitled: boolean;
     onuntitled: () => void;
-    history: Ran[];
     onopen: (path: string) => void;
     onnew: () => void;
     /** read the folder's notebooks again */
     onrefresh: () => void;
-    oninsert: (sql: string) => void;
     /** a query of a table, to add as a cell and run */
     onquery: (sql: string) => void;
     /** a table or column name, for the cell being edited */
@@ -31,30 +28,14 @@
     inView: string | null;
     onjump: (id: string) => void;
   }
-  let { dir, notebooks, current, untitled, onuntitled, history, onopen, onnew, onrefresh, oninsert, onquery, onname, outline, inView, onjump }: Props = $props();
+  let { dir, notebooks, current, untitled, onuntitled, onopen, onnew, onrefresh, onquery, onname, outline, inView, onjump }: Props = $props();
 
   const FOLDED = 'pintail-notebook-folded';
-  type Section = 'notebooks' | 'outline' | 'tables' | 'history';
-  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, tables: false, history: false, ...store.get(FOLDED, {}) });
+  type Section = 'notebooks' | 'outline' | 'tables';
+  let folded = $state<Record<Section, boolean>>({ notebooks: false, outline: false, tables: false, ...store.get(FOLDED, {}) });
   function fold(section: Section) {
     folded[section] = !folded[section];
     store.set(FOLDED, $state.snapshot(folded));
-  }
-
-  let filter = $state('');
-  const shown = $derived(
-    filter.trim() ? history.filter((r) => r.sql.toLowerCase().includes(filter.trim().toLowerCase())) : history,
-  );
-  const when = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  const oneLine = (sql: string) => sql.replace(/\s+/g, ' ').trim();
-  const count = new Intl.NumberFormat();
-  /** what the run gave: its rows, what a statement did, stopped, or error */
-  function outcome(r: Ran): string {
-    if (r.stopped) return 'stopped';
-    if (!r.ok) return 'error';
-    if (r.summary) return r.summary;
-    if (r.rows === undefined) return 'done';
-    return `${count.format(r.rows)}${r.more ? '+' : ''} ${r.rows === 1 && !r.more ? 'row' : 'rows'}`;
   }
 
   // a notebook is its name; its folder follows, muted, and is cut first; how long ago it changed is on the right
@@ -80,18 +61,6 @@
     if (minutes < 24 * 60) return `${Math.floor(minutes / 60)} h`;
     return new Date(ms).getFullYear() === new Date(now).getFullYear() ? day.format(ms) : dayYear.format(ms);
   }
-
-  // History: where a query was run, when that isn't the open notebook; an entry is removed with × or Delete
-  const ranIn = (r: Ran) => (r.notebook === current ? '' : r.notebook ? parts(r.notebook).name : 'Untitled');
-  let histList: HTMLUListElement | undefined = $state();
-  async function remove(r: Ran, at: number) {
-    forget(r);
-    await tick();
-    // the focus goes to the entry that took its place, else the one before, else the filter
-    const left = histList?.querySelectorAll<HTMLElement>('button.entry') ?? [];
-    (left[Math.min(at, left.length - 1)] ?? document.getElementById('history-filter'))?.focus();
-  }
-  let clearing = $state(false);
 </script>
 
 {#snippet chevron(shut: boolean)}
@@ -171,54 +140,6 @@
   <section>
     <SchemaTree oninsert={onname} {onquery} folded={folded.tables} onfold={() => fold('tables')} />
   </section>
-
-  <section>
-    <div class="head">
-      <h2>
-        <button class="fold" type="button" onclick={() => fold('history')} aria-expanded={!folded.history} aria-controls="side-history">{@render chevron(folded.history)}History</button>
-      </h2>
-    </div>
-    {#if !folded.history}
-      <div id="side-history">
-        <input type="search" placeholder="Filter queries" aria-label="Filter history" bind:value={filter} id="history-filter" />
-        <ul class="list hist" bind:this={histList}>
-          {#each shown.slice(0, 100) as r, i (r.at + r.sql)}
-            {@const where = ranIn(r)}
-            <li>
-              <button
-                class="entry"
-                type="button"
-                onclick={() => oninsert(r.sql)}
-                onkeydown={(e) => {
-                  if (e.key === 'Delete' || e.key === 'Backspace') {
-                    e.preventDefault();
-                    remove(r, i);
-                  }
-                }}
-                title="Add as a new cell (Delete takes it out of History):&#10;{r.sql}">
-                <span class="q" class:bad={!r.ok && !r.stopped}>{oneLine(r.sql)}</span>
-                <span class="when">{when.format(r.at)} · {outcome(r)}{#if where} · <span class="in">{where}</span>{/if}</span>
-              </button>
-              <button class="forget" type="button" onclick={() => remove(r, i)} aria-label="Take out of History" title="Take out of History">×</button>
-            </li>
-          {:else}
-            <li class="empty">{filter ? 'No query matches.' : 'Queries you run show here.'}</li>
-          {/each}
-        </ul>
-        {#if history.length}
-          {#if clearing}
-            <div class="clear" role="group" aria-label="Clear history">
-              <span>Clear all {history.length} {history.length === 1 ? 'query' : 'queries'}? It can't be undone.</span>
-              <button class="small danger" type="button" onclick={() => (clearHistory(), (clearing = false))}>Clear</button>
-              <button class="small" type="button" onclick={() => (clearing = false)}>Keep them</button>
-            </div>
-          {:else}
-            <button class="link" type="button" onclick={() => (clearing = true)}>Clear history</button>
-          {/if}
-        {/if}
-      </div>
-    {/if}
-  </section>
 </aside>
 
 <style>
@@ -252,24 +173,7 @@
   .outline .top { font-weight: 600; }
   .outline .as { color: var(--mute); font-size: 12px; }
   .outline .named { font: 12.5px var(--mono); }
-  .hist .q { display: block; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; }
-  .hist .q.bad { color: var(--err); }
-  .hist .when { display: block; font-size: 11.5px; color: var(--mute); overflow: hidden; text-overflow: ellipsis; }
-  .hist li { position: relative; }
-  .hist .entry { padding-right: 28px; }
   /* × shows on the entry under the pointer or with the focus */
-  .hist .forget { position: absolute; right: 4px; top: 6px; width: 22px; height: 22px; padding: 0; display: grid; place-items: center; border: 0; border-radius: 4px; background: none; color: var(--mute); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; }
-  .hist li:hover .forget, .hist li:focus-within .forget { opacity: 1; }
-  .hist .forget:hover { color: var(--ink); background: var(--line); }
-  .hist .forget:focus-visible { opacity: 1; outline: 2px solid var(--kw); }
-  @media (hover: none) { .hist .forget { opacity: 1; } }
-  .link { border: 0; background: none; color: var(--mute); font: 12.5px Inter, system-ui, sans-serif; padding: 4px 8px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-  .link:hover { color: var(--ink); }
-  .link:focus-visible { outline: 2px solid var(--kw); border-radius: 4px; }
-  .clear { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; color: var(--mute); padding: 4px 8px; }
-  .clear span { flex-basis: 100%; }
-  .small.danger { color: var(--err); }
-  input { width: 100%; font: 16px Inter, system-ui, sans-serif; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); margin-bottom: 8px; }
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .small:hover { border-color: var(--ink); }
   .tools { display: flex; gap: 4px; }

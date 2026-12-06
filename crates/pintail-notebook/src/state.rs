@@ -1,6 +1,6 @@
-//! What the page keeps between visits that isn't a notebook file: the History of queries run, and the cells of the
-//! Untitled notebook. They are kept in the user's data folder, not in the browser, which keeps what a page stores per
-//! origin: a notebook on another port, or started again on a free one, would see none of it.
+//! What the page keeps between visits that isn't a notebook file: the cells of the Untitled notebook. They are kept in
+//! the user's data folder, not in the browser, which keeps what a page stores per origin: a notebook on another port,
+//! or started again on a free one, would see none of it. (A `history.json` an older notebook left there is not read.)
 //!
 //! The folder is `PINTAIL_NOTEBOOK_DATA` when it is set, else `pintail/notebook` in the platform's data folder
 //! (`~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or `~/.local/share` elsewhere on Unix, `%APPDATA%`
@@ -13,14 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
-/// The most queries kept, newest first.
-pub const MAX_HISTORY: usize = 200;
-/// The longest query kept; a longer one would crowd out the rest.
-pub const MAX_SQL: usize = 20_000;
-/// About how much the history may take, in characters of SQL.
-const MAX_TOTAL: usize = 1_000_000;
-
-const HISTORY: &str = "history.json";
 const UNTITLED: &str = "untitled.json";
 
 /// The data folder of this user, as the module comment says; `None` when there is no home to put it in.
@@ -41,10 +33,10 @@ pub fn default_dir() -> Option<PathBuf> {
     base.map(|b| b.join("pintail").join("notebook"))
 }
 
-/// The History and the Untitled notebook, in one folder.
+/// The Untitled notebook, in the data folder.
 pub struct Store {
     dir: PathBuf,
-    /// one change at a time within this process (reading the history, changing it, writing it back)
+    /// one change at a time within this process
     lock: Mutex<()>,
 }
 
@@ -61,58 +53,6 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
-    }
-
-    /// The queries run, newest first; an empty list when none are kept, or the file can't be read.
-    pub fn history(&self) -> Vec<Value> {
-        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read_history()
-    }
-
-    /// Puts `entry` first, in place of an older run of the same SQL; answers the list now kept.
-    pub fn remember(&self, entry: Value) -> std::io::Result<Vec<Value>> {
-        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sql) = sql_of(&entry) else {
-            return Ok(self.read_history());
-        };
-        let mut list = self.read_history();
-        list.retain(|e| sql_of(e) != Some(sql));
-        list.insert(0, entry);
-        self.write_history(list)
-    }
-
-    /// Keeps `list` as the history (after a query is taken out, or the list cleared, or moved here from a browser);
-    /// answers the list now kept.
-    pub fn replace_history(&self, list: Vec<Value>) -> std::io::Result<Vec<Value>> {
-        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_history(list)
-    }
-
-    fn read_history(&self) -> Vec<Value> {
-        match std::fs::read(self.dir.join(HISTORY)) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                Ok(Value::Array(list)) => list.into_iter().filter(|e| sql_of(e).is_some()).collect(),
-                _ => Vec::new(),
-            },
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// Keeps the entries that are queries, short enough, once each, at most [`MAX_HISTORY`] of them.
-    fn write_history(&self, list: Vec<Value>) -> std::io::Result<Vec<Value>> {
-        let mut seen = std::collections::HashSet::new();
-        let mut total = 0;
-        let kept: Vec<Value> = list
-            .into_iter()
-            .filter(|e| sql_of(e).is_some_and(|sql| sql.len() <= MAX_SQL && seen.insert(sql.to_string())))
-            .take(MAX_HISTORY)
-            .take_while(|e| {
-                total += sql_of(e).map_or(0, str::len) + 80;
-                total <= MAX_TOTAL
-            })
-            .collect();
-        self.write(HISTORY, &serde_json::to_vec(&kept).unwrap_or_default())?;
-        Ok(kept)
     }
 
     /// The Untitled notebook as the page last kept it (`{"cells": [...], "at": ms}`); `None` when there is none.
@@ -136,7 +76,7 @@ impl Store {
     }
 
     /// Writes `bytes` beside `name` and moves them there, so a reader never sees half of them. The folder and the
-    /// files are the user's alone: queries may hold what others shouldn't read.
+    /// files are the user's alone: the cells may hold what others shouldn't read.
     fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         make_private_dir(&self.dir)?;
         let file = self.dir.join(name);
@@ -152,12 +92,6 @@ impl Store {
         }
         Ok(())
     }
-}
-
-/// The SQL of a history entry: an object with `sql` (text) and `at` (a number).
-fn sql_of(entry: &Value) -> Option<&str> {
-    entry.get("at").filter(|a| a.is_number())?;
-    entry.get("sql")?.as_str()
 }
 
 #[cfg(unix)]
