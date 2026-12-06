@@ -1,6 +1,7 @@
 //! The allocator of the processes that run PintailDB (the shell declares it as its global allocator): the system's,
-//! except that on macOS a block of [`MAPPED_FROM`] bytes or more is a mapping of its own, given back to the system
-//! when it is freed.
+//! except that on macOS a block of [`MAPPED_FROM`] bytes or more, or of a storage block's size
+//! ([`STORAGE_BLOCK_BYTES`]), is a mapping of its own, given back to the system when it is freed (a few megabytes of
+//! them are kept for the next blocks of their sizes).
 //!
 //! macOS's malloc keeps blocks of up to about a megabyte in its "small" regions, and a freed one stays in its region,
 //! dirty, until its neighbours are freed too. A query frees many short-lived buffers of a few hundred kilobytes (a
@@ -14,6 +15,12 @@ use std::alloc::{GlobalAlloc, Layout, System};
 /// they give back (a scan allocates buffers of 256 KiB per column as it goes).
 pub const MAPPED_FROM: usize = 512 * 1024;
 
+/// The bytes of a storage block as the buffer manager reads it in (a block of 256 KiB less its 8-byte checksum), which
+/// is a mapping of its own too. Under a `memory_limit` the buffer pool evicts blocks and reads them in again, and in
+/// malloc's regions, among buffers that come and go, their freed copies stayed in the footprint (Q9 at 100 MB: about
+/// 132 -> 118 MiB). Blocks of other sizes (a file's other block size, a row collection's) are malloc's.
+pub const STORAGE_BLOCK_BYTES: usize = 256 * 1024 - 8;
+
 /// The global allocator of a PintailDB process; see the module.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PintailAllocator;
@@ -21,7 +28,9 @@ pub struct PintailAllocator;
 /// Whether a block of `size` bytes, of alignment `align`, is a mapping of its own.
 #[inline]
 fn mapped(size: usize, align: usize) -> bool {
-    cfg!(all(target_os = "macos", not(miri))) && size >= MAPPED_FROM && align <= map::PAGE
+    cfg!(all(target_os = "macos", not(miri)))
+        && (size >= MAPPED_FROM || size == STORAGE_BLOCK_BYTES)
+        && align <= map::PAGE
 }
 
 #[cfg(all(target_os = "macos", not(miri)))]
@@ -33,8 +42,66 @@ mod map {
         size.div_ceil(PAGE) * PAGE
     }
 
-    /// A new mapping of `size` bytes, zeroed, or null.
+    /// The bytes of freed mappings that are kept to be given out again rather than given back to the system: a
+    /// block freed and another of its size allocated at once (a block the buffer pool evicts for the one it reads
+    /// in, a scan's buffers) cost a change to the process's mappings and a page fault for each of the new block's
+    /// pages otherwise. A kept mapping's pages are marked reusable (`MADV_FREE_REUSABLE`, as macOS's malloc does
+    /// with the large blocks it keeps), so that they don't count in the footprint while it is kept.
+    pub const KEPT_BYTES: usize = 4 << 20;
+
+    /// The mappings kept, as their addresses and lengths: at most [`KEPT_BYTES`] of them.
+    struct Kept {
+        mappings: [(usize, usize); 32],
+        count: usize,
+        bytes: usize,
+    }
+
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
+        mappings: [(0, 0); 32],
+        count: 0,
+        bytes: 0,
+    });
+
+    fn kept() -> std::sync::MutexGuard<'static, Kept> {
+        KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A kept mapping of the length of `size` bytes, if there is one.
+    fn take_kept(size: usize) -> Option<*mut u8> {
+        let length = length(size);
+        let mut kept = kept();
+        let count = kept.count;
+        let at = kept.mappings[..count].iter().position(|&(_, l)| l == length)?;
+        let (address, _) = kept.mappings[at];
+        kept.mappings[at] = kept.mappings[count - 1];
+        kept.count -= 1;
+        kept.bytes -= length;
+        drop(kept);
+        // SAFETY: a kept mapping of `length` bytes that nothing uses, marked reusable when it was kept: its pages
+        // count in the footprint again as they are written.
+        unsafe { libc::madvise(address as *mut libc::c_void, length, libc::MADV_FREE_REUSE) };
+        Some(address as *mut u8)
+    }
+
+    /// A mapping of `size` bytes, a kept one or a new one, or null.
     pub fn map(size: usize) -> *mut u8 {
+        take_kept(size).unwrap_or_else(|| map_new(size))
+    }
+
+    /// A mapping of `size` bytes, zeroed, or null.
+    pub fn map_zeroed(size: usize) -> *mut u8 {
+        match take_kept(size) {
+            Some(p) => {
+                // SAFETY: a kept mapping is of `length(size)` writable bytes that nothing uses.
+                unsafe { std::ptr::write_bytes(p, 0, size) };
+                p
+            }
+            None => map_new(size),
+        }
+    }
+
+    /// A new mapping of `size` bytes, zeroed, or null.
+    fn map_new(size: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping at an address of the system's choosing touches no memory of ours;
         // the result is checked for failure.
         let p = unsafe {
@@ -54,13 +121,29 @@ mod map {
         }
     }
 
-    /// Gives back the mapping of `size` bytes at `p`.
+    /// Frees the mapping of `size` bytes at `p`: keeps it while there is room among the kept ones, and gives it
+    /// back otherwise.
     ///
     /// # Safety
-    /// `p` is a mapping of `size` bytes from [`map`], not given back yet, and nothing uses it after this.
+    /// `p` is a mapping of `size` bytes from [`map`] or [`map_zeroed`], not freed yet, and nothing uses it after
+    /// this.
     pub unsafe fn unmap(p: *mut u8, size: usize) {
-        // SAFETY: by the caller, `p` and the rounded length are those of one live mapping of `map`.
-        unsafe { libc::munmap(p.cast(), length(size)) };
+        let length = length(size);
+        {
+            let mut kept = kept();
+            let count = kept.count;
+            if count < kept.mappings.len() && kept.bytes + length <= KEPT_BYTES {
+                // SAFETY: by the caller, a live mapping of `length` bytes that nothing uses any more: its pages stop
+                // counting in the footprint, and the system may take them back, until it is given out again.
+                unsafe { libc::madvise(p.cast(), length, libc::MADV_FREE_REUSABLE) };
+                kept.mappings[count] = (p as usize, length);
+                kept.count += 1;
+                kept.bytes += length;
+                return;
+            }
+        }
+        // SAFETY: by the caller, `p` and the rounded length are those of one live mapping of `map_new`.
+        unsafe { libc::munmap(p.cast(), length) };
     }
 }
 
@@ -69,6 +152,10 @@ mod map {
     pub const PAGE: usize = 0;
 
     pub fn map(_size: usize) -> *mut u8 {
+        unreachable!("only macOS maps blocks")
+    }
+
+    pub fn map_zeroed(_size: usize) -> *mut u8 {
         unreachable!("only macOS maps blocks")
     }
 
@@ -81,7 +168,7 @@ mod map {
 
 // SAFETY: every block is either the system allocator's or a mapping of its own, by its size and alignment alone
 // ([`mapped`]), which `GlobalAlloc` passes back unchanged to `dealloc` and `realloc`; mappings are page-aligned, so
-// they meet any alignment up to a page, and zeroed.
+// they meet any alignment up to a page, and `alloc_zeroed` gives them zeroed.
 unsafe impl GlobalAlloc for PintailAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if mapped(layout.size(), layout.align()) {
@@ -93,8 +180,7 @@ unsafe impl GlobalAlloc for PintailAllocator {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if mapped(layout.size(), layout.align()) {
-            // a new mapping is zeroed
-            return map::map(layout.size());
+            return map::map_zeroed(layout.size());
         }
         // SAFETY: the caller's layout, as above.
         unsafe { System.alloc_zeroed(layout) }
@@ -151,7 +237,16 @@ mod tests {
     #[test]
     fn blocks_of_every_size_come_and_go() {
         let a = PintailAllocator;
-        for size in [8, 4096, MAPPED_FROM - 1, MAPPED_FROM, MAPPED_FROM + 1, 3 * MAPPED_FROM] {
+        for size in [
+            8,
+            4096,
+            STORAGE_BLOCK_BYTES - 1,
+            STORAGE_BLOCK_BYTES,
+            MAPPED_FROM - 1,
+            MAPPED_FROM,
+            MAPPED_FROM + 1,
+            3 * MAPPED_FROM,
+        ] {
             let layout = Layout::from_size_align(size, 16).unwrap();
             // SAFETY: a layout of non-zero size; the block is written within its size and freed with its layout.
             unsafe {
@@ -204,6 +299,27 @@ mod tests {
                 assert_eq!(p as usize % align, 0);
                 a.dealloc(p, layout);
             }
+        }
+    }
+
+    #[test]
+    fn a_freed_block_given_out_again_is_zeroed_when_asked() {
+        let a = PintailAllocator;
+        // a storage block's size: freed, it is kept, and the next block of its size is it (or another test's)
+        let layout = Layout::from_size_align(STORAGE_BLOCK_BYTES, 16).unwrap();
+        // SAFETY: blocks of a non-zero layout, written within their size and freed with it.
+        unsafe {
+            let p = a.alloc(layout);
+            fill(p, layout.size(), 0xAB);
+            a.dealloc(p, layout);
+            let q = a.alloc_zeroed(layout);
+            assert!(!q.is_null());
+            assert!(std::slice::from_raw_parts(q, layout.size()).iter().all(|&b| b == 0));
+            fill(q, layout.size(), 0xCD);
+            a.dealloc(q, layout);
+            let r = a.alloc(layout);
+            fill(r, layout.size(), 1);
+            a.dealloc(r, layout);
         }
     }
 }
