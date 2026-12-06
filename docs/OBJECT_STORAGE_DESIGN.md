@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); remote block prefetch in phase 334. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -276,7 +276,7 @@ the size setting. The test server's S3 takes PUT, the multipart calls and DELETE
 its signature and S3's 5 MiB minimum part, and `writes_s3_files_by_upload` checks a one-PUT file, a multipart one, a
 partitioned write with and without OVERWRITE, a refused part and a failing query (no upload left, no object), and the
 uploader's limits. Left: parts go up one at a time from the writing thread (C++ sends them concurrently); OVERWRITE
-deletes one object at a time (not `POST ?delete`); SSE-C; not yet run against MinIO or AWS.
+deletes one object at a time (not `POST ?delete`) (both done in phase 337); SSE-C; not yet run against MinIO or AWS.
 
 **Done, 4f (phase 312):** `ATTACH` of an `s3://` or `http(s)://` database file. A remote ATTACH with no mode given is
 READ_ONLY, as C++'s `DatabaseManager::AttachDatabase` makes it; an explicit READ_WRITE gets httpfs's "Cannot open an
@@ -347,6 +347,23 @@ scan then reads those blocks one at a time. A local database is untouched. In `c
 1,000,000-row database of 30 blocks scanned over HTTP takes 21 GETs, where it took 35 before, and a second scan
 none. Left: the setting `storage_block_prefetch` exists but is not consulted (behaviour is always C++'s default,
 `REMOTE_ONLY`); no local disk cache of remote blocks (§7 question 5).
+
+**Done, phase 337:** S3 bulk delete and concurrent upload parts, as C++'s httpfs does them.
+- `FileSystem::remove_files` (`RemoveFiles`) removes one file at a time unless a file system does better. The
+  `VirtualFileSystem` gives each file system its own files in one call. `S3FileSystem` groups the files by bucket and
+  signing parameters and sends `POST ?delete` (`DeleteObjects`, quiet) for at most 1000 keys a request (700 for R2).
+  The body carries its `Content-MD5`, which is signed. A `DeleteResult` that names keys gives C++'s "S3 bulk delete
+  for ... failed" error, with the key, code and message of each.
+- COPY with OVERWRITE into a remote directory now clears it with one `remove_files` call.
+- `upload::Upload` (`S3UploadSession`) is shared state behind a lock and a condition variable. Writes from several
+  threads, each at its own offset, wait for the writes before theirs, cut their parts under the lock and send them
+  without it, so their parts go up at once. The first part starts the multipart upload and the others wait for it.
+  After a failure the last operation to end aborts the upload, once, unless the failure was ambiguous.
+- Tests in `crates/pintail/tests/s3.rs`: an OVERWRITE is one bulk delete, 1500 files are two (1000 and 500), a
+  refused key gives C++'s error, and eight threads writing one file have parts in flight together and produce the
+  writes in order.
+- Left: none of PintailDB's own writers writes one file from several threads yet, so today the gain is for callers
+  that do (the C API's file system); C++'s `RemoveFiles` also splits by credential-refresh identity, which we lack.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

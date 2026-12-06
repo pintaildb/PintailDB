@@ -2999,10 +2999,8 @@ impl PartitionOptions {
                 format!("Directory \"{path}\" is not empty! Enable OVERWRITE option to overwrite files"),
             ));
         }
-        for file in listed {
-            files.remove_file(&file, &*opener)?;
-        }
-        Ok(())
+        // `RemoveFiles`: S3 removes them in bulk deletes
+        files.remove_files(&listed, &*opener)
     }
 
     /// `FILE_SIZE_BYTES`, `ROW_GROUPS_PER_FILE` and `PER_THREAD_OUTPUT`: files in the directory of `path`.

@@ -247,6 +247,35 @@ fn writes_s3_files_by_upload() {
         text(&mut connection, "SELECT count(*) FROM glob('s3://bucket/parts/**')"),
         "3"
     );
+    // OVERWRITE removes the files in one bulk delete (`POST ?delete`), not a DELETE each
+    assert_eq!(*b.bulk_deletes.lock().unwrap(), [4]);
+    assert_eq!(b.deletes.load(Ordering::SeqCst), 0);
+    // a key S3 would not remove: C++'s error, naming it
+    server.put("bucket/parts/stray.txt", b"x".to_vec());
+    *b.refuse_delete.lock().unwrap() = Some("/bucket/parts/stray.txt".into());
+    let failed = error(&mut connection, &format!("{partitioned}, OVERWRITE)"));
+    assert!(
+        failed.contains("S3 bulk delete for \"s3://bucket/parts/")
+            && failed.ends_with("failed: \"parts/stray.txt\": AccessDenied: Access Denied"),
+        "{failed}"
+    );
+    *b.refuse_delete.lock().unwrap() = None;
+    // more keys than a request takes: requests of 1000
+    for index in 0..1500 {
+        server.put(&format!("bucket/many/f{index}.txt"), b"x".to_vec());
+    }
+    b.bulk_deletes.lock().unwrap().clear();
+    connection
+        .query(
+            "COPY (SELECT range % 3 AS k, range AS v FROM range(30)) TO 's3://bucket/many' \
+             (FORMAT parquet, PARTITION_BY (k), OVERWRITE)",
+        )
+        .unwrap();
+    assert_eq!(*b.bulk_deletes.lock().unwrap(), [1000, 500]);
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM glob('s3://bucket/many/**')"),
+        "3"
+    );
 
     // a part S3 refuses: C++'s error, and the upload aborted
     b.refuse_part.store(2, Ordering::SeqCst);
@@ -290,6 +319,62 @@ fn writes_s3_files_by_upload() {
     assert!(
         error(&mut connection, "COPY (SELECT 1) TO 's3://bucket/out/x.csv'")
             .contains("s3_uploader_max_parts_per_file must be between 1 and 10000")
+    );
+}
+
+/// One S3 file written by several threads at once, each at the offset it was given (`S3UploadSession`): their
+/// parts go up at the same time, and the object is the writes in order.
+#[test]
+fn threads_upload_parts_of_one_file_at_once() {
+    use pintail_common::file_system::{FileSystem as _, OpenFlags};
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let files = connection.statement_files();
+    let handle = files
+        .file_system
+        .open("s3://bucket/together.bin", OpenFlags::WRITE_NEW, &*files.opener)
+        .unwrap();
+    // eight writes of 6 MiB, each a part of its own and some of the next
+    const WRITE: usize = 6 << 20;
+    let chunk = |index: usize| -> Vec<u8> { (0..WRITE).map(|at| ((index * 7 + at / 4096) % 251) as u8).collect() };
+    server.behaviour.part_delay_ms.store(300, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        // in reverse, so that most wait for the writes before theirs
+        for index in (0..8).rev() {
+            let handle = &handle;
+            scope.spawn(move || handle.write_at(&chunk(index), (index * WRITE) as u64).unwrap());
+        }
+    });
+    handle.sync().unwrap();
+    let b = &server.behaviour;
+    assert!(
+        b.most_parts_in_flight.load(Ordering::SeqCst) > 1,
+        "parts went up one at a time"
+    );
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    let stored = server.files.lock().unwrap()["/bucket/together.bin"].clone();
+    let expected: Vec<u8> = (0..8).flat_map(chunk).collect();
+    assert!(stored == expected, "the object is not the writes in order");
+    // a write after the file was finished
+    assert!(
+        handle
+            .write_at(b"x", (8 * WRITE) as u64)
+            .unwrap_err()
+            .to_string()
+            .contains("Cannot write to a finalized S3 upload")
     );
 }
 

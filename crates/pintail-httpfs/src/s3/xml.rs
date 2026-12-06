@@ -241,6 +241,44 @@ pub fn parse_upload_response(input: &str) -> Option<UploadResponse> {
     })
 }
 
+/// A key a bulk delete could not remove (`S3DeleteObjectsError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteError {
+    pub key: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// `S3XMLResponseParser::TryParseDeleteObjects`: the keys a `DeleteResult` names as not removed (with `Quiet`, the
+/// removed ones are not named), or `None` if it is not one, or an `<Error>` in it lacks its key or code.
+pub fn parse_delete_objects(input: &str) -> Option<Vec<DeleteError>> {
+    let root = parse(input)?;
+    if root.name != "DeleteResult" {
+        return None;
+    }
+    let mut errors = Vec::new();
+    for child in root.children.iter().filter(|child| child.name == "Error") {
+        errors.push(DeleteError {
+            key: child.child_text("Key").filter(|key| !key.is_empty())?,
+            code: child.child_text("Code").filter(|code| !code.is_empty())?,
+            message: child.child_text("Message").unwrap_or_default(),
+        });
+    }
+    Some(errors)
+}
+
+/// `S3XMLWriter::WriteDeleteObjectsRequest`: the body of a bulk delete of `keys`, quiet.
+pub fn delete_objects(keys: &[String]) -> String {
+    let mut result =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            .to_string();
+    for key in keys {
+        result += &format!("<Object><Key>{}</Key></Object>", escape(key));
+    }
+    result += "<Quiet>true</Quiet></Delete>";
+    result
+}
+
 /// `S3XMLWriter::EscapeText`.
 fn escape(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
@@ -273,6 +311,33 @@ pub fn complete_multipart_upload(etags: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_deletes_are_written_and_read_as_cpp_s() {
+        assert_eq!(
+            delete_objects(&["a&b.csv".into(), "dir/c.csv".into()]),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Object><Key>a&amp;b.csv</Key></Object><Object><Key>dir/c.csv</Key></Object><Quiet>true</Quiet></Delete>"
+        );
+        assert_eq!(parse_delete_objects("<DeleteResult/>"), Some(vec![]));
+        assert_eq!(
+            parse_delete_objects(
+                "<DeleteResult><Deleted><Key>x</Key></Deleted><Error><Key>k</Key><Code>AccessDenied</Code>\
+                 </Error></DeleteResult>"
+            ),
+            Some(vec![DeleteError {
+                key: "k".into(),
+                code: "AccessDenied".into(),
+                message: String::new()
+            }])
+        );
+        // an error without its code, and another answer, are not a bulk delete's
+        assert_eq!(
+            parse_delete_objects("<DeleteResult><Error><Key>k</Key></Error></DeleteResult>"),
+            None
+        );
+        assert_eq!(parse_delete_objects("<Error><Code>AccessDenied</Code></Error>"), None);
+    }
 
     #[test]
     fn reads_and_writes_uploads() {

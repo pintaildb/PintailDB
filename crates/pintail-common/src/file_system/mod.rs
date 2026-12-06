@@ -191,6 +191,14 @@ pub trait FileSystem: Send + Sync {
     /// `RemoveFile`.
     fn remove_file(&self, path: &str, opener: &dyn FileOpener) -> Result<()>;
 
+    /// `RemoveFiles`: each of `paths` removed; a file system that can remove several in one request does.
+    fn remove_files(&self, paths: &[String], opener: &dyn FileOpener) -> Result<()> {
+        for path in paths {
+            self.remove_file(path, opener)?;
+        }
+        Ok(())
+    }
+
     /// `CreateDirectory`.
     fn create_directory(&self, path: &str, opener: &dyn FileOpener) -> Result<()>;
 }

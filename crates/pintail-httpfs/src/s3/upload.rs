@@ -11,11 +11,12 @@
 //!
 //! The part sizes are C++'s: `s3_uploader_max_filesize` (80GB) and `s3_uploader_max_parts_per_file` (10000) choose
 //! them, starting at 5 MiB and doubling eleven times over the parts (`PART_SIZE_TIERS`), or for R2 fixed at 8 MiB or
-//! more. Unlike C++, parts go up one at a time, from the thread that writes.
+//! more. As in C++, writes from several threads go up at once: each sends its own parts, without the lock.
 
 use super::{Operation, Requester, status_error, xml};
 use crate::client;
 use bytes::Bytes;
+use parking_lot::{Condvar, Mutex};
 use pintail_common::{Error, ErrorKind, Result};
 
 const KIB: u64 = 1024;
@@ -220,20 +221,106 @@ fn io(message: String) -> Error {
     Error::new(ErrorKind::Io, message)
 }
 
-/// `S3UploadSession`.
+/// `InitializationState`: the multipart upload's start, which the first part to go up makes and the others wait on.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum Initialization {
+    #[default]
+    NotStarted,
+    InProgress,
+    /// started, with this upload ID
+    Started(String),
+    Failed,
+}
+
+/// `LifecycleState`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    #[default]
+    Active,
+    Finalizing,
+    Finalized,
+    Aborted,
+}
+
+/// `CleanupState`: the abort of the multipart upload after a failure, which one operation makes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    #[default]
+    None,
+    InProgress,
+    Complete,
+}
+
+/// What [`Upload`]'s lock guards.
+#[derive(Debug, Default)]
+struct State {
+    next_offset: u64,
+    /// the part being filled, and the size it is filled to
+    buffered: Option<(Vec<u8>, u64)>,
+    /// the ETag of each part reserved so far, empty until it went up
+    etags: Vec<String>,
+    initialization: Initialization,
+    lifecycle: Lifecycle,
+    /// the writes and the finalize under way
+    active: usize,
+    /// the first failure, which every call after gives
+    failure: Option<Error>,
+    /// what aborting the multipart upload said, if that failed too
+    abort_error: Option<Error>,
+    /// `abort_suppressed`: a failure whose outcome S3 may not know; the multipart upload is left
+    ambiguous: bool,
+    cleanup: Cleanup,
+}
+
+impl State {
+    /// `LatchFailure`: the first failure kept.
+    fn latch(&mut self, error: Error, disposition: Disposition) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        }
+        if disposition == Disposition::Ambiguous {
+            self.ambiguous = true;
+        }
+        if self.lifecycle == Lifecycle::Finalizing {
+            self.lifecycle = Lifecycle::Active;
+        }
+    }
+
+    /// `ThrowFailure`: the failure, with what the abort said when it failed too.
+    fn failure(&self) -> Option<Error> {
+        let mut error = self.failure.clone()?;
+        if let Some(abort_error) = &self.abort_error {
+            error.message = format!("{}\n\nAdditionally, {}", error.message, abort_error.message);
+        }
+        Some(error)
+    }
+
+    /// `ReservePart`: the number of the next part, within the parts allowed.
+    fn reserve_part(&mut self, max_parts: u64) -> Result<u64> {
+        if self.etags.len() as u64 >= max_parts {
+            return Err(io(format!(
+                "S3 upload exceeds the configured maximum of {max_parts} multipart parts"
+            )));
+        }
+        self.etags.push(String::new());
+        Ok(self.etags.len() as u64)
+    }
+}
+
+/// A failed step of an upload: the error, and whether S3 knows what became of it.
+type Failure = (Error, Disposition);
+type StepResult<T> = std::result::Result<T, Failure>;
+
+/// `S3UploadSession`. Writes may come from several threads at once, at the offsets they were given: each waits for
+/// the writes before its offset, cuts its parts while it holds the lock, and sends them without it, so that the parts
+/// of different writes go up at the same time. The first part to go up starts the multipart upload, which the others
+/// wait for. After a failure, the last operation to end aborts the multipart upload, once.
 #[derive(Debug)]
 pub struct Upload {
     url: String,
     config: Config,
-    next_offset: u64,
-    /// the part being filled, and the size it is filled to
-    buffered: Option<(Vec<u8>, u64)>,
-    /// the ETag of each part sent so far
-    etags: Vec<String>,
-    upload_id: Option<String>,
-    /// the first failure, which every call after gives
-    failure: Option<Error>,
-    finished: bool,
+    state: Mutex<State>,
+    changed: Condvar,
 }
 
 impl Upload {
@@ -241,91 +328,146 @@ impl Upload {
         Self {
             url: url.to_string(),
             config,
-            next_offset: 0,
-            buffered: None,
-            etags: Vec::new(),
-            upload_id: None,
-            failure: None,
-            finished: false,
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
         }
     }
 
     /// The bytes written so far.
     pub fn written(&self) -> u64 {
-        self.next_offset
+        self.state.lock().next_offset
     }
 
-    fn check_active(&self) -> Result<()> {
-        if let Some(failure) = &self.failure {
-            return Err(failure.clone());
+    /// `BeginWriteOperation`: a write counted, unless the upload failed or ended.
+    fn begin_write(&self) -> Result<()> {
+        let mut state = self.state.lock();
+        while state.failure.is_some() && state.cleanup != Cleanup::Complete {
+            self.changed.wait(&mut state);
         }
-        if self.finished {
-            return Err(io("Cannot write to a finalized S3 upload".into()));
+        if let Some(failure) = state.failure() {
+            return Err(failure);
+        }
+        match state.lifecycle {
+            Lifecycle::Aborted => Err(io("Cannot write to an aborted S3 upload".into())),
+            Lifecycle::Finalizing => Err(io("Concurrent S3 upload operations are not supported".into())),
+            Lifecycle::Finalized => Err(io("Cannot write to a finalized S3 upload".into())),
+            Lifecycle::Active => {
+                state.active += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// `ReleaseOperation`: an operation ended, with its failure if it failed. The failure, if the upload has one,
+    /// once the multipart upload is aborted: by this operation, if it is the last.
+    fn release(&self, requester: &Requester, failed: Option<Failure>) -> Result<()> {
+        let mut state = self.state.lock();
+        if let Some((error, disposition)) = failed {
+            state.latch(error, disposition);
+        }
+        state.active -= 1;
+        self.changed.notify_all();
+        if state.failure.is_none() {
+            return Ok(());
+        }
+        let mut abort = None;
+        if state.active == 0 && state.cleanup == Cleanup::None {
+            match &state.initialization {
+                Initialization::Started(id) if !state.ambiguous => {
+                    abort = Some(id.clone());
+                    state.cleanup = Cleanup::InProgress;
+                }
+                _ => {
+                    state.cleanup = Cleanup::Complete;
+                    self.changed.notify_all();
+                }
+            }
+        }
+        let Some(upload_id) = abort else {
+            while state.cleanup != Cleanup::Complete {
+                self.changed.wait(&mut state);
+            }
+            return Err(state.failure().unwrap_or_else(|| io("S3 upload failed".into())));
+        };
+        drop(state);
+        let abort_error = self.abort_upload(requester, &upload_id);
+        let mut state = self.state.lock();
+        if state.abort_error.is_none() {
+            state.abort_error = abort_error;
+        }
+        state.cleanup = Cleanup::Complete;
+        self.changed.notify_all();
+        Err(state.failure().unwrap_or_else(|| io("S3 upload failed".into())))
+    }
+
+    /// The upload's failure, if it has one, as a step's.
+    fn check_failed(&self) -> StepResult<()> {
+        match &self.state.lock().failure {
+            Some(failure) => Err((failure.clone(), Disposition::Definitive)),
+            None => Ok(()),
+        }
+    }
+
+    /// `S3UploadSession::Write`: `data` at `offset`, once the writes before it are in.
+    pub(super) fn write(&self, requester: &Requester, data: &[u8], offset: u64) -> Result<()> {
+        self.begin_write()?;
+        let failed = self.write_parts(requester, data, offset).err();
+        self.release(requester, failed)
+    }
+
+    fn write_parts(&self, requester: &Requester, data: &[u8], offset: u64) -> StepResult<()> {
+        for (number, body) in self.prepare_write(data, offset)? {
+            self.check_failed()?;
+            self.upload_part(requester, number, body)?;
         }
         Ok(())
     }
 
-    /// `ReservePart`: the number of the next part, within the parts allowed.
-    fn reserve_part(&mut self) -> Result<u64> {
-        if self.etags.len() as u64 >= self.config.max_parts {
-            return Err(io(format!(
-                "S3 upload exceeds the configured maximum of {} multipart parts",
-                self.config.max_parts
-            )));
-        }
-        self.etags.push(String::new());
-        Ok(self.etags.len() as u64)
-    }
-
-    /// `S3UploadSession::Write`: `data` at `offset`, which must be where the last write ended.
-    pub(super) fn write(&mut self, requester: &Requester, data: &[u8], offset: u64) -> Result<()> {
-        self.check_active()?;
-        let result = self.prepare_and_send(requester, data, offset);
-        result.map_err(|(error, disposition)| self.fail(requester, error, disposition))
-    }
-
-    /// `PrepareWrite`, then each part it filled sent.
-    fn prepare_and_send(
-        &mut self,
-        requester: &Requester,
-        data: &[u8],
-        offset: u64,
-    ) -> std::result::Result<(), (Error, Disposition)> {
+    /// `PrepareWrite`: the parts `data` fills, numbered, and the rest buffered.
+    fn prepare_write(&self, data: &[u8], offset: u64) -> StepResult<Vec<(u64, Bytes)>> {
         let definitive = |error| (error, Disposition::Definitive);
-        if offset != self.next_offset {
+        let mut state = self.state.lock();
+        while offset > state.next_offset && state.failure.is_none() {
+            self.changed.wait(&mut state);
+        }
+        if let Some(failure) = &state.failure {
+            return Err(definitive(failure.clone()));
+        }
+        if offset != state.next_offset {
             return Err(definitive(io(format!(
                 "S3 writes must be sequential: expected offset {}, got {offset}",
-                self.next_offset
+                state.next_offset
             ))));
         }
         let size = data.len() as u64;
-        if size > self.config.max_file_size - self.next_offset {
+        if size > self.config.max_file_size - state.next_offset {
             return Err(definitive(io(format!(
                 "S3 upload exceeds the configured maximum file size of {} bytes",
                 self.config.max_file_size
             ))));
         }
+        let max_parts = self.config.max_parts;
         let mut parts: Vec<(u64, Bytes)> = Vec::new();
         let mut input = 0usize;
         if !data.is_empty()
-            && let Some((mut buffer, capacity)) = self.buffered.take()
+            && let Some((mut buffer, capacity)) = state.buffered.take()
         {
             if buffer.len() as u64 == capacity {
-                parts.push((self.reserve_part().map_err(definitive)?, Bytes::from(buffer)));
+                parts.push((state.reserve_part(max_parts).map_err(definitive)?, Bytes::from(buffer)));
             } else {
                 let copied = (capacity - buffer.len() as u64).min(size) as usize;
                 buffer.extend_from_slice(&data[..copied]);
                 input = copied;
                 if buffer.len() as u64 == capacity && input < data.len() {
-                    parts.push((self.reserve_part().map_err(definitive)?, Bytes::from(buffer)));
+                    parts.push((state.reserve_part(max_parts).map_err(definitive)?, Bytes::from(buffer)));
                 } else {
-                    self.buffered = Some((buffer, capacity));
+                    state.buffered = Some((buffer, capacity));
                 }
             }
         }
         while input < data.len() {
             let remaining = (data.len() - input) as u64;
-            let reserved = self.etags.len() as u64;
+            let reserved = state.etags.len() as u64;
             let target = self.config.target_part_size(reserved);
             let buffer = if reserved == 0 {
                 remaining <= target
@@ -335,26 +477,61 @@ impl Upload {
             if buffer {
                 let mut part = Vec::with_capacity(target as usize);
                 part.extend_from_slice(&data[input..]);
-                self.buffered = Some((part, target));
+                state.buffered = Some((part, target));
                 break;
             }
             let direct = self.config.direct_part_size(reserved, remaining) as usize;
-            let number = self.reserve_part().map_err(definitive)?;
+            let number = state.reserve_part(max_parts).map_err(definitive)?;
             parts.push((number, Bytes::copy_from_slice(&data[input..input + direct])));
             input += direct;
         }
-        self.next_offset += size;
-        for (number, body) in parts {
-            self.upload_part(requester, number, body)?;
-        }
-        Ok(())
+        state.next_offset += size;
+        self.changed.notify_all();
+        Ok(parts)
     }
 
-    /// `EnsureMultipartUpload`: the upload's ID, starting it the first time.
-    fn ensure_multipart_upload(&mut self, requester: &Requester) -> std::result::Result<String, (Error, Disposition)> {
-        if let Some(id) = &self.upload_id {
-            return Ok(id.clone());
+    /// `EnsureMultipartUpload`: the upload's ID, starting it the first time; the others wait for that.
+    fn ensure_multipart_upload(&self, requester: &Requester) -> StepResult<String> {
+        {
+            let mut state = self.state.lock();
+            while state.initialization == Initialization::InProgress && state.failure.is_none() {
+                self.changed.wait(&mut state);
+            }
+            if let Some(failure) = &state.failure {
+                return Err((failure.clone(), Disposition::Definitive));
+            }
+            match &state.initialization {
+                Initialization::Started(id) => return Ok(id.clone()),
+                Initialization::Failed => {
+                    return Err((
+                        io("S3 multipart upload initialization failed".into()),
+                        Disposition::Definitive,
+                    ));
+                }
+                _ => state.initialization = Initialization::InProgress,
+            }
         }
+        let started = self.initialize_multipart_upload(requester);
+        let mut state = self.state.lock();
+        self.changed.notify_all();
+        match started {
+            Ok(id) => {
+                state.initialization = Initialization::Started(id.clone());
+                match &state.failure {
+                    Some(failure) => Err((failure.clone(), Disposition::Definitive)),
+                    None => Ok(id),
+                }
+            }
+            Err((error, disposition)) => {
+                state.initialization = Initialization::Failed;
+                state.latch(error.clone(), disposition);
+                Err((error, disposition))
+            }
+        }
+    }
+
+    /// `InitializeMultipartUpload`: `POST ?uploads`.
+    fn initialize_multipart_upload(&self, requester: &Requester) -> StepResult<String> {
         let url = &self.url;
         let ambiguous = |what: &str| {
             (
@@ -377,10 +554,7 @@ impl Upload {
         }
         match xml::parse_upload_response(&String::from_utf8_lossy(&response.body)) {
             None => Err(ambiguous("returned malformed XML")),
-            Some(xml::UploadResponse::Initiated(id)) => {
-                self.upload_id = Some(id.clone());
-                Ok(id)
-            }
+            Some(xml::UploadResponse::Initiated(id)) => Ok(id),
             Some(_) => Err(ambiguous("returned an unrecognized response")),
         }
     }
@@ -392,7 +566,7 @@ impl Upload {
         operation: Operation,
         query: &[(&str, &str)],
         body: Bytes,
-    ) -> std::result::Result<client::Response, (Error, Disposition)> {
+    ) -> StepResult<client::Response> {
         requester
             .try_send(&self.url, operation, query, &[], body)
             .map_err(|error| (error, Disposition::Definitive))?
@@ -408,13 +582,9 @@ impl Upload {
     }
 
     /// `UploadPart`: part `number`, whose ETag is kept for the completion.
-    fn upload_part(
-        &mut self,
-        requester: &Requester,
-        number: u64,
-        body: Bytes,
-    ) -> std::result::Result<(), (Error, Disposition)> {
+    fn upload_part(&self, requester: &Requester, number: u64, body: Bytes) -> StepResult<()> {
         let upload_id = self.ensure_multipart_upload(requester)?;
+        self.check_failed()?;
         let number_text = number.to_string();
         let response = self.put(
             requester,
@@ -435,19 +605,34 @@ impl Upload {
                 Disposition::Definitive,
             ));
         }
-        self.etags[number as usize - 1] = etag.to_string();
+        // `StorePartETag`
+        let mut state = self.state.lock();
+        if let Some(failure) = &state.failure {
+            return Err((failure.clone(), Disposition::Definitive));
+        }
+        state.etags[number as usize - 1] = etag.to_string();
         Ok(())
     }
 
     /// `CompleteMultipartUpload`.
-    fn complete(&self, requester: &Requester) -> std::result::Result<(), (Error, Disposition)> {
-        let upload_id = self.upload_id.as_deref().unwrap_or_default();
-        if self.etags.iter().any(String::is_empty) {
-            return Err((
-                io("S3 multipart upload is missing a completed part".into()),
-                Disposition::Definitive,
-            ));
-        }
+    fn complete(&self, requester: &Requester) -> StepResult<()> {
+        // `GetMultipartSnapshot`
+        let (upload_id, etags) = {
+            let state = self.state.lock();
+            if state.etags.iter().any(String::is_empty) {
+                return Err((
+                    io("S3 multipart upload is missing a completed part".into()),
+                    Disposition::Definitive,
+                ));
+            }
+            let Initialization::Started(id) = &state.initialization else {
+                return Err((
+                    io("S3 multipart upload was not initialized".into()),
+                    Disposition::Definitive,
+                ));
+            };
+            (id.clone(), state.etags.clone())
+        };
         let url = &self.url;
         let ambiguous = |what: &str| {
             (
@@ -457,12 +642,12 @@ impl Upload {
                 Disposition::Ambiguous,
             )
         };
-        let body = xml::complete_multipart_upload(&self.etags);
+        let body = xml::complete_multipart_upload(&etags);
         let response = requester
             .try_send(
                 url,
                 Operation::CompleteMultipart,
-                &[("uploadId", upload_id)],
+                &[("uploadId", &upload_id)],
                 &[],
                 Bytes::from(body),
             )
@@ -500,26 +685,48 @@ impl Upload {
     }
 
     /// `S3UploadSession::Finalize`: the object as written, in one PUT or by completing the multipart upload.
-    pub(super) fn finish(&mut self, requester: &Requester) -> Result<()> {
-        if self.finished && self.failure.is_none() {
-            return Ok(());
-        }
-        if let Some(failure) = &self.failure {
-            return Err(failure.clone());
-        }
-        let result = self.finish_inner(requester);
-        match result {
+    pub(super) fn finish(&self, requester: &Requester) -> Result<()> {
+        // `BeginFinalize`
+        let buffered = {
+            let mut state = self.state.lock();
+            while state.failure.is_some() && state.cleanup != Cleanup::Complete {
+                self.changed.wait(&mut state);
+            }
+            if let Some(failure) = state.failure() {
+                return Err(failure);
+            }
+            match state.lifecycle {
+                Lifecycle::Aborted => return Err(io("Cannot finalize an aborted S3 upload".into())),
+                Lifecycle::Finalized => return Ok(()),
+                Lifecycle::Finalizing => {
+                    return Err(io("Concurrent S3 upload operations are not supported".into()));
+                }
+                Lifecycle::Active if state.active > 0 => {
+                    return Err(io("Concurrent S3 upload operations are not supported".into()));
+                }
+                Lifecycle::Active => {
+                    state.lifecycle = Lifecycle::Finalizing;
+                    state.active += 1;
+                    state.buffered.take().map(|(buffer, _)| Bytes::from(buffer))
+                }
+            }
+        };
+        match self.finish_inner(requester, buffered) {
             Ok(()) => {
-                self.finished = true;
+                // `FinishFinalize`
+                let mut state = self.state.lock();
+                state.active -= 1;
+                state.lifecycle = Lifecycle::Finalized;
+                self.changed.notify_all();
                 Ok(())
             }
-            Err((error, disposition)) => Err(self.fail(requester, error, disposition)),
+            Err(failure) => self.release(requester, Some(failure)),
         }
     }
 
-    fn finish_inner(&mut self, requester: &Requester) -> std::result::Result<(), (Error, Disposition)> {
-        let buffered = self.buffered.take().map(|(buffer, _)| Bytes::from(buffer));
-        if self.etags.is_empty() {
+    fn finish_inner(&self, requester: &Requester, buffered: Option<Bytes>) -> StepResult<()> {
+        let multipart = !self.state.lock().etags.is_empty();
+        if !multipart {
             let response = self.put(requester, Operation::Put, &[], buffered.unwrap_or_default())?;
             if response.status != 200 && response.status != 201 {
                 return Err((
@@ -530,36 +737,23 @@ impl Upload {
             return Ok(());
         }
         if let Some(buffered) = buffered {
-            let number = self.reserve_part().map_err(|error| (error, Disposition::Definitive))?;
+            let number = self
+                .state
+                .lock()
+                .reserve_part(self.config.max_parts)
+                .map_err(|error| (error, Disposition::Definitive))?;
             self.upload_part(requester, number, buffered)?;
         }
+        self.check_failed()?;
         self.complete(requester)
     }
 
-    /// `LatchFailure` and the cleanup after it: the error, which every later call gives, with what aborting the
-    /// multipart upload said if that failed too.
-    fn fail(&mut self, requester: &Requester, error: Error, disposition: Disposition) -> Error {
-        let mut error = error;
-        if disposition == Disposition::Definitive
-            && let Some(abort_error) = self.abort_upload(requester)
-        {
-            error.message = format!("{}\n\nAdditionally, {}", error.message, abort_error.message);
-        }
-        if disposition == Disposition::Ambiguous {
-            self.upload_id = None;
-        }
-        self.buffered = None;
-        self.failure = Some(error.clone());
-        error
-    }
-
-    /// `AbortMultipartUpload`: the multipart upload, if one was started, aborted; what went wrong, if anything did.
-    fn abort_upload(&mut self, requester: &Requester) -> Option<Error> {
-        let upload_id = self.upload_id.take()?;
+    /// `AbortMultipartUpload`: what went wrong aborting the multipart upload `upload_id`, if anything did.
+    fn abort_upload(&self, requester: &Requester, upload_id: &str) -> Option<Error> {
         match requester.try_send(
             &self.url,
             Operation::AbortMultipart,
-            &[("uploadId", &upload_id)],
+            &[("uploadId", upload_id)],
             &[],
             Bytes::new(),
         ) {
@@ -578,14 +772,21 @@ impl Upload {
         }
     }
 
-    /// `S3UploadSession::Abort`: a file dropped before it was finished; its multipart upload, if any, aborted.
+    /// `S3UploadSession::Abort`: a file dropped before it was finished; its multipart upload, if any, aborted. A
+    /// failed upload was cleaned up when it failed.
     pub(super) fn abandon(&mut self, requester: &Requester) {
-        if self.finished || self.failure.is_some() {
+        let state = self.state.get_mut();
+        if state.failure.is_some() || matches!(state.lifecycle, Lifecycle::Finalized | Lifecycle::Aborted) {
             return;
         }
-        self.buffered = None;
-        self.abort_upload(requester);
-        self.failure = Some(io("Cannot write to an aborted S3 upload".into()));
+        state.buffered = None;
+        state.lifecycle = Lifecycle::Aborted;
+        if let Initialization::Started(id) = &state.initialization
+            && !state.ambiguous
+        {
+            let id = id.clone();
+            self.abort_upload(requester, &id);
+        }
     }
 }
 

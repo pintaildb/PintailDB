@@ -2099,6 +2099,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "md-5",
  "parking_lot 0.13.0",
  "pintail-common",
  "ring",
