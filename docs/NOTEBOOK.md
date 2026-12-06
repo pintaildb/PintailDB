@@ -26,7 +26,7 @@ takes the new link pasted into it, keeping the edits it has not saved yet. Optio
 
 | Option | |
 |---|---|
-| `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the current one) |
+| `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the database file's, else the current one) |
 | `--port N` | the port, on 127.0.0.1 (default 8765; a free one when it is taken) |
 | `--no-browser` | print the link, don't open it |
 | `--read-only` | open the database read-only |

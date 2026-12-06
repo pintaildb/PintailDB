@@ -50,7 +50,8 @@ pub struct Options {
     /// The database file and/or the notebook (.pnb) to open.
     #[arg(num_args = 0..=2, value_name = "FILES")]
     pub files: Vec<PathBuf>,
-    /// The folder of the notebooks the page lists and saves; default: the notebook's folder, else the current one.
+    /// The folder of the notebooks the page lists and saves; default: the notebook's folder, else the database
+    /// file's, else the current one.
     #[arg(long)]
     pub dir: Option<PathBuf>,
     /// The port to listen on, on 127.0.0.1.
@@ -85,13 +86,17 @@ impl Options {
             return Err("give at most one database and one notebook (.pnb)".into());
         }
         let notebook = notebooks.first().copied();
-        let folder_path = match (&self.dir, notebook) {
-            (Some(dir), _) => dir.clone(),
-            (None, Some(file)) => match file.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-                _ => PathBuf::from("."),
-            },
-            (None, None) => PathBuf::from("."),
+        let folder_of = |file: &FilePath| match file.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        // --dir, else the notebook's folder, else the database file's (its notebooks are kept next to it), else the
+        // current one: in memory, or a data file (CSV, Parquet, JSON), which is often read from somewhere else
+        let folder_path = match (&self.dir, notebook, databases.first()) {
+            (Some(dir), _, _) => dir.clone(),
+            (None, Some(file), _) => folder_of(file),
+            (None, None, Some(database)) if !pintail::is_data_file(database) => folder_of(database),
+            (None, None, _) => PathBuf::from("."),
         };
         let folder = notebooks::Folder::new(&folder_path).map_err(|e| format!("{}: {e}", folder_path.display()))?;
         let opened = match notebook {

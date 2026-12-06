@@ -19,7 +19,7 @@ write `pintail ./notebook`.
 | `--port N` | listen on port N |
 | `--no-browser` | print the URL only |
 | `--read-only` | open the database read-only |
-| `--dir DIR` | the folder of notebooks the page lists and saves to (default: the notebook's folder, else the current one) |
+| `--dir DIR` | the folder of notebooks the page lists and saves to (default: the notebook's folder, else the database file's, else the current one) |
 
 ## Notebooks
 

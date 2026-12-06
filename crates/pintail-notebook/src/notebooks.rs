@@ -1,5 +1,5 @@
 //! Notebook files (`.pnb`): JSON with the notebook's cells, kept in one folder (`--dir`, else the folder of the
-//! notebook given on the command line, else the current one).
+//! notebook given on the command line, else that of the database file, else the current one).
 //!
 //! The page names a notebook by its path inside that folder. A path must end in `.pnb`, may not go up (`..`), start
 //! from a root, or pass through a hidden folder, and may not lead out of the folder through a link. A save names the

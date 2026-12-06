@@ -171,6 +171,32 @@ fn a_notebook_alone_opens_the_database_it_was_saved_with() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_database_alone_keeps_its_notebooks_next_to_it() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let database = dir.join("data/shop.pintail");
+    std::fs::write(&database, b"").unwrap();
+    let options = Options::try_parse_from(["pintail notebook".into(), database.clone()]).unwrap();
+    let startup = options.startup().unwrap();
+    assert_eq!(startup.folder, dir.join("data"));
+    assert_eq!(startup.database, Some(database.clone()));
+
+    // --dir wins, and so does the notebook's folder
+    let options =
+        Options::try_parse_from(["pintail notebook".into(), database.clone(), "--dir".into(), dir.clone()]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, dir);
+    let options = Options::try_parse_from(["pintail notebook".into(), database.clone(), dir.join("q.pnb")]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, dir);
+
+    // a data file is often read from elsewhere: the notebooks stay in the current folder
+    let csv = dir.join("data/trips.csv");
+    std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+    let options = Options::try_parse_from(["pintail notebook".into(), csv]).unwrap();
+    assert_eq!(options.startup().unwrap().folder, std::fs::canonicalize(".").unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn notebooks_are_renamed_copied_and_deleted() {
     let dir = temp_dir();
