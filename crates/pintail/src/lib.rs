@@ -63,6 +63,7 @@ pub mod profiling {
 }
 
 pub mod udf {
+    pub use pintail_common::vector::Vector;
     pub use pintail_core::function::udf::*;
     /// A bound expression, as a scalar function's bind sees its arguments (`pintaildb_expression`).
     pub use pintail_core::planner::expression::BoundExpr as Expression;
@@ -105,7 +106,7 @@ fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl 
     }
 }
 pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, record_batches};
-pub use arrow_import::{arrow_chunks, arrow_logical_type};
+pub use arrow_import::{arrow_chunks, arrow_into_vector, arrow_logical_type};
 mod relation;
 pub use relation::{JoinKind, Relation};
 
