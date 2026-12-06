@@ -1,12 +1,14 @@
 # pintail for Python: design draft
 
-Status, 2026-12-06: phases 1 to 5 (§7) are built, as phases 282, 283, 288, 290 and 293 of the work:
+Status, 2026-12-06: phases 1 to 6 (§7) are built, as phases 282, 283, 288, 290, 293 and 299 of the work:
 `crates/pintail-python`, with its tests in `crates/pintail-python/tests`. §8 item 1 is decided
 (`pyo3-arrow`). Two parts of phase 2 are simpler than §6 describes; §6 says which. Phase 3 has
 `con.append` (the C++ baseline's API) in place of an appender object; §6 says why. Phase 4 has no progress
 callback: the engine doesn't track query progress yet (§6, The GIL). Phase 5 has the wheel workflow
 (`.github/workflows/python.yml`), checked stubs and the user guide (`docs/PYTHON.md`). It has not yet
 published to PyPI. That waits for a `v*` tag, and for PyPI's trusted publisher to be set up for the project (§8 item 2).
+Phase 6 (§6, Dataframes in) was measured on 1.6 GB tables rather than 10 GB, which the 16 GB machine it was built on
+can't hold twice anyway: there a scan used to add a second 1.6 GB, and now adds nothing measurable.
 
 ## 1. Goal
 
@@ -170,10 +172,20 @@ pandas ≥ 2.2 frames), an older pandas frame through `pyarrow.Table.from_pandas
 LazyFrame after `collect()`, and turns its batches into chunks with `arrow_chunks`. Other objects
 of that name are ignored, so the query fails as it would without them.
 
-Today `Replacement::Rows` takes the rows as chunks at bind time, so a large dataframe is copied
-once into Pintail's format before the scan. A later phase adds an `arrow_scan` table function that
-reads the stream batch by batch during execution (`Replacement::TableFunction`) and pushes down
-projections; that is when large dataframes stop being copied twice.
+Up to phase 6 the scan gave `Replacement::Rows`: every row converted to chunks while the query bound, so a
+dataframe was in memory twice. Since phase 6 (phase 299 of the work) it gives `Replacement::TableFunction`, a call
+of the table function `__pintail_python_scan` (`src/scan.rs`) with a number that stands for the object in a
+registry; the connection takes its numbers out when the statement ends, and the bound scan keeps the object. The
+function's bind reads only the schema: `__arrow_c_stream__` opened for it (and kept, for the first scan, as a
+RecordBatchReader can be read only once), `pyarrow.Schema.from_pandas`, a LazyFrame's `head(0)`, a dataset's
+`schema`. Its scan opens the stream when the query runs and converts 2048 rows at a time, so a dataframe is never
+held twice. It has projection pushdown, which the engine now honours for table functions (it accepted the flag
+before and ignored it): `RemoveUnusedColumns` keeps the columns read in the scan's `projection`, `init` gets them,
+and the scan outputs NULL constants for the rest, so the plan's columns keep their numbers. With them a pandas
+frame converts only those columns, 122,880 rows at a time (`python/pintail/_scan.py`); a LazyFrame computes only
+those; a pyarrow dataset reads only those from its files; any other object gives all its columns and the scan picks
+out those read. A frame or table also gives its row count, which the join order now takes from a table function
+(`TableFunction::cardinality`), as it took the count of the chunks before.
 
 **UDFs.** `create_function(name, function, parameters, return_type, *, type, null_handling,
 exception_handling, side_effects)` (PintailDB's signature) registers a `udf::ScalarUdfSet`. Types are SQL

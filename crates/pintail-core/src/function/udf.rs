@@ -293,7 +293,8 @@ pub trait TableUdf: Send + Sync {
 
 /// A bound call of a user-defined table function (its `FunctionData`).
 pub trait TableUdfScan: Send + Sync {
-    /// `CTableFunctionInit` and `CTableFunctionLocalInit`: a scan of the columns `column_ids`.
+    /// `CTableFunctionInit` and `CTableFunctionLocalInit`: a scan of the columns `column_ids`. With projection
+    /// pushdown they can be fewer than the function's columns, and its output chunks have just those, in that order.
     fn init(&self, column_ids: &[usize]) -> Result<Box<dyn TableUdfRun>>;
 }
 
@@ -311,6 +312,11 @@ pub struct UserTableScan {
     pub name: String,
     pub scan: Arc<dyn TableUdfScan>,
     pub cardinality: Option<(u64, bool)>,
+    /// the function gives only the columns its init asks for ([`TableUdfOverload::projection_pushdown`])
+    pub projection_pushdown: bool,
+    /// with `projection_pushdown`, the columns the plan reads, in order, once `RemoveUnusedColumns` knows them;
+    /// `None` reads all. The scan still outputs every column: the others are NULL.
+    pub projection: Option<Vec<usize>>,
 }
 
 impl fmt::Debug for UserTableScan {

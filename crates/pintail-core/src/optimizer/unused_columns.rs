@@ -205,6 +205,24 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
         narrowed.empty_projection = none_read;
         *scan = std::sync::Arc::new(narrowed);
     }
+    // a table function a client registered with projection pushdown: its init gets the columns that are read
+    if let K::UserTableScan {
+        table_index,
+        types,
+        scan,
+    } = &mut op.kind
+        && !by_position
+        && scan.projection_pushdown
+    {
+        let mut read: Vec<usize> = (0..types.len())
+            .filter(|&column| used.contains(&ColumnBinding::new(*table_index, column)))
+            .collect();
+        // a chunk without columns would have no rows to count
+        if read.is_empty() {
+            read.push(0);
+        }
+        scan.projection = (read.len() < types.len()).then_some(read);
+    }
     if let K::JsonScan { table_index, scan } = &mut op.kind
         && !by_position
         && let Some(read) = pushed_projection(*table_index, &scan.projected_columns(), &scan.column_order, used)
