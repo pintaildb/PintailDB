@@ -85,6 +85,8 @@ The **Chart** tab draws the rows the cell has loaded:
   starts as sum when x repeats.
 - **Chart**: column, bar, line, area, scatter or pie; auto picks a line for dates and columns for text. A pie is
   one Y column, not split.
+- **Stack**: for column, bar and area charts with two series or more (more Y columns, or a split): side by side,
+  stacked, or 100% stacked, where each x is split into its shares of the total.
 
 A series shows at most 5,000 points, evenly sampled, and a category axis its first 200 values; the line under the
 chart says when. When the result isn't all loaded, sums and counts are of the rows loaded so far, and a note above
