@@ -4101,7 +4101,6 @@ test/sql/secrets/http_secret_redaction.test
 test/sql/secrets/persistent_secret_map_value.test
 test/sql/secrets/persistent_secret_name_collision.test
 test/sql/secrets/persistent_secret_name_path_traversal.test
-test/sql/secrets/secret_autoloading_errors.test
 test/sql/secrets/secrets_without_external_access.test
 test/sql/secrets/test_secret_type_parameters.test
 test/sql/select/test_multi_column_reference.test

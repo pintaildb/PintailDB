@@ -1,0 +1,258 @@
+// Ported from cpp-baseline-httpfs/src/s3/s3_xml_response.cpp (`S3XMLResponseParser`), at the commit ../cpp-baseline pins
+// (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+//
+//! The XML S3 answers with: an `<Error>` (its code, message, access key and region) and a `ListBucketResult`
+//! (`ListObjectsV2`). A small reader of elements and text, enough for those: names are compared without their
+//! namespace prefix, and anything that is not well formed is no answer at all, as in C++.
+
+/// An element: its local name, the elements in it and its text.
+#[derive(Debug, Default)]
+struct Node {
+    name: String,
+    children: Vec<Node>,
+    text: String,
+}
+
+impl Node {
+    fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().find(|child| child.name == name)
+    }
+
+    fn child_text(&self, name: &str) -> Option<String> {
+        self.child(name).map(|child| child.text.clone())
+    }
+}
+
+/// The text with its entities replaced, or `None` for one that is not XML's.
+fn unescape(text: &str) -> Option<String> {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        result += &rest[..at];
+        let end = rest[at..].find(';')? + at;
+        let entity = &rest[at + 1..end];
+        match entity {
+            "amp" => result.push('&'),
+            "lt" => result.push('<'),
+            "gt" => result.push('>'),
+            "quot" => result.push('"'),
+            "apos" => result.push('\''),
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    entity.strip_prefix('#')?.parse().ok()?
+                };
+                result.push(char::from_u32(code)?);
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    result += rest;
+    Some(result)
+}
+
+fn local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// The root element of `input`, or `None` if it is not well formed.
+fn parse(input: &str) -> Option<Node> {
+    let mut stack: Vec<Node> = Vec::new();
+    let mut root = None;
+    let mut rest = input.trim_start_matches('\u{feff}');
+    loop {
+        let Some(at) = rest.find('<') else {
+            if !rest.trim().is_empty() && !stack.is_empty() {
+                return None;
+            }
+            break;
+        };
+        let text = &rest[..at];
+        if let Some(top) = stack.last_mut() {
+            top.text += &unescape(text)?;
+        } else if !text.trim().is_empty() {
+            return None;
+        }
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("<?") {
+            rest = &after[after.find("?>")? + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            rest = &after[after.find("-->")? + 3..];
+        } else if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>")?;
+            stack.last_mut()?.text += &after[..end];
+            rest = &after[end + 3..];
+        } else if let Some(after) = rest.strip_prefix("<!") {
+            rest = &after[after.find('>')? + 1..];
+        } else if let Some(after) = rest.strip_prefix("</") {
+            let end = after.find('>')?;
+            let node = stack.pop()?;
+            if local_name(after[..end].trim()) != node.name {
+                return None;
+            }
+            rest = &after[end + 1..];
+            match stack.last_mut() {
+                Some(parent) => parent.children.push(node),
+                None if root.is_none() => root = Some(node),
+                None => return None,
+            }
+        } else {
+            let end = rest.find('>')?;
+            let tag = &rest[1..end];
+            let empty = tag.ends_with('/');
+            let tag = tag.trim_end_matches('/');
+            let name = tag.split_whitespace().next()?;
+            let node = Node {
+                name: local_name(name).to_string(),
+                ..Node::default()
+            };
+            rest = &rest[end + 1..];
+            if root.is_some() {
+                return None;
+            }
+            if empty {
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => root = Some(node),
+                }
+            } else {
+                stack.push(node);
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return None;
+    }
+    root
+}
+
+/// `S3XMLError`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct S3Error {
+    pub code: String,
+    pub message: String,
+    pub access_key_id: String,
+    /// the bucket's region, as `AuthorizationHeaderMalformed` names it
+    pub region: String,
+}
+
+/// `S3XMLResponseParser::TryParseError`.
+pub fn parse_error(input: &str) -> Option<S3Error> {
+    let root = parse(input)?;
+    if root.name != "Error" {
+        return None;
+    }
+    Some(S3Error {
+        code: root.child_text("Code").unwrap_or_default(),
+        message: root.child_text("Message").unwrap_or_default(),
+        access_key_id: root.child_text("AWSAccessKeyId").unwrap_or_default(),
+        region: root.child_text("Region").unwrap_or_default(),
+    })
+}
+
+/// `S3RequestUtil::ParseError`: the code and message of an S3 error body, for an error message.
+pub fn error_details(body: &str) -> String {
+    let Some(error) = parse_error(body).filter(|error| !error.code.is_empty()) else {
+        return String::new();
+    };
+    let mut result = format!("\n\n{}", error.code);
+    if !error.message.is_empty() {
+        result += &format!(": {}", error.message);
+    }
+    if error.code == "InvalidAccessKeyId" && !error.access_key_id.is_empty() {
+        result += &format!("\nInvalid Access Key: \"{}\"", error.access_key_id);
+    }
+    result
+}
+
+/// An object of a listing (`S3ListObjectsV2Object`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    /// URL-encoded (`encoding-type=url`)
+    pub key: String,
+    pub size: String,
+}
+
+/// `S3ListObjectsV2Result`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub objects: Vec<ListedObject>,
+    pub common_prefixes: Vec<String>,
+    pub continuation_token: String,
+}
+
+/// `S3XMLResponseParser::TryParseListObjectsV2`.
+pub fn parse_listing(input: &str) -> Option<Listing> {
+    let root = parse(input)?;
+    if root.name != "ListBucketResult" {
+        return None;
+    }
+    let mut result = Listing {
+        continuation_token: root.child_text("NextContinuationToken").unwrap_or_default(),
+        ..Listing::default()
+    };
+    for child in &root.children {
+        match child.name.as_str() {
+            "Contents" => {
+                let key = child.child_text("Key").filter(|key| !key.is_empty())?;
+                result.objects.push(ListedObject {
+                    key,
+                    size: child.child_text("Size").unwrap_or_default(),
+                });
+            }
+            "CommonPrefixes" => {
+                if let Some(prefix) = child.child_text("Prefix").filter(|prefix| !prefix.is_empty()) {
+                    result.common_prefixes.push(prefix);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_errors() {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>InvalidAccessKeyId</Code>\
+                    <Message>The key &amp; id</Message><AWSAccessKeyId>AKIA</AWSAccessKeyId>\
+                    <RequestId>1</RequestId></Error>";
+        assert_eq!(
+            error_details(body),
+            "\n\nInvalidAccessKeyId: The key & id\nInvalid Access Key: \"AKIA\""
+        );
+        let region = "<Error><Code>AuthorizationHeaderMalformed</Code><Region>eu-west-1</Region></Error>";
+        assert_eq!(parse_error(region).unwrap().region, "eu-west-1");
+        for bad in ["", "not xml", "<Error><Code>x</Error>", "<Error/><Error/>", "<Other/>"] {
+            assert_eq!(parse_error(bad), None, "{bad}");
+        }
+        assert_eq!(error_details("<Error><Message>m</Message></Error>"), "");
+    }
+
+    #[test]
+    fn reads_listings() {
+        let body = "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                    <Name>b</Name><IsTruncated>true</IsTruncated>\
+                    <Contents><Key>a%2Fb.csv</Key><Size>10</Size><ETag>&quot;e&quot;</ETag></Contents>\
+                    <Contents><Key>c.csv</Key><Size>0</Size></Contents>\
+                    <CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>\
+                    <NextContinuationToken>tok/=</NextContinuationToken></ListBucketResult>";
+        let listing = parse_listing(body).unwrap();
+        assert_eq!(listing.objects.len(), 2);
+        assert_eq!(
+            (listing.objects[0].key.as_str(), listing.objects[0].size.as_str()),
+            ("a%2Fb.csv", "10")
+        );
+        assert_eq!(listing.common_prefixes, vec!["dir/"]);
+        assert_eq!(listing.continuation_token, "tok/=");
+        assert_eq!(
+            parse_listing("<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>"),
+            None
+        );
+        assert_eq!(parse_listing("<ListBucketResult/>").unwrap(), Listing::default());
+    }
+}

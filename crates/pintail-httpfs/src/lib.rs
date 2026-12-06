@@ -2,8 +2,10 @@
 // `HTTPFileHandle`), and cpp-baseline-httpfs/src/http/http_settings.cpp, at the commit ../cpp-baseline pins
 // (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
-//! The remote file systems of PintailDB (docs/OBJECT_STORAGE_DESIGN.md §4.2), a port of the C++ baseline's `httpfs` extension.
-//! This step has [`HttpFileSystem`]: `http://` and `https://` files, read-only. A file is opened with a HEAD request
+//! The remote file systems of PintailDB (docs/OBJECT_STORAGE_DESIGN.md §4.2), a port of the C++ baseline's `httpfs` extension:
+//! [`HttpFileSystem`] here, and [`s3::S3FileSystem`] (`s3://`, `gs://`, `r2://`, ...) in `s3`, both read-only so far.
+//!
+//! [`HttpFileSystem`] reads `http://` and `https://` files. A file is opened with a HEAD request
 //! for its size, ETag and last-modified time (a ranged GET of its first bytes where HEAD is refused), and read with
 //! range requests; a server that answers a range with the whole file has it kept, and served from memory after.
 //!
@@ -12,6 +14,7 @@
 //! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
+pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
 pub mod test_server;
@@ -21,55 +24,118 @@ use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
 use pintail_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
 use pintail_common::{Error, ErrorKind, Result};
+pub use s3::S3FileSystem;
 pub use status::status_message;
 
-/// `HTTPSettings::Register`: the settings of the extension, with their types, defaults and descriptions, in the order
-/// C++ registers them. Those this crate reads are marked in [`HttpFileSystem::params`].
-pub const SETTINGS: &[(&str, &str, &str, &str)] = &[
-    (
+/// A setting of the extension: its name, type, default (`None` for NULL) and description.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting {
+    pub name: &'static str,
+    pub ty: &'static str,
+    pub default: Option<&'static str>,
+    pub description: &'static str,
+}
+
+const fn setting(
+    name: &'static str,
+    ty: &'static str,
+    default: Option<&'static str>,
+    description: &'static str,
+) -> Setting {
+    Setting {
+        name,
+        ty,
+        default,
+        description,
+    }
+}
+
+/// `HTTPSettings::Register` and `S3Settings::Register`: the settings of the extension, in the order C++ registers
+/// them. Those this crate reads are marked in [`HttpFileSystem::params`] and `s3::auth`; the S3 settings it has no
+/// use for yet (the uploader's, `s3_list_concurrency`, ...) come with the steps that use them.
+pub const SETTINGS: &[Setting] = &[
+    setting(
         "http_timeout",
         "UBIGINT",
-        "30",
+        Some("30"),
         "HTTP timeout read/write/connection/retry (in seconds)",
     ),
-    ("http_retries", "UBIGINT", "3", "HTTP retries on I/O error"),
-    ("http_retry_wait_ms", "UBIGINT", "100", "Time between retries"),
-    (
+    setting("http_retries", "UBIGINT", Some("3"), "HTTP retries on I/O error"),
+    setting("http_retry_wait_ms", "UBIGINT", Some("100"), "Time between retries"),
+    setting(
         "http_retry_backoff",
         "FLOAT",
-        "4.0",
+        Some("4.0"),
         "Backoff factor for exponentially increasing retry wait time",
     ),
-    (
+    setting(
         "http_keep_alive",
         "BOOLEAN",
-        "true",
+        Some("true"),
         "Keep alive connections. Setting this to false can help when running into connection failures",
     ),
-    ("force_download", "BOOLEAN", "false", "Forces upfront download of file"),
-    (
+    setting(
+        "force_download",
+        "BOOLEAN",
+        Some("false"),
+        "Forces upfront download of file",
+    ),
+    setting(
         "auto_fallback_to_full_download",
         "BOOLEAN",
-        "true",
+        Some("true"),
         "Allows automatically falling back to full file downloads when possible.",
     ),
-    (
+    setting(
         "allow_asterisks_in_http_paths",
         "BOOLEAN",
-        "false",
+        Some("false"),
         "Allow '*' character in URLs users can query",
     ),
-    (
+    setting(
         "enable_server_cert_verification",
         "BOOLEAN",
-        "false",
+        Some("false"),
         "Enable server side certificate verification.",
     ),
-    (
+    setting(
         "ca_cert_file",
         "VARCHAR",
-        "",
+        Some(""),
         "Path to a custom certificate file for self-signed certificates.",
+    ),
+    setting("s3_region", "VARCHAR", None, "S3 Region"),
+    setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
+    setting("s3_secret_access_key", "VARCHAR", None, "S3 Access Key"),
+    setting("s3_session_token", "VARCHAR", None, "S3 Session Token"),
+    setting("s3_endpoint", "VARCHAR", None, "S3 Endpoint"),
+    setting("s3_url_style", "VARCHAR", Some("vhost"), "S3 URL style"),
+    setting("s3_use_ssl", "BOOLEAN", Some("true"), "S3 use SSL"),
+    setting(
+        "s3_use_global_endpoint",
+        "BOOLEAN",
+        Some("false"),
+        "Address S3 buckets of unknown region through s3.amazonaws.com, which routes to their region and reports a \
+         wrong region in a way a browser can read",
+    ),
+    setting("s3_kms_key_id", "VARCHAR", None, "S3 KMS Key ID"),
+    setting(
+        "s3_url_compatibility_mode",
+        "BOOLEAN",
+        Some("false"),
+        "Disable Globs and Query Parameters on S3 URLs",
+    ),
+    setting(
+        "s3_requester_pays",
+        "BOOLEAN",
+        Some("false"),
+        "S3 use requester pays mode",
+    ),
+    setting(
+        "gcs_user_project",
+        "VARCHAR",
+        None,
+        "GCS billing project for Requester Pays",
     ),
 ];
 

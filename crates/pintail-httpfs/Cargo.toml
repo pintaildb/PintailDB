@@ -1,6 +1,6 @@
 [package]
 name = "pintail-httpfs"
-description = "HTTP(S) and, later, S3 file systems for PintailDB: a port of the C++ baseline's httpfs extension"
+description = "HTTP(S) and S3 file systems for PintailDB: a port of the C++ baseline's httpfs extension"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,6 +18,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls-pki-types = { version = "1.10", features = ["std"] }
 webpki-roots = "1"
 httpdate = "1"
+# SHA-256 and HMAC for S3's signatures; already in the build through rustls
+ring.workspace = true
 
 [features]
 # a small HTTP server for tests, of this crate and of those that use it
