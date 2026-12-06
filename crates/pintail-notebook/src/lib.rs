@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 pub mod explore;
 pub mod kernel;
 mod location;
+mod named;
 pub mod notebooks;
 pub mod state;
 mod upload;
@@ -895,6 +896,10 @@ struct RunRequest {
     rows: Option<usize>,
     /// the page's name for this run, to stop it by (`/api/cancel`)
     run: Option<String>,
+    /// the cell's name: its last statement, a query, is kept as a temporary view of that name too ([`named`])
+    view: Option<String>,
+    /// the view an earlier name of the cell made, dropped first
+    forget: Option<String>,
 }
 
 /// `POST /api/run` with `{"sql": ..., "rows": n}`: runs the SQL and answers with the first rows of the last
@@ -903,30 +908,59 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     if request.sql.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "there is no SQL to run");
     }
+    if let Some(name) = &request.view
+        && let Err(message) = named::check_name(name)
+    {
+        return error(StatusCode::BAD_REQUEST, &message);
+    }
     let rows = request.rows.unwrap_or(PAGE_ROWS);
     let sql = request.sql;
+    let view = request.view.clone();
     let worker = app.clone();
     let ran = {
         let sql = sql.clone();
         tokio::task::spawn_blocking(move || {
-            let page = worker.kernel.run_as(&sql, rows, request.run.as_deref())?;
             // whether the rows are a query's, which can be charted, exported and planned again, or a statement's
             // (`Count`, `Success`)
-            let query = explore::last_statement(&worker.database, &sql).is_ok_and(|s| explore::is_query(&s));
-            Ok((page, query))
+            let last = explore::last_statement(&worker.database, &sql).ok();
+            let query = last.as_deref().is_some_and(explore::is_query);
+            // a named cell whose last statement is a query makes its view too; another runs as it is
+            let script = match (&request.view, &last) {
+                (Some(name), Some(last)) if query => named::Script::new(&sql, last, name, request.forget.as_deref()),
+                (None, _) => request
+                    .forget
+                    .as_deref()
+                    .and_then(|old| named::Script::forgetting(&sql, old)),
+                _ => None,
+            };
+            let text = script.as_ref().map_or(sql.as_str(), |s| s.text.as_str());
+            match worker.kernel.run_as(text, rows, request.run.as_deref()) {
+                Ok(page) => Ok((page, query, script.is_some() && request.view.is_some())),
+                Err(failure) => Err((failure, script)),
+            }
         })
         .await
     };
     match ran {
-        Ok(Ok((page, query))) => {
+        Ok(Ok((page, query, viewed))) => {
             let mut response = arrow_response(&page);
-            response.headers_mut().insert(
+            let headers = response.headers_mut();
+            headers.insert(
                 "x-query",
                 HeaderValue::from_static(if query { "true" } else { "false" }),
             );
+            if viewed && let Some(Ok(name)) = view.as_deref().map(HeaderValue::from_str) {
+                headers.insert("x-view", name);
+            }
             response
         }
-        Ok(Err(failure)) => failure_response(Ok(Err(failure)), Some(&sql)),
+        Ok(Err((Failure::Sql(e), Some(script)))) => {
+            let located = location::locate(&e.message, &script.text).map(|l| script.locate_in_cell(l, &sql));
+            // a place only in the script (no place in the cell) isn't shown: its lines are the script's
+            let shown = located.is_some().then_some(sql.as_str());
+            sql_error_at(&e, located, shown)
+        }
+        Ok(Err((failure, _))) => failure_response(Ok(Err(failure)), Some(&sql)),
         Err(e) => failure_response(Err(e), Some(&sql)),
     }
 }
@@ -1021,6 +1055,11 @@ fn arrow_response(page: &Page) -> Response {
 /// lines the shell shows, as the editor marks the place instead.
 fn sql_error(e: &pintail::Error, sql: Option<&str>) -> Response {
     let located = sql.and_then(|sql| location::locate(&e.message, sql));
+    sql_error_at(e, located, sql)
+}
+
+/// [`sql_error`] with its place in the SQL found already.
+fn sql_error_at(e: &pintail::Error, located: Option<location::Located>, sql: Option<&str>) -> Response {
     let message = match &located {
         Some(l) => l.message.as_str(),
         // the place is in SQL the page didn't write: leave out the lines that show it

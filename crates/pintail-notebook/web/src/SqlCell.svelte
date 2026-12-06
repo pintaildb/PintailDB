@@ -8,7 +8,9 @@
   import { ApiError, cancel, explain, exportResult, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { remember } from './history';
-  import { cleanView, newId } from './notebook';
+  import { cellName, cleanView, newId } from './notebook';
+  import { setCellView } from './catalog.svelte';
+  import { columnOf } from './format';
   import { busy, inTurn } from './turns';
 
   interface Props {
@@ -31,8 +33,12 @@
     /** the tab and chart picked, as the file keeps them; read when the cell is made */
     view?: CellView;
     onview?: (view: CellView | undefined) => void;
+    /** the cell's name, which later cells read its rows by; whether another cell has a name already */
+    name?: string;
+    onname?: (name: string | undefined) => void;
+    nameTaken?: (name: string) => boolean;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -82,6 +88,36 @@
     document.getElementById(`tab-${uid}-${tab}`)?.focus();
   }
   let chartSpec = $state<ChartSpec | null>(opened?.chart ?? null);
+
+  // The name: edited in place in the header. The view the server made for it last, which a new name drops.
+  let madeAs: string | null = null;
+  let naming = $state(false);
+  let nameDraft = $state('');
+  let nameProblem = $state<string | null>(null);
+  let nameInput = $state<HTMLInputElement>();
+  async function editName() {
+    nameDraft = name ?? '';
+    nameProblem = null;
+    naming = true;
+    await tick();
+    nameInput?.select();
+  }
+  function commitName(): boolean {
+    const draft = nameDraft.trim();
+    if (!draft) {
+      naming = false;
+      if (name) onname?.(undefined);
+      return true;
+    }
+    const problem = cellName(draft) ?? (draft.toLowerCase() !== name?.toLowerCase() && nameTaken?.(draft) ? 'Another cell has this name' : null);
+    if (problem) {
+      nameProblem = problem;
+      return false;
+    }
+    naming = false;
+    if (draft !== name) onname?.(draft);
+    return true;
+  }
   /** Shows a tab, and tells the notebook, which keeps it in the file. */
   function pickTab(next: typeof tab) {
     if (next === tab) return;
@@ -220,7 +256,7 @@
         started = Date.now();
         now = started;
         cell = { kind: 'running', started };
-        return runSql(sql, id);
+        return runSql(sql, id, undefined, { view: name, forget: madeAs !== (name ?? null) ? madeAs : null });
       });
       if (outcome === null) {
         cell = { kind: 'cancelled', elapsedMs: null };
@@ -229,6 +265,12 @@
       if (outcome.ok) {
         const p = outcome.page;
         cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, sql, query: p.query };
+        // the view the run made, for the editors to complete; or the one dropped as the cell lost its name
+        if (p.view || (madeAs && madeAs !== (name ?? null))) {
+          const columns = p.view ? p.table.schema.fields.map((f) => ({ name: f.name, type: columnOf(f).type })) : [];
+          setCellView(p.view, columns, madeAs);
+          madeAs = p.view;
+        }
         // a statement is remembered by what it did ("10,066 rows changed"), not by the one row that says so
         const summary = p.query ? null : statementSummary(p.table);
         remember({
@@ -439,6 +481,43 @@
         title={foldOutput ? 'Show the result' : 'Fold the result away (the line of rows and time stays)'}
         onclick={() => onfold?.('output', !foldOutput)}><svg class="chev" class:shut={foldOutput} viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>Result</button>
     {/if}
+    {#if naming}
+      <span class="naming">
+        <input
+          bind:this={nameInput}
+          bind:value={nameDraft}
+          class:bad={!!nameProblem}
+          aria-label="Name of the cell's result"
+          aria-invalid={!!nameProblem}
+          aria-describedby={nameProblem ? `name-problem-${uid}` : undefined}
+          placeholder="name"
+          spellcheck="false"
+          autocomplete="off"
+          oninput={() => (nameProblem = null)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitName();
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              naming = false;
+            }
+          }}
+          onblur={() => {
+            if (!commitName()) naming = false;
+          }} />
+        {#if nameProblem}<span class="problem" id="name-problem-{uid}" role="alert">{nameProblem}</span>{/if}
+      </span>
+    {:else}
+      <button
+        type="button"
+        class="name"
+        class:set={!!name}
+        onclick={editName}
+        aria-label={name ? `Rename ${name}` : 'Name the result'}
+        title={name ? `Later cells read this result with FROM ${name} (a temporary view of its last query). Click to rename; empty takes the name away` : 'Name the result, so later cells read it with FROM name'}>{#if name}<span class="as">as</span> {name}{:else}+ name{/if}</button>
+    {/if}
     {#if count !== null && ranAt !== null}
       <span class="count" title="Run {count} of this page">Ran {clockTime.format(ranAt)}</span>
     {/if}
@@ -577,6 +656,15 @@
   .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: light-dark(#ffffff, #0b0c0c); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
   .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
+  .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12px var(--mono); padding: 1px 8px; border-radius: 999px; cursor: pointer; }
+  .name:hover { color: var(--ink); border-color: var(--mute); }
+  .name.set { border-style: solid; color: var(--ink); background: var(--panel); }
+  .name .as { color: var(--mute); font-family: Inter, system-ui, sans-serif; }
+  .name:focus-visible, .naming input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .naming { display: inline-flex; align-items: center; gap: 6px; }
+  .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
+  .naming input.bad { border-color: var(--err); }
+  .naming .problem { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
   /* scrolled to after a run with a few rows of the result under it */

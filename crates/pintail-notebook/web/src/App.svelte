@@ -1175,6 +1175,12 @@
                 cell.view = v;
                 changed();
               }}
+              name={cell.name}
+              onname={(n) => {
+                cell.name = n;
+                changed();
+              }}
+              nameTaken={(n) => cells.some((c) => c.id !== cell.id && c.name?.toLowerCase() === n.toLowerCase())}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow

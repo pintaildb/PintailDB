@@ -98,6 +98,28 @@ pub fn locate(message: &str, sql: &str) -> Option<Located> {
     })
 }
 
+/// The line and column (from 1, the column in characters) of `offset`, in UTF-16 units from the start of `sql`; lines
+/// end at \n, \r\n or a lone \r, as the engine counts them.
+pub fn line_and_column(sql: &str, offset: usize) -> (usize, usize) {
+    let mut line = 1;
+    let mut column = 1;
+    let mut at = 0;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if at >= offset {
+            break;
+        }
+        at += c.len_utf16();
+        if c == '\n' || (c == '\r' && chars.peek() != Some(&'\n')) {
+            line += 1;
+            column = 1;
+        } else if c != '\r' {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
 /// The columns `c` takes where the engine shows a line of SQL under its error.
 fn char_width(c: char) -> usize {
     let mut buffer = [0u8; 4];

@@ -41,6 +41,9 @@ pub struct Cell {
     /// as it was written; left out when the result shows as it does by default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<serde_json::Map<String, serde_json::Value>>,
+    /// a SQL cell's name, which a later cell reads its rows by (a temporary view); left out when it has none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The parts of a cell folded away: its source, its output (a SQL cell's result).
@@ -424,6 +427,7 @@ mod tests {
                 source: source.into(),
                 collapsed: Collapsed::default(),
                 view: None,
+                name: None,
             }],
         }
     }
@@ -522,6 +526,7 @@ mod tests {
         assert_eq!(kept["tab"], "chart");
         assert_eq!(kept["chart"]["y"][0], 1);
         assert_eq!(read.cells[1].view, None);
+        assert_eq!(read.cells[0].name, None);
         let written = serde_json::to_string(&read).unwrap();
         assert_eq!(written.matches("\"view\"").count(), 1, "{written}");
         // a view that isn't an object is not a notebook file
@@ -529,5 +534,16 @@ mod tests {
             parse(br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"sql","source":"","view":"chart"}]}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_name_is_kept_and_left_out_when_none() {
+        let read = parse(
+            br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"sql","source":"SELECT 1","name":"base"},{"id":"b","kind":"sql","source":"SELECT 2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(read.cells[0].name.as_deref(), Some("base"));
+        let written = serde_json::to_string(&read).unwrap();
+        assert_eq!(written.matches("\"name\"").count(), 1, "{written}");
     }
 }

@@ -19,13 +19,22 @@ export function toFile(cells: NotebookCell[], database: string | null = null): N
   return {
     format: 'pintail-notebook/1',
     database,
-    cells: cells.map(({ id, kind, source, collapsed, view }) => {
+    cells: cells.map(({ id, kind, source, collapsed, view, name }) => {
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
       const shown = kind === 'sql' ? cleanView(view) : null;
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}) };
+      const named = kind === 'sql' && name && cellName(name) === null ? { name } : {};
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named };
     }),
   };
+}
+
+/** Why `name` can't name a cell (null when it can): a plain SQL name, as the server takes. */
+export function cellName(name: string): string | null {
+  if (!name) return 'A name is needed';
+  if (name.length > 63) return 'At most 63 characters';
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return 'Letters, digits and _, not starting with a digit';
+  return null;
 }
 
 const AGGREGATES = ['none', 'sum', 'avg', 'count', 'min', 'max'];

@@ -5,6 +5,8 @@
   // ask for more forever: then each scroll asks for one page at most, and a button for the next.
   import type { Table } from 'apache-arrow';
   import { columnOf, real, type Column } from './format';
+  import ColumnProfile from './ColumnProfile.svelte';
+  import { markdownTable, tsv } from './copy';
 
   interface Props {
     table: Table;
@@ -162,6 +164,9 @@
       return d === 0 ? a - b : d * by;
     });
   });
+  // the column whose profile shows under the table
+  let profiled = $state<number | null>(null);
+
   // Filtering, in the page too: the rows loaded whose text has the words typed in it, in any column or the one
   // picked; case aside, NULL never matches. The typing settles for a moment before the rows are looked through.
   let filterTyped = $state('');
@@ -219,7 +224,8 @@
   let customWidths = $state<Record<string, number>>({});
   function measure(ci: number, rows: number, most: number): number {
     const c = columns[ci];
-    let longest = Math.max(c.name.length + (sort?.column === ci ? 2 : 0), c.type.length * 0.85);
+    // the name, the sort arrow, and the profile button beside it
+    let longest = Math.max(c.name.length + (sort?.column === ci ? 2 : 0), c.type.length * 0.85) + 3;
     for (let r = 0; r < rows; r++) longest = Math.max(longest, (shown(ci, r) ?? 'NULL').length);
     return Math.round(Math.min(most, Math.max(72, longest * 7.6 + 26)));
   }
@@ -244,13 +250,88 @@
   // The cell picked with a click or the arrows (its place, not its row of the result): ⌘C copies its value, Enter
   // opens it in full under the table.
   let selected = $state<{ at: number; column: number } | null>(null);
+  // the other corner of a range picked with Shift (a click, or the arrows); null: the one cell
+  let extent = $state<{ at: number; column: number } | null>(null);
   let opened = $state(false);
   let copied = $state(false);
   let grid = $state<HTMLDivElement>();
   const picked = $derived(selected && selected.at < shownCount && selected.column < columns.length ? selected : null);
   function pick(at: number, column: number) {
     selected = { at, column };
+    extent = null;
     reveal(at, column);
+  }
+  function extend(at: number, column: number) {
+    if (!picked) return pick(at, column);
+    extent = { at, column };
+    reveal(at, column);
+  }
+  /** The range picked, corners in order; null for one cell or none. */
+  const range = $derived.by(() => {
+    if (!picked || !extent || extent.at >= shownCount || extent.column >= columns.length) return null;
+    if (extent.at === picked.at && extent.column === picked.column) return null;
+    return {
+      top: Math.min(picked.at, extent.at),
+      bottom: Math.max(picked.at, extent.at),
+      left: Math.min(picked.column, extent.column),
+      right: Math.max(picked.column, extent.column),
+    };
+  });
+  const inRange = (at: number, column: number) =>
+    !!range && at >= range.top && at <= range.bottom && column >= range.left && column <= range.right;
+  /** The values of places `top` to `bottom` and columns `left` to `right`: rows of text, NULL as null. */
+  function block(top: number, bottom: number, left: number, right: number): (string | null)[][] {
+    const out: (string | null)[][] = [];
+    for (let at = top; at <= bottom; at++) {
+      const r = rowAt(at);
+      const row: (string | null)[] = [];
+      for (let c = left; c <= right; c++) row.push(valueOf(c, r));
+      out.push(row);
+    }
+    return out;
+  }
+  // the most rows Copy table puts on the clipboard
+  const MAX_COPY_ROWS = 100_000;
+  let copyNote = $state<string | null>(null);
+  let copyMenu = $state<HTMLDetailsElement>();
+  async function copyText(text: string, note: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copyNote = note;
+    } catch {
+      copyNote = "The browser didn't allow the copy";
+    }
+    setTimeout(() => (copyNote = null), 2000);
+  }
+  // the Copy menu closes on a click elsewhere or Escape
+  $effect(() => {
+    const menu = copyMenu;
+    if (!menu) return;
+    const away = (e: Event) => {
+      if (menu.open && !menu.contains(e.target as Node)) menu.open = false;
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && menu.open) {
+        e.stopPropagation();
+        menu.open = false;
+      }
+    };
+    window.addEventListener('pointerdown', away);
+    menu.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('pointerdown', away);
+      menu.removeEventListener('keydown', key);
+    };
+  });
+  /** Copies the rows shown (sorted and filtered as they are), with the column names, as TSV or a Markdown table. */
+  function copyTable(as: 'tsv' | 'markdown') {
+    if (copyMenu) copyMenu.open = false;
+    const n = Math.min(shownCount, MAX_COPY_ROWS);
+    const names = columns.map((c) => c.name);
+    const rows = block(0, n - 1, 0, columns.length - 1);
+    const text = as === 'tsv' ? tsv([names, ...rows]) : markdownTable(names, rows);
+    const cut = shownCount > n ? ` (the first ${fmt.format(n)})` : '';
+    copyText(text, `Copied ${fmt.format(n)} ${n === 1 ? 'row' : 'rows'}${cut} as ${as === 'tsv' ? 'tab-separated text' : 'a Markdown table'}`);
   }
   /** Scrolls the grid so a cell is in view, below the head and right of the row numbers. */
   function reveal(at: number, column: number) {
@@ -267,6 +348,11 @@
   }
   async function copy() {
     if (!picked) return;
+    if (range) {
+      const rows = block(range.top, range.bottom, range.left, range.right);
+      copyText(tsv(rows), `Copied ${rows.length} × ${range.right - range.left + 1} cells`);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(valueOf(picked.column, rowAt(picked.at)) ?? '');
       copied = true;
@@ -289,13 +375,17 @@
     if (move[e.key]) {
       e.preventDefault();
       const [dr, dc] = move[e.key];
-      pick(Math.max(0, Math.min(shownCount - 1, at + dr)), Math.max(0, Math.min(columns.length - 1, column + dc)));
+      const from = e.shiftKey && extent ? extent : { at, column };
+      const to = [Math.max(0, Math.min(shownCount - 1, from.at + dr)), Math.max(0, Math.min(columns.length - 1, from.column + dc))] as const;
+      if (e.shiftKey) extend(...to);
+      else pick(...to);
     } else if (e.key === 'Enter') {
       e.preventDefault();
       opened = true;
     } else if (e.key === 'Escape') {
       e.preventDefault();
       if (opened) opened = false;
+      else if (extent) extent = null;
       else selected = null;
     }
   }
@@ -394,7 +484,9 @@
 </script>
 
 <div class="wrap">
-{#if rowCount > 1 || filtering}
+{#if rowCount > 0}
+  <div class="bar">
+  {#if rowCount > 1 || filtering}
   <div class="filter" role="search">
     <input
       type="search"
@@ -416,6 +508,18 @@
       <option value={-1}>any column</option>
       {#each columns as c, i (i)}<option value={i}>{c.name}</option>{/each}
     </select>
+  </div>
+  {/if}
+  <span class="sp"></span>
+  {#if copyNote}<span class="copied" role="status">{copyNote}</span>{/if}
+  <details class="copy" bind:this={copyMenu}>
+    <summary>Copy</summary>
+    <div class="menu">
+      <button type="button" onclick={() => copyTable('tsv')}>Table as tab-separated text</button>
+      <button type="button" onclick={() => copyTable('markdown')}>Table as Markdown</button>
+      <p>The {filtering ? 'rows the filter keeps' : done ? 'rows' : 'rows loaded so far'}, with the column names{shownCount > MAX_COPY_ROWS ? `; the first ${fmt.format(MAX_COPY_ROWS)}` : ''}. Shift+click or Shift+arrows pick a range of cells; ⌘/Ctrl+C copies it.</p>
+    </div>
+  </details>
   </div>
 {/if}
 <div class="frame">
@@ -450,6 +554,14 @@
             onclick={() => sortBy(ci)}>
             <span class="name">{#if sorted !== 'none'}<span class="arrow" aria-hidden="true">{sorted === 'ascending' ? '↑' : '↓'}</span>{/if}{c.name}</span><span class="type">{c.type}</span>
           </button>
+          <button
+            type="button"
+            class="prof"
+            class:on={profiled === ci}
+            aria-label="Profile of {c.name}"
+            aria-pressed={profiled === ci}
+            title="Profile: NULLs, distinct values, min, max, how the values spread"
+            onclick={() => (profiled = profiled === ci ? null : ci)}><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M1.5 11V7M4.5 11V3M7.5 11V5.5M10.5 11V8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg></button>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="grip"
@@ -479,11 +591,16 @@
               class:right={c.numeric}
               class:null={value === null}
               class:picked={on}
+              class:inrange={inRange(at, ci)}
               style:width="{widths[ci]}px"
               role="cell"
               aria-colindex={ci + 2}
               title={c.full || c.decimal ? fullText(ci, r) : (value ?? 'NULL')}
-              onclick={() => pick(at, ci)}
+              onmousedown={(e) => {
+                // Shift picks a range of cells, not the text of the page
+                if (e.shiftKey) e.preventDefault();
+              }}
+              onclick={(e) => (e.shiftKey ? extend(at, ci) : pick(at, ci))}
               ondblclick={() => ((selected = { at, column: ci }), (opened = true))}>
               {value ?? 'NULL'}
             </div>
@@ -531,10 +648,19 @@
 {/if}
 {#if picked}
   <div class="more pick" aria-live="polite">
-    {#if copied}Copied.{:else}{columns[picked.column].name}, row {fmt.format(rowAt(picked.at) + 1)} · ⌘/Ctrl+C copies · Enter opens · Esc{/if}
+    {#if copied}Copied.{:else if range}{range.bottom - range.top + 1} {range.bottom === range.top ? 'row' : 'rows'} × {range.right - range.left + 1} {range.right === range.left ? 'column' : 'columns'} · ⌘/Ctrl+C copies them, tab-separated · Esc{:else}{columns[picked.column].name}, row {fmt.format(rowAt(picked.at) + 1)} · ⌘/Ctrl+C copies · Shift+click picks a range · Enter opens · Esc{/if}
   </div>
 {/if}
-{#if picked && opened}
+{#if profiled !== null && profiled < columns.length}
+  <ColumnProfile
+    {table}
+    ci={profiled}
+    column={columns[profiled]}
+    rows={filtering ? order : null}
+    of={filtering ? `of the ${fmt.format(shownCount)} rows the filter keeps` : done ? `of all ${fmt.format(rowCount)} rows` : `of the ${fmt.format(rowCount)} rows loaded so far`}
+    onclose={() => (profiled = null)} />
+{/if}
+{#if picked && opened && !range}
   <div class="value" role="region" aria-label="The value of {columns[picked.column].name}, row {rowAt(picked.at) + 1}">
     <div class="vhead">
       <b>{columns[picked.column].name}</b><span class="type">{columns[picked.column].type}</span><span>row {fmt.format(rowAt(picked.at) + 1)}</span>
@@ -556,7 +682,26 @@
 
 <style>
   .wrap { width: fit-content; max-width: 100%; min-width: min(100%, 420px); }
-  .filter { display: flex; gap: 6px; margin-bottom: 6px; }
+  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
+  .bar .sp { flex: 1; }
+  .copied { color: var(--mute); font-size: 12.5px; }
+  .copy { position: relative; }
+  .copy summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: 500 13px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); white-space: nowrap; }
+  .copy summary::-webkit-details-marker { display: none; }
+  .copy summary::after { content: ' ▾'; color: var(--mute); }
+  .copy summary:hover { border-color: var(--ink); }
+  .copy summary:focus-visible, .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .copy[open] { z-index: 6; }
+  .copy .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 260px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
+  .copy .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  .copy .menu button:hover { background: var(--active); }
+  .copy .menu p { margin: 4px 10px; font-size: 11.5px; color: var(--mute); }
+  .prof { position: absolute; top: 5px; right: 8px; z-index: 1; width: 18px; height: 18px; display: grid; place-items: center; border: 0; border-radius: 4px; padding: 0; background: none; color: var(--mute); opacity: 0.45; cursor: pointer; }
+  .th:hover .prof, .prof:focus-visible { opacity: 1; }
+  .prof:hover { background: var(--active); color: var(--ink); }
+  .prof.on { opacity: 1; color: var(--cell-on-bar); }
+  .td.inrange { background: var(--cell-on-tint); }
+  .filter { display: flex; gap: 6px; flex: 1; min-width: 240px; }
   .filter input { flex: 1; min-width: 0; max-width: 320px; font: 13px Inter, system-ui, sans-serif; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
   .filter select { font: 13px Inter, system-ui, sans-serif; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); max-width: 180px; }
   .filter input:focus-visible, .filter select:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
@@ -570,7 +715,7 @@
   .row:hover { background: var(--active); }
   .th, .td, .num { flex: none; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .th { position: relative; padding: 0; border-right: 1px solid var(--line); }
-  .sortby { all: unset; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; width: 100%; height: 100%; padding: 0 10px; cursor: pointer; }
+  .sortby { all: unset; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; width: 100%; height: 100%; padding: 0 28px 0 10px; cursor: pointer; }
   .th.right .sortby { align-items: flex-end; }
   .sortby:hover .name { text-decoration: underline; text-decoration-color: var(--mute); }
   .sortby:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }

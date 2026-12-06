@@ -62,6 +62,14 @@ its Stop takes it out of the line without touching the query that runs. Run all 
 Run all stops at a cell that fails, it says which and moves to that cell. Closing or reloading the page stops its
 queries.
 
+**+ name** in a SQL cell's header names its result: later cells read its rows with `FROM name`, as a table, and
+the editor completes the name and its columns. The cell's last statement, a query, becomes a temporary view of that
+name when the cell runs, after the statements before it (so it may read a table they made). A view runs its query
+again each time it is read, so `random()` or `now()` give new values there. Run the named cell before the cells that
+read it (Run all runs them in order). Renaming the cell, or taking its name away (empty), drops the old view at its
+next run. Names are letters, digits and `_`, not starting with a digit, and one cell each. The Tables list shows the
+views under `temp.main`. The notebook file keeps the names.
+
 An error underlines its place in the cell and says the line and column. When it names what you may have meant
 ("Candidate bindings", "Did you mean"), a **Use** button puts that name in place of the one it didn't know. A cell
 edited since it ran says so, with **Run again**.
@@ -77,11 +85,18 @@ or the one picked beside it; NULL never matches. Like the sort, it looks through
 line under the table says how many of them match, with **Load more** while the result has more rows. Escape clears
 it.
 
+The small bars beside a column's name open its **profile** under the table: how many rows, NULLs and distinct values,
+the smallest and largest, the mean of numbers, and how the values spread: a histogram of 20 bars for numbers with many
+values, else the commonest values with their counts. It is of the rows loaded (or those the filter keeps).
+
 Click a column's name to sort by it, again to reverse, a third time for the result's order. The sort is of the rows
 loaded in the page (all of them once the result is done; the line under the table says which), NULL last; the
 row numbers stay the result's. Drag the right edge of a column's header to make it wider or narrower, double-click
 it to fit the values. Click a value to pick it: the arrows move, Ctrl/⌘+C copies the value in full, Enter (or a
-double-click) opens it under the table, with JSON pretty-printed; Escape closes it.
+double-click) opens it under the table, with JSON pretty-printed; Escape closes it. Shift+click, or Shift and the
+arrows, pick a range of cells, which Ctrl/⌘+C copies as tab-separated text (it pastes into a spreadsheet as cells;
+a value with a tab, a line break or a quote is quoted, NULL is empty). **Copy** above the table copies every row shown,
+with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows).
 
 Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
@@ -165,7 +180,7 @@ A `.pnb` file is JSON:
   "database": "sales.db",
   "cells": [
     { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
-    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t",
+    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t", "name": "daily",
       "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } }
   ]
 }
@@ -177,7 +192,7 @@ database open; a banner says so, and **Use this database** changes it to the ope
 the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
 is, and older files without it open unfolded. A cell's `view` is the tab and chart it shows (see Results): columns by
 their place in the result, and `of` the column names they were picked for. It is left out when the cell shows its
-table as it does at first.
+table as it does at first. A cell's `name` is the name later cells read its result by.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
 header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your

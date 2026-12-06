@@ -143,6 +143,8 @@ export interface Page {
   elapsedMs: number;
   /** whether the rows are a query's (which can be charted, exported and planned again) or a statement's */
   query: boolean;
+  /** the view a named cell made, which later cells read its rows by */
+  view: string | null;
 }
 
 export type Outcome = { ok: true; page: Page } | { ok: false; error: SqlError };
@@ -161,6 +163,7 @@ async function outcome(response: Response): Promise<Outcome> {
       done: response.headers.get('x-done') === 'true',
       elapsedMs: Number(response.headers.get('x-elapsed-ms') ?? 0),
       query: response.headers.get('x-query') !== 'false',
+      view: response.headers.get('x-view') || null,
     },
   };
 }
@@ -169,13 +172,13 @@ async function outcome(response: Response): Promise<Outcome> {
 const active = new Set<string>();
 
 /** Runs a cell's SQL as run `runId` (which `cancel` stops it by); answers with its first `rows` rows or its error. */
-export async function run(sql: string, runId: string, rows = 2000): Promise<Outcome> {
+export async function run(sql: string, runId: string, rows = 2000, named: { view?: string | null; forget?: string | null } = {}): Promise<Outcome> {
   active.add(runId);
   try {
     const response = await send('/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sql, rows, run: runId }),
+      body: JSON.stringify({ sql, rows, run: runId, view: named.view || undefined, forget: named.forget || undefined }),
     });
     return await outcome(response);
   } finally {
@@ -225,6 +228,8 @@ export interface NotebookCell {
   collapsed?: { source?: boolean; output?: boolean };
   /** how a SQL cell's result shows: the tab open (Table when missing), the chart picked (suggested when missing) */
   view?: CellView;
+  /** a SQL cell's name: its rows are a temporary view of that name for later cells */
+  name?: string;
 }
 
 export interface CellView {

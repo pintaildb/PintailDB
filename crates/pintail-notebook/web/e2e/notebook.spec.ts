@@ -348,17 +348,17 @@ test('the loaded rows sort by a header, a column widens by its edge, a value is 
   const header = (name: string) => grid.getByRole('columnheader', { name: new RegExp(name) });
 
   // sort: up, down, back; NULL stays last; the row numbers are the result's
-  await header('fruit').getByRole('button').click();
+  await header('fruit').locator('.sortby').click();
   await expect(header('fruit')).toHaveAttribute('aria-sort', 'ascending');
   await expect(firstCell(1)).toHaveText('apple');
   await expect(grid.locator('.row').first().locator('.num')).toHaveText('2');
   await expect(first.getByRole('status')).toContainText('Sorted by fruit ↑ in the page, all 3 rows');
-  await header('price').getByRole('button').click();
-  await header('price').getByRole('button').click();
+  await header('price').locator('.sortby').click();
+  await header('price').locator('.sortby').click();
   await expect(header('price')).toHaveAttribute('aria-sort', 'descending');
   await expect(firstCell(2)).toHaveText('3.50');
   await expect(grid.locator('.row').last().locator('.td').nth(2)).toHaveText('NULL');
-  await header('price').getByRole('button').click();
+  await header('price').locator('.sortby').click();
   await expect(header('price')).toHaveAttribute('aria-sort', 'none');
   await expect(firstCell(1)).toHaveText('pear');
 
@@ -841,4 +841,107 @@ test('a data file dropped on the page goes into the notebook folder and a cell r
   await drop('notes.txt', 'hello');
   await expect(page.locator('.toast')).toContainText('Drop a CSV, TSV, Parquet or JSON file');
   await expect(cells).toHaveCount(before + 3);
+});
+
+test('a named cell is read by its name in later cells, and the file keeps the name', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-named');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-named.pnb');
+  const first = cell(page, 0);
+  await first.getByRole('button', { name: 'Name the result' }).click();
+  const input = first.getByRole('textbox', { name: "Name of the cell's result" });
+  // not a plain name: said, and kept for a fix
+  await input.fill('2 bad');
+  await input.press('Enter');
+  await expect(first.getByRole('alert')).toContainText('not starting with a digit');
+  await input.fill('fruit');
+  await input.press('Enter');
+  await expect(first.getByRole('button', { name: 'Rename fruit' })).toBeVisible();
+  await runIn(first, "CREATE OR REPLACE TEMP TABLE basket AS SELECT * FROM (VALUES ('pear', 3), ('fig', 5)) t(name, n);\nSELECT name, n * 2 AS twice FROM basket");
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const second = cell(page, 1);
+  await runIn(second, 'SELECT sum(twice) AS total FROM fruit');
+  await expect(meta(second)).toContainText('1 row');
+  await expect(second.locator('.row .td').first()).toHaveText('16');
+  // the editor offers the name
+  await write(second, 'SELECT * FROM fru');
+  await expect(page.locator('.cm-tooltip-autocomplete')).toContainText('fruit');
+  await page.keyboard.press('Escape');
+  // another cell can't take a name in use
+  await second.getByRole('button', { name: 'Name the result' }).click();
+  await second.getByRole('textbox', { name: "Name of the cell's result" }).fill('FRUIT');
+  await second.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  await expect(second.getByRole('alert')).toHaveText('Another cell has this name');
+  await second.getByRole('textbox', { name: "Name of the cell's result" }).press('Escape');
+
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-named.pnb`;
+  await expect.poll(() => JSON.parse(readFileSync(path, 'utf8')).cells[0].name).toBe('fruit');
+  expect(JSON.parse(readFileSync(path, 'utf8')).cells[1].name).toBeUndefined();
+
+  // renamed and run again: the old name is gone
+  await first.getByRole('button', { name: 'Rename fruit' }).click();
+  await input.fill('fruits');
+  await input.press('Enter');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(first.getByRole('button', { name: 'Stop the query' })).toHaveCount(0);
+  await runIn(second, 'SELECT count(*) FROM fruit');
+  await expect(second.locator('.err')).toContainText('fruit');
+  await runIn(second, 'SELECT count(*) AS n FROM fruits');
+  await expect(second.locator('.row .td').first()).toHaveText('2');
+});
+
+test('a column profile counts NULLs and values, and draws numbers as a histogram', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT range AS n, CASE WHEN range % 4 = 0 THEN NULL WHEN range % 4 = 1 THEN 'one' ELSE 'two' END AS word FROM range(100)");
+  await first.getByRole('button', { name: 'Profile of word' }).click();
+  const word = first.getByRole('region', { name: 'Profile of word' });
+  await expect(word).toContainText('of all 100 rows');
+  await expect(word.locator('.stats')).toContainText('NULL25 (25.0%)');
+  await expect(word.locator('.stats')).toContainText('Distinct2');
+  await expect(word.getByRole('row').first()).toContainText('two50');
+  // another column in its place; numbers with many values make a histogram
+  await first.getByRole('button', { name: 'Profile of n' }).click();
+  const n = first.getByRole('region', { name: 'Profile of n' });
+  await expect(word).toHaveCount(0);
+  await expect(n.locator('.stats')).toContainText('Mean49.5');
+  await expect(n.getByRole('img', { name: /Histogram of n, 20 bars from 0 to 99/ })).toBeVisible();
+  // of the rows a filter keeps
+  await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('one');
+  await expect(n).toContainText('of the 25 rows the filter keeps');
+  await n.getByRole('button', { name: 'Close the profile' }).click();
+  await expect(n).toHaveCount(0);
+});
+
+test('a range of cells copies as tab-separated text, the table as Markdown', async ({ page }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT * FROM (VALUES (1, 'a|b', NULL), (2, 'tab\there', 'x'), (3, 'c', 'y')) t(id, txt, other)");
+  const grid = first.getByRole('table');
+  const at = (row: number, column: number) => grid.locator('.row').nth(row).locator('.td').nth(column);
+  await at(0, 0).click();
+  await at(1, 1).click({ modifiers: ['Shift'] });
+  await expect(first.locator('.pick')).toContainText('2 rows × 2 columns');
+  await expect(grid.locator('.inrange')).toHaveCount(4);
+  await page.keyboard.press('ControlOrMeta+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('1\ta|b\n2\t"tab\there"');
+  // Shift+arrows grow it
+  await page.keyboard.press('Shift+ArrowRight');
+  await expect(first.locator('.pick')).toContainText('2 rows × 3 columns');
+  await page.keyboard.press('Escape');
+  await expect(grid.locator('.inrange')).toHaveCount(0);
+
+  await first.locator('.copy summary').click();
+  await first.getByRole('button', { name: 'Table as Markdown' }).click();
+  await expect(first.locator('.copied')).toContainText('Copied 3 rows as a Markdown table');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    '| id | txt | other |\n| --- | --- | --- |\n| 1 | a\\|b | NULL |\n| 2 | tab\there | x |\n| 3 | c | y |',
+  );
+  await first.locator('.copy summary').click();
+  await first.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('id\ttxt\tother\n1\ta|b\t\n2\t"tab\there"\tx\n3\tc\ty');
 });

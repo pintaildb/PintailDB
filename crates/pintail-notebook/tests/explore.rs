@@ -219,3 +219,68 @@ async fn an_export_takes_a_statement_with_a_semicolon_or_a_comment_after_it() {
     .await;
     assert_eq!(made.status, 400, "{}", String::from_utf8_lossy(&made.body));
 }
+
+async fn run_named(address: SocketAddr, sql: &str, view: &str, forget: Option<&str>) -> Response {
+    request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": sql, "rows": 100, "view": view, "forget": forget })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_named_cell_is_read_by_its_name_in_later_cells() {
+    let address = start().await;
+    // the statements before the last run first: the view reads what they made
+    let first = run_named(
+        address,
+        "CREATE TEMP TABLE t AS SELECT range AS x FROM range(10);\nSELECT x, x * 2 AS y FROM t WHERE x < 5;",
+        "doubled",
+        None,
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", String::from_utf8_lossy(&first.body));
+    assert_eq!((first.header("x-view"), first.header("x-rows")), ("doubled", "5"));
+    let later = run(address, "SELECT sum(y) AS s FROM doubled", 10).await;
+    assert_eq!(later.status, 200, "{}", String::from_utf8_lossy(&later.body));
+    assert_eq!(later.header("x-rows"), "1");
+
+    // named again: the old name is gone, the new one reads the same
+    let renamed = run_named(address, "SELECT 1 AS one", "single", Some("doubled")).await;
+    assert_eq!(renamed.header("x-view"), "single");
+    assert_eq!(run(address, "SELECT * FROM single", 10).await.status, 200);
+    let gone = run(address, "SELECT * FROM doubled", 10).await;
+    assert_eq!(gone.status, 400);
+
+    // its name taken away: the view goes with the next run
+    let plain = request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": "SELECT 2", "rows": 10, "forget": "single" })),
+    )
+    .await;
+    assert_eq!((plain.status, plain.header("x-view")), (200, ""));
+    assert_eq!(run(address, "SELECT * FROM single", 10).await.status, 400);
+
+    // a statement makes no view; the run is as it was
+    let statement = run_named(address, "CREATE TEMP TABLE u (a INT)", "made", None).await;
+    assert_eq!((statement.status, statement.header("x-view")), (200, ""));
+
+    // an error is placed in the cell's SQL, not in the script around it
+    let bad = run_named(address, "SELECT 1;\nSELECT nope FROM t", "broken", None).await;
+    assert_eq!(bad.status, 400);
+    let error = bad.json();
+    assert_eq!(
+        (error["line"].as_u64(), error["column"].as_u64()),
+        (Some(2), Some(8)),
+        "{error}"
+    );
+    assert_eq!(error["position"], 17);
+    assert!(!error["message"].as_str().unwrap().contains("CREATE"), "{error}");
+
+    // a name that isn't plain is refused before anything runs
+    assert_eq!(run_named(address, "SELECT 1", "no name", None).await.status, 400);
+}

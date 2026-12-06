@@ -77,6 +77,15 @@ A result has three tabs:
 - **Plan**: `EXPLAIN` of the cell's last statement, or `EXPLAIN ANALYZE`, which runs it again and shows the time and
   rows of each operator.
 
+A named cell (`name` in the notebook file) sends its name with each run (`view`). When the last statement is a
+query, the server runs the cell as one script: the statements before the last, `CREATE OR REPLACE TEMPORARY VIEW
+"name" AS` the last, then the last again for the rows (so a cell's own result is never read through its view). An
+error's place in that script is moved back to its place in the cell's SQL. `forget` names a view an earlier name made,
+dropped first. The answer's `x-view` header names the view made; the page adds it to the catalog the editors complete
+from, as `/api/schema` reads on a connection of its own and can't see the notebook's temporary views.
+
+The grid's column profile, its range copy and **Copy** work on the rows in the page.
+
 The tab open and the chart picked are kept in the notebook file as the cell's `view` (opaque to the server, checked
 by the page when it reads it).
 
@@ -186,7 +195,7 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `PUT /api/notebooks/{path}` `{"notebook", "base_version"}` | saves it if the file is at `base_version` (`null`: a new file); 409 with the file's version if not. A `database` set in the notebook is kept; `null` records the open one |
 | `DELETE /api/notebooks/{path}?version=v` | deletes it if the file is at `v`; 409 with its version if not |
 | `POST /api/rename` `{"from", "to", "base_version", "copy"}` | moves (with `copy`, copies) a notebook at `base_version` to a name not taken; the new version |
-| `POST /api/run` `{"sql", "rows", "run"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's |
+| `POST /api/run` `{"sql", "rows", "run", "view", "forget"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's. `view` makes the last statement, a query, a temporary view of that name too (`x-view` says it did); `forget` drops a view first |
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |
