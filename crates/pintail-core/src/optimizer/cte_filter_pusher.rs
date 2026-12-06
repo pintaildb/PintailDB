@@ -79,6 +79,8 @@ fn find_cte(op: &mut LogicalOperator, cte: usize) -> Option<&mut LogicalOperator
 
 /// `PushFilterIntoCTE`.
 fn push_into_cte(plan: &mut LogicalOperator, cte: usize) {
+    // the projections the pushdown adds are new tables of the whole plan, not only of the definition
+    let first_free = super::common_subplan::max_table_index(plan) + 1;
     let Some(op) = find_cte(plan, cte) else {
         return;
     };
@@ -140,5 +142,5 @@ fn push_into_cte(plan: &mut LogicalOperator, cte: usize) {
     super::rewriter::rewrite_plan(&mut filter);
     let definition = std::mem::replace(&mut op.children[0], LogicalOperator::new(K::CrossProduct, Vec::new()));
     filter.children.push(definition);
-    op.children[0] = super::filter_pushdown::push_down_preserving_computed(filter);
+    op.children[0] = super::filter_pushdown::push_down_preserving_computed(filter, first_free);
 }

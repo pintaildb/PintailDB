@@ -176,10 +176,19 @@ fn generate_table_index() -> usize {
 }
 
 /// [`push_down`] that leaves above a projection the filters of what it computes
-/// (`ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS`).
-pub fn push_down_preserving_computed(plan: LogicalOperator) -> LogicalOperator {
+/// (`ProjectionMode::PRESERVE_COMPUTED_EXPRESSIONS`), of a part of a plan whose first free table index is
+/// `first_free`: the tables it adds are numbered from there (`binder.GenerateTableIndex()`), not from the highest of
+/// the part, which an operator elsewhere in the plan can have.
+pub fn push_down_preserving_computed(plan: LogicalOperator, first_free: usize) -> LogicalOperator {
     let before = PRESERVE_COMPUTED.with(|p| p.replace(true));
+    let outermost = NEXT_TABLE_INDEX.with(|next| next.get()) == 0;
+    if outermost {
+        NEXT_TABLE_INDEX.with(|next| next.set(first_free));
+    }
     let result = push_down(plan);
+    if outermost {
+        NEXT_TABLE_INDEX.with(|next| next.set(0));
+    }
     PRESERVE_COMPUTED.with(|p| p.set(before));
     result
 }
