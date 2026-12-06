@@ -19,3 +19,6 @@ libc.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+pintail-httpfs = { workspace = true, features = ["test-server"] }

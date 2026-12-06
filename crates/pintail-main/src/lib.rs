@@ -483,6 +483,18 @@ impl DatabaseInstance {
         settings::lookup_setting(name, &self.settings.read(), &SettingValues::default())
     }
 
+    /// `FileSystem::GetFileSystem(db)`: the database's file system, with the opener of the statement this thread
+    /// runs on it (a callback of a query asks), or with no client (every setting at its default).
+    pub fn statement_files(&self) -> pintail_core::execution::file_system::StatementFiles {
+        use pintail_core::execution::file_system::{StatementFiles, current_file_system};
+        current_file_system()
+            .filter(|files| Arc::ptr_eq(&files.file_system, &self.file_system))
+            .unwrap_or_else(|| StatementFiles {
+                file_system: self.file_system.clone(),
+                opener: Arc::new(pintail_common::file_system::NoOpener),
+            })
+    }
+
     /// `LogManager::RegisterLogStorage`: a log storage `SET logging_storage` can name; false when one has the name.
     pub fn register_log_storage(
         &self,
@@ -581,12 +593,34 @@ impl DatabaseInstance {
         Ok(Arc::new(db))
     }
 
+    /// A database file of a remote file system (`s3://`, `https://`), which is only read: it has to be there, and a
+    /// write is the file system's error (C++'s "Cannot open an HTTP file for both reading and writing"). The checks of
+    /// a local file go through the file system.
+    fn open_remote(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
+        let text = path.to_string_lossy();
+        let exists = pintail_core::execution::file_system::file_stats(&text);
+        if exists.is_none() && options.read_only {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!("Cannot open database \"{text}\" in read-only mode: database does not exist"),
+            ));
+        }
+        if exists.is_some_and(|stats| stats.size == 0) && options.read_only {
+            return Ok(Self::new());
+        }
+        Self::load_file(path, options)
+    }
+
     /// `open_file` with what `ATTACH` can ask for.
     pub fn open_with(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
         pintail_core::function::json::register_projjson_parser();
         let read_only = options.read_only;
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
+        }
+        let text = path.to_string_lossy();
+        if pintail_common::file_system::is_remote(&text) {
+            return Self::open_remote(path, options);
         }
         // `SingleFileStorageManager::LoadDatabase`: read-only, there has to be a database to read
         if read_only && !path.exists() {
@@ -616,6 +650,13 @@ impl DatabaseInstance {
                 options.encryption.as_ref(),
             )?;
         }
+        Self::load_file(path, options)
+    }
+
+    /// `SingleFileStorageManager::LoadDatabase` of a file that has a database (or is to have one).
+    fn load_file(path: &Path, options: &AttachOptions) -> Result<Arc<Self>> {
+        let read_only = options.read_only;
+        let requested = options.storage_version.as_ref().map(|(_, version)| *version);
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut db = Self::with_file_access(None);
         db.name.clone_from(&name);
@@ -2311,6 +2352,15 @@ impl ClientContext {
     /// `pintaildb_settings()` know from now on, on every connection.
     pub fn add_extension_option(&self, option: settings::ExtensionOption) -> Result<()> {
         settings::add_extension_option(option, &mut self.home.settings.write())
+    }
+
+    /// `FileSystem::GetFileSystem(context)`: the database's file system, and this connection's opener, as a statement
+    /// starting now would have them.
+    pub fn statement_files(&self) -> pintail_core::execution::file_system::StatementFiles {
+        pintail_core::execution::file_system::StatementFiles {
+            file_system: self.db.file_system.clone(),
+            opener: Arc::new(self.file_opener()),
+        }
     }
 
     /// `ClientContextFileOpener`: what the file systems read of this connection's settings, as they are when its
@@ -5138,6 +5188,11 @@ impl ClientContext {
             });
         }
         let in_memory = path.is_empty() || path == ":memory:";
+        // `DatabaseManager::AttachDatabase`: a remote file is attached read-only unless a mode is given
+        let remote = pintail_common::file_system::is_remote(&path);
+        if remote && !mode_given {
+            options.read_only = true;
+        }
         // `StorageManager::Initialize`
         if compress_given && !in_memory {
             return Err(Error::new(
@@ -5248,7 +5303,7 @@ impl ClientContext {
             ));
         }
         // `DatabaseHandle`: a file that isn't there can't be opened read-only
-        if !in_memory && options.read_only && !Path::new(&path).exists() {
+        if !in_memory && !remote && options.read_only && !Path::new(&path).exists() {
             return Err(Error::new(
                 ErrorKind::Io,
                 format!("Cannot open database \"{path}\" in read-only mode: database does not exist"),

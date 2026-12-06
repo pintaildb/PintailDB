@@ -12,6 +12,7 @@ pub use pintail_common::types::{Date, Interval, LogicalType, LogicalTypeId, Time
 pub use pintail_common::value::Value;
 pub use pintail_common::vector::DataChunk;
 pub use pintail_common::{Error, ErrorKind, Result};
+pub use pintail_core::execution::file_system::StatementFiles;
 pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::Replacement;
@@ -243,6 +244,11 @@ impl Database {
         self.instance.lookup_setting(name)
     }
 
+    /// The database's file system, with the opener of the statement this thread runs on it, if any.
+    pub fn statement_files(&self) -> StatementFiles {
+        self.instance.statement_files()
+    }
+
     /// Registers a log storage (`pintaildb_register_log_storage`) under `name`, which `SET logging_storage` can then
     /// select: each log entry goes to it. False when a storage has the name already.
     pub fn register_log_storage(&self, name: &str, storage: Arc<dyn logging::LogStorageCallback>) -> bool {
@@ -402,6 +408,11 @@ impl Connection {
     /// is the connection's own (`Local`) or the database's or the default (`Global`).
     pub fn lookup_setting(&self, name: &str) -> Option<(Value, settings::SettingLookupScope)> {
         self.context.lookup_setting(name)
+    }
+
+    /// The database's file system and this connection's opener (`FileSystem::GetFileSystem(context)`).
+    pub fn statement_files(&self) -> StatementFiles {
+        self.context.statement_files()
     }
 
     /// Registers a configuration option on the database (`DBConfig::AddExtensionOption`,

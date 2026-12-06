@@ -292,3 +292,87 @@ fn writes_s3_files_by_upload() {
             .contains("s3_uploader_max_parts_per_file must be between 1 and 10000")
     );
 }
+
+/// `ATTACH 's3://...'` (docs/OBJECT_STORAGE_DESIGN.md, 4f): a database file read from object storage, read-only
+/// unless a mode is given, its blocks read with range requests: one C++ wrote, and a larger one.
+#[test]
+fn attaches_remote_database_files_read_only() {
+    let dir = std::env::temp_dir().join(format!("pintail-s3-attach-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("big.pintaildb");
+    {
+        let database = Database::open(local.to_str().unwrap(), false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(
+                "CREATE TABLE t AS SELECT range AS i, 'value ' || range AS s FROM range(500000); \
+                 CREATE VIEW v AS SELECT count(*) AS n FROM t; CHECKPOINT",
+            )
+            .unwrap();
+    }
+    let server = TestServer::start();
+    server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
+    let cpp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
+    server.put("bucket/db/cpp.db", std::fs::read(cpp).unwrap());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+
+    // C++'s file, of 16 KiB blocks
+    connection
+        .query("ATTACH 's3://bucket/db/cpp.db' AS cpp (TYPE PINTAILDB)")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT * FROM cpp.tbl"), "42");
+
+    // a larger one: no mode given is read-only
+    connection.query("ATTACH 's3://bucket/db/big.pintaildb' AS big").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM big.t WHERE s LIKE '%7'"),
+        "12500100000"
+    );
+    assert_eq!(text(&mut connection, "SELECT n FROM big.v"), "500000");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT readonly FROM pintaildb_databases() WHERE database_name = 'big'"
+        ),
+        "true"
+    );
+    assert!(
+        error(&mut connection, "INSERT INTO big.t VALUES (1, 'x')").contains("read-only"),
+        "a remote database takes no writes"
+    );
+    connection.query("DETACH big").unwrap();
+
+    // read-write is the file system's refusal; a missing file is C++'s error
+    assert!(
+        error(&mut connection, "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)")
+            .contains("Cannot open an HTTP file for both reading and writing")
+    );
+    assert_eq!(
+        error(&mut connection, "ATTACH 's3://bucket/db/none.pintaildb' AS none"),
+        "IO Error: Cannot open database \"s3://bucket/db/none.pintaildb\" in read-only mode: database does not exist"
+    );
+
+    // over plain HTTP too
+    let http = TestServer::start();
+    http.put("db/big.pintaildb", std::fs::read(&local).unwrap());
+    connection
+        .query(&format!("ATTACH '{}' AS web", http.url("db/big.pintaildb")))
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT count(*) FROM web.t"), "500000");
+    drop((connection, database));
+    let _ = std::fs::remove_dir_all(&dir);
+}
