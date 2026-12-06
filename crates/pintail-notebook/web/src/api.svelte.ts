@@ -174,6 +174,8 @@ export interface NotebookCell {
   id: string;
   kind: CellKind;
   source: string;
+  /** what is folded away in the page: the SQL, the result */
+  collapsed?: { source?: boolean; output?: boolean };
 }
 
 export interface NotebookFile {

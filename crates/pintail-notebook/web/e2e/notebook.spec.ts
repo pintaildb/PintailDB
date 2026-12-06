@@ -138,10 +138,82 @@ test('completion offers the catalog', async ({ page }) => {
   await write(first, 'SELECT l_shi');
   await first.locator('.cm-content').press('p');
   await expect(page.locator('.cm-tooltip-autocomplete')).toContainText('l_shipdate');
+  // a column says its type and table in the list, with no box beside it
+  await expect(page.locator('.cm-tooltip-autocomplete li', { hasText: 'l_shipdate' })).toContainText('date · lineitem_e2e');
+  await expect(page.locator('.cm-completionInfo')).toHaveCount(0);
   await first.locator('.cm-content').press('Escape');
   await write(first, 'SELECT * FROM lin');
   await first.locator('.cm-content').press('e');
   await expect(page.locator('.cm-tooltip-autocomplete')).toContainText('lineitem_e2e');
+});
+
+test('a cell folds its SQL and its result, and the file keeps the folds', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-folds');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-folds.pnb');
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS n\nFROM range(30)');
+  await first.getByRole('button', { name: 'Fold the result' }).click();
+  await expect(first.getByRole('table')).toHaveCount(0);
+  await expect(meta(first)).toContainText('30 rows');
+  await first.getByRole('button', { name: 'Fold the SQL' }).click();
+  await expect(first.locator('.cm-editor')).toBeHidden();
+  await expect(first.locator('.folded')).toContainText('SELECT range AS n');
+  await expect(first.locator('.folded')).toContainText('2 lines');
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const file = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`, 'utf8'));
+  expect(file.cells[0].collapsed).toEqual({ source: true, output: true });
+
+  // opened again: still folded; a run shows the line, not the rows
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-folds.pnb');
+  await expect(first.locator('.cm-editor')).toBeHidden();
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(meta(first)).toContainText('30 rows');
+  await expect(first.getByRole('table')).toHaveCount(0);
+  // a click on the folded SQL opens it to edit; the result unfolds by its toggle; the file then has no folds
+  await first.locator('.folded').click();
+  await expect(first.locator('.cm-editor')).toBeVisible();
+  await expect(first.locator('.cm-content')).toBeFocused();
+  await first.getByRole('button', { name: 'Show the result' }).click();
+  await expect(first.getByRole('table')).toBeVisible();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  await expect.poll(() => JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/e2e-folds.pnb`, 'utf8')).cells[0].collapsed).toBeUndefined();
+});
+
+test('an error that names candidates puts one in with a click; an edited cell says so briefly', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "CREATE OR REPLACE TABLE fruit_e2e AS SELECT 'pear' AS name, 3 AS stock");
+  await runIn(first, 'SELECT nme, stok FROM fruit_e2e');
+  await first.getByRole('button', { name: 'Use name' }).click();
+  await expect(first.locator('.cm-content')).toHaveText('SELECT name, stok FROM fruit_e2e');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await first.getByRole('button', { name: 'Use stock' }).click();
+  await expect(first.locator('.cm-content')).toHaveText('SELECT name, stock FROM fruit_e2e');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('1 row');
+  // a qualified name: only the column's part goes in
+  await runIn(first, 'SELECT f.nme FROM fruit_e2e f');
+  await first.getByRole('button', { name: /Use name/ }).click();
+  await expect(first.locator('.cm-content')).toHaveText('SELECT f.name FROM fruit_e2e f');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('1 row');
+  // a table
+  await runIn(first, 'SELECT * FROM fruit_e3e');
+  await first.getByRole('button', { name: 'Use fruit_e2e' }).click();
+  await expect(first.locator('.cm-content')).toHaveText('SELECT * FROM fruit_e2e');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('1 row');
+
+  // edited since it ran: one short line with a link that runs it
+  await write(first, 'SELECT 5 AS five');
+  await expect(first.locator('.stale')).toHaveText('Edited since it ran · Run again');
+  await first.locator('.stale').getByRole('button', { name: 'Run again' }).click();
+  await expect(first.getByRole('cell', { name: '5', exact: true })).toBeVisible();
+  await expect(first.locator('.stale')).toHaveCount(0);
 });
 
 test('the keyboard reaches the result tabs, and the theme switches', async ({ page }) => {

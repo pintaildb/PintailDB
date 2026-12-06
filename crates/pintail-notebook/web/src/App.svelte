@@ -880,6 +880,12 @@
               onran={(mode) => afterRun(cell.id, mode)}
               onfocus={() => (focused = cell.id)}
               onleave={(d) => focusNext(cell.id, d)}
+              foldSource={!!cell.collapsed?.source}
+              foldOutput={!!cell.collapsed?.output}
+              onfold={(part, folded) => {
+                cell.collapsed = { ...cell.collapsed, [part]: folded };
+                changed();
+              }}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow

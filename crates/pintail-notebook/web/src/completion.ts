@@ -68,7 +68,8 @@ export interface Loose {
 export function looseCompletions(tables: SchemaTable[], functions: string[], quote: Quote): Loose[] {
   const main = mainDatabase(tables);
   const out: Loose[] = [];
-  const seen = new Map<string, Loose>();
+  // a column's type and the tables it is in go beside it in the list ("varchar · orders"), not in a box of its own
+  const seen = new Map<string, Loose & { type: string; shown: string[] }>();
   for (const t of tables) {
     if (t.database !== main && t.database !== 'temp') continue;
     if (t.schema === 'main') out.push({ completion: tableCompletion(t, quote), tables: [] });
@@ -76,16 +77,20 @@ export function looseCompletions(tables: SchemaTable[], functions: string[], quo
       const known = seen.get(c.name);
       if (known) {
         // a name in several tables: the type says which only when they agree
-        if (known.completion.detail !== c.type.toLowerCase()) known.completion.detail = '';
-        known.completion.info = `${known.completion.info}, ${t.name}`;
+        if (known.type !== c.type.toLowerCase()) known.type = '';
+        known.shown.push(t.name);
         known.tables.push(t.name.toLowerCase());
       } else if (seen.size < MAX_LOOSE_COLUMNS) {
-        const completion = named(c.name, quote, { type: 'property', detail: c.type.toLowerCase(), info: t.name });
-        seen.set(c.name, { completion, tables: [t.name.toLowerCase()] });
+        const completion = named(c.name, quote, { type: 'property' });
+        seen.set(c.name, { completion, tables: [t.name.toLowerCase()], type: c.type.toLowerCase(), shown: [t.name] });
       }
     }
   }
-  out.push(...seen.values());
+  for (const { completion, tables: names, type, shown } of seen.values()) {
+    const where = shown.length > 2 ? `${shown.slice(0, 2).join(', ')} +${shown.length - 2}` : shown.join(', ');
+    completion.detail = [type, where].filter(Boolean).join(' · ');
+    out.push({ completion, tables: names });
+  }
   for (const name of functions) out.push({ completion: { label: name, type: 'function', boost: -1 }, tables: [] });
   return out;
 }

@@ -34,6 +34,24 @@ pub struct Cell {
     pub id: String,
     pub kind: CellKind,
     pub source: String,
+    /// what of the cell is folded away in the page; left out of the file when nothing is
+    #[serde(default, skip_serializing_if = "Collapsed::is_none")]
+    pub collapsed: Collapsed,
+}
+
+/// The parts of a cell folded away: its source, its output (a SQL cell's result).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collapsed {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output: bool,
+}
+
+impl Collapsed {
+    fn is_none(&self) -> bool {
+        !self.source && !self.output
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +412,7 @@ mod tests {
                 id: "a".into(),
                 kind: CellKind::Sql,
                 source: source.into(),
+                collapsed: Collapsed::default(),
             }],
         }
     }
@@ -457,5 +476,24 @@ mod tests {
         assert!(
             parse(br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"markdown","source":"hi"}]}"#).is_ok()
         );
+    }
+
+    #[test]
+    fn folds_are_kept_and_left_out_when_none() {
+        let read = parse(
+            br#"{"format":"pintail-notebook/1","cells":[{"id":"a","kind":"sql","source":"SELECT 1","collapsed":{"output":true}},{"id":"b","kind":"sql","source":"SELECT 2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read.cells[0].collapsed,
+            Collapsed {
+                source: false,
+                output: true
+            }
+        );
+        assert_eq!(read.cells[1].collapsed, Collapsed::default());
+        let written = serde_json::to_string(&read).unwrap();
+        assert!(written.contains(r#""collapsed":{"output":true}"#), "{written}");
+        assert_eq!(written.matches("collapsed").count(), 1, "{written}");
     }
 }

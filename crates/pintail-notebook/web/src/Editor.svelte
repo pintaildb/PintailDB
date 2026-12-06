@@ -38,6 +38,16 @@
     view.dom.scrollIntoView({ block: 'nearest' });
   }
 
+  /** Puts `text` in place of `from`..`to`, the cursor after it, and the focus in the editor. */
+  export function replace(from: number, to: number, text: string) {
+    if (!view) return;
+    const end = view.state.doc.length;
+    from = Math.min(from, end);
+    to = Math.min(Math.max(from, to), end);
+    view.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, scrollIntoView: true });
+    view.focus();
+  }
+
   /** Puts `text` in place of the selection, and the cursor after it. */
   export function insert(text: string) {
     if (!view) return;

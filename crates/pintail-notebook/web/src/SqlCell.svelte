@@ -24,8 +24,12 @@
     onrunning: (running: boolean) => void;
     /** the cursor left the editor up or down, to the cell before or after */
     onleave?: (direction: 'up' | 'down') => void;
+    /** the SQL, the result folded away; the notebook keeps them in its file */
+    foldSource?: boolean;
+    foldOutput?: boolean;
+    onfold?: (part: 'source' | 'output', folded: boolean) => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold }: Props = $props();
 
   type CellState =
     | { kind: 'idle' }
@@ -33,7 +37,7 @@
     | { kind: 'running'; started: number }
     // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
     | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean }
-    | { kind: 'error'; error: SqlError; elapsedMs: number }
+    | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string }
     | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
 
@@ -95,8 +99,53 @@
     return () => clearInterval(timer);
   });
 
-  export function focus(at: 'start' | 'end' = 'end') {
+  export async function focus(at: 'start' | 'end' = 'end') {
+    // going into a folded cell unfolds its SQL
+    if (foldSource) {
+      onfold?.('source', false);
+      await tick();
+    }
     editor?.focus(at);
+  }
+
+  // the first line of the SQL, shown in its place while it is folded
+  const firstLine = $derived(text.split('\n').find((l) => l.trim()) ?? '');
+  const lineCount = $derived(text.split('\n').length);
+
+  /** What an error suggests instead of a name it doesn't know ("Candidate bindings: …", "Did you mean …?"), and
+   * where that name is in the cell: underlined by the error, else the first place the name its message gives is
+   * written. Nothing once the SQL changed since it ran, as the place may have moved. */
+  const suggestion = $derived.by(() => {
+    if (cell.kind !== 'error' || cell.sql !== text) return null;
+    const { message, position, length } = cell.error;
+    const list = /Candidate bindings:[\s:]*(.+)/.exec(message)?.[1] ?? /Did you mean (.+)/.exec(message)?.[1];
+    const names = [...(list ?? '').matchAll(/"([^"]+)"/g)].map((m) => m[1]).slice(0, 3);
+    if (!names.length) return null;
+    let from = -1;
+    let to = -1;
+    if (position !== undefined) {
+      from = position;
+      to = position + (length ?? /^[\p{L}_][\p{L}\p{N}_$]*/u.exec(text.slice(position))?.[0].length ?? 0);
+    } else {
+      const bad = /(?:column named|column|with name) "?([\p{L}_][\p{L}\p{N}_$]*)"?/u.exec(message)?.[1];
+      const at = bad ? new RegExp(`(?<![\\p{L}\\p{N}_$])${bad}(?![\\p{L}\\p{N}_$])`, 'u').exec(text) : null;
+      if (at) (from = at.index), (to = at.index + bad!.length);
+    }
+    if (from < 0 || to <= from) return null;
+    // after `t.`, only the column's own name goes in
+    const qualified = text[from - 1] === '.';
+    const plain = (n: string) => (/^[\p{L}_][\p{L}\p{N}_$]*$/u.test(n) ? n : `"${n.replaceAll('"', '""')}"`);
+    return {
+      from,
+      to,
+      names: names.map((n) => {
+        const name = qualified ? n.slice(n.lastIndexOf('.') + 1) : n;
+        return { name, sql: name.split('.').map(plain).join('.') };
+      }),
+    };
+  });
+  function useName(sql: string) {
+    if (suggestion) editor?.replace(suggestion.from, suggestion.to, sql);
   }
 
   export function insert(text: string) {
@@ -180,7 +229,7 @@
       }
       const elapsedMs = Date.now() - started;
       const stoppedHere = outcome.error.kind === 'INTERRUPT';
-      cell = stoppedHere ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs };
+      cell = stoppedHere ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs, sql };
       remember({ sql, at: Date.now(), ok: false, stopped: stoppedHere, ms: elapsedMs, notebook });
       reveal();
       return false;
@@ -237,7 +286,7 @@
         // the time is the run's, up to the rows read now
         cell = { ...current, table: current.table.concat(outcome.page.table), done: outcome.page.done, elapsedMs: outcome.page.elapsedMs };
       } else {
-        cell = { kind: 'error', error: outcome.error, elapsedMs: current.elapsedMs };
+        cell = { kind: 'error', error: outcome.error, elapsedMs: current.elapsedMs, sql: current.sql };
       }
     } catch (e) {
       if (cell !== current) return;
@@ -359,12 +408,35 @@
     {:else}
       <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
     {/if}
+    <button
+      type="button"
+      class="fold"
+      aria-expanded={!foldSource}
+      aria-label={foldSource ? 'Show the SQL' : 'Fold the SQL'}
+      title={foldSource ? 'Show the SQL' : 'Fold the SQL away'}
+      onclick={() => onfold?.('source', !foldSource)}><svg class="chev" class:shut={foldSource} viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>SQL</button>
+    {#if cell.kind !== 'idle' || foldOutput}
+      <button
+        type="button"
+        class="fold"
+        aria-expanded={!foldOutput}
+        aria-label={foldOutput ? 'Show the result' : 'Fold the result'}
+        title={foldOutput ? 'Show the result' : 'Fold the result away (the line of rows and time stays)'}
+        onclick={() => onfold?.('output', !foldOutput)}><svg class="chev" class:shut={foldOutput} viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>Result</button>
+    {/if}
     {#if count !== null && ranAt !== null}
       <span class="count" title="Run {count} of this page">Ran {clockTime.format(ranAt)}</span>
     {/if}
   </div>
 
-  <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
+  {#if foldSource}
+    <button type="button" class="folded" onclick={() => focus('start')} title="Show the SQL">
+      <span class="first">{firstLine || 'empty'}</span>{#if lineCount > 1}<span class="lines">{lineCount} lines</span>{/if}
+    </button>
+  {/if}
+  <div hidden={foldSource}>
+    <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
+  </div>
 
   {#if cell.kind !== 'idle'}
     <div class="result">
@@ -394,7 +466,9 @@
           {cell.elapsedMs === null ? 'Stopped before it ran' : `Stopped after ${ms(cell.elapsedMs)}`}
         {/if}
       </div>
-      {#if cell.kind === 'rows' && cell.table.numCols > 0 && !(!cell.query && statementSummary(cell.table))}
+      {#if foldOutput}
+        <!-- folded: the line above says what is there -->
+      {:else if cell.kind === 'rows' && cell.table.numCols > 0 && !(!cell.query && statementSummary(cell.table))}
         {@const tabsShown = cell.query ? tabOrder : (['table', 'plan'] as const)}
         <div class="tabs">
           <div role="tablist" aria-label="Result">
@@ -426,7 +500,7 @@
           {#if exportNote}<span class="exported" class:bad={!exportNote.ok}>{exportNote.text}</span>{/if}
         </div>
         {#if edited}
-          <p class="stale">The cell changed since it ran: the rows, the plan and an export are of the SQL that ran. Run it again for the new SQL.</p>
+          <p class="stale" title="The rows, the plan and an export are of the SQL that ran">Edited since it ran · <button type="button" class="again" onclick={() => run()}>Run again</button></p>
         {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if tab === 'table' || (tab === 'chart' && !cell.query)}
@@ -468,6 +542,13 @@
         </div>
       {:else if cell.kind === 'error'}
         <pre class="err"><b>{cell.error.kind} Error</b>: {cell.error.message}</pre>
+        {#if suggestion}
+          <div class="use" role="group" aria-label="Suggested names">
+            {#each suggestion.names as n (n.sql)}
+              <button type="button" class="btn" onclick={() => useName(n.sql)} title="Put {n.sql} in place of {text.slice(suggestion.from, suggestion.to)}">Use <code>{n.sql}</code></button>
+            {/each}
+          </div>
+        {/if}
       {:else if cell.kind === 'failed'}
         <pre class="err">{cell.message}</pre>
       {/if}
@@ -493,6 +574,19 @@
   summary { white-space: nowrap; }
   .exported { flex-basis: 100%; order: 10; overflow-wrap: anywhere; }
   .stale { margin: -2px 2px 8px; font-size: 12.5px; color: var(--mute); }
+  .again { border: 0; background: none; padding: 0; font: inherit; color: var(--kw); text-decoration: underline; cursor: pointer; }
+  .again:focus-visible, .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .fold { border: 0; background: none; color: var(--mute); font: 12px Inter, system-ui, sans-serif; padding: 2px 6px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
+  .fold:hover { color: var(--ink); background: var(--panel); }
+  .chev { flex: none; transition: transform 0.12s; }
+  .chev.shut { transform: rotate(-90deg); }
+  @media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
+  .folded { display: flex; gap: 12px; align-items: baseline; width: 100%; border: 0; background: none; text-align: left; padding: 10px 14px; cursor: pointer; color: var(--mute); font: 13px var(--mono); }
+  .folded .first { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .folded .lines { flex: none; font: 12px Inter, system-ui, sans-serif; }
+  .folded:hover .first { color: var(--ink); }
+  .use { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .use code { font: 12.5px var(--mono); }
   .none { margin: 6px 2px 0; }
   [role='tablist'] { display: flex; border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
   [role='tab'] { border: 0; background: none; color: var(--mute); font: 500 13px Inter, system-ui, sans-serif; padding: 3px 12px; border-radius: 6px; cursor: pointer; }

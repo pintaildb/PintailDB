@@ -34,7 +34,8 @@ stops the notebook. Options:
 
 A notebook is a list of cells: **SQL** cells, which run, and **Markdown** cells, for notes. `+ SQL` and
 `+ Markdown` add one. A cell's toolbar moves it up or down and runs the cells above it; its **⋯** menu changes its
-kind, duplicates it, clears its output, or deletes it (with undo).
+kind, duplicates it, clears its output, or deletes it (with undo). **SQL** and **Result** in a SQL cell's header fold
+its SQL (to its first line) or its result (to the line of rows and time); the notebook file keeps the folds.
 
 Every cell runs on the same connection, so what one cell sets up the next one sees: `SET`, `USE`, temporary tables,
 an open transaction. A cell may hold several statements; the result shown is the last one's.
@@ -60,7 +61,9 @@ its Stop takes it out of the line without touching the query that runs. Run all 
 Run all stops at a cell that fails, it says which and moves to that cell. Closing or reloading the page stops its
 queries.
 
-An error underlines its place in the cell and says the line and column.
+An error underlines its place in the cell and says the line and column. When it names what you may have meant
+("Candidate bindings", "Did you mean"), a **Use** button puts that name in place of the one it didn't know. A cell
+edited since it ran says so, with **Run again**.
 
 ## Results
 
@@ -133,14 +136,15 @@ A `.pnb` file is JSON:
 {
   "format": "pintail-notebook/1",
   "database": "sales.db",
-  "cells": [{ "id": "a1", "kind": "sql", "source": "SELECT 42" }]
+  "cells": [{ "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } }]
 }
 ```
 
 The `database` is the one the notebook was saved with: a path relative to the notebook's folder, an absolute path,
 or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has another
 database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved; run
-the notebook again (Run all) to see them.
+the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
+is, and older files without it open unfolded.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the page offers to
 reload the file or keep your cells; if it was deleted, to save it again. A save that fails (the server stopped) is

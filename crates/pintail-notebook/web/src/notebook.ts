@@ -15,7 +15,15 @@ export function newCell(kind: CellKind = 'sql', source = ''): NotebookCell {
 /** The notebook as its file holds it. `database` is the one it was saved with, which a save keeps; null records the
  * database open now (a new notebook, or one moved to this database). */
 export function toFile(cells: NotebookCell[], database: string | null = null): NotebookFile {
-  return { format: 'pintail-notebook/1', database, cells: cells.map(({ id, kind, source }) => ({ id, kind, source })) };
+  return {
+    format: 'pintail-notebook/1',
+    database,
+    cells: cells.map(({ id, kind, source, collapsed }) => {
+      // only what is folded, and nothing when nothing is
+      const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
+      return Object.keys(folded).length ? { id, kind, source, collapsed: folded } : { id, kind, source };
+    }),
+  };
 }
 
 /** A path the server takes: ends in .pnb, no leading slash, no `..`. */
