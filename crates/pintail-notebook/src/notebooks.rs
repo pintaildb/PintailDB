@@ -41,9 +41,13 @@ pub struct Cell {
     /// as it was written; left out when the result shows as it does by default
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<serde_json::Map<String, serde_json::Value>>,
-    /// a SQL cell's name, which a later cell reads its rows by (a temporary view); left out when it has none
+    /// a SQL cell's name, which a later cell reads its rows by (a temporary view), or an input's, which SQL reads as
+    /// `$name`; left out when it has none
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// an input cell's kind (text, number, date, ...), whose value is `source`: the page's to read, kept as written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The parts of a cell folded away: its source, its output (a SQL cell's result).
@@ -66,6 +70,8 @@ impl Collapsed {
 pub enum CellKind {
     Sql,
     Markdown,
+    /// a value SQL cells read as `$name`
+    Input,
 }
 
 #[derive(Serialize, Debug)]
@@ -428,6 +434,7 @@ mod tests {
                 collapsed: Collapsed::default(),
                 view: None,
                 name: None,
+                input: None,
             }],
         }
     }

@@ -33,8 +33,8 @@ takes the new link pasted into it, keeping the edits it has not saved yet. Optio
 
 ## Cells
 
-A notebook is a list of cells: **SQL** cells, which run, and **Markdown** cells, for notes. `+ SQL` and
-`+ Markdown` add one. A cell's toolbar moves it up or down and runs the cells above it; its **⋯** menu changes its
+A notebook is a list of cells: **SQL** cells, which run, **Markdown** cells, for notes, and **Input** cells, values
+the SQL reads (see Inputs). `+ SQL`, `+ Markdown` and `+ Input` add one. A cell's toolbar moves it up or down and runs the cells above it; its **⋯** menu changes its
 kind, duplicates it, clears its output, or deletes it (with undo). **SQL** and **Result** in a SQL cell's header fold
 its SQL (to its first line) or its result (to the line of rows and time); the notebook file keeps the folds.
 
@@ -77,6 +77,24 @@ After a named cell has run, its header offers **Run the N cells that read it**: 
 (`FROM name`, `JOIN name`), and the cells that read those, in notebook order. A cell that reads a named cell not run
 yet (since the page opened) fails with "does not exist"; it then says which cell that is, with **Run it, then this
 cell**.
+
+### Inputs
+
+An **Input** cell holds a value that SQL cells read as `$name`: `WHERE region = $region`. Its header has its name
+(a new one is `input1`, selected to type over) and its kind:
+- **Text**, **Number**, **Date** or **True or false**;
+- **Choice from a query**: the values of the first column of a query you write (`SELECT DISTINCT region FROM sales
+  ORDER BY 1`), at most 1000, read again with **Read**. The value takes the kind of that column.
+
+Changing the value (Enter, or leaving the field; picking a choice or a date) runs again the cells that read `$name`,
+and the cells that read their names in turn; the header says how many. An empty number, date or choice is NULL.
+
+Each run sets every input as a variable of the connection (`SET VARIABLE name = value`) and reads `$name` as
+`getvariable('name')`. The value goes in as a literal of its kind, checked by the server, never as SQL text you wrote.
+A named cell that reads an input makes a view that reads it too, so the cells that read the view follow the input.
+`$name` in a string, a quoted name or a comment is left as it is. A cell that reads `$name` with no input of that
+name says so, with **Add an input $name**. A plan and an export read the inputs as a run does. The notebook file
+keeps each input's name, kind and value.
 
 **Commands** (Ctrl/⌘+K, or the notebook's **⋯** menu) lists what the page does by name, with its keys: run all, save,
 find, a new or renamed notebook, add a cell, run or format the cell you are in, the sidebar, the theme, the keys.
@@ -208,7 +226,9 @@ A `.pnb` file is JSON:
   "cells": [
     { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
     { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t", "name": "daily",
-      "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } }
+      "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } },
+    { "id": "c3", "kind": "input", "source": "north", "name": "region",
+      "input": { "type": "choice", "sql": "SELECT DISTINCT region FROM t", "of": "text" } }
   ]
 }
 ```
@@ -219,7 +239,9 @@ database open; a banner says so, and **Use this database** changes it to the ope
 the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
 is, and older files without it open unfolded. A cell's `view` is the tab and chart it shows (see Results): columns by
 their place in the result, and `of` the column names they were picked for. It is left out when the cell shows its
-table as it does at first. A cell's `name` is the name later cells read its result by.
+table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
+its value, its `name` the `$name` SQL reads it as, and its `input` its kind (`type`: `text`, `number`, `date`,
+`boolean` or `choice`; a choice's `sql` and the kind `of` its values).
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
 header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your

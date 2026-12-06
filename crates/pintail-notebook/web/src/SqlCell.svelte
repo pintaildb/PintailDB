@@ -43,8 +43,10 @@
     /** whether a name is another cell's; running that cell, then this one */
     namedCell?: (name: string) => boolean;
     onrunnamed?: (name: string) => void;
+    /** adds an input of this name, which the cell reads as `$name` and none has */
+    onaddinput?: (name: string) => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -202,6 +204,13 @@
     };
   });
   /** The name of a cell this one reads but that hasn't run in this session, from the error that says so. */
+  // a `$name` with no input of that name: the engine says no value was given for it
+  const noInput = $derived.by(() => {
+    if (cell.kind !== 'error') return null;
+    const m = /Values were not provided for the following parameters: ([A-Za-z_][A-Za-z0-9_]*)/.exec(cell.error.message);
+    return m ? m[1] : null;
+  });
+
   const notRun = $derived.by(() => {
     if (cell.kind !== 'error') return null;
     const missing = /(?:Table|View|Table Function) with name "?([A-Za-z_][A-Za-z0-9_]*)"? does not exist/.exec(cell.error.message)?.[1];
@@ -691,6 +700,12 @@
         </div>
       {:else if cell.kind === 'error'}
         <pre class="err"><b>{cell.error.kind} Error</b>: {cell.error.message}</pre>
+        {#if noInput}
+          <p class="notrun">
+            No input is named <code>${noInput}</code>.
+            <button type="button" class="btn" onclick={() => onaddinput?.(noInput)}>Add an input ${noInput}</button>
+          </p>
+        {/if}
         {#if notRun}
           <p class="notrun">
             <code>{notRun}</code> is the name of a cell that hasn't run since the notebook started.
