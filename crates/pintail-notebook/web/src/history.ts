@@ -40,11 +40,25 @@ export function remember(ran: Ran) {
   list.length = Math.min(list.length, MAX);
   let total = 0;
   const kept = list.filter((r) => (total += r.sql.length + 80) <= MAX_TOTAL);
-  store.set(KEY, kept);
-  for (const listener of listeners) listener(kept);
+  keep(kept);
 }
 
 export function onHistory(listener: (list: Ran[]) => void): () => void {
   listeners.push(listener);
   return () => (listeners = listeners.filter((l) => l !== listener));
+}
+
+function keep(list: Ran[]) {
+  store.set(KEY, list);
+  for (const listener of listeners) listener(list);
+}
+
+/** Takes one query out of the history. */
+export function forget(ran: Ran) {
+  keep(history().filter((r) => !(r.at === ran.at && r.sql === ran.sql)));
+}
+
+/** Empties the history. */
+export function clearHistory() {
+  keep([]);
 }

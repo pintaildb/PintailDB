@@ -230,14 +230,18 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   await expect(first.getByRole('tabpanel')).toContainText('Explain analyze');
 
   const html = page.locator('html');
-  await page.getByRole('button', { name: /^Theme: system/ }).click();
+  // a menu of the three, the current one ticked
+  await page.getByRole('button', { name: 'Theme: System' }).click();
+  await expect(page.getByRole('menuitemradio', { name: 'System' })).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('menuitemradio', { name: 'Light' }).click();
   await expect(html).toHaveCSS('color-scheme', 'light');
-  await page.getByRole('button', { name: /^Theme: light/ }).click();
+  await page.getByRole('button', { name: 'Theme: Light' }).click();
+  await page.getByRole('menuitemradio', { name: 'Dark' }).click();
   await expect(html).toHaveCSS('color-scheme', 'dark');
   await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(11, 12, 12)');
   // the choice stays over a reload
   await page.reload();
-  await expect(page.getByRole('button', { name: /^Theme: dark/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();
 });
 
 test('a Markdown cell is edited and shown, and its HTML never runs', async ({ page }) => {
@@ -442,7 +446,8 @@ test('deleted cells come back one by one', async ({ page }) => {
   await expect(page.getByRole('status')).toContainText('2 cells deleted');
   await page.getByRole('status').getByRole('button', { name: 'Undo' }).click();
   await expect(page.locator('section.cell')).toHaveCount(2);
-  await page.locator('.title').click();
+  // the focus outside the cells: Ctrl/⌘+Z undoes a delete there
+  await page.locator('main#cells').focus();
   await page.keyboard.press('ControlOrMeta+z');
   await expect(page.locator('section.cell')).toHaveCount(3);
   await expect(cell(page, 2).locator('.cm-content')).toHaveText('SELECT 3');
@@ -572,6 +577,78 @@ test('the sidebar: names without .pnb, tables by name per schema, sections fold 
   } finally {
     rmSync(`${process.env.NOTEBOOK_DIR}/e2e-look`, { recursive: true, force: true });
   }
+});
+
+test('Query runs its cell, History forgets, the title renames, and a file changed on disk offers a copy', async ({ page }) => {
+  await open(page);
+  const side = page.locator('.side');
+  await runIn(cell(page, 0), 'CREATE OR REPLACE TABLE beh_t AS SELECT range AS n FROM range(3)');
+  await page.getByLabel('Find a table or column').fill('beh_t');
+  await page.getByRole('button', { name: 'Add a cell that selects from beh_t' }).click();
+  // Query adds the cell and runs it
+  await expect(meta(cell(page, 1))).toContainText('3 rows');
+
+  // a click on the title renames in place: the name is selected, Escape leaves it, Enter saves Untitled
+  await page.getByRole('button', { name: 'Untitled', exact: true }).click();
+  const title = page.getByRole('textbox', { name: 'Save the notebook as' });
+  await expect(title).toHaveValue('untitled');
+  expect(await title.evaluate((i: HTMLInputElement) => [i.selectionStart, i.selectionEnd])).toEqual([0, 'untitled'.length]);
+  await page.keyboard.type('nope');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.title')).toHaveText('Untitled');
+  await page.locator('.title').click();
+  await page.keyboard.type('../out');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('alert').filter({ hasText: 'inside the notebook folder' })).toBeVisible();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('beh-one');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.title')).toHaveText('beh-one.pnb');
+  await page.locator('.title').click();
+  await page.keyboard.type('beh-two');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.title')).toHaveText('beh-two.pnb');
+  await expect(side.getByRole('button', { name: /^beh-two\s/ })).toBeVisible();
+
+  // History says where a query ran when it isn't the open notebook; Delete and × take one out; Clear empties it
+  const hist = side.locator('.hist');
+  await expect(hist.locator('.in').first()).toHaveText('Untitled');
+  const entries = hist.locator('button.entry');
+  await expect(entries).toHaveCount(2);
+  await entries.first().focus();
+  await page.keyboard.press('Delete');
+  await expect(entries).toHaveCount(1);
+  await expect(entries.first()).toBeFocused();
+  await entries.first().hover();
+  await hist.getByRole('button', { name: 'Take out of History' }).click();
+  await expect(entries).toHaveCount(0);
+  await runIn(cell(page, 0), 'SELECT 1 AS mine');
+  await expect(entries).toHaveCount(1);
+  await expect(hist.locator('.in')).toHaveCount(0);
+  await side.getByRole('button', { name: 'Clear history' }).click();
+  await side.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(hist).toContainText('Queries you run show here.');
+
+  // the file changes on disk: the header's save state opens the choices, with what differs; the cells don't move
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const file = `${process.env.NOTEBOOK_DIR}/beh-two.pnb`;
+  const theirs = JSON.stringify({ format: 'pintail-notebook/1', cells: [{ id: 'z', kind: 'sql', source: 'SELECT 2 AS theirs' }] });
+  writeFileSync(file, theirs);
+  const top = (await cell(page, 0).boundingBox())!.y;
+  await write(cell(page, 1), 'SELECT 3 AS mine');
+  const choices = page.getByRole('group', { name: 'beh-two.pnb changed on disk' });
+  await expect(choices).toBeVisible();
+  await expect(choices).toContainText("2 cells here aren't in the file; the file has 1 that isn't here.");
+  expect((await cell(page, 0).boundingBox())!.y).toBe(top);
+  await choices.getByRole('button', { name: /^Save mine as…/ }).click();
+  await expect(page.locator('#notebook-name')).toHaveValue('beh-two-copy');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('beh-two-copy.pnb');
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const copy = JSON.parse(readFileSync(`${process.env.NOTEBOOK_DIR}/beh-two-copy.pnb`, 'utf8'));
+  expect(copy.cells.map((c: { source: string }) => c.source)).toEqual(['SELECT 1 AS mine', 'SELECT 3 AS mine']);
+  expect(readFileSync(file, 'utf8')).toBe(theirs);
+  await runIn(cell(page, 0), 'DROP TABLE beh_t');
 });
 
 test('in a narrow window the sidebar is a drawer', async ({ page }) => {
