@@ -877,14 +877,18 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
         }
     }
     let physical = ty.physical_type();
-    let mut data = DataBuffer::zeroed(count * physical.size());
+    let data: DataBuffer;
     macro_rules! copy {
         ($t:ty) => {{
             let input = src.data.as_slice::<$t>();
-            let out = data.as_mut_slice::<$t>();
-            for i in 0..count {
-                out[i] = input[row_sel.get(i)];
-            }
+            data = match row_sel.indices() {
+                // the indices read as a slice, not matched on the kind of selection row by row
+                Some(indices) => {
+                    let indices = &indices[..count];
+                    DataBuffer::from_fn::<$t>(count, |i| input[indices[i] as usize])
+                }
+                None => DataBuffer::from_fn::<$t>(count, |i| input[row_sel.get(i)]),
+            };
         }};
     }
     match physical {
@@ -906,7 +910,7 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
         PhysicalType::Varchar => copy!(StringT),
         // Entries keep indexing the same (shared) child vector.
         PhysicalType::List => copy!(ListEntry),
-        PhysicalType::Struct | PhysicalType::Array => {}
+        PhysicalType::Struct | PhysicalType::Array => data = DataBuffer::zeroed(count * physical.size()),
         other => unreachable!("vectors of {other} hold no values"),
     }
     flat.data = Arc::new(data);
