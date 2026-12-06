@@ -12,6 +12,7 @@
   import { setCellView } from './catalog.svelte';
   import { columnOf } from './format';
   import { busy, inTurn } from './turns';
+  import type { Shown } from './report';
 
   interface Props {
     source: string;
@@ -274,6 +275,23 @@
   }
 
   /** Whether the cell shows a result or an error, to clear. */
+  /** What the cell shows, for a report of the notebook. */
+  export function report(): Shown {
+    if (cell.kind === 'rows')
+      return {
+        kind: 'rows',
+        table: cell.table,
+        done: cell.done,
+        summary: cell.query ? null : statementSummary(cell.table),
+        chart: chartSpec,
+        chartOpen: tab === 'chart',
+      };
+    if (cell.kind === 'error') return { kind: 'error', message: `${cell.error.kind} Error: ${cell.error.message}` };
+    if (cell.kind === 'cancelled') return { kind: 'stopped', message: 'Stopped.' };
+    if (cell.kind === 'failed') return { kind: 'stopped', message: cell.message };
+    return { kind: 'none' };
+  }
+
   export function hasOutput(): boolean {
     return cell.kind !== 'idle' && cell.kind !== 'running' && cell.kind !== 'queued';
   }

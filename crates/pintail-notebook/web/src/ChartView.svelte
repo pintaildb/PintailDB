@@ -2,14 +2,10 @@
   // The Chart tab of a result: pick the columns, an aggregate and a kind of chart; FacetViz draws it.
   import type { Table } from 'apache-arrow';
   import { onMount } from 'svelte';
-  import { FacetViz, type ChartOptions } from 'facetviz/core';
-  import 'facetviz/series/line';
-  import 'facetviz/series/column';
-  import 'facetviz/series/area';
-  import 'facetviz/series/scatter';
-  import 'facetviz/series/pie';
+  import { FacetViz } from 'facetviz/core';
   import { theme } from './theme.svelte';
-  import { PALETTE, axisOf, columnsOf, plot, stackable, suggest, type Aggregate, type ChartKind, type ChartSpec, type Stack } from './chart';
+  import { axisOf, columnsOf, plot, suggest, type Aggregate, type ChartKind, type ChartSpec, type Stack } from './chart';
+  import { chartOptions, stackWhy as whyNot } from './chartOptions';
 
   interface Props {
     table: Table;
@@ -26,9 +22,7 @@
   const current = $derived(suggest(table, columns, spec));
   const plotted = $derived(current ? plot(table, current) : { error: 'There are no columns to chart.' });
   // stacking needs a kind that stacks and two series or more (more Y columns, or a split)
-  const stackWhy = $derived(
-    'error' in plotted ? 'Nothing to stack' : !stackable(plotted.type) ? 'Only column, bar and area charts stack' : plotted.series.length < 2 ? 'Pick more Y columns, or split by a column, to stack' : '',
-  );
+  const stackWhy = $derived(whyNot(plotted));
   const stack = $derived<Stack>(stackWhy ? 'none' : (current?.stack ?? 'none'));
 
   let host = $state<HTMLDivElement>();
@@ -46,29 +40,8 @@
       chart = undefined;
       return;
     }
-    const p = plotted;
-    const x = columns[current.x].name;
-    const y0 = current.y.length ? columns[current.y[0]].name : '';
-    const percent = stack === 'percent';
-    const yTitle = p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '';
-    const options: ChartOptions = {
-      chart: { type: p.type, height: 360, animation: false },
-      theme: theme.dark ? 'dark' : 'light',
-      // one palette for both themes, so a series keeps its colour when the theme changes
-      colors: PALETTE,
-      xAxis:
-        p.axis === 'text'
-          ? { type: 'category', categories: p.categories, title: { text: x } }
-          : { type: p.axis === 'time' ? 'datetime' : 'linear', title: { text: x } },
-      yAxis: {
-        title: { text: percent ? `% of ${yTitle || 'the total'}` : yTitle },
-        ...(percent ? { max: 100 } : {}),
-        labels: { formatter: (v) => (typeof v !== 'number' ? String(v) : percent ? `${compact.format(v)}%` : compact.format(v)) },
-      },
-      ...(stack !== 'none' ? { plotOptions: { series: { stacking: stack } } } : {}),
-      legend: { enabled: p.series.length > 1 || p.type === 'pie' },
-      series: p.type === 'pie' ? [{ name: p.series[0].name, data: p.categories!.map((c, i) => ({ name: c, y: (p.series[0].data[i] as number | null) ?? 0 })) }] : p.series,
-    };
+    const options = chartOptions(table, spec, theme.dark);
+    if (!options) return;
     chart?.destroy();
     chart = new FacetViz(host, options);
   });
@@ -115,7 +88,6 @@
     ['percent', '100% stacked'],
   ];
   const fmt = new Intl.NumberFormat();
-  const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 });
 </script>
 
 {#if current}

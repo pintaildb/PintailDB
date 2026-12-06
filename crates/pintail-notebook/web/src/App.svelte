@@ -27,6 +27,7 @@
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
+  import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
   import FindBar from './FindBar.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
   import Sidebar from './Sidebar.svelte';
@@ -45,12 +46,14 @@
     format?: () => Promise<string | null>;
     revealText?: (from: number, to: number) => Promise<void>;
     replaceText?: (from: number, to: number, text: string) => void;
+    report?: () => Shown;
   };
   type Dialog =
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string }
     | { kind: 'delete'; error: string }
     | { kind: 'leave'; error: string }
-    | { kind: 'keys' };
+    | { kind: 'keys' }
+    | { kind: 'export'; format: 'html' | 'md'; code: boolean; rows: number; runFirst: boolean; busy: boolean; error: string };
 
   let conn = $state<{ kind: 'loading' } | { kind: 'ready'; info: Info } | { kind: 'error'; message: string }>({ kind: 'loading' });
   let cells = $state<NotebookCell[]>([]);
@@ -783,6 +786,49 @@
 
   let nameFirst = $state<string | null>(null);
 
+  // Export: the notebook as a report, an HTML file or Markdown, of what its cells show now (after Run all, if asked)
+  function exportDialog() {
+    menuOpen = false;
+    dialog = { kind: 'export', format: 'html', code: true, rows: 50, runFirst: false, busy: false, error: '' };
+  }
+  async function exportReport() {
+    if (dialog?.kind !== 'export') return;
+    const d = dialog;
+    d.busy = true;
+    d.error = '';
+    try {
+      if (d.runFirst) {
+        await runCells(0);
+        if (dialog !== d) return;
+      }
+      const report: ReportCell[] = cells.map((c) =>
+        c.kind === 'markdown'
+          ? { kind: 'markdown', source: c.source }
+          : c.kind === 'input'
+            ? { kind: 'input', name: c.name ?? '', value: c.source, type: c.input?.type ?? 'text' }
+            : { kind: 'sql', source: c.source, name: c.name, shown: refs[c.id]?.report?.() ?? { kind: 'none' } },
+      );
+      const title = path ? path.replace(/\.pnb$/, '').split('/').pop()! : 'Untitled';
+      const options = { code: d.code, rows: d.rows };
+      const text = d.format === 'html' ? await reportHtml(title, report, options) : reportMarkdown(title, report, options);
+      const blob = new Blob([text], { type: d.format === 'html' ? 'text/html' : 'text/markdown' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${title}.${d.format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      closeDialog();
+      showToast(`Exported ${title}.${d.format}`);
+    } catch (e) {
+      d.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      d.busy = false;
+    }
+  }
+
   /** A name no cell has: input1, input2, … */
   function freeInputName(): string {
     const taken = new Set(cells.map((c) => c.name?.toLowerCase()));
@@ -870,6 +916,7 @@
       { id: 'save', label: 'Save', group: 'Notebook', keys: 'Ctrl/⌘+S', run: () => save() },
       { id: 'find', label: 'Find and replace', group: 'Notebook', keys: 'Ctrl/⌘+Shift+F', run: openFind },
       { id: 'new', label: 'New notebook…', group: 'Notebook', run: () => nameDialog('new') },
+      { id: 'export', label: 'Export as a report (HTML or Markdown)…', group: 'Notebook', run: exportDialog },
       { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
@@ -1177,6 +1224,7 @@
       {#if menuOpen}
         <div class="menu" role="menu">
           <button type="button" role="menuitem" onclick={() => nameDialog('save-as')}>Save as…</button>
+          <button type="button" role="menuitem" onclick={exportDialog}>Export as a report…</button>
           {#if path}
             <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
@@ -1472,6 +1520,30 @@
           <button class="btn" type="button" onclick={() => answerLeave('discard')}>Discard</button>
           <button class="btn pri" type="button" onclick={() => answerLeave('keep')}>{saveState === 'conflict' ? 'Keep mine' : 'Try again'}</button>
         </div>
+      {:else if dialog.kind === 'export'}
+        {@const d = dialog}
+        <h2 id="dialog-title">Export as a report</h2>
+        <form class="export" onsubmit={(e) => (e.preventDefault(), exportReport())}>
+          <fieldset>
+            <legend>Format</legend>
+            <label class="choice"><input type="radio" name="report-format" value="html" bind:group={d.format} /> HTML: one file that opens offline, with charts</label>
+            <label class="choice"><input type="radio" name="report-format" value="md" bind:group={d.format} /> Markdown: results as tables, no charts</label>
+          </fieldset>
+          <label class="choice"><input type="checkbox" bind:checked={d.code} /> The SQL of each cell</label>
+          <label class="choice"><input type="checkbox" bind:checked={d.runFirst} /> Run all cells first</label>
+          <label class="choice rows">
+            Rows of each result, at most
+            <select bind:value={d.rows}>
+              {#each [10, 50, 200, 1000] as n (n)}<option value={n}>{n}</option>{/each}
+            </select>
+          </label>
+          <p class="hint">The report has what the cells show: a cell not run says so, a chart shows when its Chart tab is open.</p>
+          {#if d.error}<p class="formerr">{d.error}</p>{/if}
+          <div class="actions">
+            <button class="btn" type="button" onclick={closeDialog}>Cancel</button>
+            <button class="btn pri" type="submit" disabled={d.busy}>{d.busy ? (d.runFirst ? 'Running…' : 'Exporting…') : 'Export'}</button>
+          </div>
+        </form>
       {:else if dialog.kind === 'delete'}
         <h2 id="dialog-title">Delete {path}?</h2>
         <p>The file is removed from the notebook folder. This can't be undone.</p>
@@ -1611,6 +1683,12 @@
   .dialog td { padding: 5px 10px 5px 0; vertical-align: top; font-size: 14px; }
   kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; white-space: nowrap; }
   .formerr { color: var(--err); font-size: 13px; margin: 8px 0 0; overflow-wrap: anywhere; }
+  .export fieldset { border: 0; padding: 0; margin: 0 0 10px; }
+  .export legend { font-size: 13px; color: var(--mute); margin-bottom: 6px; padding: 0; }
+  .dialog .export label.choice { display: flex; align-items: center; gap: 8px; color: var(--ink); font-size: 14px; margin-bottom: 8px; }
+  .dialog .export label.choice input { width: auto; }
+  .export select { font: 14px Inter, system-ui, sans-serif; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  .export .hint { color: var(--mute); font-size: 13px; margin-top: 4px; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .drawer-scrim { position: fixed; inset: 51px 0 0 0; background: rgb(0 0 0 / 0.3); z-index: 9; }
   @media (max-width: 760px) {

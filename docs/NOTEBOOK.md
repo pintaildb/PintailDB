@@ -206,6 +206,25 @@ Each section of the sidebar (Notebooks, Tables, History) folds by its heading; t
 
 While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
 
+## Reports
+
+**Export as a report…** in the notebook's **⋯** menu (or Commands) saves the notebook as one file to read elsewhere:
+
+- **HTML**: one file that opens offline in any browser and prints well. It has:
+  - the Markdown, rendered;
+  - each SQL cell's code;
+  - the first rows of its result, with the column types;
+  - its chart, when its Chart tab is open, drawn in the light theme;
+  - each input's value, also listed under the title.
+
+  It holds no script and loads nothing: a content policy in the file says so.
+- **Markdown**: the Markdown cells as written, SQL in fenced blocks, results as Markdown tables; no charts.
+
+The report is of what the cells show now. A cell not run says so, and one that failed shows its error. **Run all cells
+first** runs them before the report is made. The options are the SQL of each cell (on, or off for readers who only
+want the results) and how many rows of each result (10 to 1000; the line above the table says of how many). The file
+is made in the page and downloaded as the notebook's name with `.html` or `.md`; nothing is sent to the server.
+
 ## Notebook files
 
 New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1` makes the folder too (the

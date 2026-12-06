@@ -1145,3 +1145,55 @@ test('an input cell is read as $name, and changing it runs the cells that read i
       expect.objectContaining({ kind: 'input', name: 'region', source: 'south', input: { type: 'choice', sql: 'SELECT DISTINCT region FROM inp_sales ORDER BY 1', of: 'text' } }),
     ]);
 });
+
+test('the notebook exports as an HTML report with its charts, or as Markdown', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: '+ Markdown' }).first().click();
+  await cell(page, 0).locator('.cm-content').pressSequentially('# Shop review\n\nSold **per shop**.', { delay: 0 });
+  await cell(page, 0).locator('.cm-content').press('Escape');
+  const sql = cell(page, 1);
+  await runIn(sql, "SELECT * FROM (VALUES ('a', 10, '<b>x</b>'), ('b', 20, NULL), ('c', 5, 'z')) t(shop, sold, note)");
+  await sql.getByRole('tab', { name: 'Chart' }).click();
+  await expect(sql.locator('svg').first()).toBeVisible();
+  // a cell not run
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await write(cell(page, 2), 'SELECT 42 AS answer');
+
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Export as a report…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Export as a report' });
+  await dialog.getByLabel('Rows of each result, at most').selectOption('10');
+  let downloading = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Export' }).click();
+  let download = await downloading;
+  expect(download.suggestedFilename()).toBe('Untitled.html');
+  const html = readFileSync(await download.path(), 'utf8');
+  expect(html).toContain('<h1>Shop review</h1>');
+  expect(html).toContain('<strong>per shop</strong>');
+  expect(html).toContain('<pre class="sql"><code>SELECT * FROM (VALUES');
+  expect(html).toContain('<td>&lt;b&gt;x&lt;/b&gt;</td>');
+  expect(html).toContain('<td class="null">NULL</td>');
+  expect(html).toContain('3 rows');
+  expect(html).toMatch(/<figure class="chart"><svg[^>]*>/);
+  expect(html).toContain('<p class="note">Not run.</p>');
+  expect(html).toContain("default-src 'none'");
+  expect(html).not.toContain('<script');
+  await expect(dialog).toHaveCount(0);
+
+  // Markdown, without the SQL, after running every cell
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByRole('combobox', { name: 'Command' }).fill('export report');
+  await page.getByRole('combobox', { name: 'Command' }).press('Enter');
+  await dialog.getByLabel(/Markdown/).check();
+  await dialog.getByLabel('The SQL of each cell').uncheck();
+  await dialog.getByLabel('Run all cells first').check();
+  downloading = page.waitForEvent('download');
+  await dialog.getByRole('button', { name: 'Export' }).click();
+  download = await downloading;
+  expect(download.suggestedFilename()).toBe('Untitled.md');
+  const md = readFileSync(await download.path(), 'utf8');
+  expect(md).toContain('# Untitled\n\n# Shop review\n\nSold **per shop**.');
+  expect(md).toContain('| shop | sold | note |\n| --- | --- | --- |\n| a | 10 | &lt;b&gt;x&lt;/b&gt; |\n| b | 20 | NULL |');
+  expect(md).toContain('*1 row*\n\n| answer |');
+  expect(md).not.toContain('SELECT');
+});
