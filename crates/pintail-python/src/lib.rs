@@ -8,6 +8,7 @@ mod error;
 mod params;
 mod pytypes;
 mod relation;
+mod scan;
 mod udf;
 
 use arrow_io::ScanState;
@@ -153,7 +154,7 @@ impl PyConnection {
     fn new(database: Arc<Database>, mut connection: pintail::Connection) -> Self {
         let scans = Arc::new(ScanState::default());
         let scan = scans.clone();
-        connection.add_replacement_scan(move |name| scan.scan(name));
+        connection.add_replacement(move |name| scan.scan(name));
         let interrupt = connection.interrupt_handle();
         Self {
             interrupt,
@@ -189,6 +190,7 @@ impl PyConnection {
         let frame = lock(&self.scans.frame).take();
         let scoped = std::mem::take(&mut *lock(&self.scans.scoped));
         let captured = lock(&self.scans.captured).take().unwrap_or_default();
+        scan::release(std::mem::take(&mut *lock(&self.scans.issued)));
         drop((frame, scoped));
         if let Some(signal) = signal {
             return Err(signal);
@@ -912,7 +914,9 @@ fn connect(
         } else {
             Database::open(database, read_only)?
         };
-        let connection = database.connect()?;
+        let mut connection = database.connect()?;
+        // the table function the replacement scan reads Python objects with, for every connection of the database
+        scan::register(&mut connection)?;
         Ok((database, connection))
     });
     let (database, connection) = opened.map_err(|e| error::engine(py, &e, None))?;

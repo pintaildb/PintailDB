@@ -5,7 +5,7 @@ use pintail::arrow::compute::concat_batches;
 use pintail::arrow::datatypes::SchemaRef;
 use pintail::arrow::error::ArrowError;
 use pintail::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use pintail::{DataChunk, Error, ErrorKind, LogicalType};
+use pintail::{DataChunk, LogicalType, Replacement};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_arrow::input::AnyRecordBatch;
@@ -57,30 +57,20 @@ pub struct ScanState {
     pub frame: Mutex<Option<Py<PyAny>>>,
     /// while `Some`, the objects found in the frame are kept here, so a relation can read them again later
     pub captured: Mutex<Option<HashMap<String, Py<PyAny>>>>,
+    /// the numbers the statement running gave its objects in the scan's registry ([`crate::scan::release`])
+    pub issued: Mutex<Vec<u64>>,
 }
 
 /// The rows a replacement scan reads in place of a table: column names, types and chunks.
 pub type Rows = (Vec<String>, Vec<LogicalType>, Arc<Vec<DataChunk>>);
 
 impl ScanState {
-    /// The replacement scan for `name`: the rows of the Arrow-compatible Python object of that name, if there is
-    /// one. It runs while the binder runs, which is without the GIL, so it takes the GIL to look.
-    pub fn scan(&self, name: &str) -> Option<pintail::Result<Rows>> {
-        let batches = Python::attach(|py| -> Option<PyResult<(SchemaRef, Vec<RecordBatch>)>> {
-            let object = self.lookup(py, name)?;
-            Some(read(py, &object))
-        })?;
-        let (schema, batches) = match batches {
-            Ok(read) => read,
-            Err(e) => {
-                let message = Python::attach(|py| e.value(py).to_string());
-                return Some(Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Could not read Python object \"{name}\" as Arrow: {message}"),
-                )));
-            }
-        };
-        Some(rows(&schema, &batches))
+    /// The replacement scan for `name`: a scan of the Arrow-compatible Python object of that name, if there is one,
+    /// which reads it when the query runs ([`crate::scan`]). It runs while the binder runs, which is without the GIL,
+    /// so it takes the GIL to look.
+    pub fn scan(&self, name: &str) -> Option<pintail::Result<Replacement>> {
+        let object = Python::attach(|py| self.lookup(py, name).map(Bound::unbind))?;
+        Some(Ok(crate::scan::replacement(name, object, &self.issued)))
     }
 
     /// The Python object `name` stands for: one `register` named (in any case), else one the running relation
@@ -114,17 +104,11 @@ impl ScanState {
 /// Whether `object` is something the scan reads: anything with an Arrow PyCapsule method (pyarrow tables, batches
 /// and readers, Polars and recent pandas frames), a pandas DataFrame, or a Polars LazyFrame.
 pub fn readable(object: &Bound<'_, PyAny>) -> bool {
-    if object.hasattr("__arrow_c_stream__").unwrap_or(false) || object.hasattr("__arrow_c_array__").unwrap_or(false) {
-        return true;
-    }
-    matches!(
-        class_path(object).as_ref().map(|(p, n)| (p.as_str(), n.as_str())),
-        Some(("pandas", "DataFrame") | ("polars", "LazyFrame"))
-    )
+    crate::scan::kind(object).is_some()
 }
 
 /// The top-level package and the name of `object`'s class.
-fn class_path(object: &Bound<'_, PyAny>) -> Option<(String, String)> {
+pub fn class_path(object: &Bound<'_, PyAny>) -> Option<(String, String)> {
     let class = object.get_type();
     let module: String = class.getattr("__module__").ok()?.extract().ok()?;
     let name: String = class.getattr("__name__").ok()?.extract().ok()?;

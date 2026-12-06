@@ -1484,6 +1484,11 @@ impl JoinOrderOptimizer {
             K::ExpressionGet { expressions, .. } => {
                 RelationStats::uniform(op.column_bindings(), expressions.len() as f64)
             }
+            // a table function's bind can say how many rows it gives (`TableFunction::cardinality`)
+            K::UserTableScan { scan, .. } if scan.cardinality.is_some() => RelationStats::uniform(
+                op.column_bindings(),
+                scan.cardinality.map_or(0.0, |(rows, _)| rows as f64),
+            ),
             // `ExtractDelimGetStats`: a value per column
             K::DelimGet { delim, .. } => {
                 let cardinality = self

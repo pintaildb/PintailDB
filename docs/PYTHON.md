@@ -106,7 +106,13 @@ con.execute("""
 ```
 
 To give an object a name that lasts, register it: `con.register("targets", targets)`. Then
-`con.unregister("targets")` removes the name. pandas needs pyarrow to be read.
+`con.unregister("targets")` removes the name. pandas needs pyarrow to be read. A pyarrow dataset
+(`pyarrow.dataset.dataset(...)`) can be named too.
+
+An object is read when the query runs, a chunk at a time, and only the columns the query uses: the rows are not
+copied into the database first, so a frame is never in memory twice. A pandas frame converts only those columns, a
+Polars LazyFrame computes only those, and a dataset reads only those from its files. A pyarrow RecordBatchReader
+can be read only once, as in pyarrow.
 
 ## Relations
 

@@ -390,6 +390,8 @@ impl Binder<'_> {
                     name: function.to_uppercase(),
                     scan,
                     cardinality: Some((0, true)),
+                    projection_pushdown: false,
+                    projection: None,
                 },
             },
             vec![],

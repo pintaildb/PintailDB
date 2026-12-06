@@ -328,6 +328,8 @@ impl Binder<'_> {
                     name: name.clone(),
                     scan: binding.scan,
                     cardinality: binding.cardinality,
+                    projection_pushdown: overload.projection_pushdown,
+                    projection: None,
                 },
             },
             vec![],
@@ -549,6 +551,9 @@ impl Binder<'_> {
             name: overload.name.clone(),
             scan: binding.scan,
             cardinality: binding.cardinality,
+            // COPY FROM inserts every column
+            projection_pushdown: false,
+            projection: None,
         });
         replace(&mut insert.plan, &mut scan, &types);
         if scan.is_some() {

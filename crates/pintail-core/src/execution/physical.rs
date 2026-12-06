@@ -2373,14 +2373,43 @@ impl PhysicalOperator for PhysicalUserTableScan {
         let run = state
             .downcast_mut::<Option<Box<dyn crate::function::udf::TableUdfRun>>>()
             .expect("table function scan state");
+        let projection = self.scan.projection.as_deref();
         if run.is_none() {
-            let column_ids: Vec<usize> = (0..self.types.len()).collect();
+            let column_ids: Vec<usize> = match projection {
+                Some(read) => read.to_vec(),
+                None => (0..self.types.len()).collect(),
+            };
             *run = Some(self.scan.scan.init(&column_ids)?);
         }
         let run = run.as_mut().expect("initialized above");
-        let mut chunk = DataChunk::new(&self.types);
+        let Some(read) = projection else {
+            let mut chunk = DataChunk::new(&self.types);
+            run.next(&mut chunk)?;
+            return Ok((!chunk.is_empty()).then_some(chunk));
+        };
+        // the function gives the columns read; the others, which nothing reads, are NULL
+        let read_types: Vec<LogicalType> = read.iter().map(|&column| self.types[column].clone()).collect();
+        let mut chunk = DataChunk::new(&read_types);
         run.next(&mut chunk)?;
-        Ok((!chunk.is_empty()).then_some(chunk))
+        if chunk.is_empty() {
+            return Ok(None);
+        }
+        let count = chunk.len();
+        let mut given = chunk
+            .columns_mut()
+            .iter_mut()
+            .zip(&read_types)
+            .map(|(column, ty)| std::mem::replace(column, Vector::constant_null(ty.clone())));
+        let mut columns = Vec::with_capacity(self.types.len());
+        let mut next_read = read.iter().peekable();
+        for (column, ty) in self.types.iter().enumerate() {
+            if next_read.next_if(|&&r| r == column).is_some() {
+                columns.push(given.next().expect("a column per column read"));
+            } else {
+                columns.push(Vector::constant_null(ty.clone()));
+            }
+        }
+        Ok(Some(DataChunk::from_columns(columns, count)))
     }
 }
 

@@ -379,6 +379,13 @@ impl Connection {
             }));
     }
 
+    /// Adds a replacement scan that can give either rows or a call of a table function to read instead
+    /// ([`Replacement`]), as C++'s replacement scans give a `TableRef`: a table function reads its rows when the
+    /// query runs, rather than all of them while it binds.
+    pub fn add_replacement(&mut self, scan: impl Fn(&str) -> Option<Result<Replacement>> + Send + Sync + 'static) {
+        self.context.add_replacement_scan(std::sync::Arc::new(scan));
+    }
+
     /// Lets this connection, and no other, read and write the file `path` (and its WAL files) while
     /// `enable_external_access` is off, even with `lock_configuration` on. For the program's own work, such as a
     /// backup through `ATTACH`; SQL cannot reach it, and other connections keep the database's `allowed_paths`.
