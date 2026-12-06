@@ -316,9 +316,7 @@ settings only (statements refused by S3 without their own), and over HTTP with `
 a credentials file, checks its metrics and shutdown, `allow_remote_paths = false`, and the start-up checks.
 `tools/s3_acceptance/run.sh` runs the checks of §5 against MinIO (the image must be local; `--pull never`) and C++:
 Parquet and a glob from `s3://`, ATTACH of C++'s file, a multipart COPY that C++ reads back, and the server serving
-C++'s database with its metrics. Left: `read_text` and
-`read_blob` still read with `std::fs` (`planner/binder/copy.rs`, `bind_read_file`), so they do not reach remote
-files; `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
+C++'s database with its metrics. Left: `[s3]` covers S3 only (no `[gcs]`/`[r2]` sections; their URLs work with `endpoint`); keys are read when a
 database opens, so rotated session tokens need a restart.
 
 **Done, acceptance (phase 329):** `tools/s3_acceptance/run.sh` passes against MinIO built from source
@@ -332,6 +330,11 @@ server needed a change: the fixes were the script's own (`-no-agent` for C++'s s
 agent mode; exact DECIMAL amounts, not DOUBLE sums whose last digits depend on the order; zsh's `path`, tied to
 `$PATH`; a cleanup that `set -e` cut short). The check of C++ reading the bucket is skipped while C++'s httpfs is
 not installed here.
+
+**Done, phase 331:** `read_text` and `read_blob` (`bind_read_file` in `planner/binder/copy.rs`) read through the
+file system: a file's content with `read_file`, its last-modified time with `file_stats` (for HTTP and S3, the
+`Last-Modified` header), so `http(s)://` and `s3://` files and globs read as local ones do
+(`read_text_and_read_blob_read_remote_files` in `crates/pintail/tests/s3.rs`).
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

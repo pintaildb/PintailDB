@@ -449,3 +449,62 @@ fn opens_remote_databases_with_their_own_credentials() {
     drop((connection, database, web));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_text_and_read_blob_read_remote_files() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/notes/a.txt", b"hello from s3".to_vec());
+    server.put("bucket/notes/b.txt", b"second".to_vec());
+    server.put("bucket/bin/x.bin", vec![0, 159, 146, 150]);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT content || '|' || size || '|' || last_modified FROM read_text('s3://bucket/notes/a.txt')"
+        ),
+        "hello from s3|13|2015-10-21 07:28:00+00"
+    );
+    // a glob, listed from the bucket
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT string_agg(filename || '=' || content, ',' ORDER BY filename) FROM read_text('s3://bucket/notes/*.txt')"
+        ),
+        "s3://bucket/notes/a.txt=hello from s3,s3://bucket/notes/b.txt=second"
+    );
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT content::VARCHAR FROM read_blob('s3://bucket/bin/x.bin')"
+        ),
+        "\\x00\\x9F\\x92\\x96"
+    );
+    // not UTF-8: C++'s error
+    assert!(
+        error(&mut connection, "SELECT * FROM read_text('s3://bucket/bin/x.bin')")
+            .contains("could not read content of file 's3://bucket/bin/x.bin' as valid UTF-8 encoded text")
+    );
+    // over HTTP too
+    let http = TestServer::start();
+    http.put("hello.txt", b"plain http".to_vec());
+    assert_eq!(
+        text(
+            &mut connection,
+            &format!("SELECT content FROM read_text('{}')", http.url("hello.txt"))
+        ),
+        "plain http"
+    );
+}
