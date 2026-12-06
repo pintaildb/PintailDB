@@ -9,8 +9,10 @@
     onchange: (source: string) => void;
     onran: (mode: RunMode) => void;
     onfocus: () => void;
+    /** the cursor went up from the first line or down from the last */
+    onleave?: (direction: 'up' | 'down') => void;
   }
-  let { source, autofocus = false, onchange, onran, onfocus }: Props = $props();
+  let { source, autofocus = false, onchange, onran, onfocus, onleave }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   let editing = $state(autofocus || !source.trim());
@@ -48,6 +50,7 @@
       onrun={(mode) => finish(mode)}
       onescape={() => finish()}
       {onfocus}
+      {onleave}
     />
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -63,6 +66,9 @@
         if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           edit();
+        } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && onleave) {
+          e.preventDefault();
+          onleave(e.key === 'ArrowUp' ? 'up' : 'down');
         }
       }}
     >

@@ -6,12 +6,13 @@
 //! rows as it scrolls ([`Kernel::page`]). The connection stays inside that query until the result has been read to
 //! its end or closed, so one result is open at a time; running a cell closes the one before.
 
-use pintail::arrow::array::RecordBatch;
-use pintail::arrow::datatypes::{Field, Schema, SchemaRef};
-use pintail::{Connection, Database, Error, ErrorKind, InterruptHandle, StreamItem};
-use std::collections::HashMap;
+use pintail::arrow::array::{Array, RecordBatch, RecordBatchOptions, UInt64Array};
+use pintail::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use pintail::{Connection, Database, Error, ErrorKind, InterruptHandle, LogicalTypeId, StreamItem};
+use pintail_common::types::TimeTz;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How many chunks the query may run ahead of the reader.
@@ -35,6 +36,8 @@ struct Job {
 /// A result whose rows have not all been read.
 struct Cursor {
     id: u64,
+    /// the page's name for the run it is the result of, to stop it by
+    run: Option<String>,
     schema: SchemaRef,
     items: Receiver<Item>,
     /// an item read ahead to see whether the rows had ended, to give out first
@@ -67,11 +70,24 @@ pub enum Failure {
     Stopped,
 }
 
+/// Whose turn it is on the connection: runs go one at a time, in the order they came.
+#[derive(Default)]
+struct Turns {
+    busy: bool,
+    /// the run on the connection now, by the page's name for it
+    current: Option<String>,
+    /// runs waiting for their turn
+    waiting: HashSet<String>,
+    /// waiting runs that were stopped before their turn came
+    stopped: HashSet<String>,
+}
+
 pub struct Kernel {
     jobs: Mutex<std::sync::mpsc::Sender<Job>>,
     interrupt: InterruptHandle,
-    /// runs one at a time
-    running: Mutex<()>,
+    turns: Mutex<Turns>,
+    /// rings when a turn ends or a waiting run is stopped
+    turn_ended: Condvar,
     cursor: Mutex<Option<Cursor>>,
     /// the id of the latest run; a page being read of an older one is dropped, not kept open, when it ends
     latest: Mutex<u64>,
@@ -92,7 +108,8 @@ impl Kernel {
         Ok(Kernel {
             jobs: Mutex::new(jobs),
             interrupt,
-            running: Mutex::new(()),
+            turns: Mutex::new(Turns::default()),
+            turn_ended: Condvar::new(),
             cursor: Mutex::new(None),
             latest: Mutex::new(0),
             started: Mutex::new(HashMap::new()),
@@ -102,8 +119,14 @@ impl Kernel {
     /// Runs `sql` (one or more statements; the last one's rows are the result) and returns its first `rows` rows.
     /// Closes the result before it. Blocks until those rows are there or the query ends.
     pub fn run(&self, sql: &str, rows: usize) -> Result<Page, Failure> {
-        let _running = lock(&self.running);
+        self.run_as(sql, rows, None)
+    }
+
+    /// [`Kernel::run`] for the run the page calls `run`, which [`Kernel::cancel`] can then stop by that name, while
+    /// it waits for its turn too. The time of its pages counts from when it asked, its wait included.
+    pub fn run_as(&self, sql: &str, rows: usize, run: Option<&str>) -> Result<Page, Failure> {
         let started = Instant::now();
+        let _turn = self.take_turn(run)?;
         // the connection is still inside the last run's query while its result is open: closing it ends that query.
         // The id moves on under the cursor's lock, so a page of the last run read meanwhile can't put it back.
         let (id, closed) = {
@@ -130,6 +153,7 @@ impl Kernel {
         };
         let cursor = Cursor {
             id,
+            run: run.map(str::to_string),
             schema,
             items,
             pending: None,
@@ -165,6 +189,57 @@ impl Kernel {
     /// Stops the query that is running, with an `INTERRUPT` error.
     pub fn cancel(&self) {
         self.interrupt.interrupt();
+    }
+
+    /// Stops the run the page calls `run`: the query, if it is that run's (running, or still giving rows); its
+    /// turn, if it is waiting for one. Any other run goes on.
+    pub fn cancel_run(&self, run: &str) {
+        let mut turns = lock(&self.turns);
+        if turns.current.as_deref() == Some(run) {
+            self.interrupt.interrupt();
+        } else if turns.waiting.contains(run) {
+            turns.stopped.insert(run.to_string());
+            self.turn_ended.notify_all();
+        } else if lock(&self.cursor)
+            .as_ref()
+            .is_some_and(|c| c.run.as_deref() == Some(run))
+        {
+            // its first page was read, and it is still making rows: closing the result ends the query
+            self.interrupt.interrupt();
+        }
+    }
+
+    /// Closes the open result, whichever it is; its query stops.
+    pub fn close_open(&self) {
+        if let Some(cursor) = lock(&self.cursor).take() {
+            lock(&self.started).remove(&cursor.id);
+        }
+    }
+
+    /// Waits for the connection; fails with an `INTERRUPT` error when `run` is stopped while it waits.
+    fn take_turn(&self, run: Option<&str>) -> Result<Turn<'_>, Failure> {
+        let mut turns = lock(&self.turns);
+        if let Some(run) = run {
+            turns.waiting.insert(run.to_string());
+        }
+        loop {
+            if let Some(run) = run
+                && turns.stopped.remove(run)
+            {
+                turns.waiting.remove(run);
+                return Err(Failure::Sql(Error::new(ErrorKind::Interrupt, "Interrupted!")));
+            }
+            if !turns.busy {
+                break;
+            }
+            turns = self.turn_ended.wait(turns).unwrap_or_else(|p| p.into_inner());
+        }
+        if let Some(run) = run {
+            turns.waiting.remove(run);
+        }
+        turns.busy = true;
+        turns.current = run.map(str::to_string);
+        Ok(Turn { kernel: self })
     }
 
     /// Reads up to `rows` rows from `cursor`; keeps it open if the result goes on.
@@ -235,22 +310,43 @@ impl Kernel {
     }
 }
 
+/// A run's turn on the connection; the next run's comes when it ends.
+struct Turn<'a> {
+    kernel: &'a Kernel,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut turns = lock(&self.kernel.turns);
+        turns.busy = false;
+        turns.current = None;
+        self.kernel.turn_ended.notify_all();
+    }
+}
+
 /// The kernel thread: runs each job's SQL and sends its items, until the server drops the job sender.
 fn serve_jobs(mut connection: Connection, jobs: Receiver<Job>) {
     for job in jobs {
-        let mut columns: Option<(SchemaRef, Vec<pintail::LogicalType>)> = None;
+        // the schema the rows are made in, and the one the page gets
+        let mut columns: Option<(SchemaRef, SchemaRef, Vec<pintail::LogicalType>)> = None;
         let result = connection.query_stream(&job.sql, |item| {
             match item {
                 StreamItem::Columns { names, types } => {
-                    let schema = Arc::new(typed_schema(&names, &types));
+                    let made = Arc::new(pintail::arrow_schema_of(&names, &types));
+                    let schema = Arc::new(typed_schema(&made, &types));
                     send(&job.items, Item::Columns(schema.clone()))?;
-                    columns = Some((schema, types));
+                    columns = Some((made, schema, types));
                 }
                 StreamItem::Chunk(mut chunk) => {
-                    let Some((schema, types)) = &columns else {
+                    let Some((made, schema, types)) = &columns else {
                         return Err(Error::new(ErrorKind::Internal, "rows came before their columns"));
                     };
-                    let batch = pintail::chunk_batch(&mut chunk, schema, types)?;
+                    let batch = if types.iter().any(|ty| ty.id() == LogicalTypeId::TimeTz) {
+                        let batch = pintail::chunk_batch(&mut chunk, made, types)?;
+                        with_offsets(batch, &chunk, schema, types)?
+                    } else {
+                        pintail::chunk_batch(&mut chunk, schema, types)?
+                    };
                     send(&job.items, Item::Batch(batch))?;
                 }
             }
@@ -269,20 +365,52 @@ fn send(items: &SyncSender<Item>, item: Item) -> pintail::Result<()> {
 }
 
 /// The Arrow schema of the columns, each field carrying its PintailDB type as `pintail.type`, for the grid's
-/// column heads (Arrow has no VARCHAR or HUGEINT of its own).
-fn typed_schema(names: &[String], types: &[pintail::LogicalType]) -> Schema {
-    let schema = pintail::arrow_schema_of(names, types);
-    let fields: Vec<Field> = schema
+/// column heads (Arrow has no VARCHAR or HUGEINT of its own). A TIMETZ column goes as its 64 bits (UInt64): Arrow's
+/// TIME has no offset, so the export keeps only the time of day, and the page decodes both from the bits.
+fn typed_schema(made: &Schema, types: &[pintail::LogicalType]) -> Schema {
+    let fields: Vec<Field> = made
         .fields()
         .iter()
         .zip(types)
         .map(|(field, ty)| {
             let mut metadata = field.metadata().clone();
             metadata.insert("pintail.type".to_string(), ty.to_string());
-            field.as_ref().clone().with_metadata(metadata)
+            let field = field.as_ref().clone().with_metadata(metadata);
+            if ty.id() == LogicalTypeId::TimeTz {
+                field.with_data_type(DataType::UInt64)
+            } else {
+                field
+            }
         })
         .collect();
     Schema::new(fields)
+}
+
+/// `batch` with its TIMETZ columns as the bits of `chunk` (flat after `chunk_batch`), in `schema`.
+fn with_offsets(
+    batch: RecordBatch,
+    chunk: &pintail::DataChunk,
+    schema: &SchemaRef,
+    types: &[pintail::LogicalType],
+) -> pintail::Result<RecordBatch> {
+    let rows = batch.num_rows();
+    let mut arrays = batch.columns().to_vec();
+    for (index, ty) in types.iter().enumerate() {
+        if ty.id() == LogicalTypeId::TimeTz {
+            let bits: Vec<u64> = chunk.column(index).data::<TimeTz>()[..rows]
+                .iter()
+                .map(|t| t.0)
+                .collect();
+            let nulls = arrays[index].logical_nulls();
+            arrays[index] = Arc::new(UInt64Array::new(bits.into(), nulls));
+        }
+    }
+    RecordBatch::try_new_with_options(
+        schema.clone(),
+        arrays,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))
 }
 
 /// A lock that a panicked holder doesn't make unusable: what it guards stays consistent between statements.

@@ -17,6 +17,12 @@ pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamIte
 pub use pintail_core::planner::binder::Replacement;
 pub use pintail_main::MaterializedQueryResult as QueryResult;
 pub use pintail_main::with_error_location;
+
+/// Whether `path` is a data file (Parquet, CSV, JSON, compressed or not) that opens as views over it rather than as a
+/// database.
+pub fn is_data_file(path: &std::path::Path) -> bool {
+    pintail_core::storage::is_open_file(path)
+}
 pub use pintail_main::{StatementProperties, StatementReturnType, StatementType};
 pub use pintail_main::{TableDescription, TableDescriptionColumn};
 

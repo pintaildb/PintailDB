@@ -159,3 +159,101 @@ test('a Markdown cell is edited and shown, and its HTML never runs', async ({ pa
   await shown.press('Enter');
   await expect(md.locator('.cm-content')).toBeFocused();
 });
+
+test('values show as the shell shows them', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(
+    first,
+    "SELECT 0.1::REAL AS r, 300861.51::DOUBLE * 1 AS d, 'infinity'::DATE AS i, '101'::BIT AS b, TIMETZ '12:00:00+05:30' AS z, TIMESTAMP_NS '2024-01-02 03:04:05.123456789' AS ns",
+  );
+  for (const text of ['0.1', '300861.51', 'infinity', '101', '12:00:00+05:30', '2024-01-02 03:04:05.123456789']) {
+    await expect(first.getByRole('cell', { name: text, exact: true })).toBeVisible();
+  }
+});
+
+test('a cell run during another waits its turn, and Run all says where it stopped', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await write(first, 'SELECT count(*) FROM range(1000000000000)');
+  await page.locator('.add.end').getByRole('button', { name: '+ SQL' }).click();
+  const second = cell(page, 1);
+  await write(second, 'SELECT 5 AS five');
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('Running');
+  await second.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(second)).toContainText('Queued');
+  // its Stop takes it out of the line; the first runs on
+  await second.getByRole('button', { name: 'Take the cell out of the queue' }).click();
+  await expect(meta(second)).toContainText('Stopped');
+  await expect(meta(first)).toContainText('Running');
+  await first.getByRole('button', { name: 'Stop the query' }).click();
+  await expect(meta(first)).toContainText('Stopped after');
+
+  await write(first, 'SELECT nope');
+  await page.getByRole('button', { name: 'Run all' }).click();
+  await expect(page.getByRole('status')).toContainText('Run all stopped at cell 1 (Binder Error)');
+  await expect(meta(second)).toContainText('Stopped');
+});
+
+test('deleted cells come back one by one', async ({ page }) => {
+  await open(page);
+  await write(cell(page, 0), 'SELECT 1');
+  for (const sql of ['SELECT 2', 'SELECT 3']) {
+    await page.locator('.add.end').getByRole('button', { name: '+ SQL' }).click();
+    await write(cell(page, await page.locator('section.cell').count() - 1), sql);
+  }
+  await cell(page, 2).hover();
+  await cell(page, 2).getByRole('button', { name: 'Delete cell' }).click();
+  await cell(page, 1).hover();
+  await cell(page, 1).getByRole('button', { name: 'Delete cell' }).click();
+  await expect(page.getByRole('status')).toContainText('2 cells deleted');
+  await page.getByRole('status').getByRole('button', { name: 'Undo' }).click();
+  await expect(page.locator('section.cell')).toHaveCount(2);
+  await page.locator('.title').click();
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.locator('section.cell')).toHaveCount(3);
+  await expect(cell(page, 2).locator('.cm-content')).toHaveText('SELECT 3');
+});
+
+test('a notebook is renamed and deleted, and Untitled stays in the list', async ({ page }) => {
+  await open(page);
+  await write(cell(page, 0), 'SELECT 11 AS kept');
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-moved/first');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-moved/first.pnb');
+
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Rename…' }).click();
+  await page.locator('#notebook-name').fill('e2e-renamed.pnb');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-renamed.pnb');
+  await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toBeVisible();
+  await expect(page.locator('.side').getByRole('button', { name: 'e2e-moved/first.pnb' })).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitem', { name: 'Delete…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+  await expect(page.locator('.title')).toHaveText('Untitled');
+  await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toHaveCount(0);
+  await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT 11 AS kept');
+  await expect(page.locator('.side').getByRole('button', { name: 'Untitled (unsaved)' })).toBeVisible();
+});
+
+test('in a narrow window the sidebar is a drawer', async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 800 });
+  await open(page);
+  await expect(page.locator('.side')).toHaveCount(0);
+  const toggle = page.getByRole('button', { name: 'Show or hide the sidebar' });
+  await toggle.click();
+  await expect(page.locator('.side')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.side')).toHaveCount(0);
+  await toggle.click();
+  await page.locator('.drawer-scrim').click({ position: { x: 400, y: 400 } });
+  await expect(page.locator('.side')).toHaveCount(0);
+  // the header stays one row
+  const bar = await page.locator('header.bar').boundingBox();
+  expect(bar!.height).toBeLessThanOrEqual(52);
+});

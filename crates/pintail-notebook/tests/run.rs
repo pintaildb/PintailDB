@@ -185,3 +185,61 @@ async fn empty_sql_is_refused() {
     let address = start().await;
     assert_eq!(run(address, "  \n ", 10).await.status, 400);
 }
+
+async fn run_as(address: SocketAddr, sql: &str, id: &str) -> Response {
+    request(
+        address,
+        "POST",
+        "/api/run",
+        Some(serde_json::json!({ "sql": sql, "rows": 10, "run": id })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_keyed_cancel_stops_only_its_run() {
+    let address = start().await;
+    let slow = "SELECT count(*) FROM range(1000000000000)";
+    let first = tokio::spawn(async move { run_as(address, slow, "a").await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // b waits for its turn behind a; stopping it takes it out of the line and leaves a running
+    let second = tokio::spawn(async move { run_as(address, "SELECT 2::BIGINT", "b").await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let stop = |id: &'static str| request(address, "POST", "/api/cancel", Some(serde_json::json!({ "run": id })));
+    assert_eq!(stop("b").await.status, 204);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.json()["kind"], "INTERRUPT");
+    assert!(!first.is_finished(), "stopping b stopped a");
+    assert_eq!(stop("a").await.status, 204);
+    let first = tokio::time::timeout(std::time::Duration::from_secs(20), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.json()["kind"], "INTERRUPT");
+    // a stop of a run that is over, or never was, stops nothing
+    assert_eq!(stop("gone").await.status, 204);
+    assert_eq!(run(address, "SELECT 9::BIGINT", 10).await.first_column(), vec![9]);
+}
+
+#[tokio::test]
+async fn time_with_time_zone_keeps_its_offset() {
+    use pintail::arrow::array::UInt64Array;
+    let address = start().await;
+    let answer = run(address, "SELECT TIMETZ '12:34:56+05:30' AS t, NULL::TIMETZ AS n", 10).await;
+    let batches = answer.batches();
+    let field = batches[0].schema().field(0).clone();
+    assert_eq!(field.metadata()["pintail.type"], "TIME WITH TIME ZONE");
+    let bits = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap()
+        .value(0);
+    // the time of day in micros above 24 bits of offset, stored as 15:59:59 minus it
+    assert_eq!(bits >> 24, (12 * 3600 + 34 * 60 + 56) * 1_000_000);
+    assert_eq!(57599 - (bits & 0xff_ffff) as i64, 5 * 3600 + 30 * 60);
+    assert!(batches[0].column(1).is_null(0));
+}

@@ -1,7 +1,8 @@
 // Text for the cells of the result grid, read from the Arrow buffers so that every digit the engine sent shows:
-// microsecond timestamps and times, decimals at their scale, 64- and 128-bit integers in full.
+// timestamps and times to their unit, decimals at their scale, 64- and 128-bit integers in full. Floating point
+// numbers show as the shell shows them: a REAL with the fewest digits that read back as it, a DOUBLE with up to 15.
 
-import { DataType, IntervalUnit, TimeUnit, makeVector, type Data, type Field } from 'apache-arrow';
+import { DataType, IntervalUnit, Precision, TimeUnit, makeVector, type Data, type Field } from 'apache-arrow';
 
 // a Vector over one chunk, made once: getters of strings, decimals and nested values go through it
 const vectors = new WeakMap<Data, ReturnType<typeof makeVector>>();
@@ -23,6 +24,8 @@ export interface Column {
   /** numbers align right */
   numeric: boolean;
   text: CellText;
+  /** the value in full, for its tooltip, where `text` shortens it (a DOUBLE's last digits) */
+  full?: CellText;
 }
 
 const pad = (n: number | bigint, width = 2) => String(n).padStart(width, '0');
@@ -41,34 +44,83 @@ function civil(days: number): string {
   return y <= 0 ? `${pad(1 - y, 4)}-${pad(m)}-${pad(d)} (BC)` : `${pad(y, 4)}-${pad(m)}-${pad(d)}`;
 }
 
-/** micros of a day as HH:MM:SS[.ffffff] */
-function clock(micros: bigint): string {
-  const seconds = micros / 1000000n;
-  const fraction = micros % 1000000n;
-  const text = `${pad(seconds / 3600n)}:${pad((seconds / 60n) % 60n)}:${pad(seconds % 60n)}`;
-  return fraction === 0n ? text : `${text}.${pad(fraction, 6).replace(/0+$/, '')}`;
-}
-
-const MICROS: Record<number, bigint> = {
-  [TimeUnit.SECOND]: 1000000n,
-  [TimeUnit.MILLISECOND]: 1000n,
-  [TimeUnit.MICROSECOND]: 1n,
+// how many of each unit make a second, and the digits of its fraction
+const UNIT: Record<number, [bigint, number]> = {
+  [TimeUnit.SECOND]: [1n, 0],
+  [TimeUnit.MILLISECOND]: [1000n, 3],
+  [TimeUnit.MICROSECOND]: [1000000n, 6],
+  [TimeUnit.NANOSECOND]: [1000000000n, 9],
 };
 
-function toMicros(value: bigint | number, unit: TimeUnit): bigint {
-  if (unit === TimeUnit.NANOSECOND) return BigInt(value) / 1000n;
-  return BigInt(value) * MICROS[unit];
+/** `units` into a day, `unit` a second, as HH:MM:SS[.fraction], the fraction without its trailing zeros */
+function clock(units: bigint, unit: TimeUnit = TimeUnit.MICROSECOND): string {
+  const [perSecond, digits] = UNIT[unit];
+  const seconds = units / perSecond;
+  const fraction = units % perSecond;
+  const text = `${pad(seconds / 3600n)}:${pad((seconds / 60n) % 60n)}:${pad(seconds % 60n)}`;
+  return fraction === 0n ? text : `${text}.${pad(fraction, digits).replace(/0+$/, '')}`;
 }
 
-function timestamp(micros: bigint): string {
-  const day = 86400000000n;
-  let days = micros / day;
-  let rest = micros % day;
+// a DATE's and a TIMESTAMP's infinity and -infinity, as the engine stores them
+const DATE_INFINITY = 2147483647;
+const INFINITY = 9223372036854775807n;
+
+function date(days: number): string {
+  if (days === DATE_INFINITY) return 'infinity';
+  if (days === -DATE_INFINITY) return '-infinity';
+  return civil(days);
+}
+
+function timestamp(value: bigint, unit: TimeUnit): string {
+  if (value === INFINITY) return 'infinity';
+  if (value === -INFINITY) return '-infinity';
+  const day = 86400n * UNIT[unit][0];
+  let days = value / day;
+  let rest = value % day;
   if (rest < 0n) {
     rest += day;
     days -= 1n;
   }
-  return `${civil(Number(days))} ${clock(rest)}`;
+  return `${civil(Number(days))} ${clock(rest, unit)}`;
+}
+
+/** TIME WITH TIME ZONE from its 64 bits: the time in micros above 24 bits of offset (stored as 15:59:59 minus it) */
+function timetz(bits: bigint): string {
+  const offset = 57599 - Number(bits & 0xffffffn);
+  const abs = Math.abs(offset);
+  const [h, m, sec] = [Math.floor(abs / 3600), Math.floor(abs / 60) % 60, abs % 60];
+  const zone = `${offset < 0 ? '-' : '+'}${pad(h)}${m || sec ? `:${pad(m)}` : ''}${sec ? `:${pad(sec)}` : ''}`;
+  return clock(bits >> 24n) + zone;
+}
+
+/** BIT from its bytes: the first counts the padding bits that start the second */
+function bitString(bytes: Uint8Array): string {
+  let out = '';
+  for (let k = 1; k < bytes.length; k++) out += bytes[k].toString(2).padStart(8, '0');
+  return out.slice(bytes[0] ?? 0);
+}
+
+function special(v: number): string | null {
+  if (Number.isNaN(v)) return 'nan';
+  if (v === Infinity) return 'inf';
+  if (v === -Infinity) return '-inf';
+  return null;
+}
+
+/** A REAL with the fewest digits that read back as the same float32. */
+function real(v: number): string {
+  const s = special(v);
+  if (s !== null) return s;
+  for (let p = 1; p < 9; p++) {
+    const t = Number(v.toPrecision(p));
+    if (Math.fround(t) === v) return String(t);
+  }
+  return String(Number(v.toPrecision(9)));
+}
+
+/** A DOUBLE to 15 significant digits: 300861.51, not 300861.51000000036. */
+function double(v: number): string {
+  return special(v) ?? String(Number(v.toPrecision(15)));
 }
 
 function decimal(unscaled: string, scale: number): string {
@@ -115,9 +167,15 @@ function hex(bytes: Uint8Array): string {
   return out;
 }
 
-function textOf(type: DataType): { numeric: boolean; text: CellText } {
-  if (DataType.isInt(type) || DataType.isFloat(type)) {
+function textOf(type: DataType): { numeric: boolean; text: CellText; full?: CellText } {
+  if (DataType.isInt(type)) {
     return { numeric: true, text: (d, i) => String(d.values[i]) };
+  }
+  if (DataType.isFloat(type)) {
+    if (type.precision === Precision.DOUBLE) {
+      return { numeric: true, text: (d, i) => double(d.values[i]), full: (d, i) => special(d.values[i]) ?? String(d.values[i]) };
+    }
+    return { numeric: true, text: (d, i) => real(d.values[i]) };
   }
   if (DataType.isDecimal(type)) {
     const scale = type.scale;
@@ -130,15 +188,21 @@ function textOf(type: DataType): { numeric: boolean; text: CellText } {
     return {
       numeric: false,
       text: (d, i) =>
-        type.unit === 0 ? civil(Number(d.values[i])) : civil(Math.floor(Number(d.values[i]) / 86400000)),
+        type.unit === 0 ? date(Number(d.values[i])) : date(Math.floor(Number(d.values[i]) / 86400000)),
     };
   }
   if (DataType.isTimestamp(type)) {
     const zone = type.timezone ? `+00` : '';
-    return { numeric: false, text: (d, i) => timestamp(toMicros(d.values[i], type.unit)) + zone };
+    return {
+      numeric: false,
+      text: (d, i) => {
+        const shown = timestamp(BigInt(d.values[i]), type.unit);
+        return shown.endsWith('infinity') ? shown : shown + zone;
+      },
+    };
   }
   if (DataType.isTime(type)) {
-    return { numeric: false, text: (d, i) => clock(toMicros(d.values[i], type.unit)) };
+    return { numeric: false, text: (d, i) => clock(BigInt(d.values[i]), type.unit) };
   }
   if (DataType.isInterval(type) && type.unit === IntervalUnit.MONTH_DAY_NANO) {
     return {
@@ -205,12 +269,22 @@ function nested(type: DataType): (data: Data, index: number) => string {
   return (d, i) => (d.getValid(i) ? (shown.text(d, i) ?? 'NULL') : 'NULL');
 }
 
+/** Text for the types Arrow has no type of its own for, which the server sends as their bytes or bits. */
+function byName(type: string): { numeric: boolean; text: CellText } | null {
+  if (type === 'BIT') return { numeric: false, text: (d, i) => bitString(vector(d).get(i) as Uint8Array) };
+  if (type === 'TIME WITH TIME ZONE') return { numeric: false, text: (d, i) => timetz(BigInt(d.values[i])) };
+  return null;
+}
+
 export function columnOf(field: Field): Column {
-  const shown = textOf(field.type);
+  const type = field.metadata.get('pintail.type') ?? String(field.type);
+  const shown: { numeric: boolean; text: CellText; full?: CellText } = byName(type) ?? textOf(field.type);
+  const full = shown.full;
   return {
     name: field.name,
-    type: field.metadata.get('pintail.type') ?? String(field.type),
+    type,
     numeric: shown.numeric,
     text: (d, i) => (d.getValid(i) ? shown.text(d, i) : null),
+    full: full && ((d, i) => (d.getValid(i) ? full(d, i) : null)),
   };
 }

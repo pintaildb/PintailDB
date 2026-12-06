@@ -9,6 +9,8 @@ export interface Ran {
   ok: boolean;
   /** rows read so far, when it gave rows */
   rows?: number;
+  /** the result had more rows than were read */
+  more?: boolean;
   ms: number;
   notebook: string | null;
 }
@@ -22,12 +24,20 @@ export function history(): Ran[] {
   return store.get<Ran[]>(KEY, []);
 }
 
+/** The longest query kept; a longer one isn't kept, as it would crowd out the rest (and the Untitled notebook). */
+const MAX_SQL = 20_000;
+/** About how much of the browser's storage the history may take, in characters. */
+const MAX_TOTAL = 1_000_000;
+
 export function remember(ran: Ran) {
+  if (ran.sql.length > MAX_SQL) return;
   const list = history().filter((r) => r.sql !== ran.sql);
   list.unshift(ran);
   list.length = Math.min(list.length, MAX);
-  store.set(KEY, list);
-  for (const listener of listeners) listener(list);
+  let total = 0;
+  const kept = list.filter((r) => (total += r.sql.length + 80) <= MAX_TOTAL);
+  store.set(KEY, kept);
+  for (const listener of listeners) listener(kept);
 }
 
 export function onHistory(listener: (list: Ran[]) => void): () => void {

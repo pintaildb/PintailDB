@@ -40,6 +40,8 @@ from the notebook's folder when the database is under it, else absolute. Results
 The page saves a second after each edit. A save says which version of the file it was made from (its SHA-256), and
 the server refuses it if the file has changed since, for example in an editor: the page then offers to reload the
 file or keep its own cells. A notebook not saved to a file yet (Untitled) is kept in the browser until Save as.
+Saves from one page go one at a time; the server also checks and replaces a file under one lock, so two saves from
+the same version can't both win.
 
 Keys: Shift+Enter runs a cell and goes to the next, Ctrl/⌘+Enter runs it and stays, Alt+Enter runs it and adds a
 cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the header lists them. Run all stops at the
@@ -162,12 +164,14 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 |---|---|
 | `GET /api/info` | the open database, whether it is read-only, the engine's `version()`, the notebook folder and the notebook to show first |
 | `GET /api/notebooks` | the notebooks in the folder, newest first |
-| `GET /api/notebooks/{path}` | a notebook and its version |
-| `PUT /api/notebooks/{path}` `{"notebook", "base_version"}` | saves it if the file is at `base_version` (`null`: a new file); 409 with the file's version if not |
-| `POST /api/run` `{"sql", "rows"}` | runs the SQL; the first `rows` rows of the last statement's result |
+| `GET /api/notebooks/{path}` | a notebook, its version, and `other_database` when it was saved with another database than the open one |
+| `PUT /api/notebooks/{path}` `{"notebook", "base_version"}` | saves it if the file is at `base_version` (`null`: a new file); 409 with the file's version if not. A `database` set in the notebook is kept; `null` records the open one |
+| `DELETE /api/notebooks/{path}?version=v` | deletes it if the file is at `v`; 409 with its version if not |
+| `POST /api/rename` `{"from", "to", "base_version", "copy"}` | moves (with `copy`, copies) a notebook at `base_version` to a name not taken; the new version |
+| `POST /api/run` `{"sql", "rows", "run"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's |
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
-| `POST /api/cancel` | stops the running query |
+| `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |
 | `GET /api/schema` | the tables and views with their columns, and the function names |
 | `POST /api/explain` `{"sql", "analyze"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
 | `POST /api/export` `{"sql", "format", "name"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
@@ -175,7 +179,9 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | anything else | a file of the web app; a path without an extension gets `index.html` |
 
 Rows come as an Arrow IPC stream (`application/vnd.apache.arrow.stream`), each field carrying its PintailDB type in
-the metadata key `pintail.type`, with headers `x-result-id`, `x-done`, `x-rows` and `x-elapsed-ms`. An error of the
+the metadata key `pintail.type`, with headers `x-result-id`, `x-done`, `x-rows` and `x-elapsed-ms`. A TIME WITH TIME
+ZONE column comes as its 64 bits (UInt64: micros of the day above 24 bits of offset), as Arrow's TIME would drop the
+offset; BIT comes as its bytes (the first counts the padding bits). The page decodes both. An error of the
 SQL is JSON with `x-sql-error: true`: `error`, `kind`, `message`, and where the engine placed it, `line`, `column`,
 `position` and `length` (the last two in UTF-16 units, as the editor counts). A cancelled query is such an error, of
 kind `INTERRUPT`, with status 200.

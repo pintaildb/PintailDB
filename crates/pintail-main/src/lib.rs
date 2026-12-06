@@ -552,6 +552,16 @@ impl DatabaseInstance {
         if !options.pintaildb_type && storage::is_open_file(path) {
             return Self::open_data_file(path, options);
         }
+        // `SingleFileStorageManager::LoadDatabase`: read-only, there has to be a database to read
+        if read_only && !path.exists() {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "Cannot open database \"{}\" in read-only mode: database does not exist",
+                    path.display()
+                ),
+            ));
+        }
         if read_only && !storage::is_database_file(path) {
             return Ok(Self::new());
         }

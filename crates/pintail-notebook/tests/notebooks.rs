@@ -170,3 +170,155 @@ fn a_notebook_alone_opens_the_database_it_was_saved_with() {
     assert!(options.startup().is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn notebooks_are_renamed_copied_and_deleted() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let save = |path: &'static str, base: Option<String>| {
+        request(
+            address,
+            "PUT",
+            path,
+            Some(serde_json::json!({ "notebook": notebook("SELECT 1"), "base_version": base })),
+        )
+    };
+    // a folder that isn't there yet is made
+    let (status, saved) = save("/api/notebooks/reports/q1.pnb", None).await;
+    assert_eq!(status, 200, "{saved}");
+    let v1 = saved["version"].as_str().unwrap().to_string();
+    let rename = |from: &str, to: &str, base: &str, copy: bool| {
+        request(
+            address,
+            "POST",
+            "/api/rename",
+            Some(serde_json::json!({ "from": from, "to": to, "base_version": base, "copy": copy })),
+        )
+    };
+    // from an old version: refused
+    let (status, _) = rename("reports/q1.pnb", "q2.pnb", "stale", false).await;
+    assert_eq!(status, 409);
+    let (status, moved) = rename("reports/q1.pnb", "q2.pnb", &v1, false).await;
+    assert_eq!(status, 200, "{moved}");
+    let v2 = moved["version"].as_str().unwrap().to_string();
+    assert_eq!(
+        request(address, "GET", "/api/notebooks/reports/q1.pnb", None).await.0,
+        404
+    );
+    // a copy leaves the first; onto a name that is taken: refused
+    let (status, _) = rename("q2.pnb", "q3.pnb", &v2, true).await;
+    assert_eq!(status, 200);
+    let (status, taken) = rename("q2.pnb", "q3.pnb", &v2, true).await;
+    assert_eq!(status, 409, "{taken}");
+    assert!(taken.get("version").is_none(), "{taken}");
+    // delete: only the version it was read at
+    let (status, _) = request(address, "DELETE", "/api/notebooks/q2.pnb?version=stale", None).await;
+    assert_eq!(status, 409);
+    let (status, _) = request(address, "DELETE", &format!("/api/notebooks/q2.pnb?version={v2}"), None).await;
+    assert_eq!(status, 204);
+    let (_, listed) = request(address, "GET", "/api/notebooks", None).await;
+    let paths: Vec<_> = listed["notebooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["path"].clone())
+        .collect();
+    assert_eq!(paths, vec![serde_json::json!("q3.pnb")], "{listed}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_save_keeps_the_database_the_notebook_was_saved_with() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let mut file = notebook("SELECT 1");
+    file["database"] = serde_json::json!("sales.pintail");
+    let (status, _) = request(
+        address,
+        "PUT",
+        "/api/notebooks/r.pnb",
+        Some(serde_json::json!({ "notebook": file, "base_version": null })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, read) = request(address, "GET", "/api/notebooks/r.pnb", None).await;
+    assert_eq!(read["notebook"]["database"], "sales.pintail");
+    // the session has another database open: the page is told, to say so
+    assert!(
+        read["other_database"].as_str().unwrap().ends_with("sales.pintail"),
+        "{read}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cells_without_an_id_or_with_the_same_one_get_their_own() {
+    let dir = temp_dir();
+    std::fs::write(
+        dir.join("d.pnb"),
+        r#"{"format":"pintail-notebook/1","cells":[
+            {"id":"a","kind":"sql","source":"SELECT 1"},
+            {"id":"a","kind":"sql","source":"SELECT 2"},
+            {"kind":"markdown","source":"x"}]}"#,
+    )
+    .unwrap();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let (status, read) = request(address, "GET", "/api/notebooks/d.pnb", None).await;
+    assert_eq!(status, 200, "{read}");
+    let ids: Vec<_> = read["notebook"]["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], "a");
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 3, "{ids:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn saves_at_the_same_time_from_one_version_let_one_through() {
+    let dir = temp_dir();
+    let address = start(&dir, Database::open_in_memory().unwrap()).await;
+    let (_, saved) = request(
+        address,
+        "PUT",
+        "/api/notebooks/c.pnb",
+        Some(serde_json::json!({ "notebook": notebook("SELECT 0"), "base_version": null })),
+    )
+    .await;
+    let base = saved["version"].as_str().unwrap().to_string();
+    for round in 0..20 {
+        let (_, read) = request(address, "GET", "/api/notebooks/c.pnb", None).await;
+        let base = if round == 0 {
+            base.clone()
+        } else {
+            read["version"].as_str().unwrap().to_string()
+        };
+        let saves: Vec<_> = (0..4)
+            .map(|i| {
+                let base = base.clone();
+                tokio::spawn(async move {
+                    request(
+                        address,
+                        "PUT",
+                        "/api/notebooks/c.pnb",
+                        // no two saves write the same bytes, which would have the same version
+                        Some(serde_json::json!({ "notebook": notebook(&format!("SELECT {round}{i}")), "base_version": base })),
+                    )
+                    .await
+                    .0
+                })
+            })
+            .collect();
+        let mut statuses = Vec::new();
+        for save in saves {
+            statuses.push(save.await.unwrap());
+        }
+        statuses.sort();
+        assert_eq!(statuses, vec![200, 409, 409, 409], "round {round}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

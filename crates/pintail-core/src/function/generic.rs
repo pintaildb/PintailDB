@@ -586,8 +586,23 @@ fn signbit(args: &DataChunk, result: &mut Vector) -> Result<()> {
 }
 
 /// The state of `random`, shared by the connections. C++ has one per connection; a test that
-/// relies on the numbers of a seed needs its pcg32, which isn't ported.
-static RANDOM_STATE: Mutex<u64> = Mutex::new(0x9E37_79B9_7F4A_7C15);
+/// relies on the numbers of a seed needs its pcg32, which isn't ported. 0 until it is first used (or `setseed`):
+/// then it starts from the clock and the process, so `uuid()` differs from one run of a program to the next, as
+/// C++'s `RandomEngine` seeded from `std::random_device` does.
+static RANDOM_STATE: Mutex<u64> = Mutex::new(0);
+
+/// A seed that differs between processes and runs; never 0, where xorshift would stay.
+fn entropy_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    // splitmix64 of both, so close clocks give far-apart seeds
+    let mut z = nanos ^ u64::from(std::process::id()).rotate_left(32);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) | 1
+}
 
 /// The text of a random UUID (version 4), for `{uuid}` in the names of the files a COPY writes.
 pub(crate) fn random_uuid_text() -> String {
@@ -608,6 +623,9 @@ pub(crate) fn random_uuid_text() -> String {
 fn next_random() -> u64 {
     // xorshift64*
     let mut state = RANDOM_STATE.lock();
+    if *state == 0 {
+        *state = entropy_seed();
+    }
     *state ^= *state >> 12;
     *state ^= *state << 25;
     *state ^= *state >> 27;

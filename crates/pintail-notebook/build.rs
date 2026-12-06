@@ -18,6 +18,16 @@ fn main() {
     println!("cargo::rerun-if-changed={}", watched.display());
     println!("cargo::rerun-if-changed={}", fallback.display());
 
+    println!("cargo::rerun-if-env-changed=PINTAIL_NOTEBOOK_REQUIRE_WEB");
+    // a release must have the web app in it: without it the binary would only say how to build it
+    if std::env::var_os("PINTAIL_NOTEBOOK_REQUIRE_WEB").is_some_and(|v| v == "1") && !dist.join("index.html").is_file()
+    {
+        panic!(
+            "PINTAIL_NOTEBOOK_REQUIRE_WEB is set but {} has no index.html: run `npm ci && npm run build` in web/ first",
+            dist.display()
+        );
+    }
+
     let mut files = Vec::new();
     if dist.join("index.html").is_file() {
         collect(&dist, &dist, &mut files);
