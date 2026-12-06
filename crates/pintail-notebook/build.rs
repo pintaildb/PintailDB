@@ -1,6 +1,10 @@
 //! Builds the web app into the binary: every file of `web/dist` (the output of `npm run build`) becomes an entry of
 //! `ASSETS`, written to `$OUT_DIR/assets.rs`. When `web/dist` is missing (a checkout where the web app was never
 //! built, as in CI), the binary serves `src/fallback.html` instead, which says how to build it.
+//!
+//! `web/dist` isn't in git, and cargo doesn't build it: after a pull or a merge that changed the page, a build would
+//! put the old page in the binary without a word. So the build warns when a file the page is built from is newer than
+//! `web/dist`.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,21 @@ fn main() {
     };
     println!("cargo::rerun-if-changed={}", watched.display());
     println!("cargo::rerun-if-changed={}", fallback.display());
+    let web = manifest.join("web");
+    let sources = [
+        "src",
+        "index.html",
+        "package.json",
+        "package-lock.json",
+        "vite.config.ts",
+    ]
+    .map(|p| web.join(p));
+    if dist.is_dir() {
+        for source in &sources {
+            println!("cargo::rerun-if-changed={}", source.display());
+        }
+        warn_if_stale(&dist, &sources);
+    }
 
     println!("cargo::rerun-if-env-changed=PINTAIL_NOTEBOOK_REQUIRE_WEB");
     // a release must have the web app in it: without it the binary would only say how to build it
@@ -50,6 +69,42 @@ fn main() {
     out.push_str("];\n");
     let target = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("assets.rs");
     std::fs::write(target, out).expect("write assets.rs");
+}
+
+/// Warns when one of `sources` changed after `dist` was built (its index.html was written).
+fn warn_if_stale(dist: &Path, sources: &[PathBuf]) {
+    let Some(built) = modified(&dist.join("index.html")) else {
+        return;
+    };
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for source in sources {
+        newest_in(source, &mut newest);
+    }
+    if let Some((_, changed)) = newest.filter(|(time, _)| *time > built) {
+        println!(
+            "cargo::warning=the notebook's web page is older than its source ({} changed after web/dist was built): \
+             the binary gets the old page. Run `npm run build` in crates/pintail-notebook/web, then build again.",
+            changed.display()
+        );
+    }
+}
+
+fn modified(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The newest file at or under `path`.
+fn newest_in(path: &Path, newest: &mut Option<(std::time::SystemTime, PathBuf)>) {
+    if path.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            newest_in(&entry.path(), newest);
+        }
+    } else if let Some(time) = modified(path)
+        && newest.as_ref().is_none_or(|(at, _)| time > *at)
+    {
+        *newest = Some((time, path.to_path_buf()));
+    }
 }
 
 fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) {
