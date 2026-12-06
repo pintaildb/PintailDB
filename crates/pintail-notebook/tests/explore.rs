@@ -342,6 +342,95 @@ async fn a_peek_shows_the_first_rows_and_a_tables_count() {
 }
 
 #[tokio::test]
+async fn the_schema_says_keys_nulls_defaults_comments_and_row_counts() {
+    let address = start().await;
+    run(
+        address,
+        "CREATE TABLE k (id INTEGER PRIMARY KEY, code VARCHAR UNIQUE, name VARCHAR NOT NULL DEFAULT 'x', note VARCHAR); \
+         COMMENT ON TABLE k IS 'keys'; COMMENT ON COLUMN k.note IS 'free text'; \
+         INSERT INTO k VALUES (1, 'a', 'one', NULL), (2, 'b', 'two', 'hi'); CREATE VIEW kv AS SELECT id FROM k",
+        10,
+    )
+    .await;
+    let schema = request(address, "GET", "/api/schema", None).await.json();
+    let tables = schema["tables"].as_array().unwrap();
+    let k = tables.iter().find(|t| t["name"] == "k").unwrap();
+    assert_eq!(
+        (&k["rows"], &k["comment"]),
+        (&serde_json::json!(2), &serde_json::json!("keys"))
+    );
+    let column = |name: &str| {
+        k["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        column("id"),
+        serde_json::json!({ "name": "id", "type": "INTEGER", "not_null": true, "key": "primary key" })
+    );
+    assert_eq!(column("code")["key"], "unique");
+    assert_eq!(column("code").get("not_null"), None);
+    assert_eq!(
+        (&column("name")["not_null"], &column("name")["default"]),
+        (&serde_json::json!(true), &serde_json::json!("'x'"))
+    );
+    assert_eq!(column("note")["comment"], "free text");
+    let kv = tables.iter().find(|t| t["name"] == "kv").unwrap();
+    assert_eq!((kv["view"].as_bool(), kv.get("rows")), (Some(true), None));
+}
+
+async fn profile(address: SocketAddr, column: &str) -> Response {
+    let path = format!("/api/profile?database=memory&schema=main&name=p&column={column}");
+    request(address, "GET", &path, None).await
+}
+
+#[tokio::test]
+async fn a_column_profile_counts_nulls_and_values_and_spreads_numbers() {
+    let address = start().await;
+    run(
+        address,
+        "CREATE TABLE p AS SELECT range AS n, CASE WHEN range % 10 = 0 THEN NULL ELSE (range % 3)::VARCHAR END AS s \
+         FROM range(1000)",
+        10,
+    )
+    .await;
+    let n = profile(address, "n").await;
+    assert_eq!(n.status, 200, "{}", String::from_utf8_lossy(&n.body));
+    let n = n.json();
+    assert_eq!((n["rows"].as_u64(), n["nulls"].as_u64()), (Some(1000), Some(0)));
+    assert_eq!(
+        (n["min"].as_f64(), n["max"].as_f64(), n["mean"].as_f64()),
+        (Some(0.0), Some(999.0), Some(499.5))
+    );
+    let bars = n["histogram"].as_array().unwrap();
+    assert_eq!(bars.len(), 20);
+    assert_eq!(bars.iter().map(|b| b["count"].as_u64().unwrap()).sum::<u64>(), 1000);
+    assert!(n.get("sampled_from").is_none());
+
+    let s = profile(address, "s").await.json();
+    assert_eq!((s["nulls"].as_u64(), s["distinct"].as_u64()), (Some(100), Some(3)));
+    assert!(s["histogram"].is_null());
+    let top: Vec<(&str, u64)> = s["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["value"].as_str().unwrap(), t["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(top, [("0", 300), ("1", 300), ("2", 300)]);
+    assert_eq!(
+        (s["min"].as_str(), s["max"].as_str(), s["other"].as_u64()),
+        (Some("0"), Some("2"), Some(0))
+    );
+
+    let missing = profile(address, "nope").await;
+    assert_eq!((missing.status, missing.header("x-sql-error")), (400, "true"));
+}
+
+#[tokio::test]
 async fn an_inputs_choices_are_read_on_a_connection_of_their_own() {
     let address = start().await;
     request(

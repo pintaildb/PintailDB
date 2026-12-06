@@ -6,6 +6,7 @@
   import type { Table } from 'apache-arrow';
   import { columnOf, real, type Column } from './format';
   import ColumnProfile from './ColumnProfile.svelte';
+  import { profile } from './profile';
   import { markdownTable, tsv } from './copy';
 
   interface Props {
@@ -705,10 +706,8 @@
 {/if}
 {#if profiled !== null && profiled < columns.length}
   <ColumnProfile
-    {table}
-    ci={profiled}
+    p={profile(table, profiled, columns[profiled], filtering ? order : null)}
     column={columns[profiled]}
-    rows={filtering ? order : null}
     of={filtering ? `of the ${fmt.format(shownCount)} rows the filter keeps` : done ? `of all ${fmt.format(rowCount)} rows` : `of the ${fmt.format(rowCount)} rows loaded so far`}
     onclose={() => (profiled = null)} />
 {/if}

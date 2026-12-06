@@ -38,47 +38,120 @@ pub struct Table {
     pub name: String,
     pub view: bool,
     pub columns: Vec<Column>,
+    /// a table's row count as the catalog keeps it (no scan); none for a view
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Default)]
 pub struct Column {
     pub name: String,
     #[serde(rename = "type")]
     pub ty: String,
+    /// NULL isn't allowed (`NOT NULL`, or a primary key)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_null: bool,
+    /// the column is (part of) the table's `primary key`, or of a `unique` one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
-/// The tables and views of every attached database, with their columns, and the function names.
+impl Column {
+    fn named(name: String, ty: String) -> Self {
+        Column {
+            name,
+            ty,
+            ..Column::default()
+        }
+    }
+}
+
+/// The tables and views of every attached database, with their columns, and the function names. (The catalog is
+/// read as text, a cold path.)
 pub fn schema(database: &Database) -> pintail::Result<Schema> {
     let mut connection = database.connect()?;
     let text = |result: &pintail::QueryResult, column: usize, row: usize| {
         result.value(column, row).try_to_string().unwrap_or_default()
     };
-    let views =
-        connection.query("SELECT database_name, schema_name, view_name FROM pintaildb_views() WHERE NOT internal")?;
-    let view_names: std::collections::HashSet<(String, String, String)> = (0..views.row_count())
-        .map(|r| (text(&views, 0, r), text(&views, 1, r), text(&views, 2, r)))
-        .collect();
+    let maybe = |result: &pintail::QueryResult, column: usize, row: usize| {
+        let value = result.value(column, row);
+        (!value.is_null()).then(|| value.try_to_string().unwrap_or_default())
+    };
+    type Name = (String, String, String);
+    // views and their comments; tables with their row counts and comments
+    let views = connection
+        .query("SELECT database_name, schema_name, view_name, comment FROM pintaildb_views() WHERE NOT internal")?;
+    let mut about: HashMap<Name, (bool, Option<u64>, Option<String>)> = HashMap::new();
+    for r in 0..views.row_count() {
+        let name = (text(&views, 0, r), text(&views, 1, r), text(&views, 2, r));
+        about.insert(name, (true, None, maybe(&views, 3, r)));
+    }
+    let listed = connection.query(
+        "SELECT database_name, schema_name, table_name, estimated_size, comment FROM pintaildb_tables() WHERE NOT internal",
+    )?;
+    for r in 0..listed.row_count() {
+        let name = (text(&listed, 0, r), text(&listed, 1, r), text(&listed, 2, r));
+        let rows = maybe(&listed, 3, r).and_then(|n| n.parse().ok());
+        about.insert(name, (false, rows, maybe(&listed, 4, r)));
+    }
+    // the columns of a primary or unique key
+    let keys = connection.query(
+        "SELECT database_name, schema_name, table_name, constraint_type, unnest(constraint_column_names) \
+         FROM pintaildb_constraints() WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+    )?;
+    let mut keyed: HashMap<(Name, String), &'static str> = HashMap::new();
+    for r in 0..keys.row_count() {
+        let name = (text(&keys, 0, r), text(&keys, 1, r), text(&keys, 2, r));
+        let key = if text(&keys, 3, r) == "PRIMARY KEY" {
+            "primary key"
+        } else {
+            "unique"
+        };
+        // a column in both is shown as the primary key's
+        let at = keyed.entry((name, text(&keys, 4, r))).or_insert(key);
+        if key == "primary key" {
+            *at = key;
+        }
+    }
     let columns = connection.query(
-        "SELECT database_name, schema_name, table_name, column_name, data_type FROM pintaildb_columns() \
-         WHERE NOT internal ORDER BY database_name, schema_name, table_name, column_index",
+        "SELECT database_name, schema_name, table_name, column_name, data_type, is_nullable, column_default, comment \
+         FROM pintaildb_columns() WHERE NOT internal ORDER BY database_name, schema_name, table_name, column_index",
     )?;
     let mut tables: Vec<Table> = Vec::new();
     for r in 0..columns.row_count() {
         let (database, schema, name) = (text(&columns, 0, r), text(&columns, 1, r), text(&columns, 2, r));
+        let column_name = text(&columns, 3, r);
+        let key = keyed
+            .get(&((database.clone(), schema.clone(), name.clone()), column_name.clone()))
+            .copied();
         let column = Column {
-            name: text(&columns, 3, r),
+            name: column_name,
             ty: text(&columns, 4, r),
+            not_null: text(&columns, 5, r) == "false" || key == Some("primary key"),
+            key,
+            default: maybe(&columns, 6, r),
+            comment: maybe(&columns, 7, r),
         };
         match tables.last_mut() {
             Some(t) if t.database == database && t.schema == schema && t.name == name => t.columns.push(column),
             _ => {
-                let view = view_names.contains(&(database.clone(), schema.clone(), name.clone()));
+                let (view, rows, comment) = about
+                    .remove(&(database.clone(), schema.clone(), name.clone()))
+                    .unwrap_or_default();
                 tables.push(Table {
                     database,
                     schema,
                     name,
                     view,
                     columns: vec![column],
+                    rows,
+                    comment,
                 });
             }
         }
@@ -129,10 +202,7 @@ pub fn peek(db: &Database, database: &str, schema: &str, name: &str, view: bool)
         .names
         .iter()
         .zip(&result.types)
-        .map(|(name, ty)| Column {
-            name: name.clone(),
-            ty: ty.to_string(),
-        })
+        .map(|(name, ty)| Column::named(name.clone(), ty.to_string()))
         .collect();
     let rows = (0..result.row_count())
         .map(|r| {
@@ -151,6 +221,180 @@ pub fn peek(db: &Database, database: &str, schema: &str, name: &str, view: bool)
         counted.value(0, 0).try_to_string().ok().and_then(|n| n.parse().ok())
     };
     Ok(Peek { columns, rows, count })
+}
+
+/// A column's profile, for the page to draw as it draws one of a result's (`profile.ts`): its rows and NULLs, about
+/// how many values differ, the smallest and largest, the mean of numbers, and how the values spread (a histogram of
+/// numbers with many values, else the commonest values).
+#[derive(Serialize, Debug, Default)]
+pub struct ColumnProfile {
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// the rows profiled: the table's, or a sample's
+    pub rows: u64,
+    pub nulls: u64,
+    /// about how many values differ (`approx_count_distinct`)
+    pub distinct: u64,
+    /// numbers for a number column, else the text
+    pub min: Option<serde_json::Value>,
+    pub max: Option<serde_json::Value>,
+    pub mean: Option<f64>,
+    pub histogram: Option<Vec<Bin>>,
+    pub top: Vec<Count>,
+    /// the rows of the values not in `top`
+    pub other: u64,
+    /// the table's rows, when a sample of them was profiled
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampled_from: Option<u64>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Bin {
+    pub from: f64,
+    pub to: f64,
+    pub count: u64,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Count {
+    pub value: String,
+    pub count: u64,
+}
+
+/// A table with more rows than this is profiled from a sample of [`PROFILE_SAMPLE`] of them.
+pub const PROFILE_SAMPLE_ABOVE: u64 = 10_000_000;
+pub const PROFILE_SAMPLE: u64 = 1_000_000;
+/// The commonest values given, and the bars of a histogram (as `profile.ts` has them).
+const TOP: usize = 8;
+const BINS: usize = 20;
+
+/// Whether a type (as `pintaildb_columns` names it) holds numbers the histogram can place.
+fn numeric(ty: &str) -> bool {
+    matches!(
+        ty,
+        "TINYINT"
+            | "SMALLINT"
+            | "INTEGER"
+            | "BIGINT"
+            | "HUGEINT"
+            | "UTINYINT"
+            | "USMALLINT"
+            | "UINTEGER"
+            | "UBIGINT"
+            | "UHUGEINT"
+            | "FLOAT"
+            | "DOUBLE"
+    ) || ty.starts_with("DECIMAL")
+}
+
+/// The profile of `column` of `database.schema.name`, read on a connection of its own, so the result a cell has open
+/// stays open. A few aggregates over one column; their answers (a handful of rows) are read as text, a cold path.
+pub fn column_profile(
+    db: &Database,
+    database: &str,
+    schema: &str,
+    name: &str,
+    column: &str,
+) -> pintail::Result<ColumnProfile> {
+    let quote = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let table = format!("{}.{}.{}", quote(database), quote(schema), quote(name));
+    let column = quote(column);
+    let mut connection = db.connect()?;
+    let number = |result: &pintail::QueryResult, c: usize, r: usize| -> Option<String> {
+        let value = result.value(c, r);
+        (!value.is_null()).then(|| value.try_to_string().unwrap_or_default())
+    };
+    let count = |result: &pintail::QueryResult, c: usize, r: usize| -> u64 {
+        number(result, c, r).and_then(|n| n.parse().ok()).unwrap_or(0)
+    };
+
+    let typed = connection.query(&format!("SELECT {column} FROM {table} LIMIT 0"))?;
+    let ty = typed.types.first().map(|t| t.to_string()).unwrap_or_default();
+    let is_number = numeric(&ty);
+    let total = connection.query(&format!("SELECT count(*) FROM {table}"))?;
+    let total = count(&total, 0, 0);
+    // a large table: a sample of its rows, kept on this connection so each question below asks the same rows
+    let (source, sampled_from) = if total > PROFILE_SAMPLE_ABOVE {
+        connection.query(&format!(
+            "CREATE TEMP TABLE profiled AS SELECT {column} AS v FROM {table} \
+             USING SAMPLE reservoir({PROFILE_SAMPLE} ROWS) REPEATABLE (1)"
+        ))?;
+        ("profiled".to_string(), Some(total))
+    } else {
+        (format!("(SELECT {column} AS v FROM {table})"), None)
+    };
+    // numbers are compared as numbers; anything else as its text, which orders dates and times too and also works for
+    // lists and structs
+    let value = if is_number { "v" } else { "v::VARCHAR" };
+    let mean = if is_number { "avg(v)::DOUBLE" } else { "NULL::DOUBLE" };
+    let stats = connection.query(&format!(
+        "SELECT count(*), count(v), approx_count_distinct({value}), min({value})::VARCHAR, max({value})::VARCHAR, \
+         {mean} FROM {source}"
+    ))?;
+    let rows = count(&stats, 0, 0);
+    let present = count(&stats, 1, 0);
+    // an estimate, which can come out a little above the values there are
+    let distinct = count(&stats, 2, 0).min(present);
+    let (min, max) = (number(&stats, 3, 0), number(&stats, 4, 0));
+    let as_json = |v: Option<String>| {
+        v.map(|text| match text.parse::<f64>() {
+            Ok(n) if is_number && n.is_finite() => serde_json::json!(n),
+            _ => serde_json::Value::String(text),
+        })
+    };
+    let mut profile = ColumnProfile {
+        ty,
+        rows,
+        nulls: rows - present,
+        distinct,
+        mean: number(&stats, 5, 0).and_then(|m| m.parse().ok()),
+        sampled_from,
+        ..ColumnProfile::default()
+    };
+    let low = min.as_deref().and_then(|m| m.parse::<f64>().ok());
+    let high = max.as_deref().and_then(|m| m.parse::<f64>().ok());
+    profile.min = as_json(min);
+    profile.max = as_json(max);
+    match (low, high) {
+        // numbers with many values: equal-width bars from min to max
+        (Some(lo), Some(hi)) if is_number && distinct > (TOP + 4) as u64 && hi > lo => {
+            let width = (hi - lo) / BINS as f64;
+            let bars = connection.query(&format!(
+                "SELECT least({last}, floor((v::DOUBLE - {lo}) / {width}))::INTEGER AS bar, count(*) FROM {source} \
+                 WHERE v IS NOT NULL GROUP BY bar",
+                last = BINS - 1
+            ))?;
+            let mut histogram: Vec<Bin> = (0..BINS)
+                .map(|b| Bin {
+                    from: lo + b as f64 * width,
+                    to: lo + (b + 1) as f64 * width,
+                    count: 0,
+                })
+                .collect();
+            for r in 0..bars.row_count() {
+                let bar = number(&bars, 0, r).and_then(|b| b.parse::<usize>().ok());
+                if let Some(bin) = bar.and_then(|b| histogram.get_mut(b)) {
+                    bin.count += count(&bars, 1, r);
+                }
+            }
+            profile.histogram = Some(histogram);
+        }
+        _ if present > 0 => {
+            let top = connection.query(&format!(
+                "SELECT v::VARCHAR AS value, count(*) AS n FROM {source} WHERE v IS NOT NULL GROUP BY value \
+                 ORDER BY n DESC, value LIMIT {TOP}"
+            ))?;
+            profile.top = (0..top.row_count())
+                .map(|r| Count {
+                    value: number(&top, 0, r).unwrap_or_default(),
+                    count: count(&top, 1, r),
+                })
+                .collect();
+            profile.other = present - profile.top.iter().map(|t| t.count).sum::<u64>();
+        }
+        _ => {}
+    }
+    Ok(profile)
 }
 
 /// The most values [`choices`] gives.

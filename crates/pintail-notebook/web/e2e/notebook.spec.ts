@@ -99,7 +99,7 @@ test('find a column, chart it, see the plan, export it', async ({ page }) => {
   // the schema tree has the new table; the filter finds its column
   await page.getByLabel('Find a table or column').fill('amount');
   const tree = page.getByRole('list', { name: 'Tables and columns' });
-  await expect(tree.getByRole('button', { name: /amount/ })).toBeVisible();
+  await expect(tree.getByRole('button', { name: /^amount/ })).toBeVisible();
   await tree.getByRole('button', { name: 'Add a cell that selects from sales' }).click();
   const query = cell(page, 1);
   await expect(query.locator('.cm-content')).toContainText('FROM sales');
@@ -537,7 +537,7 @@ test('the notebook list shows a notebook made outside the page', async ({ page }
   }
 });
 
-test('the sidebar: names without .pnb, tables by name per schema, sections fold and stay folded', async ({ page }) => {
+test('the sidebar: names without .pnb, tables by name per schema; the tables panel hides and stays hidden', async ({ page }) => {
   const nested = `${process.env.NOTEBOOK_DIR}/e2e-look/2026`;
   mkdirSync(nested, { recursive: true });
   writeFileSync(`${nested}/a-long-notebook-name.pnb`, JSON.stringify({ format: 'pintail-notebook/1', cells: [] }));
@@ -564,14 +564,18 @@ test('the sidebar: names without .pnb, tables by name per schema, sections fold 
     // by name, case aside (by code point Side_Banana would come first); the other schema under a heading of its own
     await expect(tree.locator(':scope > li')).toHaveText([/^main$/, /side_apple/, /Side_Banana/, /side_cherry/, /^side_staging$/, /side_raw/]);
 
-    // Tables folds to its heading, and stays folded after a reload
-    const fold = side.getByRole('button', { name: 'Tables', exact: true });
-    await fold.click();
-    await expect(fold).toHaveAttribute('aria-expanded', 'false');
+    // the tables are in a panel of their own, on the right; ✕ hides it, and it stays hidden after a reload
+    await expect(side.getByLabel('Find a table or column')).toHaveCount(0);
+    const panel = page.locator('aside.data');
+    expect((await panel.boundingBox())!.x).toBeGreaterThan((await page.locator('main.cells').boundingBox())!.x);
+    await panel.getByRole('button', { name: 'Hide the tables' }).click();
     await expect(tree).toHaveCount(0);
+    const toggle = page.getByRole('button', { name: 'Show or hide the tables' });
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
     await page.reload();
-    await expect(side.getByRole('button', { name: 'Tables', exact: true })).toHaveAttribute('aria-expanded', 'false');
-    await side.getByRole('button', { name: 'Tables', exact: true }).click();
+    await expect(page.locator('section.cell').first()).toBeVisible();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await toggle.click();
     await expect(page.getByRole('list', { name: 'Tables and columns' })).toBeVisible();
     await runIn(cell(page, 0), 'DROP SCHEMA side_staging CASCADE; DROP TABLE side_apple; DROP TABLE "Side_Banana"; DROP TABLE side_cherry');
   } finally {
@@ -1306,4 +1310,50 @@ test('Run this and below runs from a cell on; hidden columns stay hidden and out
   expect(html).not.toContain('<td>secret</td>');
   expect(html).not.toContain('<th>b<span>');
   expect(html).toContain('<td class="num">3</td>');
+});
+
+test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, and profiles a column', async ({ page }) => {
+  await open(page);
+  await runIn(
+    cell(page, 0),
+    "CREATE OR REPLACE TABLE dp_people (id INTEGER PRIMARY KEY, email VARCHAR UNIQUE, name VARCHAR NOT NULL, tier VARCHAR DEFAULT 'free'); " +
+      "COMMENT ON TABLE dp_people IS 'who signed up'; COMMENT ON COLUMN dp_people.tier IS 'billing plan'; " +
+      "INSERT INTO dp_people SELECT range, 'u' || range, 'n' || range, CASE WHEN range % 4 = 0 THEN NULL WHEN range % 2 = 0 THEN 'pro' ELSE 'free' END FROM range(1200)",
+  );
+  const panel = page.locator('aside.data');
+  await panel.getByLabel('Find a table or column').fill('dp_people');
+  const row = panel.locator('.row', { hasText: 'dp_people' });
+  await expect(row.locator('.rows')).toHaveText('1.2K rows');
+  await panel.getByRole('button', { name: 'Columns of dp_people' }).click();
+  const columns = panel.getByRole('list', { name: 'Columns of dp_people' });
+  await expect(panel.locator('.comment')).toHaveText('who signed up');
+  await expect(columns.locator('li', { hasText: /^id/ }).locator('.key')).toHaveText('PK');
+  await expect(columns.locator('li', { hasText: /^email/ }).locator('.key')).toHaveText('UQ');
+  await expect(columns.locator('li', { hasText: /^name/ }).locator('.about')).toHaveText('not null');
+  await expect(columns.locator('li', { hasText: /^tier/ }).locator('.about')).toHaveText("default 'free' · billing plan");
+
+  // a column's profile, under it: of all the table's rows, read without closing a cell's result
+  await panel.getByRole('button', { name: 'Profile of tier' }).click();
+  const profile = panel.getByRole('region', { name: 'Profile of tier' });
+  await expect(profile).toContainText('of all 1,200 rows');
+  await expect(profile).toContainText('300 (25.0%)');
+  await expect(profile.locator('.top th')).toHaveText(['free', 'pro']);
+  await panel.getByRole('button', { name: 'Profile of id' }).click();
+  await expect(panel.getByRole('region', { name: 'Profile of id' }).getByRole('img', { name: /^Histogram of id/ })).toBeVisible();
+  await expect(profile).toHaveCount(0);
+
+  // a click on a column name still goes into the cell being edited
+  await write(cell(page, 0), 'SELECT ');
+  await columns.getByRole('button', { name: /^email/ }).click();
+  await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT email');
+
+  // in a narrower window the panel is a drawer from the right, which Escape closes
+  await page.setViewportSize({ width: 900, height: 800 });
+  await expect(panel).toHaveCount(0);
+  await page.getByRole('button', { name: 'Show or hide the tables' }).click();
+  await expect(panel).toBeVisible();
+  expect((await panel.boundingBox())!.x + (await panel.boundingBox())!.width).toBeCloseTo(900, 0);
+  await page.keyboard.press('Escape');
+  await expect(panel).toHaveCount(0);
+  await runIn(cell(page, 0), 'DROP TABLE dp_people');
 });

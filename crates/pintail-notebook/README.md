@@ -46,7 +46,7 @@ the same version can't both win.
 
 Keys: Shift+Enter runs a cell and goes to the next, Ctrl/⌘+Enter runs it and stays, Alt+Enter runs it and adds a
 cell below, Ctrl/⌘+Shift+Enter runs all cells, Ctrl/⌘+S saves; `?` in the header lists them. Run all stops at the
-first cell that fails. The sidebar lists the folder's notebooks, the open one's outline and the tables. Queries run
+first cell that fails. The sidebar lists the folder's notebooks and the open one's outline; the tables are in a panel on the right. Queries run
 aren't kept: a notebook's cells are its record. (`history.json` in the data folder, from an earlier version, is not
 read, and the page removes the list an earlier version kept in localStorage.)
 
@@ -59,9 +59,14 @@ version kept in localStorage is moved to the server once. A server with no data 
 
 ## Exploring a result
 
-The sidebar's **Tables** lists the tables and views of every attached database with their columns
-(`pintaildb_columns()`, read on a connection of its own, so it never closes a cell's result; temporary tables of the
-notebook's session don't show). The filter finds tables and columns by name. A click puts the name in the SQL cell
+The **Tables** panel, on the right (a drawer under 1100 px), lists the tables and views of every attached database
+with their columns (`pintaildb_columns()`, read on a connection of its own, so it never closes a cell's result; temporary
+tables of the notebook's session don't show), with each column's key (`pintaildb_constraints()`), NOT NULL, default and
+comment, and each table's row count (`pintaildb_tables().estimated_size`, no scan) and comment. A column's profile
+(`GET /api/profile`) is a few aggregates over that column on a connection of its own: `count`, `approx_count_distinct`,
+`min`, `max`, `avg`, then a 20-bar histogram of numbers with many values or the 8 commonest values. A table of more
+than 10 million rows is profiled from a reservoir sample of a million, kept in a temporary table of that connection
+so each aggregate sees the same rows. `ColumnProfile.svelte` draws it as it draws a result column's. The filter finds tables and columns by name. A click puts the name in the SQL cell
 being edited, and **Query** adds a cell that selects from the table. The list is read again after each run. The
 editor completes table and column names (after `t.` the columns of `t`) and function names from the same catalog.
 
@@ -203,7 +208,8 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |
-| `GET /api/schema` | the tables and views with their columns, and the function names |
+| `GET /api/schema` | the tables and views with their columns, and the function names; a table's `rows` and `comment`, a column's `not_null`, `key` (`primary key` or `unique`), `default` and `comment` when it has them |
+| `GET /api/profile?database=&schema=&name=&column=` | a column's profile (`{"type", "rows", "nulls", "distinct", "min", "max", "mean", "histogram", "top", "other", "sampled_from"}`), read on a connection of its own |
 | `POST /api/values` `{"sql", "params"}` | the values of an input's choice: the first column of the SQL, first seen first, without NULLs or repeats, at most 1000 (`{"values", "type", "more"}`), read on a connection of its own with the inputs written in as literals (a `SET VARIABLE` there would wait while a result is open on the notebook's connection) |
 | `GET /api/peek?database=&schema=&name=&view=` | a table's or view's first 10 rows as text (`{"columns", "rows", "count"}`; `count`, the rows of a table, is `null` for a view), read on a connection of its own |
 | `POST /api/explain` `{"sql", "analyze", "params"}` | the plan of the SQL's last statement as text (`{"plan"}`) |

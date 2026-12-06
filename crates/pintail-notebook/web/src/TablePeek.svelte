@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The first rows of a table or view, beside the sidebar, without a cell: read on the server's second connection,
+  // The first rows of a table or view, beside the tables panel, without a cell: read on the server's second connection,
   // so the result a cell has open stays open. Escape or a click elsewhere closes it.
   import { onMount } from 'svelte';
   import { peekTable, type Peek, type SchemaTable } from './api.svelte';
@@ -15,10 +15,13 @@
 
   let shown = $state<{ kind: 'loading' } | { kind: 'ok'; peek: Peek } | { kind: 'error'; message: string }>({ kind: 'loading' });
   let box = $state<HTMLDivElement>();
-  // beside the button, inside the window
+  // beside the panel the button is in: to its right when there is room, else to its left; inside the window
   const place = (() => {
     const r = from.getBoundingClientRect();
-    return { left: Math.min(r.right + 8, window.innerWidth - 320), top: Math.max(8, Math.min(r.top - 8, window.innerHeight - 340)) };
+    const panel = from.closest('aside')?.getBoundingClientRect() ?? r;
+    const width = Math.min(560, window.innerWidth - 24);
+    const left = panel.right + 8 + width <= window.innerWidth - 8 ? panel.right + 8 : Math.max(8, panel.left - width - 8);
+    return { left, top: Math.max(8, Math.min(r.top - 8, window.innerHeight - 340)) };
   })();
 
   onMount(() => {

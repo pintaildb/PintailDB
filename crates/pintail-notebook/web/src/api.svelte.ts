@@ -2,6 +2,7 @@
 // sessionStorage, taken out of the address bar, and sent as a bearer token on every request.
 
 import type { ChartSpec } from './chart';
+import type { Profile } from './profile';
 import { tableFromIPC, type Table } from 'apache-arrow';
 
 const KEY = 'pintail-notebook-token';
@@ -359,6 +360,13 @@ export async function deleteNotebook(path: string, version: string): Promise<voi
 export interface SchemaColumn {
   name: string;
   type: string;
+  /** NULL isn't allowed */
+  not_null?: boolean;
+  /** the column is (part of) the table's primary key, or of a unique one */
+  key?: 'primary key' | 'unique';
+  /** its default, as SQL */
+  default?: string;
+  comment?: string;
 }
 
 export interface SchemaTable {
@@ -367,6 +375,9 @@ export interface SchemaTable {
   name: string;
   view: boolean;
   columns: SchemaColumn[];
+  /** a table's row count, as the catalog keeps it */
+  rows?: number;
+  comment?: string;
 }
 
 export interface Schema {
@@ -381,6 +392,24 @@ export interface Peek {
   columns: SchemaColumn[];
   rows: (string | null)[][];
   count: number | null;
+}
+
+/** A column's profile, worked out by the server over the table's rows (or a sample of them). */
+export interface TableProfile extends Profile {
+  type: string;
+  /** the table's rows, when `rows` were a sample of them */
+  sampled_from?: number;
+}
+
+export async function profileColumn(t: SchemaTable, column: string): Promise<TableProfile> {
+  const q = new URLSearchParams({ database: t.database, schema: t.schema, name: t.name, column });
+  const response = await send(`/profile?${q}`);
+  if (response.headers.get('x-sql-error') === 'true') {
+    const e = (await response.json()) as SqlError;
+    throw new Error(`${e.kind} Error: ${e.message}`);
+  }
+  if (!response.ok) throw await failure(response);
+  return { more: false, ...((await response.json()) as Omit<TableProfile, 'more'>) };
 }
 
 export async function peekTable(t: SchemaTable): Promise<Peek> {

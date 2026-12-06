@@ -1,19 +1,42 @@
 <script lang="ts">
-  // The tables and views, each with its columns. The filter finds tables and columns by name; a click puts the name
-  // in the cell being edited, and "Query" adds a cell that selects from the table.
-  import type { SchemaTable } from './api.svelte';
+  // The tables and views, each with its columns: their types, keys, NOT NULL, defaults and comments, and a column's
+  // profile on request. The filter finds tables and columns by name; a click puts the name in the cell being edited,
+  // and "Query" adds a cell that selects from the table.
+  import type { SchemaColumn, SchemaTable } from './api.svelte';
   import { catalog, refreshCatalog } from './catalog.svelte';
   import { mainDatabase, quoter } from './completion';
+  import TableColumnProfile from './TableColumnProfile.svelte';
   import TablePeek from './TablePeek.svelte';
 
   interface Props {
     oninsert: (text: string) => void;
     onquery: (sql: string) => void;
-    /** the section is folded to its heading */
+    /** the section is folded to its heading; without `onfold` it doesn't fold */
     folded?: boolean;
     onfold?: () => void;
+    /** hides the panel the tree is in */
+    onclose?: () => void;
   }
-  let { oninsert, onquery, folded = false, onfold }: Props = $props();
+  let { oninsert, onquery, folded = false, onfold, onclose }: Props = $props();
+
+  // the column whose profile shows under it, by table and column name
+  let profiling = $state<string | null>(null);
+  const fmt = new Intl.NumberFormat();
+  /** a row count in a few characters: 12 rows, 50K rows, 2.5M rows (not the locale's short form, which can read "2m") */
+  function rowCount(n: number): string {
+    const short = (x: number, unit: string) => `${x < 10 ? Number(x.toFixed(1)) : Math.round(x)}${unit}`;
+    const text = n < 1000 ? String(n) : n < 1e6 ? short(n / 1e3, 'K') : n < 1e9 ? short(n / 1e6, 'M') : short(n / 1e9, 'B');
+    return `${text} ${n === 1 ? 'row' : 'rows'}`;
+  }
+  /** a column's NOT NULL, default and comment, as one line */
+  const about = (c: SchemaColumn) =>
+    [c.not_null && c.key !== 'primary key' ? 'not null' : '', c.default !== undefined ? `default ${c.default}` : '', c.comment ?? '']
+      .filter(Boolean)
+      .join(' · ');
+  const tableTitle = (t: SchemaTable) =>
+    [`${t.view ? 'View' : 'Table'} ${qualified(t)}`, t.rows !== undefined ? `${fmt.format(t.rows)} ${t.rows === 1 ? 'row' : 'rows'}` : '', t.comment ?? '']
+      .filter(Boolean)
+      .join('\n');
 
   let filter = $state('');
   // the table whose first rows show beside the sidebar, and the button it opened from
@@ -57,12 +80,21 @@
 
 <div class="head">
   <h2>
-    <button class="fold" type="button" onclick={() => onfold?.()} aria-expanded={!folded} aria-controls="side-tables"
-      ><svg class="fchev" class:shut={folded} viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>Tables</button>
+    {#if onfold}
+      <button class="fold" type="button" onclick={() => onfold?.()} aria-expanded={!folded} aria-controls="side-tables"
+        ><svg class="fchev" class:shut={folded} viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>Tables</button>
+    {:else}
+      Tables
+    {/if}
   </h2>
-  <button class="small" type="button" onclick={() => refreshCatalog()} disabled={catalog.loading} title="Read the catalog again">
-    {catalog.loading ? '…' : 'Refresh'}
-  </button>
+  <span class="tools">
+    <button class="small" type="button" onclick={() => refreshCatalog()} disabled={catalog.loading} title="Read the catalog again">
+      {catalog.loading ? '…' : 'Refresh'}
+    </button>
+    {#if onclose}
+      <button class="small icon" type="button" onclick={onclose} aria-label="Hide the tables" title="Hide the tables">✕</button>
+    {/if}
+  </span>
 </div>
 {#if !folded}
   <div id="side-tables">
@@ -81,10 +113,13 @@
             <button class="chev" type="button" onclick={() => (open[id] = !open[id])} aria-label="Columns of {table.name}" aria-expanded={expanded} aria-controls="columns-{id}" disabled={found}>
               {expanded ? '▾' : '▸'}
             </button>
-            <button class="name" type="button" onclick={() => oninsert(qualified(table))} title="Insert {qualified(table)}">
+            <button class="name" type="button" onclick={() => oninsert(qualified(table))} title="Insert {qualified(table)}&#10;{tableTitle(table)}">
               <span class="kind" title={table.view ? 'view' : 'table'}>{table.view ? 'V' : 'T'}</span>
               {table.name}
             </button>
+            {#if table.rows !== undefined}
+              <span class="rows" title="{fmt.format(table.rows)} {table.rows === 1 ? 'row' : 'rows'}">{rowCount(table.rows)}</span>
+            {/if}
             {#if table.database !== 'temp'}
               <button
                 class="query peekb"
@@ -99,12 +134,34 @@
             <button class="query" type="button" onclick={() => onquery(selectFrom(table))} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
           </div>
           {#if expanded}
+            {#if table.comment}<p class="comment">{table.comment}</p>{/if}
             <ul id="columns-{id}" aria-label="Columns of {table.name}">
               {#each columns as c (c.name)}
+                {@const pid = `${id}.${c.name}`}
+                {@const line = about(c)}
                 <li>
-                  <button class="col" type="button" onclick={() => oninsert(ident(c.name))} title="Insert {c.name}">
-                    <span>{c.name}</span><span class="type">{c.type.toLowerCase()}</span>
-                  </button>
+                  <div class="crow">
+                    <button class="col" type="button" onclick={() => oninsert(ident(c.name))} title="Insert {c.name}{line ? `\n${line}` : ''}">
+                      <span class="cname">{c.name}</span>
+                      {#if c.key}<span class="key" title={c.key}>{c.key === 'primary key' ? 'PK' : 'UQ'}</span>{/if}
+                      <span class="type">{c.type.toLowerCase()}</span>
+                    </button>
+                    {#if table.database !== 'temp'}
+                      <button
+                        class="query profb"
+                        class:on={profiling === pid}
+                        type="button"
+                        aria-label="Profile of {c.name}"
+                        aria-expanded={profiling === pid}
+                        title="Profile {c.name}: NULLs, distinct values, min, max and how the values spread"
+                        onclick={() => (profiling = profiling === pid ? null : pid)}
+                        ><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2.5 13.5V9M6.5 13.5V4M10.5 13.5V7M14 13.5H1.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></button>
+                    {/if}
+                  </div>
+                  {#if line}<p class="about">{line}</p>{/if}
+                  {#if profiling === pid}
+                    <TableColumnProfile {table} column={c} />
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -134,6 +191,16 @@
 
 <style>
   .head { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 6px; }
+  .tools { display: flex; gap: 4px; }
+  .small.icon { padding: 3px 7px; }
+  .rows { flex: none; color: var(--mute); font-size: 11.5px; font-variant-numeric: tabular-nums; padding: 0 4px; }
+  .comment { margin: 0 0 2px 28px; color: var(--mute); font-size: 12px; }
+  .crow { display: flex; align-items: center; }
+  .crow:hover .query, .profb.on { opacity: 1; }
+  .profb { display: grid; place-items: center; padding: 4px 5px; }
+  .profb.on { color: var(--cell-on-bar); }
+  .key { flex: none; font: 600 9.5px var(--mono); color: var(--kw); border: 1px solid currentColor; border-radius: 3px; padding: 0 3px; line-height: 13px; }
+  .about { margin: -2px 0 2px 6px; color: var(--mute); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   h2 { font: 600 13px Inter, system-ui, sans-serif; color: var(--mute); margin: 0; }
   .small { font: 500 13px Inter, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .small:hover { border-color: var(--ink); }
@@ -158,9 +225,9 @@
   .row:hover .query, .query:focus-visible, .peekb.on { opacity: 1; }
   .peekb { display: grid; place-items: center; padding: 4px 5px; }
   .peekb.on { color: var(--cell-on-bar); }
-  .col { width: 100%; display: flex; justify-content: space-between; gap: 8px; padding: 3px 6px; font: 12.5px var(--mono); text-align: left; }
-  .col span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .type { color: var(--type); flex: none; font-size: 11.5px; }
+  .col { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 3px 6px; font: 12.5px var(--mono); text-align: left; }
+  .cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .type { color: var(--type); flex: none; font-size: 11.5px; margin-left: auto; }
   .empty { color: var(--mute); font-size: 13px; padding: 4px 8px; }
   @media (hover: none) { .query { opacity: 1; } }
 </style>
