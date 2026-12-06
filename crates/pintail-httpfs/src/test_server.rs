@@ -9,7 +9,8 @@
 //!
 //! It takes writes as S3 does: a PUT of an object, a DELETE, and multipart uploads (`POST ?uploads`, a PUT of each
 //! part, `POST ?uploadId` to complete, `DELETE ?uploadId` to abort), with S3's 5 MiB minimum for every part but the
-//! last. A signed request's `x-amz-content-sha256` must be its body's.
+//! last, and bulk deletes (`POST /bucket/?delete`, whose `Content-MD5` must be its body's). A signed request's
+//! `x-amz-content-sha256` must be its body's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -57,6 +58,16 @@ pub struct Behaviour {
     pub object_puts: AtomicUsize,
     /// a part with this number gets 403 (0 for none)
     pub refuse_part: AtomicUsize,
+    /// each PUT of a part waits this long before it is taken
+    pub part_delay_ms: AtomicUsize,
+    /// the PUTs of parts being taken now, and the most there were at once
+    pub parts_in_flight: AtomicUsize,
+    pub most_parts_in_flight: AtomicUsize,
+    /// the DELETEs of objects, and the bulk deletes (`POST ?delete`) with the keys each named
+    pub deletes: AtomicUsize,
+    pub bulk_deletes: Mutex<Vec<usize>>,
+    /// a bulk delete answers this key (`/bucket/key`) with an `<Error>`, and leaves it
+    pub refuse_delete: Mutex<Option<String>>,
 }
 
 /// A running server; it stops with the process.
@@ -149,7 +160,7 @@ impl TestServer {
                     ("GET", Some((bucket, query))) if query.split('&').any(|p| p == "list-type=2") => {
                         self.list(bucket, query)
                     }
-                    ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, body),
+                    ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, &headers, body),
                     _ => self.answer(head, &percent_decode(&path), range),
                 },
             };
@@ -296,7 +307,7 @@ impl TestServer {
     }
 
     /// A PUT, POST or DELETE: of an object, or of a multipart upload.
-    fn write(&self, method: &str, target: &str, body: Vec<u8>) -> Vec<u8> {
+    fn write(&self, method: &str, target: &str, headers: &[(String, String)], body: Vec<u8>) -> Vec<u8> {
         let b = &self.behaviour;
         let respond = |status: &str, extra: &str, body: &str| {
             let mut response =
@@ -316,6 +327,16 @@ impl TestServer {
                 .map(percent_decode)
         };
         let no_upload = || Self::s3_error("404 Not Found", "NoSuchUpload", "", "");
+        if method == "POST" && parameter("delete").is_some() {
+            return self.bulk_delete(&path, headers, &body);
+        }
+        let delay = b.part_delay_ms.load(Ordering::SeqCst);
+        if method == "PUT" && parameter("partNumber").is_some() && delay > 0 {
+            let now = b.parts_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            b.most_parts_in_flight.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(delay as u64));
+            b.parts_in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut uploads = b.uploads.lock().unwrap();
         match (
             method,
@@ -390,11 +411,82 @@ impl TestServer {
                 respond("200 OK", "ETag: \"v1\"\r\n", "")
             }
             ("DELETE", None, None, None) => {
+                b.deletes.fetch_add(1, Ordering::SeqCst);
                 self.files.lock().unwrap().remove(&path);
                 respond("204 No Content", "", "")
             }
             _ => Self::s3_error("400 Bad Request", "InvalidRequest", "", ""),
         }
+    }
+
+    /// `DeleteObjects` of the bucket at `bucket_path` (`/bucket/`): the keys the body names removed, quietly.
+    fn bulk_delete(&self, bucket_path: &str, headers: &[(String, String)], body: &[u8]) -> Vec<u8> {
+        use md5::Digest as _;
+        let sent = headers
+            .iter()
+            .find(|(name, _)| name == "content-md5")
+            .map(|(_, value)| value.as_str());
+        let expected = {
+            let digest = md5::Md5::digest(body);
+            const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut text = String::new();
+            for chunk in digest.chunks(3) {
+                let triple = (u32::from(chunk[0]) << 16)
+                    | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*chunk.get(2).unwrap_or(&0));
+                for index in 0..4 {
+                    text.push(if index <= chunk.len() {
+                        ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char
+                    } else {
+                        '='
+                    });
+                }
+            }
+            text
+        };
+        match sent {
+            None => return Self::s3_error("400 Bad Request", "MissingContentMD5", "", ""),
+            Some(sent) if sent != expected => return Self::s3_error("400 Bad Request", "BadDigest", "", ""),
+            Some(_) => {}
+        }
+        let request = String::from_utf8_lossy(body);
+        let keys: Vec<String> = request
+            .split("<Key>")
+            .skip(1)
+            .filter_map(|rest| {
+                Some(
+                    rest.split_once("</Key>")?
+                        .0
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&"),
+                )
+            })
+            .collect();
+        if keys.len() > 1000 {
+            return Self::s3_error("400 Bad Request", "MalformedXML", "", "");
+        }
+        self.behaviour.bulk_deletes.lock().unwrap().push(keys.len());
+        let refused = self.behaviour.refuse_delete.lock().unwrap().clone();
+        let mut errors = String::new();
+        let mut files = self.files.lock().unwrap();
+        for key in keys {
+            let path = format!("{bucket_path}{key}");
+            if refused.as_deref() == Some(path.as_str()) {
+                errors += &format!(
+                    "<Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                );
+            } else {
+                files.remove(&path);
+            }
+        }
+        let answer = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{errors}</DeleteResult>"
+        );
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", answer.len()).into_bytes();
+        response.extend_from_slice(answer.as_bytes());
+        response
     }
 
     fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>) -> Vec<u8> {

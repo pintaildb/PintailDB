@@ -1,6 +1,6 @@
 // Ported from cpp-baseline-httpfs/src/s3/s3fs.cpp, s3_request.cpp (`S3FileSystem::HeadRequest`, `GetRangeRequest`,
 // `S3RequestExecutor::Run`'s region correction, `S3RequestUtil::GetError`) and s3_list.cpp (`S3GlobResult`,
-// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+// `AWSListObjectV2`), s3_delete.cpp (`RemoveFile`, `RemoveFiles`), at the commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
 //
 //! [`S3FileSystem`]: `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` files.
 //! Each request is signed with the credentials of the best secret for the path, or the `s3_*` settings, or the
@@ -9,13 +9,13 @@
 //! pattern's prefix up to its first wildcard (`ListObjectsV2`) and matches the keys a path segment at a time, `**`
 //! spanning segments. A request S3 answers with another region (301 or 400 naming it) is sent once more there.
 //! A file opened for writing is uploaded as it is written ([`upload`]): one PUT, or a multipart upload that closing
-//! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE.
+//! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE, and `remove_files` bulk deletes
+//! (`POST ?delete`, a bucket and its credentials at a time).
 //!
 //! Differences from C++, for now: no URL parameters (`s3_enable_deprecated_url_parameters`; off by default in C++
 //! too), no `s3_url_scheme_aliases`, object versions (`s3_version_id_pinning`), SSE-C keys, credential refresh or
 //! `extra_http_headers`; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
-//! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried;
-//! OVERWRITE removes files one DELETE at a time, not by C++'s bulk delete (`POST ?delete`).
+//! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
 pub mod endpoint;
@@ -53,6 +53,8 @@ enum Operation {
     CompleteMultipart,
     /// DELETE `?uploadId`
     AbortMultipart,
+    /// POST `?delete` of the bucket, with the keys (`DELETE_OBJECTS`)
+    DeleteObjects,
 }
 
 impl Operation {
@@ -61,7 +63,7 @@ impl Operation {
             Self::Head => Method::Head,
             Self::Get | Self::List => Method::Get,
             Self::Put | Self::UploadPart => Method::Put,
-            Self::CreateMultipart | Self::CompleteMultipart => Method::Post,
+            Self::CreateMultipart | Self::CompleteMultipart | Self::DeleteObjects => Method::Post,
             Self::Delete | Self::AbortMultipart => Method::Delete,
         }
     }
@@ -77,6 +79,7 @@ impl Operation {
             Self::CreateMultipart => "initializing multipart upload for",
             Self::CompleteMultipart => "completing multipart upload for",
             Self::AbortMultipart => "aborting multipart upload for",
+            Self::DeleteObjects => "bulk-deleting from",
         }
     }
 
@@ -178,10 +181,10 @@ impl Requester {
     ) -> Result<std::result::Result<Response, RequestError>> {
         let method = operation.method();
         let payload_hash = auth::payload_hash(&body);
-        let content_type = if matches!(method, Method::Put | Method::Post) {
-            "application/octet-stream"
-        } else {
-            ""
+        let (content_type, content_md5) = match operation {
+            Operation::DeleteObjects => ("application/xml", auth::content_md5(&body)),
+            _ if matches!(method, Method::Put | Method::Post) => ("application/octet-stream", String::new()),
+            _ => ("", String::new()),
         };
         let mut corrected = false;
         loop {
@@ -189,7 +192,7 @@ impl Requester {
             let parsed = ParsedUrl::parse(url, &params)?;
             let query = url::query(query);
             let (http_url, path) = match operation {
-                Operation::List => (parsed.bucket_url(&query), &parsed.encoded_bucket_path),
+                Operation::List | Operation::DeleteObjects => (parsed.bucket_url(&query), &parsed.encoded_bucket_path),
                 _ => (parsed.object_url(&query), &parsed.encoded_path),
             };
             let mut headers = auth::create_headers(
@@ -197,6 +200,7 @@ impl Requester {
                 &auth::Request {
                     payload_hash: &payload_hash,
                     content_type,
+                    content_md5: &content_md5,
                     kms: operation.uses_kms(),
                     ..auth::Request::new(method.name(), &parsed.host, path, &query)
                 },
@@ -346,7 +350,7 @@ impl FileHandle for S3File {
 struct S3WriteFile {
     url: String,
     requester: Requester,
-    upload: Mutex<upload::Upload>,
+    upload: upload::Upload,
 }
 
 impl FileHandle for S3WriteFile {
@@ -363,11 +367,11 @@ impl FileHandle for S3WriteFile {
 
     /// `S3FileSystem::Write`.
     fn write_at(&self, buf: &[u8], offset: u64) -> Result<()> {
-        self.upload.lock().write(&self.requester, buf, offset)
+        self.upload.write(&self.requester, buf, offset)
     }
 
     fn size(&self) -> Result<u64> {
-        Ok(self.upload.lock().written())
+        Ok(self.upload.written())
     }
 
     fn last_modified(&self) -> Result<Option<i64>> {
@@ -376,7 +380,7 @@ impl FileHandle for S3WriteFile {
 
     /// `S3FileSystem::FileSync`: the upload completed.
     fn sync(&self) -> Result<()> {
-        self.upload.lock().finish(&self.requester)
+        self.upload.finish(&self.requester)
     }
 
     fn truncate(&self, _len: u64) -> Result<()> {
@@ -394,7 +398,7 @@ impl FileHandle for S3WriteFile {
 impl Drop for S3WriteFile {
     /// `AbortFileWrite`: an upload not completed leaves nothing.
     fn drop(&mut self) {
-        self.upload.get_mut().abandon(&self.requester);
+        self.upload.abandon(&self.requester);
     }
 }
 
@@ -487,7 +491,7 @@ impl FileSystem for S3FileSystem {
             return Ok(Box::new(S3WriteFile {
                 url: path.to_string(),
                 requester,
-                upload: Mutex::new(upload::Upload::new(path, config)),
+                upload: upload::Upload::new(path, config),
             }));
         }
         let mut info = requester
@@ -576,6 +580,82 @@ impl FileSystem for S3FileSystem {
             })?;
         if response.status != 200 && response.status != 204 {
             return Err(status_error(&requester.params(), &response, Operation::Delete, path));
+        }
+        Ok(())
+    }
+
+    /// `S3FileSystem::RemoveFiles`: the files in bulk deletes (`POST ?delete`), one a bucket and its credentials, of
+    /// at most the provider's keys a request (1000, R2's 700).
+    fn remove_files(&self, paths: &[String], opener: &dyn FileOpener) -> Result<()> {
+        // by bucket and the parameters its requests are signed with: the keys and the path of each
+        /// A bucket's bulk deletes: its URL, the parameters they are signed with, and the key and path of each file.
+        type Batch<'a> = (String, AuthParams, Vec<(String, &'a str)>);
+        let mut batches: Vec<Batch<'_>> = Vec::new();
+        for path in paths {
+            let params = AuthParams::resolve(path, opener)?;
+            let parsed = ParsedUrl::parse(path, &params)?;
+            let bucket = parsed.bucket_url("");
+            let entry = (parsed.key, path.as_str());
+            match batches
+                .iter_mut()
+                .find(|(found_bucket, found_params, _)| *found_bucket == bucket && *found_params == params)
+            {
+                Some((_, _, entries)) => entries.push(entry),
+                None => batches.push((bucket, params, vec![entry])),
+            }
+        }
+        for (_, params, entries) in batches {
+            let maximum = if params.r2_profile { 700 } else { 1000 };
+            let requester = Requester::new(entries[0].1, opener)?;
+            for chunk in entries.chunks(maximum) {
+                let keys: Vec<String> = chunk.iter().map(|(key, _)| key.clone()).collect();
+                let body = Bytes::from(xml::delete_objects(&keys));
+                let url = chunk[0].1;
+                // C++'s display URL: the path the request's secret was looked up by, the first of the batch
+                let display = || url.to_string();
+                let response = requester
+                    .try_send(url, Operation::DeleteObjects, &[("delete", "")], &[], body)?
+                    .map_err(|error| {
+                        Error::new(
+                            ErrorKind::Io,
+                            format!(
+                                "S3 bulk delete request for \"{}\" could not be completed: {}",
+                                display(),
+                                error.0
+                            ),
+                        )
+                    })?;
+                if response.status != 200 {
+                    return Err(status_error(
+                        &requester.params(),
+                        &response,
+                        Operation::DeleteObjects,
+                        &display(),
+                    ));
+                }
+                let errors = xml::parse_delete_objects(&String::from_utf8_lossy(&response.body)).ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Io,
+                        format!("Malformed S3 bulk delete response for \"{}\"", display()),
+                    )
+                })?;
+                if !errors.is_empty() {
+                    let described: Vec<String> = errors
+                        .iter()
+                        .map(|error| {
+                            let mut text = format!("\"{}\": {}", error.key, error.code);
+                            if !error.message.is_empty() {
+                                text += &format!(": {}", error.message);
+                            }
+                            text
+                        })
+                        .collect();
+                    return Err(Error::new(
+                        ErrorKind::Io,
+                        format!("S3 bulk delete for \"{}\" failed: {}", display(), described.join("; ")),
+                    ));
+                }
+            }
         }
         Ok(())
     }

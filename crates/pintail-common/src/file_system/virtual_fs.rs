@@ -135,6 +135,22 @@ impl FileSystem for VirtualFileSystem {
         self.find(path)?.remove_file(path, opener)
     }
 
+    /// `VirtualFileSystem::RemoveFiles`: each file system given its own files, in one call.
+    fn remove_files(&self, paths: &[String], opener: &dyn FileOpener) -> Result<()> {
+        let mut by_system: Vec<(Arc<dyn FileSystem>, Vec<String>)> = Vec::new();
+        for path in paths {
+            let system = self.find(path)?;
+            match by_system.iter_mut().find(|(found, _)| Arc::ptr_eq(found, &system)) {
+                Some((_, files)) => files.push(path.clone()),
+                None => by_system.push((system, vec![path.clone()])),
+            }
+        }
+        for (system, files) in by_system {
+            system.remove_files(&files, opener)?;
+        }
+        Ok(())
+    }
+
     fn create_directory(&self, path: &str, opener: &dyn FileOpener) -> Result<()> {
         self.find(path)?.create_directory(path, opener)
     }

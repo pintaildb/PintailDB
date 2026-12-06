@@ -519,8 +519,10 @@ pub struct Request<'a> {
     pub stamps: Option<(&'a str, &'a str)>,
     /// the hex SHA-256 of the body; empty for none
     pub payload_hash: &'a str,
-    /// `application/octet-stream` for a PUT or POST
+    /// `application/octet-stream` for a PUT or POST, `application/xml` for a bulk delete
     pub content_type: &'a str,
+    /// the base64 MD5 of the body, which a bulk delete must send (`Content-MD5`); empty for none
+    pub content_md5: &'a str,
     /// `uses_kms_headers`: an upload (PUT of an object, or a multipart upload's start)
     pub kms: bool,
 }
@@ -536,9 +538,30 @@ impl<'a> Request<'a> {
             stamps: None,
             payload_hash: "",
             content_type: "",
+            content_md5: "",
             kms: false,
         }
     }
+}
+
+/// `GetS3DeleteContentMD5`: the base64 MD5 of a body, for `Content-MD5`.
+pub fn content_md5(body: &[u8]) -> String {
+    use md5::Digest as _;
+    let digest = md5::Md5::digest(body);
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::with_capacity(24);
+    for chunk in digest.chunks(3) {
+        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let triple = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        for index in 0..4 {
+            if index <= chunk.len() {
+                result.push(ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char);
+            } else {
+                result.push('=');
+            }
+        }
+    }
+    result
 }
 
 /// `S3RequestUtil::GetPayloadHash`: the hex SHA-256 of a body, empty for an empty one.
@@ -564,6 +587,9 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
             headers.push(("Host".into(), request.host.to_string()));
             if !request.content_type.is_empty() {
                 headers.push(("Content-Type".into(), request.content_type.into()));
+            }
+            if !request.content_md5.is_empty() {
+                headers.push(("Content-MD5".into(), request.content_md5.into()));
             }
         }
         AuthType::SigV4 => {
@@ -596,6 +622,9 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
             if params.requester_pays && params.route.provider != Provider::Gcs {
                 headers.push(("x-amz-request-payer".into(), "requester".into()));
             }
+            if !request.content_md5.is_empty() {
+                headers.push(("content-md5".into(), request.content_md5.into()));
+            }
             if !request.content_type.is_empty() {
                 headers.push(("content-type".into(), request.content_type.into()));
             }
@@ -605,6 +634,7 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
                 .filter(|(name, _)| {
                     let lower = name.to_ascii_lowercase();
                     lower == "host"
+                        || lower == "content-md5"
                         || lower == "content-type"
                         || lower.starts_with("x-amz-")
                         || lower.starts_with("x-goog-")
@@ -662,6 +692,12 @@ mod tests {
     use super::tests_support::Settings;
     use super::*;
     use pintail_common::file_system::NoOpener;
+
+    #[test]
+    fn content_md5_is_base64() {
+        assert_eq!(content_md5(b""), "1B2M2Y8AsgTpgAmY7PhCfg==");
+        assert_eq!(content_md5(b"abc"), "kAFQmDzST7DWlj99KOF/cg==");
+    }
 
     fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
         headers

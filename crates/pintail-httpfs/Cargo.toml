@@ -20,6 +20,8 @@ webpki-roots = "1"
 httpdate = "1"
 # SHA-256 and HMAC for S3's signatures; already in the build through rustls
 ring.workspace = true
+# Content-MD5 of a bulk delete (`POST ?delete`), which S3 requires
+md-5.workspace = true
 
 [features]
 # a small HTTP server for tests, of this crate and of those that use it
