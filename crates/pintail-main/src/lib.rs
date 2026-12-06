@@ -336,26 +336,62 @@ struct OpenTransactions {
     open: HashSet<u64>,
 }
 
-/// `ClientContextFileOpener`: the settings of a connection the file systems read, by name.
-#[derive(Debug, Default)]
-struct SettingsOpener(Vec<(String, Value)>);
+/// `ClientContextFileOpener`: the settings of a connection the file systems read, by name, and its secrets.
+struct SettingsOpener {
+    settings: Vec<(String, Value)>,
+    /// the database whose secrets the connection sees; weak, as the opener lives in the statement's thread-locals and
+    /// must not keep a closed database alive, nor drop one when the thread ends
+    db: std::sync::Weak<DatabaseInstance>,
+    secret_settings: secret::SecretSettings,
+    connection_secrets: secret::ConnectionSecrets,
+}
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
     fn setting(&self, name: &str) -> Option<Value> {
-        self.0
+        self.settings
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     }
+
+    /// `KeyValueSecretReader::Initialize`: the first of `types` with a secret for `path` gives it.
+    fn secret(&self, path: &str, types: &[&str]) -> Result<Option<pintail_common::file_system::SecretValues>> {
+        let Some(db) = self.db.upgrade() else {
+            return Ok(None);
+        };
+        for secret_type in types {
+            if let Some(entry) =
+                db.secrets
+                    .lookup_secret(path, secret_type, &self.secret_settings, &self.connection_secrets)?
+            {
+                let secret = &entry.secret;
+                return Ok(Some(pintail_common::file_system::SecretValues {
+                    name: secret.name.clone(),
+                    secret_type: secret.secret_type.clone(),
+                    values: secret
+                        .map
+                        .iter()
+                        .map(|(key, (_, value))| (key.clone(), value.clone()))
+                        .collect(),
+                }));
+            }
+        }
+        Ok(None)
+    }
 }
 
-/// `VirtualFileSystem` of a new database: the local files, and `http(s)://` ones with the `httpfs` feature.
+/// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
 fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     let file_system = pintail_common::file_system::VirtualFileSystem::new();
     #[cfg(feature = "httpfs")]
-    file_system
-        .register(Arc::new(pintail_httpfs::HttpFileSystem))
-        .expect("a new file system has no HTTP file system yet");
+    {
+        file_system
+            .register(Arc::new(pintail_httpfs::HttpFileSystem))
+            .expect("a new file system has no HTTP file system yet");
+        file_system
+            .register(Arc::new(pintail_httpfs::S3FileSystem))
+            .expect("a new file system has no S3 file system yet");
+    }
     Arc::new(file_system)
 }
 
@@ -2271,14 +2307,17 @@ impl ClientContext {
     /// statement starts.
     fn file_opener(&self) -> SettingsOpener {
         #[cfg(feature = "httpfs")]
-        let names = pintail_httpfs::SETTINGS.iter().map(|(name, ..)| *name);
+        let names = pintail_httpfs::SETTINGS.iter().map(|setting| setting.name);
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
-        SettingsOpener(
-            names
+        SettingsOpener {
+            settings: names
                 .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
                 .collect(),
-        )
+            db: Arc::downgrade(&self.home),
+            secret_settings: self.secret_settings(),
+            connection_secrets: self.connection_secrets.clone(),
+        }
     }
 
     /// `LoadInternal` of the httpfs extension (`HTTPSettings::Register`): its settings, once per database. Its file
@@ -2288,20 +2327,39 @@ impl ClientContext {
         if self.lookup_setting("http_timeout").is_some() {
             return Ok(());
         }
-        for (name, ty, default, description) in pintail_httpfs::SETTINGS {
-            let (ty, default_value) = match *ty {
-                "UBIGINT" => (LogicalType::UBIGINT, Value::ubigint(default.parse().unwrap_or(0))),
-                "FLOAT" => (LogicalType::FLOAT, Value::float(default.parse().unwrap_or(0.0))),
-                "BOOLEAN" => (LogicalType::BOOLEAN, Value::boolean(*default == "true")),
-                _ => (LogicalType::VARCHAR, Value::varchar(*default)),
+        for setting in pintail_httpfs::SETTINGS {
+            // `AWSEnvironmentCredentialsProvider::SetAll`: what the environment says is where the setting starts
+            let environment = pintail_httpfs::s3::auth::environment_value(setting.name);
+            let default = environment.as_deref().or(setting.default);
+            let ty = match setting.ty {
+                "UBIGINT" => LogicalType::UBIGINT,
+                "FLOAT" => LogicalType::FLOAT,
+                "BOOLEAN" => LogicalType::BOOLEAN,
+                _ => LogicalType::VARCHAR,
             };
+            let default_value = match default {
+                None => Value::null(ty.clone()),
+                Some(text) => match setting.ty {
+                    "UBIGINT" => Value::ubigint(text.parse().unwrap_or(0)),
+                    "FLOAT" => Value::float(text.parse().unwrap_or(0.0)),
+                    "BOOLEAN" => Value::boolean(text.eq_ignore_ascii_case("true")),
+                    _ => Value::varchar(text),
+                },
+            };
+            // `SetS3URLStyle`: a style C++ does not know is refused when it is set
+            let on_set: Option<fn(&Value) -> Result<Value>> = (setting.name == "s3_url_style").then_some(|value| {
+                if !value.is_null() {
+                    pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
+                }
+                Ok(value.clone())
+            });
             self.add_extension_option(settings::ExtensionOption {
-                name: name.to_string(),
-                description: description.to_string(),
+                name: setting.name.to_string(),
+                description: setting.description.to_string(),
                 ty,
                 default_value,
                 default_scope: pintail_parser::ast::SetScope::Session,
-                on_set: None,
+                on_set,
             })?;
         }
         Ok(())
@@ -5935,7 +5993,7 @@ impl ClientContext {
             && *scope != pintail_parser::ast::SetScope::Variable
             && pintail_httpfs::SETTINGS
                 .iter()
-                .any(|(setting, ..)| setting.eq_ignore_ascii_case(name))
+                .any(|setting| setting.name.eq_ignore_ascii_case(name))
         {
             self.load_httpfs()?;
         }

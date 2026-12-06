@@ -1,0 +1,713 @@
+// Ported from cpp-baseline-httpfs/src/s3/s3_auth.cpp, s3_provider.cpp and s3_request.cpp (`S3HeaderBuilder`,
+// `S3RequestUtil::CreateHeaders`, `GetError`), and cpp-baseline/src/main/http/http_util.cpp (`CreateSignatureV4`), at the
+// commit ../cpp-baseline pins (.github/config/extensions/httpfs.cmake) @ rust-port-baseline
+//
+//! Who an S3 request is from and where it goes: the provider of a URL's scheme (S3, GCS, R2), the credentials and
+//! endpoint read from the best secret for the path and the `s3_*` settings (`S3AuthResolver`), and the headers that
+//! sign a request with them (AWS Signature Version 4, or a GCS bearer token).
+
+use super::endpoint::Endpoint;
+use pintail_common::file_system::{FileOpener, SecretValues};
+use pintail_common::value::Value;
+use pintail_common::{Error, ErrorKind, Result};
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
+/// `S3ProviderType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    S3,
+    Gcs,
+    R2,
+}
+
+/// `ProviderMatches`: the URL schemes of the S3 file system, and the provider each is.
+pub const SCHEMES: [(&str, Provider); 6] = [
+    ("s3://", Provider::S3),
+    ("s3a://", Provider::S3),
+    ("s3n://", Provider::S3),
+    ("gcs://", Provider::Gcs),
+    ("gs://", Provider::Gcs),
+    ("r2://", Provider::R2),
+];
+
+/// `S3SecretConfig::SecretTypes`: the secret types a path looks for, the first that has one for it winning.
+pub const SECRET_TYPES: [&str; 4] = ["s3", "r2", "gcs", "aws"];
+
+/// `S3ProviderMatch`: the provider of a URL, and the scheme it was matched by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub provider: Provider,
+    pub prefix: &'static str,
+}
+
+/// `S3UrlScheme::TryMatch`.
+pub fn match_scheme(url: &str) -> Option<Route> {
+    let lower = url.get(..6).unwrap_or(url).to_ascii_lowercase();
+    SCHEMES
+        .iter()
+        .find(|(prefix, _)| lower.starts_with(prefix))
+        .map(|(prefix, provider)| Route {
+            provider: *provider,
+            prefix,
+        })
+}
+
+/// `S3URLStyle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlStyle {
+    VirtualHosted,
+    Path,
+}
+
+/// `S3AuthURLParams::ParseStyle`.
+pub fn parse_url_style(style: &str) -> Result<UrlStyle> {
+    match style {
+        "" | "vhost" | "virtual" => Ok(UrlStyle::VirtualHosted),
+        "path" => Ok(UrlStyle::Path),
+        _ => Err(invalid(format!(
+            "Invalid S3 URL style '{style}': expected 'vhost', 'virtual', 'path', or an empty string"
+        ))),
+    }
+}
+
+/// `AWSEnvironmentCredentialsProvider`: the environment variables C++ copies into the settings when httpfs loads;
+/// the later of two for one setting wins.
+pub const ENVIRONMENT: [(&str, &str); 9] = [
+    ("s3_region", "AWS_DEFAULT_REGION"),
+    ("s3_region", "AWS_REGION"),
+    ("s3_access_key_id", "AWS_ACCESS_KEY_ID"),
+    ("s3_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+    ("s3_session_token", "AWS_SESSION_TOKEN"),
+    ("s3_endpoint", "PINTAILDB_S3_ENDPOINT"),
+    ("s3_use_ssl", "PINTAILDB_S3_USE_SSL"),
+    ("s3_kms_key_id", "PINTAILDB_S3_KMS_KEY_ID"),
+    ("s3_requester_pays", "PINTAILDB_S3_REQUESTER_PAYS"),
+];
+
+/// `AWSEnvironmentCredentialsProvider::SetExtensionOptionValue` of `setting`: its value from the environment, if any.
+pub fn environment_value(setting: &str) -> Option<String> {
+    ENVIRONMENT
+        .iter()
+        .rev()
+        .filter(|(name, _)| *name == setting)
+        .find_map(|(_, variable)| std::env::var(variable).ok())
+}
+
+/// `S3KeyValueReader`: a secret's keys, falling back to the client's settings, then to what the environment says
+/// (the value C++ gives the setting when httpfs loads).
+struct Reader<'a> {
+    secret: Option<SecretValues>,
+    opener: &'a dyn FileOpener,
+}
+
+impl Reader<'_> {
+    fn secret_key(&self, key: &str) -> Option<Value> {
+        let secret = self.secret.as_ref()?;
+        secret
+            .values
+            .iter()
+            .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
+            .map(|(_, value)| value.clone())
+    }
+
+    fn setting(&self, name: &str) -> Option<Value> {
+        match self.opener.setting(name) {
+            Some(value) if !value.is_null() => Some(value),
+            _ => environment_value(name).map(|text| match text.to_lowercase().as_str() {
+                "true" => Value::boolean(true),
+                "false" => Value::boolean(false),
+                _ => Value::varchar(text),
+            }),
+        }
+    }
+
+    /// `TryGetSecretKeyOrSetting`: the value, and whether the secret gave it.
+    fn get(&self, key: &str, setting: &str) -> Option<(Value, bool)> {
+        if let Some(value) = self.secret_key(key) {
+            return Some((value, true));
+        }
+        self.setting(setting).map(|value| (value, false))
+    }
+
+    fn text(&self, key: &str, setting: &str, target: &mut String) -> Option<bool> {
+        let (value, from_secret) = self.get(key, setting)?;
+        *target = value.try_to_string().unwrap_or_default();
+        Some(from_secret)
+    }
+
+    fn flag(&self, key: &str, setting: &str, target: &mut bool) {
+        if let Some((value, _)) = self.get(key, setting) {
+            *target = value
+                .try_to_string()
+                .is_ok_and(|text| text.eq_ignore_ascii_case("true"));
+        }
+    }
+}
+
+/// `S3AuthConfig`: what the secret and settings say, before the endpoint and region are worked out.
+#[derive(Debug, Clone)]
+struct Config {
+    route: Route,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: String,
+    bearer_token: String,
+    endpoint: String,
+    endpoint_explicit: bool,
+    url_style: String,
+    use_ssl: bool,
+    use_global_endpoint: bool,
+    compatibility_mode: bool,
+    requester_pays: bool,
+    user_project: String,
+}
+
+/// `S3AuthParams`: the provider, the credentials, where requests go and how URLs are addressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthParams {
+    pub route: Route,
+    /// the R2 profile: an `r2://` URL, or an R2 endpoint (`S3CompatibilityProfile`)
+    pub r2_profile: bool,
+    pub region: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+    pub bearer_token: String,
+    pub endpoint: Endpoint,
+    pub endpoint_explicit: bool,
+    pub style: UrlStyle,
+    /// `s3_url_compatibility_mode`: globs and `?` are part of the key
+    pub compatibility_mode: bool,
+    pub requester_pays: bool,
+    pub user_project: String,
+}
+
+/// `EndpointIsAWS`.
+fn endpoint_is_aws(endpoint: &Endpoint) -> bool {
+    endpoint.is_empty() || (endpoint.host().starts_with("s3.") && endpoint.host().ends_with(".amazonaws.com"))
+}
+
+/// `EndpointIsR2`.
+fn endpoint_is_r2(endpoint: &Endpoint) -> bool {
+    let Some(prefix) = endpoint.host().strip_suffix(".r2.cloudflarestorage.com") else {
+        return false;
+    };
+    match prefix.split_once('.') {
+        _ if prefix.is_empty() || prefix.starts_with('.') => false,
+        None => true,
+        Some((_, jurisdiction)) => matches!(jurisdiction, "eu" | "us" | "fedramp"),
+    }
+}
+
+impl AuthParams {
+    /// `S3AuthResolver::Resolve` of a path: the best secret of [`SECRET_TYPES`] for it, the settings, the environment.
+    pub fn resolve(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        let route = match_scheme(path).ok_or_else(|| {
+            let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "URL needs to start with {} (or a scheme listed in the 's3_url_scheme_aliases' setting)",
+                    prefixes.join(", ")
+                ),
+            )
+        })?;
+        let reader = Reader {
+            secret: opener.secret(path, &SECRET_TYPES)?,
+            opener,
+        };
+        Self::finish(Self::read_config(route, &reader))
+    }
+
+    /// `S3AuthResolver::ReadConfig`.
+    fn read_config(route: Route, reader: &Reader<'_>) -> Config {
+        let mut config = Config {
+            route,
+            region: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            session_token: String::new(),
+            bearer_token: String::new(),
+            endpoint: String::new(),
+            endpoint_explicit: false,
+            url_style: String::new(),
+            use_ssl: true,
+            use_global_endpoint: false,
+            compatibility_mode: false,
+            requester_pays: false,
+            user_project: String::new(),
+        };
+        reader.text("region", "s3_region", &mut config.region);
+        reader.text("key_id", "s3_access_key_id", &mut config.access_key_id);
+        reader.text("secret", "s3_secret_access_key", &mut config.secret_access_key);
+        reader.text("session_token", "s3_session_token", &mut config.session_token);
+        reader.flag("use_ssl", "s3_use_ssl", &mut config.use_ssl);
+        reader.flag(
+            "s3_use_global_endpoint",
+            "s3_use_global_endpoint",
+            &mut config.use_global_endpoint,
+        );
+        // `TryGetSecretKeysOrSetting`: the secret's key, its legacy name, then the setting
+        if let Some(value) = reader
+            .secret_key("url_compatibility_mode")
+            .or_else(|| reader.secret_key("s3_url_compatibility_mode"))
+        {
+            config.compatibility_mode = value
+                .try_to_string()
+                .is_ok_and(|text| text.eq_ignore_ascii_case("true"));
+        } else {
+            reader.flag("", "s3_url_compatibility_mode", &mut config.compatibility_mode);
+        }
+        reader.flag("requester_pays", "s3_requester_pays", &mut config.requester_pays);
+        let mut endpoint = String::new();
+        let endpoint_from_secret = reader.text("endpoint", "s3_endpoint", &mut endpoint);
+        let style_from_secret = reader.text("url_style", "s3_url_style", &mut config.url_style);
+        if config.route.provider == Provider::Gcs {
+            // GCS takes an endpoint and a URL style from its secret only
+            if endpoint_from_secret == Some(true) {
+                config.set_endpoint(endpoint);
+            }
+            if config.url_style.is_empty() || style_from_secret != Some(true) {
+                config.url_style = "path".into();
+            }
+            reader.text("user_project", "gcs_user_project", &mut config.user_project);
+            if let Some(token) = reader.secret_key("bearer_token") {
+                config.bearer_token = token.try_to_string().unwrap_or_default();
+            }
+        } else {
+            config.set_endpoint(endpoint);
+        }
+        config
+    }
+
+    /// The resolving half of `S3AuthResolver::Resolve`: the GCS defaults, the R2 endpoint, and for AWS the region's
+    /// endpoint.
+    fn finish(mut config: Config) -> Result<Self> {
+        if config.route.provider == Provider::Gcs {
+            if config.endpoint.trim().is_empty() {
+                config.endpoint = "storage.googleapis.com".into();
+                config.endpoint_explicit = false;
+            }
+            if config.url_style.is_empty() {
+                config.url_style = "path".into();
+            }
+            if config.region.is_empty()
+                && config.bearer_token.is_empty()
+                && (!config.secret_access_key.is_empty() || !config.access_key_id.is_empty())
+            {
+                config.region = "auto".into();
+            }
+        }
+        let style = parse_url_style(&config.url_style)?;
+        if config.route.provider == Provider::Gcs && config.requester_pays && config.user_project.is_empty() {
+            return Err(invalid(
+                "GCS Requester Pays requires a billing project; set USER_PROJECT in the GCS secret, or set \
+                 gcs_user_project.",
+            ));
+        }
+        if config.route.provider == Provider::R2 && config.endpoint.trim().is_empty() {
+            return Err(Error::new(
+                ErrorKind::Io,
+                "R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret",
+            ));
+        }
+        let mut endpoint = Endpoint::parse(&config.endpoint, config.use_ssl)?;
+        if config.route.provider == Provider::S3
+            && endpoint.host() == "s3.amazonaws.com"
+            && endpoint.base_path().is_empty()
+            && endpoint.is_default_port()
+        {
+            config.endpoint_explicit = false;
+        }
+        if config.route.provider == Provider::S3 && (!config.endpoint_explicit || endpoint_is_aws(&endpoint)) {
+            let mut region_defaulted = false;
+            if config.region.is_empty() {
+                if config.access_key_id.is_empty() {
+                    if !config.endpoint_explicit {
+                        endpoint.set_host("s3.amazonaws.com")?;
+                    }
+                } else {
+                    config.region = "us-east-1".into();
+                    region_defaulted = true;
+                }
+            }
+            if !config.endpoint_explicit && !config.region.is_empty() {
+                // the global endpoint routes a request of a bucket of unknown region to the bucket's region
+                if region_defaulted && config.use_global_endpoint && style == UrlStyle::VirtualHosted {
+                    endpoint.set_host("s3.amazonaws.com")?;
+                } else {
+                    endpoint.set_host(&format!("s3.{}.amazonaws.com", config.region))?;
+                }
+            }
+        }
+        Ok(Self {
+            r2_profile: config.route.provider == Provider::R2 || endpoint_is_r2(&endpoint),
+            route: config.route,
+            region: config.region,
+            access_key_id: config.access_key_id,
+            secret_access_key: config.secret_access_key,
+            session_token: config.session_token,
+            bearer_token: config.bearer_token,
+            endpoint,
+            endpoint_explicit: config.endpoint_explicit,
+            style,
+            compatibility_mode: config.compatibility_mode,
+            requester_pays: config.requester_pays,
+            user_project: config.user_project,
+        })
+    }
+
+    /// `S3AuthParams::WithRegion`: the region S3 named, and for AWS its endpoint.
+    pub fn with_region(&self, region: &str) -> Result<Self> {
+        let mut result = self.clone();
+        result.region = region.to_string();
+        if result.route.provider == Provider::S3 && !result.endpoint_explicit {
+            result.endpoint.set_host(&format!("s3.{region}.amazonaws.com"))?;
+        }
+        result.r2_profile = result.route.provider == Provider::R2 || endpoint_is_r2(&result.endpoint);
+        Ok(result)
+    }
+
+    /// `S3Provider::GetAuthType`.
+    fn auth_type(&self) -> AuthType {
+        if self.route.provider == Provider::Gcs && !self.bearer_token.is_empty() {
+            AuthType::Bearer
+        } else if self.secret_access_key.is_empty() && self.access_key_id.is_empty() {
+            AuthType::Anonymous
+        } else {
+            AuthType::SigV4
+        }
+    }
+
+    /// `S3Provider::GetBadRequestError`.
+    pub fn bad_request_error(&self) -> String {
+        if self.route.provider != Provider::S3 {
+            return String::new();
+        }
+        let mut text = "\n\nBad Request - this can be caused by the S3 region being set incorrectly.".to_string();
+        if self.region.is_empty() {
+            text += "\n* No region is provided.";
+        } else {
+            text += &format!("\n* Provided region is: \"{}\"", self.region);
+        }
+        text
+    }
+
+    /// `S3Provider::GetAuthError`.
+    pub fn auth_error(&self) -> String {
+        let no_keys = self.secret_access_key.is_empty() && self.access_key_id.is_empty();
+        match self.route.provider {
+            Provider::Gcs => {
+                let mut text = "\n\nAuthentication Failure - GCS authentication failed.".to_string();
+                if self.bearer_token.is_empty() && no_keys {
+                    text += "\n* No credentials provided.";
+                    text += "\n* For OAuth2: CREATE SECRET (TYPE GCS, bearer_token 'your-token')";
+                    text += "\n* For HMAC: CREATE SECRET (TYPE GCS, key_id 'key', secret 'secret')";
+                } else if !self.bearer_token.is_empty() {
+                    text += "\n* Bearer token was provided but authentication failed.";
+                    text += "\n* Ensure your OAuth2 token is valid and not expired.";
+                } else {
+                    text += "\n* HMAC credentials were provided but authentication failed.";
+                    text += "\n* Ensure your HMAC key_id and secret are correct.";
+                }
+                text
+            }
+            Provider::R2 => {
+                let mut text = "\n\nAuthentication Failure - R2 authentication failed.".to_string();
+                if no_keys {
+                    text += "\n* No credentials are provided.";
+                    text += "\n* Create an R2 secret with account_id, key_id, and secret.";
+                } else {
+                    text += "\n* Credentials were provided, but they did not work.";
+                }
+                text
+            }
+            Provider::S3 => {
+                let mut text = "\n\nAuthentication Failure - this is usually caused by invalid or missing credentials."
+                    .to_string();
+                if no_keys {
+                    text += "\n* No credentials are provided.";
+                } else {
+                    text += "\n* Credentials are provided, but they did not work.";
+                }
+                text + "\n* See https://duckdb.org/docs/stable/extensions/httpfs/s3api.html"
+            }
+        }
+    }
+}
+
+impl Config {
+    /// `SetEndpoint`: explicit unless it is blank.
+    fn set_endpoint(&mut self, endpoint: String) {
+        self.endpoint_explicit = !endpoint.trim().is_empty();
+        self.endpoint = endpoint;
+    }
+}
+
+/// `S3AuthType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthType {
+    Anonymous,
+    SigV4,
+    Bearer,
+}
+
+/// The SHA-256 of nothing, the payload hash of a request without a body.
+pub const EMPTY_PAYLOAD_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hmac(key: &[u8], data: &str) -> Vec<u8> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::sign(&key, data.as_bytes()).as_ref().to_vec()
+}
+
+/// `HTTPUtil::CreateSignatureV4`.
+fn signature_v4(params: &AuthParams, canonical_request: &str, scope: &str, date: &str, datetime: &str) -> String {
+    let hash = ring::digest::digest(&ring::digest::SHA256, canonical_request.as_bytes());
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{datetime}\n{scope}\n{}", hex(hash.as_ref()));
+    let k_date = hmac(format!("AWS4{}", params.secret_access_key).as_bytes(), date);
+    let k_region = hmac(&k_date, &params.region);
+    let k_service = hmac(&k_region, "s3");
+    let signing_key = hmac(&k_service, "aws4_request");
+    hex(&hmac(&signing_key, &string_to_sign))
+}
+
+/// The UTC date and time of now, as SigV4 writes them (`%Y%m%d`, `%Y%m%dT%H%M%SZ`).
+pub fn now_stamps() -> (String, String) {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    let (days, rest) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // days since 1970-01-01 to a civil date (Howard Hinnant's `civil_from_days`)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let date = format!("{year:04}{month:02}{day:02}");
+    let time = format!("{:02}{:02}{:02}", rest / 3600, rest / 60 % 60, rest % 60);
+    (date.clone(), format!("{date}T{time}Z"))
+}
+
+/// A request to sign: what `S3RequestUtil::CreateHeaders` is given.
+pub struct Request<'a> {
+    pub method: &'a str,
+    /// the host and port the request goes to
+    pub host: &'a str,
+    /// the encoded path, as sent
+    pub path: &'a str,
+    /// the canonical (sorted, encoded) query
+    pub query: &'a str,
+    /// (`%Y%m%d`, `%Y%m%dT%H%M%SZ`); now when empty
+    pub stamps: Option<(&'a str, &'a str)>,
+}
+
+/// `S3RequestUtil::CreateHeaders` of a request without a body: the headers to send with it, `Host` among them.
+pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if params.route.provider == Provider::Gcs && !params.user_project.is_empty() {
+        headers.push(("x-goog-user-project".into(), params.user_project.clone()));
+    }
+    match params.auth_type() {
+        AuthType::Anonymous => {
+            headers.push(("Host".into(), request.host.to_string()));
+        }
+        AuthType::Bearer => {
+            headers.push(("Authorization".into(), format!("Bearer {}", params.bearer_token)));
+            headers.push(("Host".into(), request.host.to_string()));
+        }
+        AuthType::SigV4 => {
+            let now;
+            let (date, datetime) = match request.stamps {
+                Some(stamps) => stamps,
+                None => {
+                    now = now_stamps();
+                    (now.0.as_str(), now.1.as_str())
+                }
+            };
+            headers.push(("Host".into(), request.host.to_string()));
+            headers.push(("x-amz-date".into(), datetime.to_string()));
+            headers.push(("x-amz-content-sha256".into(), EMPTY_PAYLOAD_HASH.into()));
+            if !params.session_token.is_empty() {
+                headers.push(("x-amz-security-token".into(), params.session_token.clone()));
+            }
+            if params.requester_pays && params.route.provider != Provider::Gcs {
+                headers.push(("x-amz-request-payer".into(), "requester".into()));
+            }
+            // every header is HTTPFS's own here, so none has its whitespace normalized
+            let mut canonical: Vec<(String, &str)> = headers
+                .iter()
+                .filter(|(name, _)| {
+                    let lower = name.to_ascii_lowercase();
+                    lower == "host" || lower.starts_with("x-amz-") || lower.starts_with("x-goog-")
+                })
+                .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+                .collect();
+            canonical.sort_by(|a, b| a.0.cmp(&b.0));
+            let signed: Vec<&str> = canonical.iter().map(|(name, _)| name.as_str()).collect();
+            let signed = signed.join(";");
+            let mut canonical_request = format!("{}\n{}\n{}", request.method, request.path, request.query);
+            for (name, value) in &canonical {
+                canonical_request += &format!("\n{name}:{value}");
+            }
+            canonical_request += &format!("\n\n{signed}\n{EMPTY_PAYLOAD_HASH}");
+            let scope = format!("{date}/{}/s3/aws4_request", params.region);
+            let signature = signature_v4(params, &canonical_request, &scope, date, datetime);
+            headers.push((
+                "Authorization".into(),
+                format!(
+                    "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}",
+                    params.access_key_id
+                ),
+            ));
+        }
+    }
+    headers
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::AuthParams;
+    use pintail_common::file_system::FileOpener;
+    use pintail_common::value::Value;
+
+    /// An opener of the settings given, with no secret.
+    pub(crate) struct Settings(pub Vec<(&'static str, &'static str)>);
+
+    impl FileOpener for Settings {
+        fn setting(&self, name: &str) -> Option<Value> {
+            self.0
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| Value::varchar(*value))
+        }
+    }
+
+    /// The parameters of `s3://bucket/k` under these settings.
+    pub(crate) fn settings(pairs: &[(&'static str, &'static str)]) -> AuthParams {
+        AuthParams::resolve("s3://bucket/k", &Settings(pairs.to_vec())).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::Settings;
+    use super::*;
+    use pintail_common::file_system::NoOpener;
+
+    fn header<'a>(headers: &'a [(String, String)], name: &str) -> &'a str {
+        headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map_or("", |(_, value)| value)
+    }
+
+    /// C++'s `S3 request signing remains deterministic` (s3_request_test.cpp): AWS's example keys.
+    #[test]
+    fn signs_as_cpp_does() {
+        let settings = Settings(vec![
+            ("s3_region", "us-east-1"),
+            ("s3_access_key_id", "AKIAIOSFODNN7EXAMPLE"),
+            ("s3_secret_access_key", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+            ("s3_endpoint", "s3.amazonaws.com"),
+            ("s3_url_style", "virtual"),
+        ]);
+        let params = AuthParams::resolve("s3://examplebucket/test.txt", &settings).unwrap();
+        let url = super::super::url::ParsedUrl::parse("s3://examplebucket/test.txt", &params).unwrap();
+        assert_eq!(url.host, "examplebucket.s3.us-east-1.amazonaws.com");
+        // C++'s test gives the endpoint directly, as s3.amazonaws.com; the signature does not depend on it but on Host
+        let headers = create_headers(
+            &params,
+            &Request {
+                method: "GET",
+                host: "examplebucket.s3.amazonaws.com",
+                path: &url.encoded_path,
+                query: "",
+                stamps: Some(("20130524", "20130524T000000Z")),
+            },
+        );
+        assert_eq!(header(&headers, "Host"), "examplebucket.s3.amazonaws.com");
+        assert_eq!(header(&headers, "x-amz-content-sha256"), EMPTY_PAYLOAD_HASH);
+        assert_eq!(
+            header(&headers, "Authorization"),
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
+             SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
+             Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+        );
+    }
+
+    #[test]
+    fn anonymous_and_bearer_requests_are_not_signed() {
+        let params = AuthParams::resolve("s3://bucket/key", &NoOpener).unwrap();
+        // no keys, no region: the global endpoint, unsigned
+        assert_eq!(params.endpoint.host(), "s3.amazonaws.com");
+        let request = Request {
+            method: "GET",
+            host: "h",
+            path: "/key",
+            query: "",
+            stamps: None,
+        };
+        let headers = create_headers(&params, &request);
+        assert_eq!(header(&headers, "Authorization"), "");
+        let gcs = AuthParams {
+            bearer_token: "token".into(),
+            ..AuthParams::resolve("gs://bucket/key", &NoOpener).unwrap()
+        };
+        assert_eq!(gcs.endpoint.host(), "storage.googleapis.com");
+        assert_eq!(gcs.style, UrlStyle::Path);
+        assert_eq!(header(&create_headers(&gcs, &request), "Authorization"), "Bearer token");
+    }
+
+    #[test]
+    fn regions_choose_aws_endpoints() {
+        let keys = |region: &'static str| {
+            Settings(vec![
+                ("s3_access_key_id", "k"),
+                ("s3_secret_access_key", "s"),
+                ("s3_region", region),
+            ])
+        };
+        let params = AuthParams::resolve("s3://b/k", &keys("eu-west-1")).unwrap();
+        assert_eq!(params.endpoint.host(), "s3.eu-west-1.amazonaws.com");
+        // keys without a region: us-east-1
+        let params = AuthParams::resolve("s3://b/k", &keys("")).unwrap();
+        assert_eq!(
+            (params.region.as_str(), params.endpoint.host()),
+            ("us-east-1", "s3.us-east-1.amazonaws.com")
+        );
+        assert_eq!(
+            params.with_region("ap-south-1").unwrap().endpoint.host(),
+            "s3.ap-south-1.amazonaws.com"
+        );
+        // an endpoint of its own keeps its host
+        let minio = Settings(vec![("s3_endpoint", "localhost:9000"), ("s3_use_ssl", "false")]);
+        let params = AuthParams::resolve("s3://b/k", &minio).unwrap();
+        assert_eq!(
+            (params.endpoint.authority(), params.endpoint.uses_ssl()),
+            ("localhost:9000".into(), false)
+        );
+        assert_eq!(
+            AuthParams::resolve("r2://b/k", &NoOpener).err().unwrap().to_string(),
+            "IO Error: R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret"
+        );
+        assert!(
+            AuthParams::resolve("s3://b/k", &Settings(vec![("s3_url_style", "sideways")]))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Invalid S3 URL style 'sideways'")
+        );
+    }
+}

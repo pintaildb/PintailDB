@@ -1,6 +1,11 @@
 //! A small HTTP/1.1 server for tests (feature `test-server`): it serves files from memory on 127.0.0.1, with HEAD,
 //! GET and `Range: bytes=a-b`, keeps connections open, and can act as the servers the file system must cope with:
 //! one that refuses HEAD, one that ignores ranges, one that fails for a while. It counts what it was asked.
+//!
+//! It is also a small S3, path-style (`/bucket/key`): a GET of `/bucket/?list-type=2&prefix=...` lists the keys
+//! (`ListObjectsV2`, a page at a time if asked), and with [`S3Credentials`] set every request must carry a valid
+//! AWS Signature Version 4, which it checks by rebuilding the signature from the request it got. It answers a request
+//! signed for another region than the bucket's with S3's 400 that names the bucket's.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -8,9 +13,23 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// The keys a request must be signed with, and the bucket's region.
+#[derive(Debug, Clone, Default)]
+pub struct S3Credentials {
+    pub key_id: String,
+    pub secret: String,
+    pub region: String,
+}
+
 /// What the server does, and what it was asked.
 #[derive(Debug, Default)]
 pub struct Behaviour {
+    /// requests must be signed with these
+    pub credentials: Mutex<Option<S3Credentials>>,
+    /// a listing has at most this many keys a page; 0 for all
+    pub list_page_size: AtomicUsize,
+    /// the listings asked for
+    pub lists: AtomicUsize,
     /// HEAD is answered with 405
     pub refuse_head: AtomicBool,
     /// a GET with a range gets the whole file, as 200
@@ -74,6 +93,7 @@ impl TestServer {
                 return;
             };
             let mut range = None;
+            let mut headers = Vec::new();
             loop {
                 let mut header = String::new();
                 if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -83,13 +103,14 @@ impl TestServer {
                 if header.is_empty() {
                     break;
                 }
-                if let Some((name, value)) = header.split_once(':')
-                    && name.eq_ignore_ascii_case("range")
-                {
-                    range = value.trim().strip_prefix("bytes=").and_then(|r| {
-                        let (a, b) = r.split_once('-')?;
-                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
-                    });
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("range") {
+                        range = value.trim().strip_prefix("bytes=").and_then(|r| {
+                            let (a, b) = r.split_once('-')?;
+                            Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                        });
+                    }
+                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
                 }
             }
             let head = method == "HEAD";
@@ -98,11 +119,146 @@ impl TestServer {
             } else {
                 self.behaviour.gets.fetch_add(1, Ordering::SeqCst);
             }
-            let response = self.answer(head, &path, range);
+            let response = match self.check_signature(&method, &path, &headers) {
+                Some(refusal) => refusal,
+                None => match path.split_once('?') {
+                    Some((bucket, query)) if !head && query.split('&').any(|p| p == "list-type=2") => {
+                        self.list(bucket, query)
+                    }
+                    _ => self.answer(head, &percent_decode(&path), range),
+                },
+            };
             if stream.write_all(&response).is_err() {
                 return;
             }
         }
+    }
+
+    /// An S3 answer: `status` with an `<Error>` of `code`, and `extra` headers.
+    fn s3_error(status: &str, code: &str, extra: &str, region: &str) -> Vec<u8> {
+        let region = if region.is_empty() {
+            String::new()
+        } else {
+            format!("<Region>{region}</Region>")
+        };
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code><Message>{code} \
+                            &amp; more</Message>{region}<RequestId>1</RequestId></Error>"
+        );
+        let mut response = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        response
+    }
+
+    /// With credentials set, the refusal of a request whose signature is not theirs; `None` to let it through.
+    fn check_signature(&self, method: &str, target: &str, headers: &[(String, String)]) -> Option<Vec<u8>> {
+        let credentials = self.behaviour.credentials.lock().unwrap().clone()?;
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map_or("", |(_, value)| value.as_str())
+        };
+        let refuse = || Some(Self::s3_error("403 Forbidden", "SignatureDoesNotMatch", "", ""));
+        let authorization = header("authorization");
+        let Some(rest) = authorization.strip_prefix("AWS4-HMAC-SHA256 Credential=") else {
+            return Some(Self::s3_error("403 Forbidden", "AccessDenied", "", ""));
+        };
+        let mut parts = rest.split(", ");
+        let credential = parts.next()?;
+        let signed = parts.next()?.strip_prefix("SignedHeaders=")?;
+        let signature = parts.next()?.strip_prefix("Signature=")?;
+        let scope: Vec<&str> = credential.split('/').collect();
+        if scope.len() != 5 || scope[0] != credentials.key_id {
+            return Some(Self::s3_error("403 Forbidden", "InvalidAccessKeyId", "", ""));
+        }
+        if scope[2] != credentials.region {
+            return Some(Self::s3_error(
+                "400 Bad Request",
+                "AuthorizationHeaderMalformed",
+                &format!("x-amz-bucket-region: {}\r\n", credentials.region),
+                &credentials.region,
+            ));
+        }
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let mut query: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
+        query.sort_unstable();
+        let mut canonical = format!("{method}\n{path}\n{}", query.join("&"));
+        for name in signed.split(';') {
+            canonical += &format!("\n{name}:{}", header(name));
+        }
+        canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hmac = |key: &[u8], data: &str| {
+            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data.as_bytes())
+                .as_ref()
+                .to_vec()
+        };
+        let hash = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            header("x-amz-date"),
+            scope[1..].join("/"),
+            hex(hash.as_ref())
+        );
+        let mut key = hmac(format!("AWS4{}", credentials.secret).as_bytes(), scope[1]);
+        for part in &scope[2..] {
+            key = hmac(&key, part);
+        }
+        if hex(&hmac(&key, &string_to_sign)) != signature {
+            return refuse();
+        }
+        None
+    }
+
+    /// `ListObjectsV2` of the bucket `bucket_path` (`/bucket/`): the keys under the prefix, a page at a time.
+    fn list(&self, bucket_path: &str, query: &str) -> Vec<u8> {
+        self.behaviour.lists.fetch_add(1, Ordering::SeqCst);
+        let parameter = |name: &str| {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(&format!("{name}=")))
+                .map(percent_decode)
+                .unwrap_or_default()
+        };
+        let bucket = format!("{}/", bucket_path.trim_end_matches('/'));
+        let prefix = parameter("prefix");
+        let start: usize = parameter("continuation-token").parse().unwrap_or(0);
+        let mut keys: Vec<(String, usize)> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(path, data)| Some((path.strip_prefix(&bucket)?.to_string(), data.len())))
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .collect();
+        keys.sort();
+        let page = match self.behaviour.list_page_size.load(Ordering::SeqCst) {
+            0 => keys.len(),
+            size => size,
+        };
+        let end = (start + page).min(keys.len());
+        let mut body = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult \
+                                     xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        for (key, size) in &keys[start.min(end)..end] {
+            body += &format!(
+                "<Contents><Key>{}</Key><Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>",
+                key.replace(' ', "%20")
+            );
+        }
+        if end < keys.len() {
+            body += &format!("<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>");
+        }
+        body += "</ListBucketResult>";
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body.as_bytes());
+        response
     }
 
     fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>) -> Vec<u8> {
@@ -147,4 +303,24 @@ impl TestServer {
         }
         response
     }
+}
+
+/// `%XX` decoded.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            result.push(byte);
+            i += 3;
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&result).into_owned()
 }

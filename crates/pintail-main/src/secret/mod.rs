@@ -10,10 +10,13 @@
 //! Differences from C++: the `memory` and `local_file` storages are not catalog sets, so a secret
 //! another connection creates inside a transaction is visible to the others before it commits; a
 //! rollback still undoes what a transaction did to `memory` and `connection`. Extensions cannot be
-//! loaded, so a type or provider of one is the error with the install hint.
+//! loaded, so a type or provider of one is the error with the install hint, but for httpfs's S3
+//! types, which are compiled in.
 
 pub mod default_secrets;
 pub mod key_value;
+#[cfg(feature = "httpfs")]
+mod s3_secrets;
 mod statements;
 
 pub use default_secrets::{CreateSecretFunction, CreateSecretInput, SecretType};
@@ -416,7 +419,7 @@ impl SecretManager {
             scope: info.scope.clone(),
             options,
         };
-        let secret = (function.function)(&input);
+        let secret = (function.function)(&input)?;
         Self::register_secret(
             &mut state,
             secret,

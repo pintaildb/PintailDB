@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291 (§6). `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -176,7 +176,7 @@ Every `std::fs` call outside `LocalFileSystem` becomes a call on the instance's 
 | 4a | `FileSystem`, `FileHandle`, `FileOpener`, `VirtualFileSystem`, `LocalFileSystem` in `pintail-common`; the free functions of `execution/file_system.rs` go through them | the corpus and all tests pass unchanged |
 | 4b | The readers (Parquet, CSV, JSON, text/blob) and the binder's file checks through the VFS | as 4a; no `std::fs` left in those files |
 | 4c | `pintail-httpfs`: `HttpFileSystem`, the runtime and pool, `http_*` settings; `read_parquet('https://...')` | fake-server tests; C++'s results on the same files |
-| 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 and MinIO; `httpfs`'s S3 read tests |
+| 4d | `S3FileSystem` reads, SigV4, secrets `s3`/`r2`/`gcs` (`config`), `s3_*` settings, glob by listing | fake S3 (done, phase 291); MinIO and `httpfs`'s S3 read tests still to run |
 | 4e | Writes: `COPY TO 's3://...'` by multipart upload, partitioned writes | as 4d, plus a failed `COPY` leaves no upload |
 | 4f | `ATTACH` of a remote database file, read-only; the C API's file system | a database written by C++ read from MinIO |
 | 4g | The server: remote `[[databases]]`, `[s3]`, metrics, `allow_remote_paths`; `tools/s3_acceptance` | the acceptance script passes |
@@ -225,6 +225,34 @@ file (C++'s `http_metadata_cache`), and no ETag check between reads; `force_down
 (`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
+
+**Done, 4d (phase 291):** `crates/pintail-httpfs/src/s3/` (about 1.9k lines with its tests) is `S3FileSystem`, for
+`s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://`, read-only. `auth.rs` resolves who a request is from and
+where it goes as `S3AuthResolver` does: the best secret of type `s3`, `r2`, `gcs` or `aws` for the path, then the
+`s3_*` settings, then the environment (`AWS_ACCESS_KEY_ID`, `AWS_REGION`, `PINTAILDB_S3_ENDPOINT`, ...); AWS's regional
+endpoint unless one is given, GCS's `storage.googleapis.com` and path style, R2's required endpoint. It signs with
+SigV4 (on `ring`, already in the build through rustls; checked against C++'s own test vector) or a GCS bearer token,
+or not at all without keys. `endpoint.rs` and `url.rs` port `NormalizedS3Endpoint` and `S3Url::Parse` (path or
+virtual-host style, a dotted bucket over TLS going path-style, C++'s URL encoding); `xml.rs` reads S3's `<Error>` and
+`ListBucketResult`. An object opens with HEAD (404 is the error, other failures try a ranged GET as C++ does) and reads
+with range GETs; a glob lists from the prefix before the first wildcard, page by page, and matches keys a segment at
+a time with `**`; a 301 or 400 naming another region is sent once more there. Errors are C++'s: `HTTP GET error
+reading 's3://...' (HTTP 403 Forbidden)` with S3's code and message and the provider's authentication or region hint.
+`pintail-main` registers the file system, the `s3`, `r2`, `gcs` and `aws` secret types with their `config` provider
+(`secret/s3_secrets.rs`; an R2 `ACCOUNT_ID` names its endpoint), and the `s3_*` settings, which start from the
+environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked when set. The `FileOpener` gained
+`secret`, which looks the path up in the connection's secret manager. `crates/pintail/tests/s3.rs` reads Parquet and
+CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
+from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
+later: writes (4e); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
+`s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
+proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
+the sizes a listing gives are not kept, so each matched file is HEADed when opened; the region a request learned is
+not kept across opens; S3's retryable error codes in 4xx answers are not retried (5xx and 429 are, by the client).
+Not yet run against MinIO or AWS (§7, question 3). `test/sql/secrets/secret_autoloading_errors.test` left
+`known_passing.txt`: it expects `CREATE SECRET (TYPE S3)` to fail for want of httpfs, which is built in here, as in a
+C++ build that links httpfs statically. `crates/pintail/tests/system_catalog_views.rs` fails on main before this phase
+as well.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
