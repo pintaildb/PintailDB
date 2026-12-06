@@ -801,7 +801,12 @@
     {:else}
       <button class="btn" type="button" onclick={() => runCells(0)} disabled={!loaded} title="Ctrl/⌘+Shift+Enter">Run all</button>
     {/if}
-    <button class="btn" type="button" onclick={() => save()} disabled={!loaded}>{path ? 'Save' : 'Save as…'}</button>
+    <!-- saving is automatic: Save shows when a save failed, and Save as… for a notebook not in a file yet -->
+    {#if !path}
+      <button class="btn" type="button" onclick={() => save()} disabled={!loaded}>Save as…</button>
+    {:else if saveState === 'error'}
+      <button class="btn" type="button" onclick={() => save()} disabled={!loaded} title="Ctrl/⌘+S">Save</button>
+    {/if}
     <div class="menu-wrap">
       <button
         class="icon"
@@ -1002,7 +1007,7 @@
 
   <footer class="status">
     {#if conn.kind === 'ready'}
-      <span>PintailDB {conn.info.version}</span><span>{conn.info.database}</span><span>{cells.length} {cells.length === 1 ? 'cell' : 'cells'}</span>
+      <span>PintailDB {conn.info.version}</span><span>{cells.length} {cells.length === 1 ? 'cell' : 'cells'}</span>
     {:else}
       <span>&nbsp;</span>
     {/if}

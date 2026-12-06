@@ -64,24 +64,38 @@ export class ApiError extends Error {
 /** Whether the last request reached the server; the header shows it, and a banner when it is gone. `refused`: it
  * answered, but not to this page's token, as after `pintail notebook` started again (a new link, a new token). */
 export const connection = $state({ online: true, refused: false });
+/** requests sent so far, and the latest one refused */
+let sent = 0;
+let refusedAt = 0;
 
 async function send(path: string, init: RequestInit = {}): Promise<Response> {
   if (!token) {
     connection.refused = true;
     throw new ApiError(401, 'Open the link printed in the terminal; it carries the token.');
   }
+  const sentWith = token;
+  const n = ++sent;
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
       ...init,
-      headers: { ...init.headers, Authorization: `Bearer ${token}` },
+      headers: { ...init.headers, Authorization: `Bearer ${sentWith}` },
     });
   } catch {
     connection.online = false;
     throw new ApiError(0, 'The notebook server is not answering. Is `pintail notebook` still running?');
   }
   connection.online = true;
-  connection.refused = response.status === 401;
+  // a refusal counts for the token it was sent with; an answer clears it only when it was asked after the refusal,
+  // as one asked before may come back after it
+  if (response.status === 401) {
+    if (sentWith === token) {
+      connection.refused = true;
+      refusedAt = Math.max(refusedAt, n);
+    }
+  } else if (n > refusedAt) {
+    connection.refused = false;
+  }
   return response;
 }
 

@@ -120,8 +120,11 @@ statement such as INSERT shows its row count.
 ## Tables and completion
 
 **Tables** in the sidebar lists the tables and views with their columns. Type in **Find a table or column** to
-filter by name. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from
-the table. The list is read again after each run (or with **Refresh**). Temporary tables don't show.
+filter by name. Tables are sorted by name, upper and lower case alike; with more than one schema, each has a heading of
+its own. Click a name to put it in the cell you are editing, or **Query** to add a cell that selects from the table.
+The list is read again after each run (or with **Refresh**). Temporary tables don't show.
+
+Each section of the sidebar (Notebooks, Tables, History) folds by its heading; the browser keeps which are folded.
 
 While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
 
@@ -129,9 +132,11 @@ While you type, the editor offers table names, column names (after `t.`, the col
 
 New saves a notebook to a `.pnb` file in the notebook folder; a name like `reports/q1` makes the folder too (the
 `.pnb` is added).
-Edits are saved a second after you stop typing. The **⋯** menu has **Save as…** (a copy under a new name, which
-stays open), **Rename…** and **Delete…**. The sidebar lists the folder's notebooks, newest first; it reads the folder
-again when you come back to the page, every half minute, and with ↻, so notebooks made elsewhere show.
+Edits are saved a second after you stop typing, so the header has a **Save** button only when a save failed (Ctrl/⌘+S
+saves at any time). The **⋯** menu has **Save as…** (a copy under a new name, which stays open), **Rename…** and
+**Delete…**. The sidebar lists the folder's notebooks, newest first: each by its name, then its folder (cut first
+when space is short) and how long ago it changed; the full path shows on hover. It reads the folder again when you
+come back to the page, every half minute, and with ↻, so notebooks made elsewhere show.
 
 A `.pnb` file is JSON:
 
@@ -154,8 +159,8 @@ reload the file or keep your cells; if it was deleted, to save it again. A save 
 tried again, with a banner, and the edits are kept in the browser meanwhile; the page asks before you leave a
 notebook, or close the tab, with edits that aren't saved.
 
-A notebook not saved to a file yet (Untitled) is kept in the browser until you save it; the sidebar lists it as
-**Untitled (unsaved)**. When the browser's storage is full, the page says so.
+A notebook not saved to a file yet (Untitled) is kept in the browser until you save it (**Save as…** in the header);
+the sidebar lists it as **Untitled (unsaved)**. When the browser's storage is full, the page says so.
 
 The sidebar's **History** lists the queries run in this browser; click one to add it as a cell.
 

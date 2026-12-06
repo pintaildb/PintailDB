@@ -1,6 +1,6 @@
 // The notebook from the browser: run, scroll, stop, save, explore, chart, export.
 import { expect, test } from '@playwright/test';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cell, meta, open, runIn, write } from './helpers';
 
 test('a query shows its rows, and an error its place', async ({ page }) => {
@@ -466,14 +466,14 @@ test('a notebook is renamed and deleted, and Untitled stays in the list', async 
   await expect(name).toHaveValue('e2e-renamed');
   await name.press('Enter');
   await expect(page.locator('.title')).toHaveText('e2e-renamed.pnb');
-  await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toBeVisible();
-  await expect(page.locator('.side').getByRole('button', { name: 'e2e-moved/first.pnb' })).toHaveCount(0);
+  await expect(page.locator('.side').getByRole('button', { name: /^e2e-renamed\s/ })).toBeVisible();
+  await expect(page.locator('.side').getByRole('button', { name: /^first e2e-moved\s/ })).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Notebook menu' }).click();
   await page.getByRole('menuitem', { name: 'Delete…' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
   await expect(page.locator('.title')).toHaveText('Untitled');
-  await expect(page.locator('.side').getByRole('button', { name: 'e2e-renamed.pnb' })).toHaveCount(0);
+  await expect(page.locator('.side').getByRole('button', { name: /^e2e-renamed\s/ })).toHaveCount(0);
   await expect(cell(page, 0).locator('.cm-content')).toHaveText('SELECT 11 AS kept');
   await expect(page.locator('.side').getByRole('button', { name: 'Untitled (unsaved)' })).toBeVisible();
 });
@@ -523,12 +523,54 @@ test('the notebook list shows a notebook made outside the page', async ({ page }
   try {
     // coming back to the page reads the folder again
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await expect(side.getByRole('button', { name: 'e2e-from-disk.pnb' })).toBeVisible();
+    await expect(side.getByRole('button', { name: /^e2e-from-disk\s/ })).toBeVisible();
     rmSync(file);
     await side.getByRole('button', { name: 'Read the notebook list again' }).click();
-    await expect(side.getByRole('button', { name: 'e2e-from-disk.pnb' })).toHaveCount(0);
+    await expect(side.getByRole('button', { name: /^e2e-from-disk\s/ })).toHaveCount(0);
   } finally {
     rmSync(file, { force: true });
+  }
+});
+
+test('the sidebar: names without .pnb, tables by name per schema, sections fold and stay folded', async ({ page }) => {
+  const nested = `${process.env.NOTEBOOK_DIR}/e2e-look/2026`;
+  mkdirSync(nested, { recursive: true });
+  writeFileSync(`${nested}/a-long-notebook-name.pnb`, JSON.stringify({ format: 'pintail-notebook/1', cells: [] }));
+  try {
+    await open(page);
+    const side = page.locator('.side');
+    // the name, then its folder, then how long ago it changed; the full path on hover
+    const item = side.getByRole('button', { name: /^a-long-notebook-name e2e-look\/2026/ });
+    await expect(item).toHaveAttribute('title', /^e2e-look\/2026\/a-long-notebook-name\.pnb\nChanged /);
+    await expect(item.locator('.name')).toHaveText('a-long-notebook-name');
+    await expect(item.locator('.folder')).toHaveText('e2e-look/2026');
+    await expect(item.locator('.age')).toHaveText('now');
+    // saving is automatic: Save shows only for Untitled, as Save as…
+    await expect(page.getByRole('button', { name: 'Save as…' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
+
+    const first = cell(page, 0);
+    await runIn(
+      first,
+      'CREATE SCHEMA IF NOT EXISTS side_staging; CREATE OR REPLACE TABLE side_staging.side_raw (a INT); CREATE OR REPLACE TABLE side_cherry (a INT); CREATE OR REPLACE TABLE "Side_Banana" (a INT); CREATE OR REPLACE TABLE side_apple (a INT)',
+    );
+    await page.getByLabel('Find a table or column').fill('side_');
+    const tree = page.getByRole('list', { name: 'Tables and columns' });
+    // by name, case aside (by code point Side_Banana would come first); the other schema under a heading of its own
+    await expect(tree.locator(':scope > li')).toHaveText([/^main$/, /side_apple/, /Side_Banana/, /side_cherry/, /^side_staging$/, /side_raw/]);
+
+    // Tables folds to its heading, and stays folded after a reload
+    const fold = side.getByRole('button', { name: 'Tables', exact: true });
+    await fold.click();
+    await expect(fold).toHaveAttribute('aria-expanded', 'false');
+    await expect(tree).toHaveCount(0);
+    await page.reload();
+    await expect(side.getByRole('button', { name: 'Tables', exact: true })).toHaveAttribute('aria-expanded', 'false');
+    await side.getByRole('button', { name: 'Tables', exact: true }).click();
+    await expect(page.getByRole('list', { name: 'Tables and columns' })).toBeVisible();
+    await runIn(cell(page, 0), 'DROP SCHEMA side_staging CASCADE; DROP TABLE side_apple; DROP TABLE "Side_Banana"; DROP TABLE side_cherry');
+  } finally {
+    rmSync(`${process.env.NOTEBOOK_DIR}/e2e-look`, { recursive: true, force: true });
   }
 });
 
