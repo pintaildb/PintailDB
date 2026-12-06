@@ -32,6 +32,8 @@
     problem?: () => string | null;
     focus: (at?: 'start' | 'end') => void;
     insert?: (text: string) => void;
+    clear?: () => void;
+    hasOutput?: () => boolean;
   };
   type Dialog =
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string }
@@ -74,6 +76,9 @@
   // goes up on every open or reload: the cells are built anew, as their editors read their text once
   let generation = $state(0);
   const refs: Record<string, Refs> = $state({});
+  // the cells whose query runs (or waits to), whose bar pulses; and the cell whose ⋯ menu is open
+  let runningCells = $state<Record<string, boolean>>({});
+  let cellMenu = $state<string | null>(null);
   // deleted cells, newest last; they belong to the notebook open at `generation`
   let undos: { generation: number; undo: () => void }[] = [];
   let counter = 0;
@@ -109,6 +114,10 @@
         closeDialog();
       } else if (e.key === 'Escape' && menuOpen) {
         menuOpen = false;
+      } else if (e.key === 'Escape' && cellMenu) {
+        const id = cellMenu;
+        cellMenu = null;
+        document.getElementById(`more-${id}`)?.focus();
       } else if (e.key === 'Escape' && narrow && sidebarOpen) {
         sidebarOpen = false;
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'z' && !dialog && !editable(e.target) && undos.length) {
@@ -128,6 +137,7 @@
     };
     const closeMenu = (e: MouseEvent) => {
       if (menuOpen && !(e.target as Element).closest?.('.menu-wrap')) menuOpen = false;
+      if (cellMenu && !(e.target as Element).closest?.('.more')) cellMenu = null;
     };
     window.addEventListener('keydown', keys, true);
     window.addEventListener('beforeunload', leaving);
@@ -571,6 +581,34 @@
     focusCell(id);
   }
 
+  function duplicateCell(id: string) {
+    const index = cells.findIndex((c) => c.id === id);
+    if (index < 0) return;
+    addCell(index + 1, cells[index].kind, cells[index].source);
+  }
+
+  /** Opens a cell's ⋯ menu with its first item focused; arrows move in it, as the ARIA menu pattern has it. */
+  async function openCellMenu(id: string) {
+    cellMenu = cellMenu === id ? null : id;
+    if (cellMenu) {
+      await tick();
+      document.querySelector<HTMLElement>(`#menu-${id} [role="menuitem"]:not(:disabled)`)?.focus();
+    }
+  }
+  function cellMenuKeys(e: KeyboardEvent) {
+    const items = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')];
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = e.key === 'ArrowDown' ? (at + 1) % items.length : e.key === 'ArrowUp' ? (at + items.length - 1) % items.length : e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    items[next]?.focus();
+  }
+  /** Does what a menu item says, after closing the menu. */
+  function fromMenu(act: () => void) {
+    cellMenu = null;
+    act();
+  }
+
   function toggleKind(id: string) {
     const cell = cells.find((c) => c.id === id);
     if (!cell) return;
@@ -830,7 +868,7 @@
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
         </div>
-        <section class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} aria-label="Cell {i + 1}">
+        <section class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
           {#if cell.kind === 'sql'}
             <SqlCell
               bind:this={refs[cell.id]}
@@ -843,6 +881,7 @@
               onfocus={() => (focused = cell.id)}
               onleave={(d) => focusNext(cell.id, d)}
               onrunning={(r) => {
+                runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow
                 if (!r) refreshCatalog();
               }}
@@ -860,13 +899,33 @@
           {/if}
           <!-- after the cell, so Tab reaches Run and the editor first; it is shown at the top right all the same -->
           <div class="tools" role="toolbar" aria-label="Cell {i + 1}">
-            <button type="button" onclick={() => moveCell(cell.id, -1)} disabled={i === 0} aria-label="Move up" title="Move up">↑</button>
-            <button type="button" onclick={() => moveCell(cell.id, 1)} disabled={i === cells.length - 1} aria-label="Move down" title="Move down">↓</button>
-            <button type="button" onclick={() => toggleKind(cell.id)} title="Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}">{cell.kind === 'sql' ? 'MD' : 'SQL'}</button>
+            <button type="button" onclick={() => moveCell(cell.id, -1)} disabled={i === 0} aria-label="Move up" title="Move the cell up">↑</button>
+            <button type="button" onclick={() => moveCell(cell.id, 1)} disabled={i === cells.length - 1} aria-label="Move down" title="Move the cell down">↓</button>
             {#if cell.kind === 'sql'}
-              <button type="button" onclick={() => runCells(0, i)} disabled={i === 0 || !!runAll} title="Run the cells above">Run above</button>
+              <button type="button" onclick={() => runCells(0, i)} disabled={i === 0 || !!runAll} title="Run the cells above this one, in order">Run above</button>
             {/if}
-            <button type="button" onclick={() => removeCell(cell.id)} aria-label="Delete cell" title="Delete">✕</button>
+            <div class="more">
+              <button
+                type="button"
+                id="more-{cell.id}"
+                onclick={() => openCellMenu(cell.id)}
+                aria-label="More for cell {i + 1}"
+                aria-haspopup="menu"
+                aria-expanded={cellMenu === cell.id}
+                aria-controls={cellMenu === cell.id ? `menu-${cell.id}` : undefined}
+                title="More: change kind, duplicate, clear output, delete">⋯</button>
+              {#if cellMenu === cell.id}
+                <div class="menu" role="menu" id="menu-{cell.id}" aria-label="Cell {i + 1}" tabindex="-1" onkeydown={cellMenuKeys}>
+                  <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
+                  <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
+                  {#if cell.kind === 'sql'}
+                    <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
+                  {/if}
+                  <hr />
+                  <button type="button" role="menuitem" class="danger" onclick={() => fromMenu(() => removeCell(cell.id))}>Delete <span class="key">undo: Ctrl/⌘+Z</span></button>
+                </div>
+              {/if}
+            </div>
           </div>
         </section>
       {/each}
@@ -982,10 +1041,22 @@
   .cell.on { border-color: var(--cell-on-line); box-shadow: inset 3px 0 0 var(--cell-on-bar); background: var(--cell-on-tint); }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }
   .tools { position: absolute; top: 6px; right: 8px; z-index: 3; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s; }
-  .cell:hover .tools, .cell.on .tools, .tools:focus-within { opacity: 1; }
-  .tools button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 12px Inter, system-ui, sans-serif; height: 28px; min-width: 28px; padding: 0 6px; cursor: pointer; }
-  .tools button:disabled { opacity: 0.4; cursor: default; }
-  .tools button:hover:not(:disabled) { border-color: var(--ink); }
+  .cell:hover .tools, .cell.on .tools, .tools:focus-within, .cell.menu-open .tools { opacity: 1; }
+  .cell.menu-open { z-index: 4; }
+  .more { position: relative; }
+  .more .menu { top: 32px; min-width: 200px; }
+  .more .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; width: auto; }
+  .more .menu .danger { color: var(--err); display: flex; justify-content: space-between; gap: 16px; }
+  .more .menu .key { color: var(--mute); font-size: 12px; }
+  .more .menu button:disabled { color: var(--mute); cursor: default; background: none; }
+  /* a cell whose query runs: its left bar pulses, so it shows when scrolled to; still under reduced motion */
+  .cell.running::before { content: ''; position: absolute; left: -1px; top: -1px; bottom: -1px; width: 4px; border-radius: 10px 0 0 10px; background: var(--cell-on-bar); z-index: 2; animation: pulse 1.4s ease-in-out infinite; pointer-events: none; }
+  @keyframes pulse { 50% { opacity: 0.25; } }
+  @media (prefers-reduced-motion: reduce) { .cell.running::before { animation: none; } }
+  .tools > button, .more > button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; font: 13px Inter, system-ui, sans-serif; height: 30px; min-width: 30px; padding: 0 8px; cursor: pointer; }
+  .tools > button:disabled { opacity: 0.4; cursor: default; }
+  .tools > button:hover:not(:disabled), .more > button:hover { border-color: var(--ink); }
+  .tools > button:focus-visible, .more > button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .add { display: flex; gap: 6px; justify-content: center; height: 22px; align-items: center; opacity: 0; transition: opacity 0.12s; }
   .add:hover, .add:focus-within, .add.end { opacity: 1; }
   .add.end { height: auto; margin-top: 14px; }

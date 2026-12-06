@@ -13,12 +13,18 @@
     onmore: () => void;
     /** what the table is, for screen readers */
     label?: string;
+    /** the height chosen with the handle, which the cell keeps over a run again; null: the default */
+    height?: number | null;
+    /** how many columns are out of view to the right, for the cell to say */
+    hiddenRight?: number;
   }
-  let { table, done, loading, onmore, label = 'Result' }: Props = $props();
+  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0) }: Props = $props();
 
   const ROW = 28;
   const HEAD = 44;
-  const MAX_HEIGHT = 520;
+  // ten rows to start, so a SELECT * isn't a screen high; the handle under the grid makes it taller
+  const DEFAULT_HEIGHT = HEAD + 10 * ROW + 2;
+  const MIN_HEIGHT = HEAD + 3 * ROW + 2;
   const OVERSCAN = 8;
   const OVERSCAN_COLUMNS = 2;
   // browsers cap an element's height at about 16.7 million px (600,000 rows of 28 px); past MAX_SCROLL the scrollbar
@@ -150,7 +156,31 @@
     return Math.min(widths.length, c + OVERSCAN_COLUMNS);
   });
   const shownColumns = $derived(Array.from({ length: lastColumn - firstColumn }, (_, i) => firstColumn + i));
-  const height = $derived(Math.min(MAX_HEIGHT, HEAD + Math.max(rowCount, 1) * ROW + 2));
+  // the height that shows every row
+  const fit = $derived(HEAD + Math.max(rowCount, 1) * ROW + 2);
+  const height = $derived(Math.min(fit, chosen ?? DEFAULT_HEIGHT));
+  // the tallest the handle makes it: every row, but no taller than the window
+  const tallest = () => Math.max(MIN_HEIGHT, Math.min(fit, window.innerHeight - 120));
+  const resizable = $derived(fit > MIN_HEIGHT);
+  function resize(to: number) {
+    chosen = Math.round(Math.max(MIN_HEIGHT, Math.min(tallest(), to)));
+  }
+  let drag: { y: number; from: number } | null = null;
+  function handleDown(e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    drag = { y: e.clientY, from: height };
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function handleMove(e: PointerEvent) {
+    if (drag) resize(drag.from + e.clientY - drag.y);
+  }
+  function handleKeys(e: KeyboardEvent) {
+    const to = e.key === 'ArrowDown' ? height + 3 * ROW : e.key === 'ArrowUp' ? height - 3 * ROW : e.key === 'Home' ? MIN_HEIGHT : e.key === 'End' ? tallest() : null;
+    if (to === null) return;
+    e.preventDefault();
+    resize(to);
+  }
   const bodyHeight = $derived(Math.min(rowCount * ROW, MAX_SCROLL));
   // the row at the top of the view, fractional; one pixel a pixel until the rows outgrow MAX_SCROLL
   const topRow = $derived.by(() => {
@@ -165,6 +195,15 @@
   const offset = $derived(scrollTop - (topRow - first) * ROW);
   const visible = $derived(Array.from({ length: Math.max(0, last - first) }, (_, i) => first + i));
 
+  // columns cut off at either edge: a shadow there says there is more, and the cell says how many to the right
+  const moreLeft = $derived(scrollLeft > 0);
+  $effect(() => {
+    const edge = scrollLeft + viewWidth - numberWidth + 1;
+    let n = 0;
+    for (let c = lefts.length - 2; c >= 0 && lefts[c + 1] > edge; c--) n++;
+    hiddenRight = n;
+  });
+
   const proportional = $derived(rowCount * ROW > MAX_SCROLL);
   $effect(() => {
     if (done || loading || last < rowCount - 400) return;
@@ -174,6 +213,8 @@
   });
 </script>
 
+<div class="wrap">
+<div class="frame">
 <!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End) -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
@@ -215,6 +256,29 @@
     </div>
   </div>
 </div>
+<div class="edge left" class:on={moreLeft} style:left="{numberWidth + 1}px"></div>
+<div class="edge right" class:on={hiddenRight > 0}></div>
+</div>
+{#if resizable}
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div
+    class="handle"
+    role="separator"
+    aria-orientation="horizontal"
+    aria-label="Table height"
+    aria-valuemin={MIN_HEIGHT}
+    aria-valuemax={fit}
+    aria-valuenow={height}
+    tabindex="0"
+    title="Drag to resize · double-click to fit the rows"
+    onpointerdown={handleDown}
+    onpointermove={handleMove}
+    onpointerup={() => (drag = null)}
+    onpointercancel={() => (drag = null)}
+    ondblclick={() => resize(height >= tallest() ? DEFAULT_HEIGHT : tallest())}
+    onkeydown={handleKeys}></div>
+{/if}
+</div>
 {#if !done && proportional}
   <div class="more">
     {fmt.format(rowCount)} rows loaded; scroll down or ask for more.
@@ -223,6 +287,8 @@
 {/if}
 
 <style>
+  .wrap { width: fit-content; max-width: 100%; }
+  .frame { position: relative; }
   .grid { width: fit-content; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
   .grid:focus-visible { border-color: var(--ink); }
   .inner { position: relative; }
@@ -244,5 +310,16 @@
   .more { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--mute); padding: 6px 2px 0; }
   .more button { font: 500 13px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
   .more button:disabled { opacity: 0.5; cursor: default; }
+  /* a soft shadow on an edge with columns past it */
+  .edge { position: absolute; top: 1px; bottom: 1px; width: 18px; pointer-events: none; opacity: 0; transition: opacity 0.15s; z-index: 3; }
+  .edge.on { opacity: 1; }
+  .edge.left { background: linear-gradient(to right, light-dark(rgb(0 0 0 / 0.12), rgb(0 0 0 / 0.55)), transparent); }
+  .edge.right { right: 1px; border-radius: 0 7px 7px 0; background: linear-gradient(to left, light-dark(rgb(0 0 0 / 0.12), rgb(0 0 0 / 0.55)), transparent); }
+  /* the grip under the grid: drag it, or arrows when focused */
+  .handle { height: 10px; margin-top: 1px; cursor: ns-resize; touch-action: none; display: grid; place-items: center; border-radius: 4px; outline: none; }
+  .handle::after { content: ''; width: 36px; height: 3px; border-radius: 2px; background: var(--line); transition: background 0.12s; }
+  .handle:hover::after, .handle:focus-visible::after { background: var(--mute); }
+  .handle:focus-visible { box-shadow: 0 0 0 2px var(--kw); }
+  @media (prefers-reduced-motion: reduce) { .edge, .handle::after { transition: none; } }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

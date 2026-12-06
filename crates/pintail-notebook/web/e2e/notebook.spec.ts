@@ -223,6 +223,80 @@ test('a cell run during another waits its turn, and Run all says where it stoppe
   await expect(meta(second)).toContainText('Stopped');
 });
 
+test('a result starts ten rows high, grows by its handle, and says when columns are out of view', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, "SELECT range AS n, repeat('x', 60) AS a, repeat('y', 60) AS b, repeat('z', 60) AS c, repeat('w', 60) AS d FROM range(100)");
+  await expect(meta(first)).toContainText('100 rows');
+  const grid = first.getByRole('table');
+  // ten rows and the head
+  expect((await grid.boundingBox())!.height).toBeLessThan(340);
+  const handle = first.getByRole('separator', { name: 'Table height' });
+  await handle.focus();
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(async () => (await grid.boundingBox())!.height).toBeGreaterThan(400);
+  await page.keyboard.press('Home');
+  await expect.poll(async () => (await grid.boundingBox())!.height).toBeLessThan(140);
+  // a drag
+  const box = (await handle.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + 200, { steps: 4 });
+  await page.mouse.up();
+  await expect.poll(async () => (await grid.boundingBox())!.height).toBeGreaterThan(300);
+  // the height stays over a run again
+  const before = (await grid.boundingBox())!.height;
+  await first.getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(first)).toContainText('100 rows');
+  expect(Math.abs((await grid.boundingBox())!.height - before)).toBeLessThan(2);
+
+  // columns past the right edge: a shadow and a word in the meta line, gone once scrolled to the end
+  await page.setViewportSize({ width: 900, height: 800 });
+  await expect(meta(first)).toContainText('(scroll →)');
+  await expect(first.locator('.edge.right')).toHaveClass(/on/);
+  await grid.evaluate((g) => (g.scrollLeft = g.scrollWidth));
+  await expect(meta(first)).not.toContainText('(scroll →)');
+  await expect(first.locator('.edge.left')).toHaveClass(/on/);
+});
+
+test('the ⋯ menu changes, duplicates, clears and deletes a cell; a running cell shows it', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT 42 AS answer');
+  await first.hover();
+  await first.getByRole('button', { name: 'More for cell 1' }).click();
+  // the keyboard moves in the menu; Escape closes it and goes back to ⋯
+  await expect(page.getByRole('menuitem', { name: 'Change to Markdown' })).toBeFocused();
+  await page.keyboard.press('ArrowDown');
+  await expect(page.getByRole('menuitem', { name: 'Duplicate' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(first.getByRole('button', { name: 'More for cell 1' })).toBeFocused();
+
+  await first.getByRole('button', { name: 'More for cell 1' }).click();
+  await page.getByRole('menuitem', { name: 'Duplicate' }).click();
+  await expect(page.locator('section.cell')).toHaveCount(2);
+  await expect(cell(page, 1).locator('.cm-content')).toHaveText('SELECT 42 AS answer');
+
+  await first.hover();
+  await first.getByRole('button', { name: 'More for cell 1' }).click();
+  await page.getByRole('menuitem', { name: 'Clear output' }).click();
+  await expect(first.locator('.result')).toHaveCount(0);
+  await first.hover();
+  await first.getByRole('button', { name: 'More for cell 1' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Clear output' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  // a long query: the cell is marked running until it stops
+  await write(cell(page, 1), 'SELECT count(*) FROM range(3000000000)');
+  await cell(page, 1).getByRole('button', { name: 'Run cell' }).click();
+  await expect(cell(page, 1)).toHaveClass(/running/);
+  await expect(cell(page, 1).getByRole('button', { name: 'Stop the query' })).toHaveAttribute('title', /running \d/);
+  await cell(page, 1).getByRole('button', { name: 'Stop the query' }).click();
+  await expect(meta(cell(page, 1))).toContainText('Stopped');
+  await expect(cell(page, 1)).not.toHaveClass(/running/);
+});
+
 test('deleted cells come back one by one', async ({ page }) => {
   await open(page);
   await write(cell(page, 0), 'SELECT 1');
@@ -230,10 +304,11 @@ test('deleted cells come back one by one', async ({ page }) => {
     await page.locator('.add.end').getByRole('button', { name: '+ SQL' }).click();
     await write(cell(page, await page.locator('section.cell').count() - 1), sql);
   }
-  await cell(page, 2).hover();
-  await cell(page, 2).getByRole('button', { name: 'Delete cell' }).click();
-  await cell(page, 1).hover();
-  await cell(page, 1).getByRole('button', { name: 'Delete cell' }).click();
+  for (const n of [2, 1]) {
+    await cell(page, n).hover();
+    await cell(page, n).getByRole('button', { name: `More for cell ${n + 1}` }).click();
+    await page.getByRole('menuitem', { name: /^Delete/ }).click();
+  }
   await expect(page.getByRole('status')).toContainText('2 cells deleted');
   await page.getByRole('status').getByRole('button', { name: 'Undo' }).click();
   await expect(page.locator('section.cell')).toHaveCount(2);

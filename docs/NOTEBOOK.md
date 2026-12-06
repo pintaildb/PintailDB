@@ -33,7 +33,8 @@ stops the notebook. Options:
 ## Cells
 
 A notebook is a list of cells: **SQL** cells, which run, and **Markdown** cells, for notes. `+ SQL` and
-`+ Markdown` add one; a cell's toolbar moves it, changes its kind, runs the cells above it, or deletes it (with undo).
+`+ Markdown` add one. A cell's toolbar moves it up or down and runs the cells above it; its **⋯** menu changes its
+kind, duplicates it, clears its output, or deletes it (with undo).
 
 Every cell runs on the same connection, so what one cell sets up the next one sees: `SET`, `USE`, temporary tables,
 an open transaction. A cell may hold several statements; the result shown is the last one's.
@@ -51,7 +52,8 @@ an open transaction. A cell may hold several statements; the result shown is the
 | Enter on a Markdown cell | edit it |
 | ? | list these keys |
 
-`?` in the header lists them too. While a query runs, its cell shows the time; **Stop** (■) ends it.
+`?` in the header lists them too. While a query runs, the bar on its cell's left pulses and the cell shows the time;
+**Stop** (■) ends it.
 
 The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
 its Stop takes it out of the line without touching the query that runs. Run all during a run waits its turn. When
@@ -62,7 +64,9 @@ An error underlines its place in the cell and says the line and column.
 
 ## Results
 
-The **Table** tab shows the rows. Only the rows and columns in view are drawn, and more rows are fetched as you
+The **Table** tab shows the rows, ten at a time to start: drag the handle under the table to make it taller (or
+focus it and use the arrow keys), double-click it to fit the rows. The cell keeps that height when it runs again.
+When columns are out of view, a shadow marks that edge and the line above says "(scroll →)". Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
 load millions of rows into the browser. Each column shows its type; NULL is shown in italics. A DOUBLE or REAL
 column shows the same number of decimals on every row, as many as its values need once rounded to 12 significant

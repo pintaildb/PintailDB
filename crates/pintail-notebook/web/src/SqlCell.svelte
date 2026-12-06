@@ -48,6 +48,9 @@
   let root: HTMLDivElement | undefined = $state();
   let metaLine: HTMLDivElement | undefined = $state();
   let editor: Editor;
+  // the grid's height from its handle, kept over a run again; and the columns out of view to its right
+  let gridHeight = $state<number | null>(null);
+  let hiddenRight = $state(0);
   // later pages grow, so scrolling far into millions of rows takes tens of requests, not thousands
   let pageRows = 5000;
 
@@ -98,6 +101,22 @@
 
   export function insert(text: string) {
     editor?.insert(text);
+  }
+
+  /** Takes the result away (not while it runs): the cell is as if it never ran. */
+  export function clear() {
+    if (cell.kind === 'running' || cell.kind === 'queued') return;
+    if (cell.kind === 'rows' && !cell.done) resultClosed();
+    cell = { kind: 'idle' };
+    plan = { kind: 'none' };
+    exportNote = null;
+    count = null;
+    ranAt = null;
+  }
+
+  /** Whether the cell shows a result or an error, to clear. */
+  export function hasOutput(): boolean {
+    return cell.kind !== 'idle' && cell.kind !== 'running' && cell.kind !== 'queued';
   }
 
   // the run under way (waiting or running), which a second Run joins rather than starts another
@@ -336,7 +355,7 @@
 <div class="sql" bind:this={root}>
   <div class="chead">
     {#if cell.kind === 'running' || cell.kind === 'queued'}
-      <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title="Stop">■</button>
+      <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title={cell.kind === 'running' ? `Stop · running ${ms(now - cell.started)}` : 'Stop · queued'}>■</button>
     {:else}
       <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
     {/if}
@@ -364,7 +383,7 @@
             {:else}
               <span title="The result has more rows; they load as you scroll">{fmt.format(cell.table.numRows)} rows so far</span>
             {/if}
-            · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'} · {ms(cell.elapsedMs)}
+            · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'}{#if tab === 'table' && hiddenRight > 0}&nbsp;<span class="scroll" title="{hiddenRight} {hiddenRight === 1 ? 'column is' : 'columns are'} to the right">(scroll →)</span>{/if} · {ms(cell.elapsedMs)}
             {#if loadingMore}<span>· loading more…</span>{/if}
             {#if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
           {/if}
@@ -411,7 +430,7 @@
         {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if tab === 'table' || (tab === 'chart' && !cell.query)}
-          <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} />
+          <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight />
           {#if cell.done && cell.table.numRows === 0}<p class="hint none">No rows.</p>{/if}
         {:else if tab === 'chart'}
           {#await chartView()}
