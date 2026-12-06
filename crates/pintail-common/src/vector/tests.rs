@@ -375,3 +375,26 @@ mod copy_props {
         }
     }
 }
+
+/// Strings written from the array they are given: inlined up to 12 bytes, in the string buffer past that, NULL where
+/// there is none, each read back as written.
+#[test]
+fn short_strings_are_written_inlined_or_into_the_buffer() {
+    let lengths = [0usize, 1, 7, 12, 13, 16];
+    let rows = lengths.len() + 1;
+    let mut v = Vector::new(LogicalType::VARCHAR, rows);
+    v.prepare_flat(rows);
+    v.write_short_strs(rows, |row, bytes| {
+        let length = *lengths.get(row)?;
+        for (i, byte) in bytes[..length].iter_mut().enumerate() {
+            *byte = b'a' + (row + i) as u8;
+        }
+        Some(length)
+    });
+    let format = v.to_unified(rows);
+    for (row, &length) in lengths.iter().enumerate() {
+        let expected: Vec<u8> = (0..length).map(|i| b'a' + (row + i) as u8).collect();
+        assert_eq!(format.str_at(row), expected.as_slice());
+    }
+    assert!(!format.is_valid(lengths.len()));
+}

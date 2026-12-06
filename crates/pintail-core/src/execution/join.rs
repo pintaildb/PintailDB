@@ -1045,12 +1045,17 @@ const DENSE_MAX_SPAN: u64 = 1 << 23;
 /// takes in the hash table.
 const DENSE_SPAN_PER_KEY: u64 = 16;
 
+/// The values a [`DenseKeys`] may span whatever its keys are: 256 KiB of slots, so that a few keys far apart (the
+/// suppliers a NOT IN names) are looked up in an array too, as C++'s perfect hash join takes any build of a range
+/// that small.
+const DENSE_MIN_SPAN: u64 = 1 << 16;
+
 /// The bits of a [`DenseKeys`] slot that hold the partition, of [`PARTITIONS`].
 const DENSE_PARTITION_BITS: u32 = PARTITIONS.trailing_zeros();
 
 impl DenseKeys {
     /// Of the keys of `partitions`, all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`] values per key
-    /// (and at least 4096) and at most [`DENSE_MAX_SPAN`].
+    /// (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`].
     fn new(partitions: &[Partition]) -> Option<Self> {
         let group_bits = 32 - DENSE_PARTITION_BITS;
         let mut keys = 0u64;
@@ -1072,7 +1077,7 @@ impl DenseKeys {
             return None;
         }
         let span = (i128::from(max) - i128::from(min) + 1) as u128;
-        if span > u128::from((keys * DENSE_SPAN_PER_KEY).clamp(4096, DENSE_MAX_SPAN)) {
+        if span > u128::from((keys * DENSE_SPAN_PER_KEY).clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN)) {
             return None;
         }
         let mut slots = vec![0u32; span as usize];
@@ -2034,6 +2039,22 @@ impl PhysicalJoin {
                 let mut nulls = vec![false; input.len()];
                 let groups = if self.conditions.is_empty() {
                     Vec::new()
+                } else if let Some(dense) = &build.dense
+                    && key_kind(&self.conditions) == KeyKind::Word
+                    && !(defer && build.spilled.iter().any(|&spilled| spilled))
+                {
+                    // one integer key whose build keys are in an array: each row's word looks its group up there,
+                    // with no key of it made
+                    let words = words_of(&execute(&self.conditions[0].left, input)?, input.len());
+                    if self.join_type == JoinType::Mark && build.total_count > 0 && !self.refines_marks(build) {
+                        for (null, word) in nulls.iter_mut().zip(&words) {
+                            *null = word.is_none() || build.has_null_key;
+                        }
+                    }
+                    words
+                        .iter()
+                        .map(|word| word.and_then(|word| dense.find(word)))
+                        .collect()
                 } else {
                     let mut keys = self.keys(input, |c| &c.left)?;
                     if defer && build.spilled.iter().any(|&spilled| spilled) {
