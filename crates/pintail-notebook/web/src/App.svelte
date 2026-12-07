@@ -1719,6 +1719,8 @@
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
+  /* a Markdown cell shown (not being edited) reads as part of the page: no border or tint until it is the cell picked */
+  .cell.md:has(:global(.shown)):not(.on):not(.menu-open) { border-color: transparent; background: transparent; }
   /* the tint is for the SQL being edited: a result keeps the page's colour, so its table reads as on any page */
   .cell.on :global(.result) { background: var(--bg); border-radius: 0 0 9px 9px; }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }

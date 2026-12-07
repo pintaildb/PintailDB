@@ -259,7 +259,18 @@ test('a Markdown cell is edited and shown, and its HTML never runs', async ({ pa
   await expect(shown.locator('strong')).toHaveText('bold');
   await expect(shown).toContainText('<img src=x');
   expect(await page.evaluate(() => (window as unknown as { __ran?: number }).__ran)).toBeUndefined();
+  // shown, it reads as part of the page: no border, until it is the cell picked
+  await cell(page, 0).locator('.cm-content').click();
+  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await shown.click();
+  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
   await shown.press('Enter');
+  await expect(md.locator('.cm-content')).toBeFocused();
+  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await md.locator('.cm-content').press('Escape');
+  await cell(page, 0).locator('.cm-content').click();
+  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await md.getByRole('article').press('Enter');
   await expect(md.locator('.cm-content')).toBeFocused();
 });
 
