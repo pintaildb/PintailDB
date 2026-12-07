@@ -93,7 +93,6 @@
     if (next < 0) return;
     e.preventDefault();
     pickTab(order[next]);
-    document.getElementById(`tab-${uid}-${tab}`)?.focus();
   }
   let chartSpec = $state<ChartSpec | null>(opened?.chart ?? null);
   // the table's columns hidden, by name
@@ -131,8 +130,11 @@
   /** Shows a tab, and tells the notebook, which keeps it in the file. */
   function pickTab(next: typeof tab) {
     if (next === tab) return;
+    // the tabs move between the table's toolbar and a row of their own: the focus follows the tab picked
+    const focused = (document.activeElement as HTMLElement | null)?.getAttribute('role') === 'tab';
     tab = next;
     keepView();
+    if (focused) tick().then(() => document.getElementById(`tab-${uid}-${next}`)?.focus());
   }
   function keepView() {
     const v: CellView = { ...(tab !== 'table' ? { tab } : {}), ...(chartSpec ? { chart: chartSpec } : {}), ...(hiddenColumns.length ? { hidden: hiddenColumns } : {}) };
@@ -637,7 +639,10 @@
         <!-- folded: the line above says what is there -->
       {:else if cell.kind === 'rows' && cell.table.numCols > 0 && !(!cell.query && statementSummary(cell.table))}
         {@const tabsShown = cell.query ? tabOrder : (['table', 'plan'] as const)}
-        <div class="tabs">
+        {@const gridTab = tab === 'table' || (tab === 'chart' && !cell.query)}
+        {@const query = cell.query}
+        {@const allRows = cell.done ? cell.table.numRows : null}
+        {#snippet tabsBar()}
           <div role="tablist" aria-label="Result">
             {#each tabsShown.map((t) => [t, t === 'table' ? 'Table' : t === 'chart' ? 'Chart' : 'Plan']) as [id, label] (id)}
               <button
@@ -652,26 +657,35 @@
                 onkeydown={tabKeys}>{label}</button>
             {/each}
           </div>
-          <span class="sp"></span>
-          {#if cell.query}
+        {/snippet}
+        {#snippet exportButton()}
+          {#if query}
             <details class="export" bind:this={exportMenu}>
-              <summary>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}</summary>
+              <summary class="tool"
+                ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></svg>{exporting ? `Exporting ${exporting.toUpperCase()}…` : 'Export'}<svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
               <div class="menu">
                 {#each [['csv', 'CSV'], ['parquet', 'Parquet'], ['json', 'JSON lines']] as [format, label] (format)}
                   <button type="button" disabled={!!exporting} onclick={() => download(format as ExportFormat)}>{label}</button>
                 {/each}
-                <p>The whole result: the query runs again with COPY, so rows that change (random(), now(), a LIMIT without ORDER BY) may differ from these.</p>
+                <p>The whole result{allRows !== null ? `, all ${fmt.format(allRows)} rows` : ''}: the query runs again with COPY, so rows that change (random(), now(), a LIMIT without ORDER BY) may differ from these.</p>
               </div>
             </details>
           {/if}
-          {#if exportNote}<span class="exported" class:bad={!exportNote.ok}>{exportNote.text}</span>{/if}
-        </div>
+        {/snippet}
+        {#if !gridTab}
+          <div class="tabs">
+            {@render tabsBar()}
+            <span class="sp"></span>
+            {@render exportButton()}
+          </div>
+        {/if}
+        {#if exportNote}<p class="exported" class:bad={!exportNote.ok}>{exportNote.text}</p>{/if}
         {#if edited}
           <p class="stale" title="The rows, the plan and an export are of the SQL that ran">Edited since it ran · <button type="button" class="again" onclick={() => run()}>Run again</button></p>
         {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
-        {#if tab === 'table' || (tab === 'chart' && !cell.query)}
-          <ResultGrid table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
+        {#if gridTab}
+          <ResultGrid lead={tabsBar} trail={exportButton} table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
           {#if cell.done && cell.table.numRows === 0}<p class="hint none">No rows.</p>{/if}
         {:else if tab === 'chart'}
           {#await chartView()}
@@ -765,7 +779,7 @@
   .tabs { display: flex; align-items: center; gap: 8px; margin: -2px 0 8px; font-size: 13px; flex-wrap: wrap; }
   [role='tablist'], .export { flex: none; }
   summary { white-space: nowrap; }
-  .exported { flex-basis: 100%; order: 10; overflow-wrap: anywhere; }
+  .exported { margin: -2px 2px 8px; font-size: 13px; overflow-wrap: anywhere; }
   .stale { margin: -2px 2px 8px; font-size: 12.5px; color: var(--mute); }
   .again { border: 0; background: none; padding: 0; font: inherit; color: var(--kw); text-decoration: underline; cursor: pointer; }
   .again:focus-visible, .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
@@ -785,18 +799,14 @@
   [role='tab'] { border: 0; background: none; color: var(--mute); font: 500 13px Inter, system-ui, sans-serif; padding: 3px 12px; border-radius: 6px; cursor: pointer; }
   [role='tab'].on { background: var(--panel); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
   [role='tab']:not(.on):hover { color: var(--ink); background: var(--panel); }
-  summary:hover { border-color: var(--ink); }
-  [role='tab']:focus-visible, summary:focus-visible, .menu button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  [role='tab']:focus-visible, .menu button:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .sp { flex: 1; }
   .exported { color: var(--mute); }
   .exported.bad { color: var(--err); }
   .export { position: relative; }
-  summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: 500 13px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); }
-  summary::-webkit-details-marker { display: none; }
-  summary::after { content: ' ▾'; color: var(--mute); }
   .export[open] { z-index: 6; }
-  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; max-width: min(320px, 80vw); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; min-width: 190px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
-  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 260px; max-width: 80vw; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 28px rgb(0 0 0 / 0.12); }
+  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
   .menu button:hover:not(:disabled) { background: var(--active); }
   .menu p { margin: 4px 10px 4px; font-size: 11.5px; color: var(--mute); }
   .planbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
