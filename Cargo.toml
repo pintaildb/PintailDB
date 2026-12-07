@@ -7,7 +7,7 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/jmishra01/duckrs"
+repository = "https://github.com/pintaildb/pintaildb"
 
 [workspace.dependencies]
 libm = "0.2"
