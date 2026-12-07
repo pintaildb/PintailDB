@@ -59,7 +59,8 @@ an open transaction. A cell may hold several statements; the result shown is the
 | ? | list these keys |
 
 `?` in the header lists them too. While a query runs, its cell's border pulses blue and the cell shows the time;
-**Stop** (■) ends it.
+**Stop** (■) ends it. A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page; it gets
+them back while it is the cell picked or being edited.
 
 The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
 its Stop takes it out of the line without touching the query that runs. Run all during a run waits its turn. When
