@@ -132,8 +132,12 @@ The **Table** tab shows the rows, ten at a time to start: drag the handle under 
 focus it and use the arrow keys), double-click it to fit the rows. The cell keeps that height when it runs again.
 When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
 
-**Filter rows** above the table keeps the rows that have what you type (upper and lower case alike), in any column
-or the one picked beside it; NULL never matches. Like the sort, it looks through the rows loaded in the page: the
+On the Table tab one bar sits over the table: the tabs, then **Filter rows**, then **Columns**, **Copy** and
+**Export** on the right (on a narrow page they move to a second line, still on the right). On Chart and Plan, the tabs
+and **Export** have a row of their own.
+
+**Filter rows** keeps the rows that have what you type (upper and lower case alike), in any column or the one picked
+at the end of the box (**in any column**, **in region**); NULL never matches. Like the sort, it looks through the rows loaded in the page: the
 line under the table says how many of them match, with **Load more** while the result has more rows. Escape clears
 it.
 
@@ -149,8 +153,9 @@ double-click) opens it under the table, with JSON pretty-printed; Escape closes 
 arrows, pick a range of cells, which Ctrl/⌘+C copies as tab-separated text (it pastes into a spreadsheet as cells;
 a value with a tab, a line break or a quote is quoted, NULL is empty). **Copy** above the table copies every row shown,
 with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows). **Columns** hides
-columns you don't need to see: a hidden column isn't drawn, copied, filtered on or put in a report, and the header
-says how many are hidden. The notebook file keeps which, by name, over a run again.
+columns you don't need to see: a hidden column isn't drawn, copied, filtered on or put in a report, and a blue badge
+on the button says how many are hidden. With more than five columns, the menu has **Find a column**; **Show all**
+brings them back. The notebook file keeps which, by name, over a run again.
 
 Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't

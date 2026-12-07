@@ -791,7 +791,7 @@ test('the filter box keeps the loaded rows that have the text, in any column or 
   await expect(first.locator('.more[role=status]')).toContainText('10 of the 100 rows have “THREE”');
   await expect(first.locator('.row').first().locator('.num')).toHaveText('4');
   // in n only: 3, 13, 23, … 93, and 30 to 39
-  await first.getByRole('combobox', { name: 'Filter in' }).selectOption({ label: 'n' });
+  await first.getByRole('combobox', { name: 'Filter in' }).selectOption({ label: 'in n' });
   await filter.fill('3');
   await expect(first.locator('.more[role=status]')).toContainText('19 of the 100 rows have “3” in n');
   // with a sort: the matches in its order
@@ -934,13 +934,13 @@ test('a range of cells copies as tab-separated text, the table as Markdown', asy
   await expect(grid.locator('.inrange')).toHaveCount(0);
 
   await first.locator('.copy:not(.columns) summary').click();
-  await first.getByRole('button', { name: 'Table as Markdown' }).click();
+  await first.getByRole('button', { name: /^Markdown table/ }).click();
   await expect(first.locator('.copied')).toContainText('Copied 3 rows as a Markdown table');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     '| id | txt | other |\n| --- | --- | --- |\n| 1 | a\\|b | NULL |\n| 2 | tab\there | x |\n| 3 | c | y |',
   );
   await first.locator('.copy:not(.columns) summary').click();
-  await first.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await first.getByRole('button', { name: /^Tab-separated text/ }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('id\ttxt\tother\n1\ta|b\t\n2\t"tab\there"\tx\n3\tc\ty');
 });
 
@@ -1304,11 +1304,12 @@ test('Run this and below runs from a cell on; hidden columns stay hidden and out
 
   await second.locator('.columns summary').click();
   await second.getByRole('group', { name: 'Columns shown' }).getByLabel('b').uncheck();
-  await expect(second.locator('.columns summary')).toHaveText('Columns · 1 hidden');
+  await expect(second.locator('.columns summary')).toHaveAttribute('aria-label', 'Columns, 1 hidden');
+  await expect(second.locator('.columns summary .hid')).toHaveText('1 hidden');
   await expect(second.locator('.row .td')).toHaveText(['2', '3']);
   await page.keyboard.press('Escape');
   await second.locator('.copy:not(.columns) summary').click();
-  await second.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await second.getByRole('button', { name: /^Tab-separated text/ }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('a\tc\n2\t3');
   // kept over a run again, and in the report
   await second.getByRole('button', { name: 'Run cell' }).click();
@@ -1367,4 +1368,41 @@ test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, 
   await page.keyboard.press('Escape');
   await expect(panel).toHaveCount(0);
   await runIn(cell(page, 0), 'DROP TABLE dp_people');
+});
+
+test('the tabs, the filter, Columns, Copy and Export share one bar over the table', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS a, range * 2 AS b, range * 3 AS c, range * 4 AS d, range * 5 AS e, range * 6 AS f FROM range(20)');
+  const bar = first.locator('.bar');
+  const tops = async () =>
+    Promise.all(
+      [bar.getByRole('tab', { name: 'Table' }), bar.getByRole('searchbox', { name: 'Filter the rows loaded' }), bar.locator('.columns summary'), bar.locator('summary', { hasText: 'Copy' }), bar.locator('summary', { hasText: 'Export' })].map(
+        async (l) => Math.round((await l.boundingBox())!.y + (await l.boundingBox())!.height / 2),
+      ),
+    );
+  // in a wide cell, all in one row
+  await page.getByRole('button', { name: 'Show or hide the sidebar' }).click();
+  await page.getByRole('button', { name: 'Show or hide the tables' }).click();
+  await expect(page.locator('.side')).toHaveCount(0);
+  await expect(page.locator('aside.data')).toHaveCount(0);
+  await expect(first.getByRole('tab', { name: 'Table' })).toBeInViewport();
+  const centers = await tops();
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(2);
+  await expect(first.locator('.tabs')).toHaveCount(0);
+
+  // with many columns, Columns finds one by name; hidden ones are counted
+  await bar.locator('.columns summary').click();
+  const menu = first.getByRole('group', { name: 'Columns shown' });
+  await menu.getByRole('searchbox', { name: 'Find a column' }).fill('e');
+  await expect(menu.locator('.col')).toHaveText([/^\s*e/]);
+  await menu.getByLabel('e').uncheck();
+  await expect(menu.locator('.foot')).toContainText('1 of 6 hidden');
+  await menu.getByRole('button', { name: 'Show all' }).click();
+  await expect(menu.locator('.foot')).toContainText('6 columns');
+
+  // on the Chart and Plan tabs, the tabs and Export keep a row of their own
+  await bar.getByRole('tab', { name: 'Plan' }).click();
+  await expect(first.locator('.tabs').getByRole('tab', { name: 'Plan' })).toHaveAttribute('aria-selected', 'true');
+  await expect(first.locator('.tabs summary', { hasText: 'Export' })).toBeVisible();
 });

@@ -72,7 +72,9 @@ editor completes table and column names (after `t.` the columns of `t`) and func
 
 A result has three tabs:
 
-- **Table**: the rows. **Filter rows** keeps the loaded rows whose text has what is typed, in any column or one;
+- **Table**: the rows, under one bar: the tabs (`SqlCell` passes them to `ResultGrid` as the `lead` snippet, and
+  Export as `trail`), then **Filter rows**, **Columns**, **Copy** and **Export** (`.tool` buttons, `app.css`). On
+  Chart and Plan the tabs and Export are a row of their own in `SqlCell`. **Filter rows** keeps the loaded rows whose text has what is typed, in any column or one;
   a header sorts them. Both work on the rows in the page, not by running SQL again.
 - **Chart**: a FacetViz chart of the rows the cell has loaded. Pick the x column, one or more number columns, a
   column to split into one series per value, an aggregate over equal x values (sum, avg, count, min, max, or none),
