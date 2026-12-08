@@ -1,9 +1,12 @@
 # Distributed queries: design draft ("Level 3")
 
-Status, 2026-12-08: a draft, nothing built. Revised the same day after a survey of about 25 distributed
-engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks, Doris,
-ClickHouse, CockroachDB, Ballista, datafusion-distributed, Databend, Polars Cloud, Sail, Snowflake,
-BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond); the main sources are in §13.
+Status, 2026-12-08: a draft, nothing built. Revised twice the same day: after a survey of about 25
+distributed engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks,
+Doris, ClickHouse, CockroachDB, Ballista, datafusion-distributed, Databend, Polars Cloud, Sail, Snowflake,
+BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond), and after a survey of research papers on
+performance, resource use and cost. The main sources are in §13. Figures marked *(unverified)* come from
+abstracts, summaries or vendors and need checking before anything depends on them.
+
 `PINTAIL_SERVER_DESIGN.md` §9 says distributed queries are not planned and that nothing in the server
 design blocks a coordinator built on top later. This document says what that coordinator, and the engine
 changes under it, would be.
@@ -11,7 +14,7 @@ changes under it, would be.
 ## 1. Goal
 
 Run one query across several processes, on one machine or many, for joins, aggregations and ETL whose
-working set is larger than one node's memory and local disk.
+working set is larger than one node's memory and local disk, or that need a latency one node can't give.
 
 The levels of the cloud plan:
 
@@ -23,20 +26,49 @@ The levels of the cloud plan:
 
 ### 1.1 When distribution pays
 
-Distribution buys memory and I/O bandwidth for a long tail of large queries, not linear CPU speedup:
+With a fast engine, a cluster is the expensive way to get speed. The cheap gains come from bytes never
+read or shipped, and from running each query on the fewest, largest nodes that meet its latency target.
 
-- Fleet traces: more than 95% of databases are under 1 TB and more than 95% of queries touch under
-  10 GB (MotherDuck, CIDR 2024). At BigQuery, 90% of queries processed under 100 MB. In half of Redshift
-  clusters, 80% of queries exactly repeat earlier ones (Redset, VLDB 2024).
-- Distributing HyPer, the source of our morsel-driven design, over Gigabit Ethernet made TPC-H SF100
-  6× slower than one server; with RDMA and network scheduling it reached 3.5× on six servers
-  (Rödiger et al., VLDB 2016).
-- Engines that keep each node efficient do win on large data: datafusion-distributed, 12 nodes, TPC-H
+Evidence:
+
+- **Most queries are small.** More than 95% of databases are under 1 TB and more than 95% of queries touch
+  under 10 GB (MotherDuck, CIDR 2024). In half of Redshift clusters, 80% of queries exactly repeat earlier
+  ones (Redset, VLDB 2024).
+- **Cost per query rises with node count.** Each added node adds an exchange phase and Amdahl losses; in
+  steady state a full instance never costs more than its smaller slices (Leis & Kuschewski, PVLDB 2021).
+  Their model: scanning 1 TB from S3 on one 100 Gbit c5n.18xlarge takes about 100 s and costs about $0.11
+  (2020 prices), against $5 on Athena. A badly chosen instance type costs more than 4× the optimum;
+  network-rich c5n was never more than 1.26× off. Small instances lose their burst network bandwidth after
+  about 45 minutes (Durner et al., PVLDB 2023).
+- **Scale up first.** The C++ baseline's external hash aggregation ran a 50 GB group-by on a 16 GB laptop
+  1.1–31× slower than on a 64-core server, and Spark on that server was slower than the laptop on the worst
+  query (264 s vs 603 s). Many published distributed systems never beat one good thread (McSherry et al.,
+  "COST", HotOS 2015).
+- **A fast engine is network-bound.** Spark ingests under 1 Gbit/s per core, so network barely mattered to
+  it (Ousterhout, NSDI 2015; Trivedi, HotCloud 2016). Distributing HyPer, the source of our morsel-driven
+  design, over Gigabit Ethernet made TPC-H SF100 6× slower than one server; with RDMA and network scheduling
+  it reached 3.5× on six servers (Rödiger et al., VLDB 2016). PintailDB is in HyPer's class: its shuffles
+  will be network-bound on 10–25 Gbit cloud links.
+- **Sizing each query pays.** AutoExecutor used 48% fewer executor-seconds than Spark's dynamic allocation
+  for under 5% slowdown; Redshift's per-query sizing reports up to 8× better price.
+- **Engines that keep each node efficient do win on large data:** datafusion-distributed, 12 nodes, TPC-H
   SF100 on S3: 42 s, against Trino 93 s and Spark 261 s (its README).
 
-So concurrency (Level 2b) comes first, and in Level 3 **distribution is an optimizer decision**: a
-cluster-configured PintailDB still runs a query in single mode unless the estimated bytes to ship justify
-spreading it (as CockroachDB and Datadog's datafusion-distributed do).
+So concurrency (Level 2b) comes first, and in Level 3 **distribution is a cost decision made per query**:
+
+- For N = 1..k nodes of the configured instance type, estimate
+  `cost(N) = N × price × (scan time + exchange time + CPU time ÷ (N × 0.95))`.
+- Distribute only if N = 1 misses the latency target, or memory and spill pressure exceed local NVMe.
+- Pick the smallest N within the target, stopping when the marginal speedup of one more node falls below
+  a cost/latency setting α (as Redshift's sizing does).
+- Keep runtime against N per query fingerprint (normalized plan hash), since most queries repeat, and
+  refine the estimate from it.
+- Default instances: network-rich families (c5n/c6in/c7gn class) with local NVMe.
+- A "relaxed" priority class waits for free workers instead of growing the cluster (PixelsDB: 65.5% lower
+  resource cost).
+- No serverless (cloud function) execution mode: functions cost 3–10× more per unit of compute than VMs
+  (Cackle, SIGMOD 2023), and a Lambda-based engine beats a provisioned warehouse only when 1 TB queries
+  arrive more than 30–60 s apart (Starling, SIGMOD 2020).
 
 ## 2. Principle: one engine, two modes
 
@@ -79,6 +111,8 @@ Rules:
 4. **Same results in both modes.** The SQL logic tests run in three modes (§9).
 5. **Behaviour one mode lacks fails clearly.** For example, writes to a local `.pintail` file are refused
    in cluster mode with an error, not run differently.
+6. **Measure against ourselves at equal cost.** Every distributed result is reported against single-node
+   PintailDB in node-seconds and dollars, not only against other engines (McSherry's COST).
 
 ## 3. Fragments: serialized logical subtrees
 
@@ -110,34 +144,88 @@ carry no serialization code, and workers resolve functions against their own reg
 A rewrite pass after the optimizer, off unless a cluster is configured. It works from a **distribution
 property** on every operator: `single`, `hash(keys)`, `broadcast`, `any`, later `bucketed`. Exchanges are
 inserted where a required property isn't met (Polaris's enforcers, Impala's two-phase planning), not case
-by case. The plan is then cut into fragments at the exchanges.
+by case. The plan is then cut into fragments at the exchanges. The property also records hash layouts the
+data already has, so an enforcer is skipped when the input is already partitioned right.
 
 | Operator | Plan |
 |---|---|
 | Scan | split into units (files, Parquet row groups, storage row groups), enumerated lazily in batches; zone maps and the page index prune per split |
 | Filter, projection | stay in the fragment of their input |
-| Aggregate | partial aggregate per worker → shuffle by group key → final aggregate (existing partial/final split). Holistic aggregates (median, quantile, mode, ordered `string_agg`) shuffle raw rows |
-| Join | broadcast when the build side is under a cap (default 100 MB, as Trino, to survive misestimates; Spark uses 10 MB); otherwise shuffle both sides on the key. Co-located joins once storage exposes a stable bucket layout (§6) |
-| ORDER BY / Top-N | local sort or top-N, merge at the coordinator. Full sort: range repartition from a sample (Ray uses about 10 sampled rows per output partition) |
+| Aggregate | partial aggregate per worker → shuffle by group key → final aggregate (existing partial/final split), with adaptive pre-aggregation (§4.2). Holistic aggregates (median, quantile, mode, ordered `string_agg`) shuffle raw rows |
+| Join | broadcast when the build side is under a cap, otherwise shuffle both sides on the key; the cap is checked at runtime (§4.3). Co-located joins once storage exposes a stable bucket layout (§6) |
+| ORDER BY / Top-N | local sort or top-N, merge at the coordinator; splits handed out in min/max order (§4.1). Full sort: range repartition from a sample (Ray uses about 10 sampled rows per output partition) |
 | Window | shuffle by PARTITION BY; a window without partition runs on one node |
 | DISTINCT, set operations | shuffle by all columns |
 | Recursive CTE | one node in version 1 |
-| LIMIT | pushed into fragments, applied again at the gather |
+| LIMIT | pushed into fragments, applied again at the gather; splits in min/max order where an ORDER BY allows |
 
-Also in the planner:
+### 4.1 Pruning and runtime filters (the largest measured gains)
+
+Bytes never read beat every network optimization. Snowflake's min/max metadata skips 99.4% of
+micro-partitions across its fleet; join pruning removes about 79% of probe-side partitions, top-k pruning
+77%, LIMIT pruning about 70% (Zimmerer et al., SIGMOD 2025). TPC-H prunes only 28.7% even when clustered,
+so it badly understates this; evaluate on skewed or real data too (§9).
+
+We already have zone maps, the page index and local min/max and Bloom join filters
+(`execution/join_filter.rs`). What is added:
+
+- **Filters prune splits, row groups and pages**, not only rows: build-side min/max and Bloom filters go to
+  probe-side split selection on the coordinator and row-group and page selection on workers.
+- **Sized from actual build counts.** Under phased scheduling (§7) build sides finish before probes start,
+  so filters are sized from the real row count: register-blocked Bloom filters, 8–10 bits per key, one or
+  two hash functions; performance is insensitive near that size, so errors do little harm (LIP, PVLDB 2017;
+  Lang et al., PVLDB 2019). Filters are chosen by time saved, not false-positive rate.
+- **Probed together at the scan, in order of observed selectivity** (LIP: every one of 675 plans of TPC-H
+  Q8 faster, 1.2–18×, geomean 4.0×; 5–10× on SSB).
+- Broadcast join: the filter goes to the local probe scan and to the coordinator, which prunes splits not
+  yet handed out. Partitioned join: the coordinator merges the per-worker filters and sends them back
+  (Trino). Scans wait at most a bounded time for filters (Doris: 1,000 ms).
+- **Top-k and LIMIT pruning:** for `ORDER BY ... LIMIT`, splits are handed out in min/max order so later
+  ones can be skipped.
+- **Link speed matters:** a Bloom semi-join almost always pays over TCP, rarely over RDMA (Binnig et al.,
+  PVLDB 2016). Filters are on by default; a `network_gbps` setting drops filters with estimated selectivity
+  above about 0.8 on fast links.
+- **Predicate transfer** next: forward and backward Bloom passes over the whole join graph (Yang et al.,
+  CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on DuckDB: about
+  1.5× geomean and join order within 1.6×, single node). The distributed version reports 3× and 2.7× less
+  data exchanged *(unverified)*. Filters travel as small control messages through the multiplexer (§5.3).
+- Building and merging filters stays in typed kernels (CLAUDE.md item 2).
+
+Most of §4.1 also speeds up single mode and Level 2b, so it is built before phase 4 (§10).
+
+### 4.2 Adaptive pre-aggregation
+
+Each thread samples its first morsels; when groups ÷ rows exceeds a setting (about 0.8, as DataFusion
+uses), the local aggregate is skipped and rows go straight to the shuffle; re-probe periodically. No
+coordination needed. Universal practice (DataFusion, Impala, Firebolt), but no paper measures it, so the
+threshold is a guess to tune.
+
+### 4.3 Join strategy and plan robustness
+
+- The broadcast cap (100 MB default for the static plan, as Trino) is **checked again at runtime against
+  the actual build bytes**, which phased scheduling gives for free, switching to partitioned before memory
+  runs out (Databricks does this replan in its AQE).
+- Search: left-deep or zig-zag trees with a rows × bytes network term. Cardinality errors reach 10^8; with
+  hash joins only and runtime-resized hash tables, fewer than 4% of queries end more than 2× from the
+  true-cardinality plan, and left-deep or zig-zag loses at most about 2.5× against bushy (Leis et al.,
+  PVLDB 2015). Robust operators matter more than cost-model detail.
+- **Log estimated vs actual rows and bytes at every exchange** from phase 3. Adaptive execution (§7) and
+  any later learned tuning need this telemetry; learned optimizers themselves are deferred (their gains
+  need SCOPE-scale recurring jobs).
+- Co-partitioning: a join-graph distribution-key advisor later (Redshift: up to 32× less network on real
+  workloads).
+
+### 4.4 Also in the planner
 
 - **Placeholder exchanges** (Ballista's `UnresolvedShuffleExec`): a downstream fragment starts from a
   placeholder that is bound to real upstream locations when the task is dispatched, and unbound again for
   a retry (§7).
-- **Runtime filters across nodes.** We already build min/max and Bloom join filters locally
-  (`execution/join_filter.rs`). Broadcast join: the filter goes to the local probe scan and to the
-  coordinator, which prunes splits not yet handed out. Partitioned join: the coordinator merges the
-  per-worker filters and sends them back (Trino). Scans wait for filters at most a bounded time
-  (Doris: 1,000 ms) and filters judged useless from statistics are dropped. Building and merging filters
-  stays in typed kernels (CLAUDE.md item 2).
-- **Skew inside a node:** a local rebalancing exchange after a shuffle (Doris's Local Exchange).
-- **Distribute or not:** the decision of §1.1, from estimated shipped bytes.
-- `EXPLAIN` shows fragments, exchanges and their contracts; `EXPLAIN ANALYZE` shows per-node timings.
+- **Skew inside a node:** a local rebalancing exchange after a shuffle (Doris's Local Exchange). Across
+  nodes: a heavy-hitter sketch per partition at shuffle write, and skew splitting at stage boundaries (§7);
+  Flow-Join reports 6.8× on skewed input with no cost otherwise *(unverified)*.
+- **Distribute or not, and on how many nodes:** the cost model of §1.1.
+- `EXPLAIN` shows fragments, exchanges and their contracts; `EXPLAIN ANALYZE` shows per-node timings and
+  estimated vs actual rows and bytes.
 
 ## 5. Exchange operators (execution)
 
@@ -154,19 +242,30 @@ early. A sink/source pair in `execution/`:
 - Each exchange sink writes into an **output buffer** addressed by (query, stage, task, partition,
   sequence number), with a byte cap. Starting numbers from Trino: 32 MB shared sink buffer for hash
   partitions, 200 MB for broadcast, 16 MB per response.
+- **Frames:** chunks are packed into **256 KB–1 MB frames per destination** (about 1 MB was optimal for
+  columnar transfer, Raasveldt & Mühleisen, PVLDB 2017; Rödiger used 512 KB); 16 MB stays the upper bound.
 - **Receiver-driven:** the consumer asks for data from a sequence number (a token) and acknowledges; the
   producer frees acknowledged data. A re-fetch is therefore idempotent, which makes retry trivial.
   Producers slow down as their buffers fill: that is the backpressure.
+- **Replay window:** producers keep a short window of acknowledged output in memory or local NVMe, so a
+  restarted consumer re-fetches without anything being persisted. Persistence that survives losing a node
+  is a cost decision (§7).
 - **Streaming by default** (Trino, datafusion-distributed, BigQuery's in-memory tier). The same buffer can
-  later spill to the temporary-file manager or persist to object storage **without changing the
-  protocol**: that is what task retry and adaptive execution need in phase 6 (Dremel: persisted shuffle
-  is the checkpoint that made preemption and runtime re-planning possible).
+  later spill to the temporary-file manager or persist **without changing the protocol**: that is what task
+  retry and adaptive execution need (Dremel: persisted shuffle is the checkpoint that made preemption and
+  runtime re-planning possible).
 - When a buffer closes it records **bytes and rows per partition**. Adaptive execution needs exactly
   these, so they are in the format from the start.
-- Materialized layout (phase 6): **one data file plus an index per map task, clustered by partition**,
-  not one file per partition. Tiny shuffle blocks were the costliest lesson in the survey (LinkedIn: blocks
-  of tens of KB, about 15% of compute waiting on fetches; Ballista and Celeborn both moved away from
-  them). Over-partition modestly and coalesce on the reduce side (Spark's advisory size: 64 MB).
+- **Materialized layout** (only when §7's cost model asks for it): **one data file plus an index per map
+  task, clustered by partition**, not one file per partition. Request count, not bytes, sets the price:
+  LinkedIn's shuffle blocks averaged tens of KB, and 150 GB of 10 KB blocks took about 4 hours unmerged
+  against about 5 minutes merged (Magnet, PVLDB 2020); on S3, reads under about 1 MiB make request cost
+  exceed compute cost (Lambada, SIGMOD 2020). So:
+  - the reducer count is capped so each (map, reduce) read is at least 1 MiB, targeting 8–16 MiB:
+    R ≤ map output ÷ 8 MiB; adjacent partitions are coalesced into one read;
+  - a node-level merge (Riffle: up to 10× fewer requests) or push-merge (Magnet) is added only if reads
+    remain small;
+  - local NVMe first; object storage only for long or preemptible runs.
 
 ### 5.2 Pausable pipelines (prerequisite)
 
@@ -190,6 +289,20 @@ queries, instead of every thread holding its own connections (Rödiger et al.: "
 That multiplexer is the network implementation of the trait. It lives in `pintail-cluster` (§8) and is
 passed in, as CLAUDE.md item 1 asks: `execution` imports nothing above it.
 
+Multiplexer tuning (measured on InfiniBand and RDMA; to be checked on cloud TCP):
+
+- spread send and receive over several cores: a TCP receiver used 1–2 cores at about 2 GB/s, and one core
+  can't receive 100 Gbit;
+- pin network threads off the interrupt cores and on the NIC's NUMA socket (Rödiger: +44% from pinning,
+  half the throughput with interrupts on the wrong socket);
+- several Flight streams per peer above 25 Gbit;
+- round-robin send order (each node sends to one target at a time: up to +40% on InfiniBand, no gain on
+  TCP over InfiniBand) only as an experiment, off by default.
+
+A two-level (grid) exchange with one file per sender (Lambada: 2P√P requests instead of P²; Starling cut
+one shuffle's S3 request cost from over $5 to $0.073) is needed only if exchange ever goes through object
+storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
+
 ### 5.4 Wire format
 
 **PintailDB's own chunk encoding, carried as opaque bytes in Flight messages**, not Arrow IPC:
@@ -199,15 +312,24 @@ passed in, as CLAUDE.md item 1 asks: `execution` imports nothing above it.
 - Converting our vectors to Arrow costs most for inline `string_t`, constant and dictionary vectors and
   validity masks, and the Arrow conversion code lives in the top-level `pintail` crate
   (`arrow_import.rs`, `arrow_export.rs`), above `execution`: using it here would break the one-way order.
-- A versioned **chunk codec in `pintail-common/vector`** (where `unsafe` is allowed and Miri-checked)
-  keeps constant and dictionary vectors compact and compresses with LZ4 by default (about 1.2 GB/s per
-  core against about 0.5 GB/s for ZSTD; ZSTD as an option).
+- A versioned **chunk codec in `pintail-common/vector`** (where `unsafe` is allowed and Miri-checked).
+  Dictionary, constant and later RLE vectors **always travel encoded**, with each dictionary sent once per
+  stream; that costs almost nothing, and columnar data compresses better than rows with every codec.
+- **LZ4 is decided per stream, not always on.** LZ4 wins only on slow links (about 1 Gbit and below) and
+  loses on the same machine (Raasveldt & Mühleisen: SF10 lineitem 1.5 s plain vs 4.5 s LZ4 locally, 10.4 s
+  vs 4.9 s at 1 Gbit). At about 1.2 GB/s per core, compressing a full 25 Gbit link costs about 2.6 cores
+  and a 100 Gbit link about 10, taken from the morsel pool; up to half of Spark's CPU went to decompressing
+  and deserializing (Ousterhout). So each stream samples its compression ratio and throughput and
+  compresses only when the link is the bottleneck and the ratio is good; never for local IPC. No paper has
+  tested such a policy, so its thresholds are measured in phase 2. ZSTD as an option for slow links.
 - Flight `FlightData` bodies are opaque, so Flight works as framing and transport around our bytes.
   `pintail-server` already depends on `arrow-flight`, `tonic` and `arrow-ipc` with lz4/zstd. Published
-  Flight throughput is 1.5–2 GB/s per stream pair, so the transport won't be the first limit.
+  Flight throughput is over 2–3 GB/s per stream (one paper reports about 6 GB/s, *unverified*), so 100 Gbit
+  needs several streams per peer (§5.3), and the transport won't be the first limit.
 - Arrow IPC stays the format at the edge: the final result to Flight SQL clients and any interop.
-- Phase 2 benchmarks the codec against Arrow IPC export before the choice is final; no published number
-  for this conversion exists.
+- Phase 2 benchmarks the codec against Arrow IPC export (no published number exists for this conversion),
+  with a decode-throughput gate per core and a compression on/off sweep at simulated 1, 10, 25 and
+  100 Gbit.
 
 Operators work on typed vector data (CLAUDE.md item 2); per-row `Value` stays out of the exchange path.
 
@@ -218,53 +340,165 @@ Operators work on typed vector data (CLAUDE.md item 2); per-row `Value` stays ou
 - Version 1 reads shared object storage: Parquet, CSV and JSON on S3, Azure or HTTP(S), through the
   `FileSystem` trait of Level 2. A read-only `ATTACH 's3://...'` database can be scanned the same way,
   split by row group.
+- **No S3 Select or Object Lambda pushdown:** AWS closed S3 Select to new customers in July 2024. Pushdown
+  goes to the worker that caches the file (§6.3) instead.
+
+### 6.1 Object-store reader
+
+Object storage behaves like a field of slow disks; Durner, Leis & Neumann (PVLDB 2023) give the reader its
+parameters. One S3 GET delivers about 25–95 MiB/s (median 55–60), with about 30 ms base latency plus about
+20 ms per MiB; in-region GETs are billed per request (about $0.40 per million), not per byte.
+
+- **Coalesce column-chunk ranges into 8–16 MiB GETs**, the cost-throughput optimum: merge small gaps,
+  split chunks over 16 MiB, floor about 2 MiB.
+- **Requests in flight from the formula, not a constant:**
+  `in_flight = throughput × (30 ms + size × 20 ms/MiB) ÷ size`: about 210 at 80 Gbit/s with 16 MiB
+  requests (the paper measured 200–250), about 65 at 25 Gbit.
+- **Hedge slow requests:** re-issue a request past about the p95 first-byte latency; it adds no
+  significant cost, and some requests are lost silently.
+- Many requests per thread on the async I/O runtime; morsel workers take the downloaded ranges when their
+  queue has room. Cache DNS endpoints.
+- **Plain HTTP to in-region endpoints as an option:** HTTPS costs more than 2× the CPU of HTTP, and traffic
+  inside AWS is already encrypted on the wire. Off by default; a policy decision (§12).
+- Budget about 20–25% of cores for retrieval and decode: networking took up to 25% of Umbra's CPU. Their
+  io_uring downloader (AnyBlob) gave up to 1.5× the throughput of the AWS SDK per CPU. With it, uncached
+  TPC-H SF500 ran 2.42× slower than in memory (geomean); compute-heavy queries showed no overhead.
+- File stealing (§6.4) prefers whole large files or large coalesced ranges, since GETs are billed per
+  request.
+
+### 6.2 Decode
+
+Decode, not the network, limits Parquet scans: on a 100 Gbit node reading from S3, uncompressed Parquet
+scanned at 52.6 Gbit/s, Parquet+Snappy at 33.2 and Parquet+Zstd at 24.8, against 86.2 for BtrBlocks
+(SIGMOD 2023). Snappy/Zstd add up to 4.2× scan overhead, and footer parsing grows linearly with the column
+count. We read Parquet written by others, so the gains are in the reader:
+
+- keep dictionary pages as dictionary vectors;
+- SIMD bit-unpacking into narrow types;
+- decode lazily, after page and filter pruning;
+- count Snappy/Zstd decompression as CPU when scheduling;
+- cache parsed footers and Iceberg manifests on the worker that owns the file.
+
+Files PintailDB writes itself (Iceberg tables, the cache, spilled shuffle): no block compression or LZ4,
+dictionaries kept, page index on, 8–16 MiB column chunks, files of hundreds of MB, sorted or clustered on
+common filter columns. Lighter encodings (BtrBlocks: 2.2× faster scans and 1.8× cheaper; FastLanes:
+decoding 43× faster than Parquet with Snappy or Zstd) are an option later for the cache and spill files,
+which nobody else reads.
+
+### 6.3 Cache
+
+- Per-worker DRAM and NVMe cache at byte-range (column chunk) granularity, keyed by (file ID or ETag or
+  snapshot, range). Instance NVMe costs about 6× S3 per TB-month, so it is a cache, never the primary store.
+- Admission weighted by benefit: bytes and GETs saved per byte cached (FlexPushdownDB: weighted LFU +37%
+  over LFU).
+- **Pushdown to the cache owner:** the worker that has a file cached runs the filter and projection and
+  ships only the reduced batches, instead of a stealing worker downloading the file again (caching plus
+  pushdown beat either alone by 2.2×, FlexPushdownDB, PVLDB 2021).
+- After a membership change the old owner keeps serving for a grace period.
+- Later: a predicate cache of qualifying row ranges per scan predicate, keyed by immutable file ID
+  (Redshift: up to 10× on selected queries, *unverified*).
+- Snowflake's reported cache hit rates (60–80%) are not confirmed by both readings of the paper.
+
+### 6.4 Catalog, file assignment, writes
+
 - **Shared catalog: an Iceberg REST catalog** (Apache Polaris, Glue, Unity), not one of our own. The
   coordinator holds only cached metadata, so it is stateless and running several coordinators is no
   problem. Iceberg REST **server-side scan planning** (`planTableScan`, `fetchScanTasks`) is a ready-made
   split source: the coordinator fetches file scan tasks and hands them out. Puffin NDV sketches feed the
   cost model.
-- **File assignment** (Snowflake): consistent hashing over file names, so each worker's local cache keeps
+- **File assignment** (Snowflake): consistent hashing over file names, so each worker's cache keeps
   hitting and a node joining or leaving moves no data; **file stealing** for skew: an idle worker takes
-  over a peer's remaining file and reads it from object storage itself, adding no load to the slow peer.
+  over a peer's remaining file and reads it from object storage itself, adding no load to the slow peer
+  (unless the peer has it cached, §6.3).
 - **Writes** (phase 7) follow one pattern everywhere: workers write data files and return their metadata;
   the coordinator makes one optimistic atomic commit (an Iceberg metadata swap through the catalog, or a
   Delta put-if-absent of the next log file, now possible on S3 with conditional writes). Distributed
-  `COPY ... TO` with one file set per worker can come earlier. Caveat: iceberg-rust 0.10 still lists
-  write-conflict validation as in progress; Delta through `delta_kernel`, whose `Engine` trait fits our
-  `FileSystem` trait.
+  `COPY ... TO` with one file set per worker can come earlier. Write layout as in §6.2. Caveat:
+  iceberg-rust 0.10 still lists write-conflict validation as in progress; Delta through `delta_kernel`,
+  whose `Engine` trait fits our `FileSystem` trait.
 - Co-location: once tables expose a stable hash-bucket layout (Iceberg bucket transforms), co-located joins
   skip the shuffle; Redshift KEY distribution, Polaris cells and StarRocks/Doris colocate groups show this
-  is the biggest shuffle saver.
+  is the biggest shuffle saver. Learned layouts (qd-tree: 1.6–14× per workload) are a later option.
 
 ## 7. Cluster runtime
 
 - Roles: **coordinator** (parse, plan, schedule, gather) and **worker** (run fragments). Every system
   surveyed uses a central coordinator, not gossip.
 - Membership: workers register with a shared secret, a capability descriptor (§3), cores and memory;
-  heartbeats carry per-query memory use.
-- Scheduling:
-  - phased, like Trino's default: probe-side fragments start after their build sides; this lifts the
-    pipeline dependency graph we already have from pipelines to fragments;
-  - lazy split enumeration in batches, with a cap of pending splits per node;
-  - cache-affine assignment and file stealing (§6).
-- **Fault tolerance**, in order:
-  1. **Whole-query retry** when a worker dies (Snowflake, Presto at Meta), transparent to the client while
-     the results already sent fit a dedup buffer (Trino: 32 MB).
-  2. **Task retry** (phase 6) from persisted exchange buffers (§5.1): re-run only lost tasks and unbind
-     their placeholders. Tasks must be deterministic; a stage with non-deterministic output is marked
-     indeterminate and all its consumers re-run (Spark, Dremel).
-  - Orchestration as **hierarchical state machines** for task, stage and query, retrying at a coarser level
-    when a finer retry fails (Polaris).
-- **Adaptive execution** (phase 6), at materialized stage boundaries, from the per-partition statistics of
-  §5.1: coalesce small partitions, switch to broadcast join when a side is small, split partitions over
-  5× the median and 256 MB (Spark AQE defaults).
-- **Memory:**
-  - a per-node pool tracking query and operator reservations, which reclaims by spilling at morsel
-    boundaries instead of failing (Velox's arbitrator, Photon in Spark's memory manager);
-  - a separate budget for exchange buffers (Flink, Databend);
-  - per-query caps across the cluster and per node, and a coordinator policy that kills a query when a
-    node is blocked (Trino's low-memory killer);
-  - the memory-pool trait sits low in the stack, so storage and execution can use it.
+  heartbeats carry per-query memory use. Workers may join mid-query; work is handed out by split, so
+  workers need not be identical.
+
+### 7.1 Scheduling
+
+- **Within a node:** stride scheduling with per-query priority decay over morsel tasks of about 1–2 ms
+  (adaptive morsel size), shared by local and remote fragments. Umbra's scheduler improved short-query tail
+  latency more than 10× over FIFO under high load at 0.02–0.05% overhead (Wagner et al., SIGMOD 2021). This
+  also helps single mode and Level 2b.
+- **Across the cluster:** phased, like Trino's default: probe-side fragments start after their build sides
+  (this lifts the pipeline dependency graph we already have from pipelines to fragments); lazy split
+  enumeration in batches with a cap of pending splits per node; cache-affine assignment and stealing (§6.4);
+  shortest-remaining-work priority between queries and a cap on each query's parallelism (what most of
+  Decima's learned-scheduler gain comes from).
+- **Straggler cloning** for short queries: clone the last few outstanding scan splits onto idle workers;
+  the first finisher wins through the sequence-numbered exchange. Dolly made small jobs 34–46% faster for
+  3–5% extra resources (NSDI 2013). Needs deterministic splits.
+
+### 7.2 Fault tolerance: chosen per query by a cost model
+
+Persisting every exchange is expensive in normal operation: Trino's spooling ran 1.5× (4 workers) to 2.7×
+(16 workers) slower in geometric mean, up to 4.8× on TPC-H Q9, while logging only lineage cost 6–15%
+(Quokka, preprint 2024). Materializing everything cost 20–100% of runtime, and choosing what to
+materialize by a cost model cut that overhead by up to 63%, to 0% for short queries (Salama et al., SIGMOD
+2015).
+
+- Failure probability during a query: `P(fail) = 1 − e^(−t·n/MTBF)`, from estimated runtime t, node count
+  n, and MTBF as a setting (on-demand vs spot). Example: a 60 s query on 16 nodes with a one-day MTBF fails
+  about 1.1% of the time, so retry adds about 2% expected cost; a one-hour query on 32 spot-like nodes fails
+  about 74% of the time.
+- **Whole-query retry** when the expected retry cost is below the cost of materializing; transparent to the
+  client while the results already sent fit a dedup buffer (Trino: 32 MB).
+- Otherwise **materialize only at chosen exchanges** (after large joins or aggregations with small
+  outputs), to local NVMe by default, object storage only for long or preemptible runs (§5.1). Never spool
+  every exchange by default.
+- **Task retry** from those persisted buffers: re-run only lost tasks and unbind their placeholders. Tasks
+  must be deterministic; a stage with non-deterministic output is marked indeterminate and all its consumers
+  re-run (Spark, Dremel).
+- Orchestration as **hierarchical state machines** for task, stage and query, retrying at a coarser level
+  when a finer retry fails (Polaris).
+
+### 7.3 Adaptive execution
+
+At stage boundaries, from the per-partition statistics of §5.1 and the estimated-vs-actual log of §4.3:
+coalesce small partitions, switch to broadcast join when a side is small, split partitions over 5× the
+median and 256 MB (Spark defaults), Bloom filters from finished stages. Databricks measured 1.56–1.72× on
+TPC-H and 1.21–1.33× on TPC-DS per benchmark, up to 25× on one query (TPC-DS without statistics), at
+0.1–1.0% median overhead (PVLDB 2024). The runtime broadcast switch (§4.3) comes first, since it needs no
+materialized stage.
+
+### 7.4 Memory
+
+Most of Trino's fault-tolerant-execution gain was memory robustness, not crash recovery: with all 22 TPC-H
+queries submitted at once, 2 succeeded without it and 22 with it. A per-node arbitrator gives that without
+persisting anything:
+
+- a per-node pool tracking query and operator reservations; reserve before allocating;
+- reclaim by spilling the largest consumer at morsel boundaries instead of failing (Velox's arbitrator;
+  Photon in Spark's memory manager); prefer not to spill buffers about to be consumed;
+- retry and split a task that runs out of memory (Theseus, *unverified* vendor preprint);
+- a separate budget for exchange buffers (Flink, Databend);
+- per-query caps across the cluster and per node, and a coordinator policy that kills a query when a node
+  is blocked (Trino's low-memory killer);
+- the memory-pool trait sits low in the stack, so storage and execution can use it.
+
+### 7.5 Instances and elasticity
+
+- Coordinator on demand; workers may be spot (about 20–40% of on-demand prices); the MTBF setting of §7.2
+  follows. No paper measures spot cost for distributed SQL including re-execution, so this is measured by us.
+- Instance type re-picked periodically from prices (Leis's model); scale the worker pool to zero when idle.
+- The cost/latency setting α and the relaxed priority class of §1.1.
+
+### 7.6 Other
+
 - Cancellation and deadlines reach every worker of a query.
 - The executor keeps its own thread pool; tokio stays inside the transport and RPC layer (DataFusion had to
   add this split after the fact).
@@ -280,10 +514,11 @@ Operators work on typed vector data (CLAUDE.md item 2); per-row `Value` stays ou
   in-memory transport, pausable pipelines.
 - `planner/` or `optimizer/`: the distributed planner pass, off unless a cluster is configured.
 - `storage/serialization/plan.rs`: fragment serialization (§3).
-- New crate `pintail-cluster`, above `pintail-main`: coordinator, worker, scheduler, the exchange
-  multiplexer and network transport, RPC. Reuses the `tonic`, `prost` and `arrow-flight` versions already
-  in `pintail-server`. Behind a Cargo feature, so `pintail`, `libpintail_capi` and the Python package don't
-  pull in tokio or gRPC.
+- Storage and the object-store `FileSystem`: the reader of §6.1, decode of §6.2, the cache of §6.3.
+- New crate `pintail-cluster`, above `pintail-main`: coordinator, worker, scheduler, cost model, the
+  exchange multiplexer and network transport, RPC. Reuses the `tonic`, `prost` and `arrow-flight` versions
+  already in `pintail-server`. Behind a Cargo feature, so `pintail`, `libpintail_capi` and the Python
+  package don't pull in tokio or gRPC.
 - `pintail-server` gains `--coordinator` and `--worker <coordinator-address>`; plain `pintail` stays as
   it is.
 
@@ -309,6 +544,14 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
   SQLancer-style oracles (TLP, NoREC, differential query plans) later.
 - **Deterministic simulation** of the control plane (madsim or turmoil, as RisingWave does), with injected
   crashes, network partitions and slow nodes. Vector kernels are not simulated.
+- **Cost tests**, reported with every benchmark beside latency:
+  - $/TB scanned, against the Leis model's prediction for the instance type;
+  - node-seconds per query against single-node PintailDB (§2 rule 6);
+  - GETs per GB scanned and average GET size;
+  - bytes shuffled per byte scanned;
+  - share of CPU in network and decode.
+- **Workloads beyond TPC:** pruning on a skewed or real dataset (TPC-H prunes 28.7% where Snowflake's
+  fleet prunes 99.4%); a skew benchmark (TPC-DS data has no skew).
 - A local multi-process cluster for the network transport. Mind the machine's limits (8 cores, 16 GB):
   one cluster run at a time.
 - TPC-H at scale factors past one node's memory, on object storage, for the cluster acceptance run.
@@ -317,54 +560,71 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
 ## 10. Phases
 
 Phases 0–3 run on one laptop and bring most of the design risk into the open. Phase 4 is the first version
-that runs real queries on several nodes.
+that runs real queries on several nodes. Track A runs before phase 4 and pays in single mode too.
 
 | Phase | Work | Done when | Study |
 |---|---|---|---|
+| A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
 | 0 | Crate split of `pintail-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
 | 1 | Close the plan serializer's gaps; fragment envelope; `verify_fragment_serialization`; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
-| 2 | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics; `ExchangeTransport` and the in-memory transport; chunk codec in `pintail-common`, benchmarked against Arrow IPC | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Databend exchange |
-| 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; distribute-or-not heuristic; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB |
-| 4 | `pintail-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer; one worker per node; consistent-hash file assignment and stealing; broadcast-join runtime filters with split pruning; whole-query retry; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; scan-heavy queries beat single node; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail |
-| 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Ray range sampling |
-| 6 | Buffers that spill or persist (one file plus index per map task, local disk or object storage); task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; long TPC-H runs survive injected failures; AQE helps skewed and misestimated queries without regressing others; forced-spill mode passes the corpus | Ballista shuffle, Trino fault-tolerant execution, Spark AQE, Dremel, Polaris, Velox, Magnet/Celeborn |
-| 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta |
+| 2 | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintail-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
+| 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
+| 4 | `pintail-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
+| 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
+| 6 | Cost-triggered materialization (Salama formula), local NVMe first, one file plus index per map task, reducer cap and coalesced reads ≥ 8 MiB; task retry with placeholder rollback; indeterminate stages; hierarchical state machines; adaptive execution at stage boundaries; memory arbitrator and coordinator killer | Killing a worker re-runs only lost tasks; normal-operation overhead 0% for queries the model keeps on whole-query retry and ≤ 15% for persisted runs; AQE median overhead < 1% and no regressions; forced-spill mode passes the corpus | Salama et al., Quokka, Ballista shuffle, Trino fault-tolerant execution, Databricks AQE, Dremel, Polaris, Velox, Magnet, Riffle |
+| 7 | Iceberg REST catalog as the shared catalog, REST scan planning as the split source; distributed `COPY TO`; Iceberg append and overwrite through one coordinator commit with conflict validation; write layout of §6.2; Delta through `delta_kernel` second | Concurrent-writer tests lose no commits; Puffin NDV statistics feed the cost model; Iceberg v2/v3 delete files are honoured in scans | Iceberg spec and REST protocol, iceberg-rust, Delta, Snowflake pruning |
+| 8 (optional) | Elasticity: spot workers, scale to zero, the α setting, relaxed priority class, sizing history per query fingerprint, periodic instance re-pick | $/query against an always-on cluster on a bursty trace | Cackle, Redshift sizing (RAIS), PixelsDB, Leis & Kuschewski |
 
 ## 11. Alongside the phases
 
 - **Concurrency scaling (Level 2b):** several `pintail-server` instances over shared object storage behind
-  a router, plus a result cache keyed on exact repetition. Needs none of phases 1–3 and can ship before
-  phase 4; the traces of §1.1 suggest it serves more users than anything in §10. Redshift handles load
-  spikes the same way, by attaching whole extra clusters to the same storage.
-- **Correctness tooling (§9):** the three-mode corpus from phase 2, deterministic simulation from phase 4,
-  the differential runner from phase 5.
+  a router, plus a result cache keyed on exact repetition, with Iceberg snapshot IDs as exact invalidation
+  keys. Needs none of phases 1–3 and can ship before phase 4; the traces of §1.1 suggest it serves more
+  users than anything in §10. It also gains from track A's stride scheduler and from the worker cache.
+  Redshift handles load spikes the same way, by attaching whole extra clusters to the same storage.
+- **Correctness and cost tooling (§9):** the three-mode corpus from phase 2, deterministic simulation from
+  phase 4, the differential runner from phase 5, cost tests from track A.
 
 ## 12. Decisions and open questions
 
-Decided by the survey:
+Decided:
 
 - Protobuf or serde for plans: **neither for fragments**; they use the existing field-id binary plan
   serializer as logical subtrees (§3). Protobuf for RPC messages only.
 - Arrow Flight or our own framing: **both**; Flight is the framing and transport, our chunk codec is the
   payload (§5.4).
-- Where the metastore lives: **an external Iceberg REST catalog**; coordinators hold only cached state (§6).
-- Is the target data larger than one machine, or many users? **Both: many users
-  first** (§11), then intra-query distribution for the tail of queries larger than one machine (§1.1).
+- Where the metastore lives: **an external Iceberg REST catalog**; coordinators hold only cached state (§6.4).
+- Is the target data larger than one machine, or many users? **Both: many users first** (§11), then
+  intra-query distribution for the tail of queries larger than one machine, sized per query (§1.1).
+- Serverless (cloud function) execution: **rejected** (§1.1).
+- Persisting every exchange: **rejected as a default**; chosen per query by cost (§7.2).
+- Deferred: RDMA, learned optimizers, GPUs (gains appear only at tens of TB or need SCOPE-scale telemetry).
 
-Still open:
+Still open, to be measured by us (no paper settles them):
 
-- The cost of converting our vectors to Arrow IPC against our own codec: measure in phase 2.
-- Default broadcast cap and the distribute-or-not threshold: tune on TPC-H and TPC-DS in phases 3–5.
+- Cost of converting our vectors to Arrow IPC against our own codec (phase 2).
+- The adaptive wire-compression policy and its thresholds (phase 2).
+- Round-robin send scheduling on cloud TCP.
 - Pull (Flight `DoGet` with tokens) or credit-based push (`DoExchange`) for the network transport; both fit
-  the buffer protocol of §5.1.
+  §5.1, and per-receiver rings (DFI, SIGMOD 2021) favour credit-based push for bandwidth.
+- The adaptive pre-aggregation threshold (0.8 is a guess).
+- Default broadcast cap and the distribute-or-not threshold: tune on TPC-H and TPC-DS in phases 3–5.
+- Whether persisted shuffle should ever target object storage rather than local NVMe.
+- Default instance family, and whether to require local NVMe.
+- Plain HTTP inside the cloud network vs HTTPS (§6.1).
+- The cost of broadcasting filters in distributed predicate transfer.
+- Real spot interruption rates, for the MTBF setting of §7.2.
 
 ## 13. Main sources
+
+Engines and systems:
 
 - Rödiger et al., "High-Speed Query Processing over High-Speed Networks", VLDB 2016:
   https://www.vldb.org/pvldb/vol9/p228-roediger.pdf
 - MotherDuck, CIDR 2024: https://www.cidrdb.org/cidr2024/papers/p46-atwal.pdf
 - Redset, VLDB 2024: https://www.vldb.org/pvldb/vol17/p3694-saxena.pdf
 - Snowflake, SIGMOD 2016: https://www.cs.cmu.edu/~15721-f24/papers/Snowflake.pdf
+- Snowflake disaggregation, NSDI 2020: https://www.cs.cmu.edu/~15721-f24/papers/Snowflake_Disaggregated.pdf
 - Dremel, VLDB 2020: https://www.vldb.org/pvldb/vol13/p3461-melnik.pdf
 - Polaris, VLDB 2020: https://www.vldb.org/pvldb/vol13/p3204-saborit.pdf
 - Redshift, SIGMOD 2022: https://www.cs.cmu.edu/~15721-f24/papers/Redshift_Revinvented.pdf
@@ -372,7 +632,6 @@ Still open:
 - Presto, ICDE 2019: https://trino.io/Presto_SQL_on_Everything.pdf
 - Impala, CIDR 2015: https://cidrdb.org/cidr2015/Papers/CIDR15_Paper28.pdf
 - Greenplum: https://arxiv.org/pdf/2103.11080
-- Magnet, VLDB 2020: https://www.vldb.org/pvldb/vol13/p3382-shen.pdf
 - Photon, SIGMOD 2022: https://people.eecs.berkeley.edu/~matei/papers/2022/sigmod_photon.pdf
 - Trino docs: fault-tolerant execution https://trino.io/docs/current/admin/fault-tolerant-execution.html,
   exchange https://trino.io/docs/current/admin/properties-exchange.html,
@@ -389,3 +648,56 @@ Still open:
 - Iceberg REST protocol: https://iceberg.apache.org/docs/nightly/rest-protocol/
 - Velox memory: https://facebookincubator.github.io/velox/develop/memory.html
 - madsim: https://github.com/madsim-rs/madsim
+
+Cost, I/O and storage:
+
+- Leis & Kuschewski, "Towards Cost-Optimal Query Processing in the Cloud", PVLDB 2021:
+  https://www.vldb.org/pvldb/vol14/p1606-leis.pdf
+- Durner, Leis & Neumann, "Exploiting Cloud Object Storage for High-Performance Analytics", PVLDB 2023:
+  https://www.vldb.org/pvldb/vol16/p2769-durner.pdf
+- Zimmerer et al., "Pruning in Snowflake", SIGMOD 2025: https://arxiv.org/html/2504.11540v2
+- BtrBlocks, SIGMOD 2023: https://www.cs.cit.tum.de/fileadmin/w00cfj/dis/papers/btrblocks.pdf
+- FastLanes, PVLDB 2025: https://ir.cwi.nl/pub/35881/35881.pdf
+- Columnar format evaluation: https://arxiv.org/html/2304.05028v3
+- FlexPushdownDB, PVLDB 2021: https://pages.cs.wisc.edu/~yxy/pubs/fpdb.pdf
+- AutoExecutor: https://arxiv.org/pdf/2112.08572
+- Redshift intelligent scaling (RAIS), SIGMOD 2024:
+  https://cdn.amazon.science/64/da/6f7ad2174272ae22a20f6058baca/intelligent-scaling-in-amazon-redshift.pdf
+- Cackle, SIGMOD 2023: https://matthew-perron.com/assets/pdf/cackle.pdf
+- Starling, SIGMOD 2020: https://arxiv.org/pdf/1911.11727
+- PixelsDB: https://arxiv.org/pdf/2409.01388
+- McSherry et al., "Scalability! But at what COST?", HotOS 2015:
+  https://www.usenix.org/system/files/conference/hotos15/hotos15-paper-mcsherry.pdf
+- External aggregation in the C++ baseline: https://duckdb.org/2024/03/29/external-aggregation
+
+Network and shuffle:
+
+- Ousterhout et al., NSDI 2015:
+  https://www.usenix.org/system/files/conference/nsdi15/nsdi15-paper-ousterhout.pdf
+- Trivedi et al., HotCloud 2016: https://usenix.org/system/files/conference/hotcloud16/hotcloud16_trivedi.pdf
+- Binnig et al., "The End of Slow Networks", PVLDB 2016: https://www.vldb.org/pvldb/vol9/p528-binnig.pdf
+- Raasveldt & Mühleisen, "Don't Hold My Data Hostage", PVLDB 2017:
+  https://www.vldb.org/pvldb/vol10/p1022-muehleisen.pdf
+- DFI, SIGMOD 2021: https://www.informatik.tu-darmstadt.de/media/systems/pdf_publications/DFI.pdf
+- Magnet, VLDB 2020: https://www.vldb.org/pvldb/vol13/p3382-shen.pdf
+- Riffle, EuroSys 2018: https://www.cs.princeton.edu/~mfreed/docs/riffle-eurosys18.pdf
+- Lambada, SIGMOD 2020: https://arxiv.org/pdf/1912.00937
+- Exoshuffle, SIGCOMM 2023: https://arxiv.org/pdf/2203.05072
+
+Optimization, fault tolerance, scheduling:
+
+- Leis et al., "How Good Are Query Optimizers, Really?", PVLDB 2015:
+  https://www.vldb.org/pvldb/vol9/p204-leis.pdf
+- LIP, PVLDB 2017: https://www.vldb.org/pvldb/vol10/p889-zhu.pdf
+- Lang et al., filter performance, PVLDB 2019: https://ir.cwi.nl/pub/29441/29441.pdf
+- Predicate Transfer, CIDR 2024: https://www.cidrdb.org/cidr2024/papers/p22-yang.pdf
+- Robust Predicate Transfer: https://arxiv.org/pdf/2502.15181
+- Databricks adaptive execution, PVLDB 2024: https://www.vldb.org/pvldb/vol17/p3947-bu.pdf
+- Redshift distribution-key advisor, PVLDB 2020: https://www.vldb.org/pvldb/vol13/p2411-parchas.pdf
+- Salama et al., "Cost-based Fault-tolerance for Parallel Data Processing", SIGMOD 2015:
+  https://cs.brown.edu/~erfanz/papers/Cost-based%20Fault-tolerance%20for%20Parallel%20Data%20Processing.pdf
+- Quokka: https://arxiv.org/html/2403.08062v1
+- Dolly, NSDI 2013: https://www.cs.berkeley.edu/~alig/papers/dolly.pdf
+- Wagner et al., self-tuning query scheduling, SIGMOD 2021:
+  https://15721.courses.cs.cmu.edu/spring2023/papers/07-scheduling/wagner-sigmod21.pdf
+- Decima, SIGCOMM 2019: https://people.csail.mit.edu/malte/pub/papers/2019-sigcomm-decima.pdf
