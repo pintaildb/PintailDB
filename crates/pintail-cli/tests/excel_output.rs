@@ -27,6 +27,7 @@ fn excel_opens_the_next_result_as_csv() {
     let mut shell = Command::new(env!("CARGO_BIN_EXE_pintail"))
         .env("PATH", path)
         .env("TMP", &temp)
+        .env("NO_COLOR", "1")
         .env_remove("TEMP")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -48,7 +49,9 @@ fn excel_opens_the_next_result_as_csv() {
     // the result went to the file, not to stdout, and the mode came back afterwards
     assert_eq!(
         stdout,
-        "current output mode: box\nERROR: unknown option: \"-x\".  Usage:\n",
+        "current output mode: box\nERROR: unknown option: \"-x\".  Usage:\n\
+         .excel     Display the output of next command in spreadsheet\n  \
+         --bom    Put a UTF8 byte-order mark on intermediate file\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
