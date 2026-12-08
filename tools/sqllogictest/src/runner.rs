@@ -1272,7 +1272,7 @@ pub fn run_file(config: &RunConfig, engine: &dyn Engine, name: &str, file_index:
         mode_skipped,
         duration: start.elapsed(),
     };
-    let file: TestFile = match parser::parse_file(name, &config.root) {
+    let file: TestFile = match parser::parse_file_as(name, &config.root, engine.names()) {
         Ok(file) => file,
         Err(e) => return report(Outcome::Error(format!("parse error: {e}")), 0, 0, 0),
     };

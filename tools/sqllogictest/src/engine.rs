@@ -45,6 +45,11 @@ impl QueryOutput {
 pub trait Engine: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Whose names the engine knows the baseline's functions and messages by (pintail renamed them).
+    fn names(&self) -> crate::parser::Names {
+        crate::parser::Names::Pintail
+    }
+
     /// Opens a database; `None` means in-memory.
     fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String>;
 
@@ -219,6 +224,10 @@ mod reference {
     impl Engine for ReferenceEngine {
         fn name(&self) -> &str {
             "reference"
+        }
+
+        fn names(&self) -> crate::parser::Names {
+            crate::parser::Names::Baseline
         }
 
         fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String> {
