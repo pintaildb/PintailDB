@@ -759,7 +759,7 @@ impl TestProxy {
             );
             if !head
                 .lines()
-                .any(|line| line.to_ascii_lowercase() == expected.to_ascii_lowercase())
+                .any(|line| line.eq_ignore_ascii_case(&expected))
             {
                 let _ = client.write_all(
                     b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
