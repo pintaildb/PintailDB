@@ -98,12 +98,30 @@ value. **Run the cells that read inputs** in Commands runs every cell that reads
 In a SQL cell, `$` offers the inputs' names, each with its kind and value, and the pointer over `$name` shows its
 value (or that no input has that name).
 
-Each run sets every input as a variable of the connection (`SET VARIABLE name = value`) and reads `$name` as
+Each run sets every input as a variable of the connection (`SET VARIABLE "name" = value`) and reads `$name` as
 `getvariable('name')`. The value goes in as a literal of its kind, checked by the server, never as SQL text you wrote.
 A named cell that reads an input makes a view that reads it too, so the cells that read the view follow the input.
 `$name` in a string, a quoted name or a comment is left as it is. A cell that reads `$name` with no input of that
 name says so, with **Add an input $name**. A plan and an export read the inputs as a run does. The notebook file
 keeps each input's name, kind and value.
+
+### Running another notebook
+
+A **run cell** (**+ Run notebook**, or **Add a cell that runs another notebook** in Commands) runs another notebook
+of the folder here: its SQL cells in order, on this notebook's connection. What they make stays for the cells below:
+the tables they create, and the views their named cells make, so a notebook that prepares data can be shared by
+several that read it. Pick the notebook in the cell; **Open** opens it in place of this one.
+
+The cell lists the inputs of the notebook it runs. An input left empty keeps the value saved in that notebook; one
+given a value runs with it, and `$name` gives it the value of this notebook's input `name` (changing that input then
+runs the run cell again). Its Run button, Shift+Enter or Ctrl/⌘+Enter runs it, and **Run all** runs it in its turn.
+It then says how many cells ran and which views the cells below can read; **The cells it ran** lists each with its
+time. The first cell that fails stops the run: the cell says which cell of which notebook, and where in it, with a
+button to open that notebook; Run all stops there too. A run cell in the notebook it runs runs its notebook in turn,
+at most 8 deep. A notebook that runs itself, or the notebook running it, is refused before anything runs.
+
+The notebook runs on the database open now, whichever it was saved with. Its inputs are variables of the connection,
+as this notebook's are: an input of the same name in both is one variable, set by whichever ran last.
 
 **Commands** (Ctrl/⌘+K, or the notebook's **⋯** menu) lists what the page does by name, with its keys: run all, save,
 find, a new or renamed notebook, add a cell, run or format the cell you are in, the sidebar, the theme, the keys.
@@ -286,7 +304,10 @@ is, and older files without it open unfolded. A cell's `view` is the tab and cha
 their place in the result, and `of` the column names they were picked for, and `hidden`, the names of the columns
 hidden in the table. It is left out when the cell shows its table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
 its value, its `name` the `$name` SQL reads it as, and its `input` its kind (`type`: `text`, `number`, `date`,
-`boolean` or `choice`; a choice's `sql` and the kind `of` its values).
+`boolean` or `choice`; a choice's `sql` and the kind `of` its values). A run cell (`"kind": "run"`) has the path of
+the notebook it runs, in the folder, as its `source`, and in `args` the values it gives that notebook's inputs, by
+name (`{"region": "south"}`, or `{"region": "$where"}` for this notebook's `$where`); `args` is left out when it
+gives none.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
 header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your

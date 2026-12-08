@@ -218,6 +218,29 @@ export async function run(sql: string, runId: string, rows = 2000, named: { view
   }
 }
 
+/** What running another notebook did: its cells run, in order, and where it stopped if it did. */
+export interface NotebookRun {
+  steps: { path: string; cell: number; depth: number; kind: 'query' | 'statement' | 'notebook'; view?: string; ms: number }[];
+  error?: { path: string; cell?: number; message: string; kind?: string; line?: number; column?: number };
+}
+
+/** Runs notebook `path` of the folder on this connection, with `args` for its inputs, from notebook `from` (null:
+ * Untitled), as run `runId`. */
+export async function runNotebook(path: string, args: Record<string, string>, from: string | null, runId: string): Promise<NotebookRun> {
+  active.add(runId);
+  try {
+    const response = await send('/run-notebook', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, args, params: params(), from: from ?? undefined, run: runId }),
+    });
+    if (!response.ok) throw await failure(response);
+    return (await response.json()) as NotebookRun;
+  } finally {
+    active.delete(runId);
+  }
+}
+
 /** The next `rows` rows of an open result. A result that another run closed is an ApiError with status 410. */
 export async function nextPage(id: number, rows = 5000): Promise<Outcome> {
   return outcome(await send(`/results/${id}?rows=${rows}`));
@@ -250,7 +273,7 @@ export function cancelOnLeave() {
   }
 }
 
-export type CellKind = 'sql' | 'markdown' | 'input';
+export type CellKind = 'sql' | 'markdown' | 'input' | 'run';
 
 /** What an input cell holds and how it is picked: typed, or one of the values of a query (whose kind it takes). */
 export interface InputSpec {
@@ -274,6 +297,8 @@ export interface NotebookCell {
   name?: string;
   /** an input cell's kind; its value is `source` */
   input?: InputSpec;
+  /** a run cell's values for the inputs of the notebook it runs (its path is `source`), by name */
+  args?: Record<string, string>;
 }
 
 export interface CellView {

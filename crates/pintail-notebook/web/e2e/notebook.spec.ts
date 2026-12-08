@@ -1070,7 +1070,8 @@ test('Ctrl/⌘+K lists commands by name, and Enter runs the one picked', async (
   // arrows move; Escape closes and runs nothing
   await page.keyboard.press('ControlOrMeta+k');
   await input.fill('add cell');
-  await expect(page.getByRole('option')).toHaveText([/Add a SQL cell/, /Add an input cell/, /Add a Markdown cell/]);
+  await expect(page.getByRole('option')).toHaveText([/Add a cell that runs another notebook/, /Add a SQL cell/, /Add an input cell/, /Add a Markdown cell/]);
+  await input.press('ArrowDown');
   await input.press('ArrowDown');
   await expect(page.getByRole('option', { name: /input/ })).toHaveAttribute('aria-selected', 'true');
   await input.press('Escape');
@@ -1405,4 +1406,62 @@ test('the tabs, the filter, Columns, Copy and Export share one bar over the tabl
   await bar.getByRole('tab', { name: 'Plan' }).click();
   await expect(first.locator('.tabs').getByRole('tab', { name: 'Plan' })).toHaveAttribute('aria-selected', 'true');
   await expect(first.locator('.tabs summary', { hasText: 'Export' })).toBeVisible();
+});
+
+test('a run cell runs another notebook here: its inputs given, its views read after, its failure placed', async ({ page }) => {
+  const dir = process.env.NOTEBOOK_DIR;
+  const prep = `${dir}/e2e-prep.pnb`;
+  writeFileSync(
+    prep,
+    JSON.stringify({
+      format: 'pintail-notebook/1',
+      cells: [
+        { id: 'i', kind: 'input', name: 'region', source: 'north', input: { type: 'text' } },
+        { id: 't', kind: 'sql', source: "CREATE OR REPLACE TABLE e2e_runs AS SELECT * FROM (VALUES ('north', 1), ('south', 2), ('south', 3)) v(r, n)" },
+        { id: 's', kind: 'sql', name: 'e2e_sales', source: 'SELECT * FROM e2e_runs WHERE r = $region' },
+      ],
+    }),
+  );
+  try {
+    await open(page);
+    await page.getByRole('button', { name: 'New', exact: true }).click();
+    await page.locator('#notebook-name').fill('e2e-runner');
+    await page.locator('#notebook-name').press('Enter');
+    await expect(page.locator('.title')).toHaveText('e2e-runner.pnb');
+    await page.getByRole('button', { name: '+ Run notebook' }).last().click();
+    const runner = cell(page, 1);
+    const pick = runner.getByRole('combobox', { name: 'Notebook to run' });
+    // the notebook itself is not offered
+    await expect(pick.locator('option', { hasText: 'e2e-runner.pnb' })).toHaveCount(0);
+    await pick.selectOption('e2e-prep.pnb');
+    const region = runner.getByRole('textbox', { name: 'Value for $region' });
+    await expect(region).toHaveAttribute('placeholder', 'north');
+    await region.fill('south');
+    await region.press('Tab');
+    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await expect(runner.getByRole('status')).toContainText('Ran 2 cells of e2e-prep.pnb');
+    await expect(runner.getByRole('status')).toContainText('the cells below can read e2e_sales.');
+
+    await page.getByRole('button', { name: '+ SQL' }).last().click();
+    const reader = cell(page, 2);
+    await runIn(reader, 'SELECT sum(n) AS total FROM e2e_sales');
+    await expect(reader.locator('.row .td').first()).toHaveText('5');
+
+    // kept in the file: the path is the source, the values its args
+    await expect
+      .poll(() => JSON.parse(readFileSync(`${dir}/e2e-runner.pnb`, 'utf8')).cells[1])
+      .toMatchObject({ kind: 'run', source: 'e2e-prep.pnb', args: { region: 'south' } });
+
+    // a failing cell stops the run and says which, and Run all stops there too
+    const bad = JSON.parse(readFileSync(prep, 'utf8'));
+    bad.cells[2].source = 'SELECT nope FROM e2e_runs';
+    writeFileSync(prep, JSON.stringify(bad));
+    await page.getByRole('button', { name: 'Run all' }).click();
+    await expect(runner.getByRole('status')).toContainText('Failed at cell 3 of e2e-prep.pnb, line 1, column 8');
+    await expect(runner.getByRole('button', { name: 'Open e2e-prep.pnb' })).toBeVisible();
+    await expect(page.locator('.toast')).toContainText('Run all stopped at cell 2 (cell 3 of e2e-prep.pnb)');
+  } finally {
+    rmSync(prep, { force: true });
+    rmSync(`${dir}/e2e-runner.pnb`, { force: true });
+  }
 });
