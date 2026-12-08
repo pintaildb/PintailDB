@@ -202,7 +202,7 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let root = Path::new(&root).canonicalize().expect("PintailDB checkout");
+    let root = Path::new(&root).canonicalize().expect("C++ baseline checkout");
     let files = sqllogictest::discover(&root, &[], true);
     let mut stats = Stats::default();
     // Files under test/extension exercise grammar that loadable extensions add at run time.

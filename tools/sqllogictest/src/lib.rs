@@ -4,6 +4,7 @@
 //! itself, or (with the `reference` feature) the C++ baseline library, which validates the
 //! harness and serves as the oracle for differential testing.
 
+pub mod baseline_names;
 pub mod compare;
 pub mod diff;
 pub mod engine;
