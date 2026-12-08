@@ -103,7 +103,10 @@ fn dictionary_columns_of_a_parquet_file() {
     let encodings = c.query(&types).unwrap();
     for row in 0..encodings.row_count() {
         assert!(
-            encodings.collection.row(row).unwrap()[0].try_to_string().unwrap().contains("DICTIONARY"),
+            encodings.collection.row(row).unwrap()[0]
+                .try_to_string()
+                .unwrap()
+                .contains("DICTIONARY"),
             "the strings are dictionary-encoded"
         );
     }
@@ -118,7 +121,11 @@ fn dictionary_columns_of_a_parquet_file() {
             }
             let unordered = c.query(&query).unwrap();
             assert_eq!(unordered.row_count(), 400000);
-            assert_eq!(unordered.collection.is_offloaded(), limit.is_some(), "{limit:?} on {threads} threads");
+            assert_eq!(
+                unordered.collection.is_offloaded(),
+                limit.is_some(),
+                "{limit:?} on {threads} threads"
+            );
             let mut got = rows(&unordered);
             got.sort_by_key(|row| row[0].try_to_string().unwrap().parse::<i64>().unwrap());
             assert_eq!(got, rows(&expected), "{limit:?} on {threads} threads, unordered");

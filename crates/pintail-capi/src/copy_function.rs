@@ -398,7 +398,9 @@ pub unsafe extern "C" fn pintaildb_copy_function_bind_get_client_context(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_copy_function_bind_get_column_count(info: pintaildb_copy_function_bind_info) -> idx_t {
+pub unsafe extern "C" fn pintaildb_copy_function_bind_get_column_count(
+    info: pintaildb_copy_function_bind_info,
+) -> idx_t {
     // SAFETY: C passes the info of the bind that runs.
     unsafe { ffi::get(info) }.map_or(0, |info| info.types.len() as idx_t)
 }
@@ -416,7 +418,9 @@ pub unsafe extern "C" fn pintaildb_copy_function_bind_get_column_type(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_copy_function_bind_get_options(info: pintaildb_copy_function_bind_info) -> pintaildb_value {
+pub unsafe extern "C" fn pintaildb_copy_function_bind_get_options(
+    info: pintaildb_copy_function_bind_info,
+) -> pintaildb_value {
     // SAFETY: C passes the info of the bind that runs.
     match unsafe { ffi::get(info) } {
         Some(info) => ffi::into_handle::<_pintaildb_value>(options_value(&info.options)),

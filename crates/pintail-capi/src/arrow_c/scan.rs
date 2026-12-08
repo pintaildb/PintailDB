@@ -8,8 +8,8 @@
 //! connection of the database has: its one parameter names the stream in a registry of the streams views were made
 //! of. Its bind reads the stream's schema; its scan reads the stream's arrays, `STANDARD_VECTOR_SIZE` rows to a chunk.
 
-use super::pintaildb_arrow_schema;
 use super::import::{self, ConvertedSchema, OwnedArray};
+use super::pintaildb_arrow_schema;
 use super::raw::{ArrayView, ArrowArray, ArrowArrayStream, ArrowSchema, SchemaView};
 use super::{pintaildb_arrow_array, pintaildb_arrow_stream};
 use crate::ffi::{self, CPointer};

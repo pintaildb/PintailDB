@@ -53,9 +53,14 @@ struct CAggregateUdf {
     state_size: unsafe extern "C" fn(pintaildb_function_info) -> idx_t,
     init: unsafe extern "C" fn(pintaildb_function_info, pintaildb_aggregate_state),
     update: unsafe extern "C" fn(pintaildb_function_info, pintaildb_data_chunk, *mut pintaildb_aggregate_state),
-    combine:
-        unsafe extern "C" fn(pintaildb_function_info, *mut pintaildb_aggregate_state, *mut pintaildb_aggregate_state, idx_t),
-    finalize: unsafe extern "C" fn(pintaildb_function_info, *mut pintaildb_aggregate_state, pintaildb_vector, idx_t, idx_t),
+    combine: unsafe extern "C" fn(
+        pintaildb_function_info,
+        *mut pintaildb_aggregate_state,
+        *mut pintaildb_aggregate_state,
+        idx_t,
+    ),
+    finalize:
+        unsafe extern "C" fn(pintaildb_function_info, *mut pintaildb_aggregate_state, pintaildb_vector, idx_t, idx_t),
     destroy: pintaildb_aggregate_destroy_t,
     extra: ExtraInfo,
     /// `AggregateStateSize`, asked once
@@ -198,7 +203,10 @@ unsafe fn function_mut<'a>(function: pintaildb_aggregate_function) -> Option<&'a
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_aggregate_function_set_name(function: pintaildb_aggregate_function, name: *const c_char) {
+pub unsafe extern "C" fn pintaildb_aggregate_function_set_name(
+    function: pintaildb_aggregate_function,
+    name: *const c_char,
+) {
     // SAFETY: C passes a live function and a NUL-terminated name.
     let (Some(function), Some(name)) = (unsafe { function_mut(function) }, unsafe { ffi::c_str(name) }) else {
         return;
@@ -302,7 +310,9 @@ unsafe fn function_info<'a>(info: pintaildb_function_info) -> Option<&'a mut Agg
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_aggregate_function_get_extra_info(info: pintaildb_function_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_aggregate_function_get_extra_info(
+    info: pintaildb_function_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the callback that runs.
     unsafe { function_info(info) }.map_or(std::ptr::null_mut(), |info| info.extra.0)
 }
@@ -317,7 +327,9 @@ pub unsafe extern "C" fn pintaildb_aggregate_function_set_error(info: pintaildb_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_create_aggregate_function_set(name: *const c_char) -> pintaildb_aggregate_function_set {
+pub unsafe extern "C" fn pintaildb_create_aggregate_function_set(
+    name: *const c_char,
+) -> pintaildb_aggregate_function_set {
     // SAFETY: C passes a NUL-terminated name.
     match unsafe { ffi::c_str(name) } {
         Some(name) if !name.is_empty() => ffi::into_handle(AggregateFunctionSetHandle {
@@ -388,7 +400,11 @@ fn overload(name: &str, function: &AggregateFunctionHandle) -> Option<pintail::u
 /// # Safety
 ///
 /// `connection` is null or a live connection.
-unsafe fn register(connection: pintaildb_connection, name: &str, functions: &[AggregateFunctionHandle]) -> pintaildb_state {
+unsafe fn register(
+    connection: pintaildb_connection,
+    name: &str,
+    functions: &[AggregateFunctionHandle],
+) -> pintaildb_state {
     // SAFETY: by the contract of this function.
     let Some(connection) = (unsafe { ffi::get::<_pintaildb_connection>(connection) }) else {
         return PintailDBError;

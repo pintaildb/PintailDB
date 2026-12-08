@@ -65,7 +65,11 @@ unsafe extern "C" fn destroy_base_number(data: *mut c_void) {
 }
 
 /// `range(name + base)` for a table named by a number.
-unsafe extern "C" fn number_scanner(info: pintaildb_replacement_scan_info, table_name: *const c_char, data: *mut c_void) {
+unsafe extern "C" fn number_scanner(
+    info: pintaildb_replacement_scan_info,
+    table_name: *const c_char,
+    data: *mut c_void,
+) {
     let Ok(number) = text(table_name).parse::<i64>() else {
         return;
     };
@@ -79,7 +83,11 @@ unsafe extern "C" fn number_scanner(info: pintaildb_replacement_scan_info, table
     }
 }
 
-unsafe extern "C" fn error_scanner(info: pintaildb_replacement_scan_info, _table_name: *const c_char, _data: *mut c_void) {
+unsafe extern "C" fn error_scanner(
+    info: pintaildb_replacement_scan_info,
+    _table_name: *const c_char,
+    _data: *mut c_void,
+) {
     // SAFETY: the info is the callback's; null arguments are ignored.
     unsafe {
         pintaildb_replacement_scan_set_error(null_mut(), null());
@@ -193,7 +201,10 @@ fn table_descriptions() {
             PintailDBSuccess
         );
         assert!(!has_default);
-        assert_eq!(pintaildb_column_has_default(description, 3, &mut has_default), PintailDBError);
+        assert_eq!(
+            pintaildb_column_has_default(description, 3, &mut has_default),
+            PintailDBError
+        );
         assert_eq!(
             text(pintaildb_table_description_error(description)),
             "Column index 3 is out of range, table only has 3 columns"

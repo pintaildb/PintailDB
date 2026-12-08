@@ -519,7 +519,11 @@ fn column_bytes(column: &Vector, count: usize) -> usize {
 /// `chunk` with its dictionary vectors made flat, for a reader of the result's chunks, which read the values of a
 /// flat vector: the strings of a flat copy point into the dictionary's buffer, which it keeps alive.
 fn flat_chunk(chunk: &DataChunk) -> Cow<'_, DataChunk> {
-    if chunk.columns().iter().all(|column| column.vector_type() != VectorType::Dictionary) {
+    if chunk
+        .columns()
+        .iter()
+        .all(|column| column.vector_type() != VectorType::Dictionary)
+    {
         return Cow::Borrowed(chunk);
     }
     let mut flat = chunk.clone();
