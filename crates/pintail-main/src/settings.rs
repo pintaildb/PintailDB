@@ -998,6 +998,16 @@ fn default_value(setting: &SettingDefinition) -> Option<Value> {
         "enable_progress_bar" => return Some(Value::boolean(false)),
         "enable_progress_bar_print" | "allow_persistent_secrets" => return Some(Value::boolean(true)),
         "progress_bar_time" => return Some(Value::bigint(2000)),
+        // `MaxMemorySetting::GetSetting` of what `DBConfig::SetDefaultMaxMemory` set: 80% of the machine's memory
+        "max_memory" => {
+            use pintail_core::execution::temporary::{default_memory_limit, format_bytes};
+            return Some(Value::varchar(format_bytes(default_memory_limit() as u64)));
+        }
+        // `ThreadsSetting::GetSetting` of what `DBConfig` starts with: every thread the machine has
+        "threads" => {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            return Some(Value::bigint(threads as i64));
+        }
         "profiling_coverage" => return Some(Value::varchar("SELECT")),
         "default_secret_storage" => return Some(Value::varchar("local_file")),
         "checkpoint_threshold" => return Some(Value::varchar("16.0 MiB")),
