@@ -817,6 +817,16 @@ fn split_arguments(line: &str) -> Vec<String> {
     args
 }
 
+/// `ShellState::GetMetadataCompletions`: the commands, `.` included, whose name starts with what
+/// `line` has after the `.`, in table order.
+pub fn metadata_completions(line: &str) -> Vec<String> {
+    COMMANDS
+        .iter()
+        .map(|command| format!(".{}", command.name))
+        .filter(|name| name.starts_with(line))
+        .collect()
+}
+
 /// `ShellState::FindMetadataCommand`.
 fn find_command(name: &str) -> Result<&'static Command, String> {
     let n = name.len();
