@@ -186,7 +186,7 @@ We already have zone maps, the page index and local min/max and Bloom join filte
   PVLDB 2016). Filters are on by default; a `network_gbps` setting drops filters with estimated selectivity
   above about 0.8 on fast links.
 - **Predicate transfer** next: forward and backward Bloom passes over the whole join graph (Yang et al.,
-  CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on DuckDB: about
+  CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on the C++ baseline: about
   1.5× geomean and join order within 1.6×, single node). The distributed version reports 3× and 2.7× less
   data exchanged *(unverified)*. Filters travel as small control messages through the multiplexer (§5.3).
 - Building and merging filters stays in typed kernels (CLAUDE.md item 2).
@@ -270,7 +270,7 @@ early. A sink/source pair in `execution/`:
 ### 5.2 Pausable pipelines (prerequisite)
 
 A full output buffer must pause the producing pipeline, not block a worker thread; otherwise a few slow
-receivers stall the whole morsel pool. MotherDuck had to make DuckDB pipelines pausable for exactly this.
+receivers stall the whole morsel pool. MotherDuck had to make the C++ baseline's pipelines pausable for exactly this.
 There is no blocked or paused pipeline state under `execution/` today, so a "sink blocked, reschedule
 later" result is added to the executor before any exchange is written. Exchange sources need the matching
 "source not ready" result.
@@ -537,7 +537,7 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
      two-phase, tiny memory limits, exchange buffers small enough to exercise backpressure. Most
      distributed bugs hide in paths ordinary plans never choose.
 
-  Results must match. MotherDuck reused DuckDB's test suite the same way, with a fake network in one
+  Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
 - **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results.
 - **Differential runner** in CI: MD5 of sorted results, single vs distributed, over the corpus and TPC-H.
@@ -668,7 +668,8 @@ Cost, I/O and storage:
 - PixelsDB: https://arxiv.org/pdf/2409.01388
 - McSherry et al., "Scalability! But at what COST?", HotOS 2015:
   https://www.usenix.org/system/files/conference/hotos15/hotos15-paper-mcsherry.pdf
-- External aggregation in the C++ baseline: https://duckdb.org/2024/03/29/external-aggregation
+- Kuiper et al., "Robust External Hash Aggregation in the Solid State Age", ICDE 2024 (external
+  aggregation in the C++ baseline)
 
 Network and shuffle:
 
