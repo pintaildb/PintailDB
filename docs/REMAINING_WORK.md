@@ -999,8 +999,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     Parquet, CSV or JSON file (`OpenFileStorageExtension`); COPY to and from stdin, stdout and stderr
   - [ ] EXPLAIN and `query_tree` profiling need the engine's text tree renderer (`text_tree_renderer.cpp`),
     which prints `RANGE` boxes where the engine prints an indented plan
-  - [ ] `getenv` and `shell_history` (functions the shell extension registers; needs item 49), `-serve` /
-    `-connect` (the quack protocol), agent mode, `.manual`, `.edit`, `.excel`, `.log`, the pager,
+  - [ ] `getenv` and `shell_history` (functions the shell extension registers; the shell can register them
+    itself), `-serve` / `-connect` (the quack protocol), agent mode, `.manual`, `.edit`, `.log`, the pager,
     `.progress_bar`, `.prompt`, autocomplete, highlighting of duckbox results, the `.help` layout,
     `pragma_version` / `version()` (the shell prints the crate version)
   - [ ] engine gaps the tests reach: `SET TimeZone` (ICU, item 50), `integer_division`,
@@ -1110,9 +1110,30 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 14: Extensions (not started)
 
-- [ ] 49. Extension ABI, so `LOAD` works with `.pintail_extension` files (`sql/extensions`: 11 failing)
+PintailDB has its own extension system, not compatible with the C++ baseline's (decided 2026-12-08). The design is in
+[`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6, Phase 14: a versioned C ABI of PintailDB's own
+(`pintail-extension-abi`), a Rust SDK for extension authors (`pintail-extension`) and a loader
+(`pintail-ext-host`). Extensions PintailDB ships stay compiled in.
+
+- [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
+  - [ ] agree on `unsafe` in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only, and add it to
+    CLAUDE.md
+  - [ ] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
+    (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
+    `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a
+    wrong ABI or platform is refused; a panic is a query error
+  - [ ] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
+    settings, for every column type including nested ones
+  - [ ] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
+    build
+  - [ ] 49d. `LOAD x` from `~/.pintail/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
+    `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
+  - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
+    PintailDB key
+  - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
 - [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. httpfs (S3 and HTTP), delta, spatial
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
 
 ## After v1: the C++ scheduler
 
