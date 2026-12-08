@@ -469,14 +469,25 @@ pub const BUFFER_ROWS: usize = 16;
 /// The size of the file at `path` if it is read as it is, with nothing to decompress: one that can be read a part
 /// at a time.
 pub fn plain_file_size(path: &str, compression: Compression) -> Option<u64> {
+    try_plain_file_size(path, compression).ok().flatten()
+}
+
+/// [`plain_file_size`], with the error of opening a remote file, which is what [`read_file`] would fail with: a
+/// remote file is opened once to learn its size, not asked whether it exists and then opened (a missing one would be
+/// asked for twice, with all the retries of each).
+pub fn try_plain_file_size(path: &str, compression: Compression) -> Result<Option<u64>> {
     if check_compression(path, compression).is_err() || compression.for_path(path) != Compression::Uncompressed {
-        return None;
+        return Ok(None);
     }
     let path = expand_path(path);
-    if !is_file(&path) {
-        return None;
+    if pintail_common::file_system::is_remote(&path) {
+        let file = file_system().open(&path, OpenFlags::READ, &*opener())?;
+        return Ok(Some(file.size()?));
     }
-    file_size(&path)
+    if !is_file(&path) {
+        return Ok(None);
+    }
+    Ok(file_size(&path))
 }
 
 /// Bytes `start..start + len` of the file at `path`, or as many of them as it has.

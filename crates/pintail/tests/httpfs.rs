@@ -561,8 +561,7 @@ fn requests_are_logged_with_their_headers_redacted() {
         rows(&mut connection, &format!("{header}'Authorization'")),
         "Bearer secret"
     );
-    // a request that gets no answer: `INVALID`, once per attempt (the CSV reader probes a file before it opens it, so
-    // a missing one is asked for twice: three attempts each)
+    // a request that gets no answer: `INVALID`, once per attempt
     connection
         .query("CALL truncate_pintaildb_logs(); SET http_retries = 2; SET http_retry_wait_ms = 1")
         .unwrap();
@@ -570,9 +569,35 @@ fn requests_are_logged_with_their_headers_redacted() {
     assert_eq!(
         rows(
             &mut connection,
-            "SELECT count(*) % 3 = 0 AND count(*) > 0 AND bool_and(response.status = 'INVALID' AND response.reason \
-             IS NOT NULL) FROM pintaildb_logs_parsed('HTTP') WHERE request.type = 'HEAD'"
+            "SELECT count(*) || ' ' || bool_and(response.status = 'INVALID' AND response.reason IS NOT NULL) \
+             FROM pintaildb_logs_parsed('HTTP') WHERE request.type = 'HEAD'"
         ),
-        "true"
+        "3 true"
     );
+}
+
+#[test]
+fn a_csv_file_is_asked_for_once() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("SET enable_http_metadata_cache = false; SET http_retries = 0")
+        .unwrap();
+    let heads = |server: &TestServer| server.behaviour.heads.swap(0, Ordering::SeqCst);
+    // a missing file: one HEAD, and the error of opening it
+    heads(&server);
+    let message = error(&mut connection, &format!("FROM '{}'", server.url("none.csv")));
+    assert!(message.contains("404"), "{message}");
+    assert_eq!(heads(&server), 1);
+    // a file that is there: one HEAD too
+    assert_eq!(
+        text(
+            &mut connection,
+            &format!("SELECT sum(i) FROM '{}'", server.url("t.csv"))
+        ),
+        "3"
+    );
+    assert_eq!(heads(&server), 1);
 }

@@ -548,6 +548,16 @@ longer sends a HEAD each time.
     HEAD and the statuses, the redacted and plain values of a header, the URL, and `INVALID` once per attempt.
 - Left: a redirect is one attempt, logged with the URL first asked for, as curl follows it inside one request.
 
+**Done, phase 393:** a remote CSV file is asked for once when its query is bound.
+- The binder sizes a file to decide whether to sniff it a buffer at a time (`streamed_size`). For a remote file that
+  was an `is_file` (an open) and then the open of the read, so a missing or unreachable file was asked for twice,
+  each time with all its retries. C++ opens it once.
+- `try_plain_file_size` now opens a remote file once for its size and returns the open's error, which is the error
+  the read would fail with. Local files are unchanged, and the scan's own callers keep `streamed_size`.
+- `a_csv_file_is_asked_for_once` in `crates/pintail/tests/httpfs.rs` counts one HEAD for a missing file and one
+  for a file that is there. The HTTP logging test now expects exactly three attempts with `http_retries = 2`, as
+  C++'s `http_log_timing.test` does.
+
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
 needed first: the trait sits in `pintail-common`, below every module that uses it.
