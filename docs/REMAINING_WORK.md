@@ -1132,8 +1132,10 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
 - [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), and aws (the `credential_chain` secret
+  provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`
+  (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375").
 
 ## After v1: the C++ scheduler
 

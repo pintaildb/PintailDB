@@ -16,8 +16,8 @@ And for the server: a `[[databases]]` entry may name a remote database file, ope
 can start on any machine and serve data it does not hold (the first step to "stateless compute").
 
 Out of scope: writable database files on object storage (C++ does not do it either: a remote database is
-read-only), Azure (C++ has it in a separate extension), `hf://`, the `aws` extension's `credential_chain` provider
-(a later phase), distributed queries.
+read-only), Azure (C++ has it in a separate extension), `hf://`, distributed queries. (The `aws` extension's
+`credential_chain` provider was first left out; it is done in phase 375, at the end of §6.)
 
 ## 2. What C++ does (the baseline)
 
@@ -247,7 +247,7 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
-`s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
+`s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
@@ -505,6 +505,51 @@ longer sends a HEAD each time.
     in `crates/pintail/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
     `map_concat`, the NULL errors, a signed S3 header, both S3 errors, and no request sent for them.
 - Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
+
+**Done, phase 375:** the C++ aws extension, built in as `crates/pintail-aws` behind the default `aws` feature
+of `pintail-main`.
+- Why not `aws-config`: it locks 189 crates, among them `aws-lc-sys` (C and CMake) and the generated STS, SSO and
+  SSO-OIDC SDKs. `pintail-aws` instead reuses the `pintail-httpfs` HTTP client and signs its STS calls with its own
+  SigV4 (checked against the AWS documentation's example).
+- `pintail-aws` resolves credentials and the region. The providers are the environment, the config and credentials
+  files, `credential_process`, SSO (from the token cache), STS assume-role, web identity, ECS container
+  credentials and instance metadata (IMDSv2). The default chain and the `CHAIN` values follow C++.
+- `secret/aws_secrets.rs` in `pintail-main` builds the secret, as `s3_secrets.rs` does for `config`:
+  `credential_chain` for `s3`, `r2`, `gcs`, `aws` and `rds`, and `none`. It also holds the `aws_default` storage
+  with its lazy `__aws_default` and `__aws_default_s3` secrets, added on `LOAD aws`, and writes the region
+  warning to the log.
+- Refresh: `FileOpener::secret_refresher` gives the S3 requester a closure. On a 401 or 403 the requester rebuilds
+  the secret from its `refresh_info` once and retries, unless `httpfs_enable_credential_refresh` is off.
+  `load_aws_credentials()` gives C++'s "no longer supported" error.
+- Tests:
+  - `crates/pintail-aws/tests/chain.rs` covers each provider against fake files, a fixed environment and a local
+    mock of the metadata, container, STS and SSO endpoints;
+  - `crates/pintail/tests/aws.rs` covers the secret strings, the errors, the default secrets and a refresh.
+- The extension's own SQL tests, run through the runner with a fake HOME and the C++ system function names changed to
+  `pintaildb_*` (22 files):
+  - 5 pass: `aws_credential_chain_external_access`, `aws_default_secret_external_access`,
+    `aws_default_secret_persistent_none`, `aws_network_via_duckdb_setting`, and `aws_secret_region_warning`
+    (with the credential files of `scripts/create_minio_credential_file.sh` under the fake HOME).
+  - 2 pass once a few statements are cut:
+    - `aws_default_secret` reads `pintaildb_secrets(redact=false)`, which our runner refuses: unlike the C++
+      runner, it does not open databases with `allow_unredacted_secrets`;
+    - in `aws_errors`, the statements that expect `credential_chain` and `s3` to be missing before `LOAD`
+      fail, because both are built in.
+  - 2 fail on what is not ported: `aws_default_secret_identity` (RDS and Redshift attach) and
+    `cloudformation_functions`.
+  - 13 need a MinIO or S3 test server, real AWS credentials or an RDS server, so the runner skips them.
+- Differences from C++:
+  - RDS tokens are not generated (an `rds` secret is made, then using it is not implemented). The Redshift, RDS
+    and ARN storages, the `cloudformation_*` functions, `quack_on_ec2` and the session id are not ported.
+  - `aws_network_calls_via_duckdb` exists but changes nothing: all calls already go through our own client.
+  - Each STS session lasts 900 seconds, while an `sts` chain's `expiration` is now + 300 s, as in C++.
+  - AssumeRole from a profile:
+    - its expiry is STS's real one, where C++ gives a placeholder;
+    - its source credentials come from `source_profile`, where C++ uses the default chain;
+    - its session name is `pintaildb-<ms>`.
+  - SSO tokens are read from the cache and not refreshed through SSO-OIDC.
+  - The `config` provider still refuses `REFRESH`.
+  - The `aws_default` storage is listed after the other storages.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -27,6 +27,8 @@ pub struct CreateSecretInput {
     pub scope: Vec<String>,
     /// by the lower-case option name
     pub options: Vec<(String, Value)>,
+    /// what of the connection the provider may read (the `ClientContext` C++ passes)
+    pub settings: super::SecretSettings,
 }
 
 impl CreateSecretInput {
@@ -107,6 +109,8 @@ pub fn default_secret_functions() -> Vec<CreateSecretFunction> {
     ];
     #[cfg(feature = "httpfs")]
     functions.extend(super::s3_secrets::secret_functions());
+    #[cfg(feature = "aws")]
+    functions.extend(super::aws_secrets::secret_functions());
     functions
 }
 

@@ -369,24 +369,24 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
         let Some(db) = self.db.upgrade() else {
             return Ok(None);
         };
-        for secret_type in types {
-            if let Some(entry) =
-                db.secrets
-                    .lookup_secret(path, secret_type, &self.secret_settings, &self.connection_secrets)?
-            {
-                let secret = &entry.secret;
-                return Ok(Some(pintail_common::file_system::SecretValues {
-                    name: secret.name.clone(),
-                    secret_type: secret.secret_type.clone(),
-                    values: secret
-                        .map
-                        .iter()
-                        .map(|(key, (_, value))| (key.clone(), value.clone()))
-                        .collect(),
-                }));
+        secret_values(&db, path, types, &self.secret_settings, &self.connection_secrets)
+    }
+
+    fn secret_refresher(&self) -> Option<pintail_common::file_system::SecretRefresher> {
+        let (db, settings, connection) = (
+            self.db.clone(),
+            self.secret_settings.clone(),
+            self.connection_secrets.clone(),
+        );
+        Some(Arc::new(move |path: &str, types: &[&str]| {
+            let Some(db) = db.upgrade() else {
+                return Ok(None);
+            };
+            if !db.secrets.refresh_secret(path, types, &settings, &connection)? {
+                return Ok(None);
             }
-        }
-        Ok(None)
+            secret_values(&db, path, types, &settings, &connection)
+        }))
     }
 
     fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
@@ -400,6 +400,31 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
     fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
         Some(self.downloads.clone())
     }
+}
+
+/// The best secret for `path` of the first of `types` that has one, as the file systems read it.
+fn secret_values(
+    db: &DatabaseInstance,
+    path: &str,
+    types: &[&str],
+    settings: &secret::SecretSettings,
+    connection: &secret::ConnectionSecrets,
+) -> Result<Option<pintail_common::file_system::SecretValues>> {
+    for secret_type in types {
+        if let Some(entry) = db.secrets.lookup_secret(path, secret_type, settings, connection)? {
+            let secret = &entry.secret;
+            return Ok(Some(pintail_common::file_system::SecretValues {
+                name: secret.name.clone(),
+                secret_type: secret.secret_type.clone(),
+                values: secret
+                    .map
+                    .iter()
+                    .map(|(key, (_, value))| (key.clone(), value.clone()))
+                    .collect(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
@@ -451,6 +476,8 @@ fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
     pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    #[cfg(feature = "aws")]
+    pintail_aws::functions::register(&functions).expect("a new database has no load_aws_credentials yet");
     Arc::new(functions)
 }
 
@@ -2629,6 +2656,41 @@ impl ClientContext {
                 on_set,
             })?;
         }
+        Ok(())
+    }
+
+    /// `LoadInternal` of the aws extension, once per database: its settings, and the `aws_default` secret storage
+    /// (`AwsDefaultSecretStorage::Register`). Its `credential_chain` provider and `load_aws_credentials` are there
+    /// from the start, as C++ autoloads the extension for them.
+    #[cfg(feature = "aws")]
+    fn load_aws(&self) -> Result<()> {
+        self.load_httpfs()?;
+        if self.lookup_setting(pintail_aws::DEFAULT_CREDENTIALS_SETTING).is_some() {
+            return Ok(());
+        }
+        let flag = |name: &str, description: &str, default: bool, default_scope| settings::ExtensionOption {
+            name: name.to_string(),
+            description: description.to_string(),
+            ty: LogicalType::BOOLEAN,
+            default_value: Value::boolean(default),
+            default_scope,
+            on_set: None,
+        };
+        self.add_extension_option(flag(
+            "aws_network_calls_via_duckdb",
+            "Route all AWS SDK network calls through the HTTP layer (httpfs transport) instead of the AWS SDK's own \
+             HTTP client. PintailDB's credential providers always use its own HTTP client, so the setting has no \
+             effect.",
+            false,
+            pintail_parser::ast::SetScope::Global,
+        ))?;
+        self.add_extension_option(flag(
+            pintail_aws::DEFAULT_CREDENTIALS_SETTING,
+            "Use the credentials the default AWS credential chain finds when no secret matches",
+            true,
+            pintail_parser::ast::SetScope::Session,
+        ))?;
+        self.home.secrets.load_aws_default_storage();
         Ok(())
     }
 
@@ -6933,6 +6995,19 @@ impl ClientContext {
             {
                 if info.load_type == pintail_parser::ast::LoadType::Load {
                     self.load_httpfs()?;
+                }
+                return Ok(Self::success());
+            }
+            // aws is compiled in; loading it adds its settings and its default secrets
+            #[cfg(feature = "aws")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("aws") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_aws()?;
                 }
                 return Ok(Self::success());
             }
