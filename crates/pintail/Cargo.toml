@@ -19,6 +19,8 @@ workspace = true
 criterion.workspace = true
 libc.workspace = true
 pintail-httpfs = { workspace = true, features = ["test-server"] }
+pintail-azure = { workspace = true, features = ["test-server"] }
+bytes.workspace = true
 
 [[bench]]
 name = "kernels"

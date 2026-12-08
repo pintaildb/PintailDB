@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pintail", "crates/pintail-capi","crates/pintail-cli", "crates/pintail-common", "crates/pintail-core", "crates/pintail-excel", "crates/pintail-httpfs", "crates/pintail-main", "crates/pintail-notebook", "crates/pintail-server", "crates/pintail-parser", "crates/pintail-python", "crates/pintail-tpch", "crates/pintail-tpcds", "tools/benchmark", "tools/sqllogictest"]
+members = ["crates/pintail", "crates/pintail-capi","crates/pintail-cli", "crates/pintail-azure", "crates/pintail-common", "crates/pintail-core", "crates/pintail-excel", "crates/pintail-httpfs", "crates/pintail-main", "crates/pintail-notebook", "crates/pintail-server", "crates/pintail-parser", "crates/pintail-python", "crates/pintail-tpch", "crates/pintail-tpcds", "tools/benchmark", "tools/sqllogictest"]
 
 [workspace.package]
 version = "1.0.0"
@@ -20,6 +20,7 @@ arrow = { version = "60", default-features = false }
 parquet = { version = "60", features = ["arrow_canonical_extension_types"] }
 bytes = "1"
 pintail = { path = "crates/pintail" }
+pintail-azure = { path = "crates/pintail-azure" }
 pintail-common = { path = "crates/pintail-common" }
 pintail-core = { path = "crates/pintail-core" }
 pintail-excel = { path = "crates/pintail-excel" }

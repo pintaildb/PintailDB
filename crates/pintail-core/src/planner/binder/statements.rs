@@ -3282,7 +3282,18 @@ impl Binder<'_> {
                 if entry.is_err()
                     && name.qualification.is_empty()
                     && name.name.contains(['.', '/', '\\'])
-                    && std::path::Path::new(&name.name).is_file()
+                    && if pintail_common::file_system::is_remote(&name.name) {
+                        // `FileSystem::FileExists` of the remote file system, whose errors (a URL it cannot
+                        // read) are the statement's
+                        let file_system = crate::execution::file_system::file_system();
+                        pintail_common::file_system::FileSystem::file_exists(
+                            &*file_system,
+                            &name.name,
+                            &*crate::execution::file_system::opener(),
+                        )?
+                    } else {
+                        std::path::Path::new(&name.name).is_file()
+                    }
                 {
                     return Err(binder_error(format!(
                         "No extension found that is capable of reading the file \"{}\"\n* If this file is a \

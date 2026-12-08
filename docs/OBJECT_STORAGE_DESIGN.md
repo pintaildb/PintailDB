@@ -433,6 +433,51 @@ longer sends a HEAD each time.
 - Left: object versions (`s3_version_id_pinning`, GCS generations); a full download's cached copy is not checked
   against the ETag (`ValidateCachedFile`), as it is the handle's own.
 
+**Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from the C++ baseline's azure extension into the
+crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs and excel are).
+- File systems: `AzureBlobStorageFileSystem` (`az://`, `azure://`) and `AzureDfsStorageFileSystem` (`abfss://`,
+  `abfs://`). They read in concurrent range GETs, glob over paged listings a path segment at a time (`**` only at
+  the end for abfss, as in C++), and write: block blobs by Put Block and Put Block List (committed every
+  `azure_write_staged_blocks_per_commit` blocks), DFS files by append and flush. They answer `file_exists`,
+  `directory_exists`, stats and `remove_file`, and fill the metadata cache from listings.
+- The Blob and DFS REST calls, Shared Key signing, SAS tokens and Entra ID bearer tokens are written in the crate,
+  on `pintail-httpfs`'s HTTP client (no Azure SDK). Tokens: a service principal's secret or certificate (RS256
+  JWT), workload identity, managed identity (IMDS and App Service), the Azure CLI, the environment, and
+  `DefaultAzureCredential`'s chain; cached and refreshed five minutes before they expire.
+- `CREATE SECRET (TYPE azure)` with the providers `config` (connection string or account name),
+  `credential_chain`, `managed_identity`, `service_principal` and `access_token`; their parameters, redaction
+  and `secret_string` match C++'s. The 18 `azure_*` settings, with C++'s defaults.
+- Shared hooks changed: `pintail-httpfs`'s client has `PATCH` and a response's reason phrase; `SecretValues`
+  carries the secret's provider.
+- Core, to match C++: a remote path that is no file and has no glob is read as a directory (`FALLBACK_GLOB`, as
+  local paths already were); `glob()` and `read_text`/`read_blob` raise a remote file system's errors instead of
+  finding nothing; a quoted table name with a remote scheme asks that file system whether the file exists, so
+  `FROM 'az://x'` gives the URL error.
+- Tests:
+  - `crates/pintail/tests/azure.rs` against `pintail_azure::test_server`, a mock account that checks every Shared
+    Key signature and bearer token: reads, globs over paged listings, secrets and their output, block writes,
+    ADLS Gen2, tokens of a service principal and a managed identity, and C++'s errors.
+  - `tools/azurite/run.sh <azure extension checkout>` runs the extension's sqllogictest files against Azurite
+    (3.35.0, on 127.0.0.1:28000). `azure_secret`, `azure_glob`, `azure_writes` and `azure_scope_and_full_path`
+    pass; `azure`, `azure_etag`, `azure_vfs_ops` and `http` fail on one statement each, for the reasons below.
+  - The same queries in the pintail shell and in the C++ baseline's 2.0.1 CLI with the azure extension, against
+    Azurite, give the same output.
+- What differs from C++, and why:
+  - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
+    `pintail-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides.
+  - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging: pintail's profiler and log have no hook for a
+    file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
+    `http_log_redaction.test`).
+  - `INSTALL 'az://…'` (`azure_vfs_ops.test`) is not ported: PintailDB has its own extension system (Phase 14).
+  - `azure_read_buffer_size` reads are not buffered across reads of a handle, and `azure_context_caching` keeps
+    no client between queries: the settings are accepted and do nothing. The metadata cache still spares HEADs.
+  - A bearer token may be sent over plain http to a loopback host (for tests); C++'s SDK refuses http always.
+  - abfss reads and HEADs go to the DFS endpoint; the C++ SDK sends them to the blob endpoint. Same answers.
+  - Azurite has no DFS endpoint, so abfss is tested against the mock only; `test/sql/cloud` needs a real account
+    and was not run.
+  - The C++ extension compared against is the one 2.0.1 installs (bf93a0af8f), not the commit
+    `cpp-baseline/.github/config/extensions/azure.cmake` pins.
+
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
 needed first: the trait sits in `pintail-common`, below every module that uses it.

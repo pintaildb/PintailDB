@@ -2026,12 +2026,29 @@ name = "pintail"
 version = "1.0.0"
 dependencies = [
  "arrow",
+ "bytes",
  "criterion",
  "libc",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
  "pintail-httpfs",
  "pintail-main",
+]
+
+[[package]]
+name = "pintail-azure"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "httpdate",
+ "parking_lot 0.13.0",
+ "pintail-common",
+ "pintail-httpfs",
+ "quick-xml",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]
@@ -2141,6 +2158,7 @@ name = "pintail-main"
 version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
  "pintail-excel",

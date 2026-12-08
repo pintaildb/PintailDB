@@ -1132,8 +1132,15 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
 - [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), and azure (`az://`, `azure://`,
+  `abfss://`, the `azure` secret and its settings) as `pintail-azure` (phase 376; what differs from the C++
+  baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6).
+  - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
+    `test/sql/proxy` files with squid
+  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
+    (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
+  - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
 
 ## After v1: the C++ scheduler
 

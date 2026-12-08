@@ -790,6 +790,7 @@ mod tests {
                 .collect(),
             body: Bytes::new(),
             url: String::new(),
+            reason: String::new(),
         }
     }
 
