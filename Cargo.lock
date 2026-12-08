@@ -2115,6 +2115,7 @@ dependencies = [
  "libm",
  "lz4_flex",
  "memchr",
+ "miniz_oxide",
  "parking_lot 0.13.0",
  "parquet",
  "pintail-common",

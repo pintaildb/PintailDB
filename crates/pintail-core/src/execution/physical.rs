@@ -2022,7 +2022,7 @@ impl Drop for LoggedFile {
 /// The file of a COPY TO, compressed or not.
 enum CopyWriter {
     Plain(std::io::BufWriter<LoggedFile>),
-    Gzip(Box<flate2::write::GzEncoder<std::io::BufWriter<LoggedFile>>>),
+    Gzip(Box<super::gzip_writer::GzipWriter<std::io::BufWriter<LoggedFile>>>),
     Zstd(Box<zstd::stream::Encoder<'static, std::io::BufWriter<LoggedFile>>>),
 }
 
@@ -2121,10 +2121,11 @@ impl PhysicalCopyToFile {
             logger: self.logger.clone(),
         });
         let mut opened = match self.compression {
-            super::file_system::Compression::Gzip => CopyWriter::Gzip(Box::new(flate2::write::GzEncoder::new(
-                file,
-                flate2::Compression::default(),
-            ))),
+            super::file_system::Compression::Gzip => {
+                CopyWriter::Gzip(Box::new(super::gzip_writer::GzipWriter::new(file).map_err(|e| {
+                    Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}"))
+                })?))
+            }
             super::file_system::Compression::Zstd => {
                 CopyWriter::Zstd(Box::new(zstd::stream::Encoder::new(file, 0).map_err(|e| {
                     Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}"))
