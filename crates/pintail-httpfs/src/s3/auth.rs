@@ -525,6 +525,8 @@ pub struct Request<'a> {
     pub content_md5: &'a str,
     /// `uses_kms_headers`: an upload (PUT of an object, or a multipart upload's start)
     pub kms: bool,
+    /// `extra_http_headers`, checked by [`check_configured_headers`]: sent, and signed where S3 signs such a header
+    pub configured: &'a [(String, String)],
 }
 
 impl<'a> Request<'a> {
@@ -540,8 +542,83 @@ impl<'a> Request<'a> {
             content_type: "",
             content_md5: "",
             kms: false,
+            configured: &[],
         }
     }
+}
+
+/// `HTTPFSOwnedS3Headers`: the headers HTTPFS sets on S3 requests itself, by their canonical names.
+const OWNED_HEADERS: [&str; 16] = [
+    "Host",
+    "Authorization",
+    "Content-Length",
+    "Content-Type",
+    "Content-MD5",
+    "Range",
+    "If-Match",
+    "x-amz-date",
+    "x-amz-content-sha256",
+    "x-amz-security-token",
+    "x-amz-request-payer",
+    "x-amz-server-side-encryption",
+    "x-amz-server-side-encryption-aws-kms-key-id",
+    "x-amz-server-side-encryption-customer-algorithm",
+    "x-amz-server-side-encryption-customer-key",
+    "x-amz-server-side-encryption-customer-key-md5",
+];
+
+/// `HTTPFSOwnedS3Headers::CanonicalName`: the canonical name of the header `name` HTTPFS sets itself, if it does.
+fn owned_header(name: &str, provider: Provider) -> Option<String> {
+    if let Some(owned) = OWNED_HEADERS.iter().find(|owned| owned.eq_ignore_ascii_case(name)) {
+        return Some((*owned).to_string());
+    }
+    let gcs_owned = ["x-goog-user-project", "x-goog-if-generation-match"];
+    (provider == Provider::Gcs && gcs_owned.iter().any(|owned| owned.eq_ignore_ascii_case(name)))
+        .then(|| name.to_ascii_lowercase())
+}
+
+/// `CreateConfiguredS3Headers`, its checks: no two configured headers that differ only by case, and none HTTPFS sets
+/// itself.
+pub fn check_configured_headers(headers: &[(String, String)], provider: Provider) -> Result<()> {
+    let mut names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 && names[index - 1].eq_ignore_ascii_case(name) {
+            return Err(invalid(&format!(
+                "Configured S3 headers \"{}\" and \"{name}\" differ only by case",
+                names[index - 1]
+            )));
+        }
+        if let Some(owned) = owned_header(name, provider) {
+            return Err(invalid(&format!(
+                "Configured S3 header \"{name}\" conflicts with HTTPFS-owned header \"{owned}\""
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `NormalizeHeaderValue`: a value with its leading and trailing blanks dropped, and each run of blanks inside one
+/// space.
+fn normalize_header_value(value: &str) -> String {
+    let mut result = String::new();
+    let mut blank = false;
+    for character in value.chars() {
+        if character == ' ' || character == '\t' {
+            blank = !result.is_empty();
+            continue;
+        }
+        if blank {
+            result.push(' ');
+            blank = false;
+        }
+        result.push(character);
+    }
+    result
 }
 
 /// `GetS3DeleteContentMD5`: the base64 MD5 of a body, for `Content-MD5`.
@@ -574,7 +651,9 @@ pub fn payload_hash(body: &[u8]) -> String {
 
 /// `S3RequestUtil::CreateHeaders`: the headers to send with a request, `Host` among them.
 pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String, String)> {
-    let mut headers: Vec<(String, String)> = Vec::new();
+    // `CreateConfiguredS3Headers`: the configured headers first, then HTTPFS's own
+    let mut headers: Vec<(String, String)> = request.configured.to_vec();
+    let configured = headers.len();
     if params.route.provider == Provider::Gcs && !params.user_project.is_empty() {
         headers.push(("x-goog-user-project".into(), params.user_project.clone()));
     }
@@ -628,10 +707,11 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
             if !request.content_type.is_empty() {
                 headers.push(("content-type".into(), request.content_type.into()));
             }
-            // every header is HTTPFS's own here, so none has its whitespace normalized
-            let mut canonical: Vec<(String, &str)> = headers
+            // `BuildCanonicalHeaders`: a configured header's value has its whitespace normalized, HTTPFS's own not
+            let mut canonical: Vec<(String, String)> = headers
                 .iter()
-                .filter(|(name, _)| {
+                .enumerate()
+                .filter(|(_, (name, _))| {
                     let lower = name.to_ascii_lowercase();
                     lower == "host"
                         || lower == "content-md5"
@@ -639,7 +719,14 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
                         || lower.starts_with("x-amz-")
                         || lower.starts_with("x-goog-")
                 })
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+                .map(|(index, (name, value))| {
+                    let value = if index < configured {
+                        normalize_header_value(value)
+                    } else {
+                        value.clone()
+                    };
+                    (name.to_ascii_lowercase(), value)
+                })
                 .collect();
             canonical.sort_by(|a, b| a.0.cmp(&b.0));
             let signed: Vec<&str> = canonical.iter().map(|(name, _)| name.as_str()).collect();
@@ -734,6 +821,70 @@ mod tests {
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, \
              SignedHeaders=host;x-amz-content-sha256;x-amz-date, \
              Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+        );
+    }
+
+    #[test]
+    fn configured_headers_are_checked_sent_and_signed() {
+        let header_list = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        // C++'s owned headers, in any case, and two that differ only by case
+        let error = check_configured_headers(&header_list(&[("RANGE", "x")]), Provider::S3).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Configured S3 header \"RANGE\" conflicts with HTTPFS-owned header \"Range\""),
+            "{error}"
+        );
+        let error = check_configured_headers(&header_list(&[("X-AMZ-DATE", "x")]), Provider::S3).unwrap_err();
+        assert!(
+            error.to_string().contains("HTTPFS-owned header \"x-amz-date\""),
+            "{error}"
+        );
+        let user_project = header_list(&[("X-Goog-User-Project", "p")]);
+        assert!(check_configured_headers(&user_project, Provider::S3).is_ok());
+        let error = check_configured_headers(&user_project, Provider::Gcs).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("HTTPFS-owned header \"x-goog-user-project\""),
+            "{error}"
+        );
+        let duplicate = header_list(&[("x-amz-meta-duplicate", "two"), ("X-Amz-Meta-Duplicate", "one")]);
+        let error = check_configured_headers(&duplicate, Provider::S3).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Configured S3 headers \"X-Amz-Meta-Duplicate\" and \"x-amz-meta-duplicate\" differ only by case"
+            ),
+            "{error}"
+        );
+        // sent as given; signed where S3 signs such a header, with blanks normalized
+        assert_eq!(normalize_header_value("  a \t b  c "), "a b c");
+        let settings = Settings(vec![
+            ("s3_region", "us-east-1"),
+            ("s3_access_key_id", "key"),
+            ("s3_secret_access_key", "secret"),
+        ]);
+        let params = AuthParams::resolve("s3://bucket/key", &settings).unwrap();
+        let configured = header_list(&[("X-Amz-Meta-Layer", " a  b "), ("X-Trace", "t")]);
+        let headers = create_headers(
+            &params,
+            &Request {
+                configured: &configured,
+                ..Request::new("GET", "h", "/key", "")
+            },
+        );
+        assert_eq!(header(&headers, "X-Amz-Meta-Layer"), " a  b ");
+        assert_eq!(header(&headers, "X-Trace"), "t");
+        assert!(
+            header(&headers, "Authorization")
+                .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-layer,"),
+            "{}",
+            header(&headers, "Authorization")
         );
     }
 

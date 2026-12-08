@@ -2527,9 +2527,14 @@ impl ClientContext {
                 "UBIGINT" => LogicalType::UBIGINT,
                 "FLOAT" => LogicalType::FLOAT,
                 "BOOLEAN" => LogicalType::BOOLEAN,
+                "MAP(VARCHAR, VARCHAR)" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
                 _ => LogicalType::VARCHAR,
             };
             let default_value = match default {
+                // a map starts empty (`extra_http_headers`)
+                None if setting.ty.starts_with("MAP") => {
+                    Value::new(ty.clone(), pintail_common::value::ValueData::List(Vec::new()))?
+                }
                 None => Value::null(ty.clone()),
                 Some(text) => match setting.ty {
                     "UBIGINT" => Value::ubigint(text.parse().unwrap_or(0)),
@@ -2563,6 +2568,33 @@ impl ClientContext {
                     })?;
                     Ok(Value::varchar(absolute.to_string_lossy()))
                 }),
+                // `SetExtraHTTPHeaders`: not NULL, nor any header's value
+                "extra_http_headers" => Some(|value| {
+                    use pintail_common::value::ValueData;
+                    if value.is_null() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "NULL is not a valid option for extra_http_headers",
+                        ));
+                    }
+                    if let ValueData::List(entries) = value.data() {
+                        for entry in entries {
+                            if let ValueData::Struct(pair) = entry.data()
+                                && let [key, header] = pair.as_slice()
+                                && header.is_null()
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::InvalidInput,
+                                    format!(
+                                        "extra_http_headers value for \"{}\" must not be NULL",
+                                        key.try_to_string()?
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(value.clone())
+                }),
                 _ => None,
             };
             self.add_extension_option(settings::ExtensionOption {
@@ -2570,7 +2602,12 @@ impl ClientContext {
                 description: setting.description.to_string(),
                 ty,
                 default_value,
-                default_scope: pintail_parser::ast::SetScope::Session,
+                // `extra_http_headers` is set for the database unless a scope is given (`SetScope::GLOBAL`)
+                default_scope: if setting.name == "extra_http_headers" {
+                    pintail_parser::ast::SetScope::Global
+                } else {
+                    pintail_parser::ast::SetScope::Session
+                },
                 on_set,
             })?;
         }

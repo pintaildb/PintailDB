@@ -17,8 +17,9 @@
 //! `force_download_threshold`, or one the server gives no size for, is downloaded whole after its HEAD. The handles
 //! of one query share a file's download (the opener's download cache).
 //!
-//! Differences from C++, for now: no object versions, no `extra_http_headers`,
-//! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
+//! `extra_http_headers` (the setting, then a secret's) are added to every request.
+//!
+//! Differences from C++, for now: no object versions, no `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
 pub mod s3;
@@ -81,6 +82,12 @@ pub const SETTINGS: &[Setting] = &[
         "BOOLEAN",
         Some("true"),
         "Keep alive connections. Setting this to false can help when running into connection failures",
+    ),
+    setting(
+        "extra_http_headers",
+        "MAP(VARCHAR, VARCHAR)",
+        None,
+        "Extra HTTP headers added to every request",
     ),
     setting(
         "force_download",
@@ -213,22 +220,84 @@ impl HttpFileSystem {
         params
     }
 
-    /// [`HttpFileSystem::params`] of a request of `path`, with what the best secret of `types` for it says
-    /// (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`).
+    /// [`HttpFileSystem::params`] of a request of `path`, with `extra_http_headers` and what the best secret of
+    /// `types` for it says (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`), and its
+    /// `extra_http_headers` are merged over the setting's, a header at a time.
     pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
         let mut params = Self::params(opener);
-        let verify = opener.secret(path, types)?.and_then(|secret| {
+        if let Some(headers) = opener.setting("extra_http_headers") {
+            merge_extra_headers(&mut params.extra_headers, &headers)?;
+        }
+        let Some(secret) = opener.secret(path, types)? else {
+            return Ok(params);
+        };
+        let key = |key: &str| {
             secret
                 .values
-                .into_iter()
-                .find(|(name, value)| name.eq_ignore_ascii_case("verify_ssl") && !value.is_null())
-                .and_then(|(_, value)| value.try_to_string().ok())
-        });
-        if let Some(verify) = verify {
+                .iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
+                .map(|(_, value)| value)
+        };
+        if let Some(verify) = key("verify_ssl").and_then(|value| value.try_to_string().ok()) {
             params.verify_ssl = !verify.eq_ignore_ascii_case("false");
+        }
+        if let Some(headers) = key("extra_http_headers") {
+            merge_extra_headers(&mut params.extra_headers, headers)?;
         }
         Ok(params)
     }
+}
+
+/// `MergeExtraHeaders`: the headers of the map `headers` over those of `target`, by name as given.
+fn merge_extra_headers(target: &mut Vec<(String, String)>, headers: &pintail_common::value::Value) -> Result<()> {
+    use pintail_common::value::ValueData;
+    if headers.is_null() {
+        return Ok(());
+    }
+    let ValueData::List(entries) = headers.data() else {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "extra_http_headers must be a MAP(VARCHAR, VARCHAR), got \"{}\"",
+                headers.logical_type()
+            ),
+        ));
+    };
+    for entry in entries {
+        let ValueData::Struct(pair) = entry.data() else {
+            continue;
+        };
+        let [key, value] = pair.as_slice() else {
+            continue;
+        };
+        let key = key.try_to_string()?;
+        if value.is_null() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("extra_http_headers value for \"{key}\" must not be NULL"),
+            ));
+        }
+        let value = value.try_to_string()?;
+        match target.iter_mut().find(|(name, _)| *name == key) {
+            Some(slot) => slot.1 = value,
+            None => target.push((key, value)),
+        }
+    }
+    Ok(())
+}
+
+/// `HTTPRequestSnapshot::CreateRequest`: a request's own headers, and `extra_http_headers` over them; a `Range` of
+/// those only on a request that reads a range (`RunHeadRequest` and `RunGetRequest` drop it).
+fn with_extra_headers(headers: &[(String, String)], params: &HttpParams, ranged: bool) -> Vec<(String, String)> {
+    let mut result = headers.to_vec();
+    for (name, value) in &params.extra_headers {
+        if !ranged && name.eq_ignore_ascii_case("range") {
+            continue;
+        }
+        result.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        result.push((name.clone(), value.clone()));
+    }
+    result
 }
 
 /// The error of a request that got no response (`HTTPUtil::Request`, its last lines).
@@ -561,7 +630,9 @@ fn full_download(
 /// `missing_is_none`.
 fn download_file(url: &str, params: &HttpParams, missing_is_none: bool) -> Result<Option<FileInfo>> {
     let request_time = now_micros();
-    let response = client::request(Method::Get, url, &[], params).map_err(|e| request_error(e, Method::Get, url))?;
+    let headers = with_extra_headers(&[], params, false);
+    let response =
+        client::request(Method::Get, url, &headers, params).map_err(|e| request_error(e, Method::Get, url))?;
     let response_time = now_micros();
     if response.status == 404 && missing_is_none {
         return Ok(None);
@@ -581,7 +652,8 @@ fn download_file(url: &str, params: &HttpParams, missing_is_none: bool) -> Resul
 /// says there is no such file.
 fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     let request_time = now_micros();
-    let head = client::request(Method::Head, url, &[], params).map_err(|e| request_error(e, Method::Head, url))?;
+    let headers = with_extra_headers(&[], params, false);
+    let head = client::request(Method::Head, url, &headers, params).map_err(|e| request_error(e, Method::Head, url))?;
     let response_time = now_micros();
     if head.status == 200 {
         return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
@@ -595,6 +667,7 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     // a server that refuses HEAD: the first two bytes, whose Content-Range has the size
     let range = [("Range".to_string(), "bytes=0-1".to_string())];
     let request_time = now_micros();
+    let range = with_extra_headers(&range, params, true);
     let get = client::request(Method::Get, url, &range, params).map_err(|e| request_error(e, Method::Get, url))?;
     let response_time = now_micros();
     match get.status {
@@ -750,6 +823,7 @@ impl FileHandle for HttpFile {
         })?;
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
+        let headers = with_extra_headers(&headers, &self.params, true);
         let response = client::request(Method::Get, &self.url, &headers, &self.params)
             .map_err(|e| request_error(e, Method::Get, &self.url))?;
         self.check.check(&self.url, &response)?;
@@ -1060,6 +1134,74 @@ mod tests {
         assert!(check.headers().is_empty());
         let check = ReadCheck::new("\"abc\"", &NoOpener);
         assert_eq!(check.headers(), vec![("If-Match".to_string(), "\"abc\"".to_string())]);
+    }
+
+    #[test]
+    fn extra_headers_go_over_a_request_s_own() {
+        let params = HttpParams {
+            extra_headers: vec![
+                ("X-One".to_string(), "1".to_string()),
+                ("range".to_string(), "bytes=0-0".to_string()),
+                ("If-Match".to_string(), "\"mine\"".to_string()),
+            ],
+            ..HttpParams::default()
+        };
+        let own = vec![
+            ("Range".to_string(), "bytes=5-9".to_string()),
+            ("if-match".to_string(), "\"v1\"".to_string()),
+        ];
+        // a ranged read: every configured header, over the request's own whatever their case
+        let ranged = with_extra_headers(&own, &params, true);
+        let get = |headers: &[(String, String)], name: &str| {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get(&ranged, "range"), ["bytes=0-0"]);
+        assert_eq!(get(&ranged, "if-match"), ["\"mine\""]);
+        assert_eq!(get(&ranged, "x-one"), ["1"]);
+        // a HEAD or a whole GET: no configured Range
+        let whole = with_extra_headers(&[], &params, false);
+        assert_eq!(get(&whole, "range"), Vec::<String>::new());
+        assert_eq!(get(&whole, "x-one"), ["1"]);
+        // the setting, then a secret's, a header at a time
+        let map = |pairs: &[(&str, Option<&str>)]| {
+            use pintail_common::types::LogicalType;
+            use pintail_common::value::{Value, ValueData};
+            let entries = pairs
+                .iter()
+                .map(|(key, value)| {
+                    Value::struct_value(vec![
+                        ("key".into(), Value::varchar(*key)),
+                        (
+                            "value".into(),
+                            value.map_or_else(|| Value::null(LogicalType::VARCHAR), Value::varchar),
+                        ),
+                    ])
+                })
+                .collect();
+            Value::new(
+                LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
+                ValueData::List(entries),
+            )
+            .unwrap()
+        };
+        let mut headers = Vec::new();
+        merge_extra_headers(&mut headers, &map(&[("A", Some("1")), ("B", Some("2"))])).unwrap();
+        merge_extra_headers(&mut headers, &map(&[("A", Some("3")), ("a", Some("4"))])).unwrap();
+        assert_eq!(
+            headers,
+            [("A", "3"), ("B", "2"), ("a", "4")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let error = merge_extra_headers(&mut headers, &map(&[("N", None)])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("extra_http_headers value for \"N\" must not be NULL"),
+            "{error}"
+        );
     }
 
     #[test]

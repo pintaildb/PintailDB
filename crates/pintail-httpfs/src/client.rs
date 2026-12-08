@@ -36,6 +36,9 @@ pub struct HttpParams {
     /// `VerifyServerCertificate`: whether a server's certificate is checked (`enable_curl_server_cert_verification`,
     /// or a secret's `verify_ssl`)
     pub verify_ssl: bool,
+    /// `extra_http_headers` of the setting and the secret, by name as given: the file systems add them to their
+    /// requests (the client sends what it is given)
+    pub extra_headers: Vec<(String, String)>,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
 }
@@ -61,6 +64,7 @@ impl Default for HttpParams {
             keep_alive: true,
             ca_cert_file: String::new(),
             verify_ssl: true,
+            extra_headers: Vec::new(),
             stats: Stats::default(),
         }
     }

@@ -119,6 +119,8 @@ pub struct Behaviour {
     /// the next this many completions of multipart uploads get a 200 with an `InternalError` document, and complete
     /// nothing
     pub fail_completions: AtomicUsize,
+    /// each request's method and headers (names in lower case), in the order they came
+    pub requests: Mutex<Vec<(String, Vec<(String, String)>)>>,
 }
 
 /// A running server; it stops with the process.
@@ -233,6 +235,11 @@ impl TestServer {
             if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
                 return;
             }
+            self.behaviour
+                .requests
+                .lock()
+                .unwrap()
+                .push((method.clone(), headers.clone()));
             let head = method == "HEAD";
             if head {
                 self.behaviour.heads.fetch_add(1, Ordering::SeqCst);
@@ -334,8 +341,13 @@ impl TestServer {
         let mut query: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
         query.sort_unstable();
         let mut canonical = format!("{method}\n{path}\n{}", query.join("&"));
+        // S3 signs a value with its runs of blanks made one space
         for name in signed.split(';') {
-            canonical += &format!("\n{name}:{}", header(name));
+            let value = header(name)
+                .split([' ', '\t'])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>();
+            canonical += &format!("\n{name}:{}", value.join(" "));
         }
         canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
         let hmac = |key: &[u8], data: &str| {

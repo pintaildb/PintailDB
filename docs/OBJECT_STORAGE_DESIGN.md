@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -224,7 +224,7 @@ the retries and the disabled file system. Left for later: no metadata cache, so 
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
 365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
 phase 370); no extra headers
-(`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
+(`http_headers` secrets) (done in phase 371), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
 
@@ -483,6 +483,28 @@ longer sends a HEAD each time.
   client reads it directly. C++ with no `ca_cert_file` uses the first system bundle it finds (`/etc/ssl/...`); here
   it is the Mozilla roots compiled in. `enable_curl_server_cert_verification` is not marked deprecated in
   `pintaildb_settings()`, as it is in C++.
+
+**Done, phase 371:** `extra_http_headers`, as C++'s `MergeExtraHeaders` and `CreateConfiguredS3Headers`.
+- The setting `extra_http_headers` (MAP(VARCHAR, VARCHAR), empty by default) is the database's unless a scope is
+  given (`SetScope::GLOBAL`). `SET` refuses NULL, and a NULL value for a header (`SetExtraHTTPHeaders`).
+- The best secret for a URL merges its own `EXTRA_HTTP_HEADERS` over the setting's, a header at a time by name as
+  given. That is an `http` secret for `http(s)://`, and an `s3`/`r2`/`gcs`/`aws` secret for S3. A NULL value there
+  fails the request with the same error.
+- HTTP: every request sends them, over its own headers whatever their case (`CreateRequest`). A HEAD and a GET of a
+  whole file leave out a configured `Range` (`RunHeadRequest`, `RunGetRequest`).
+- S3: a configured header HTTPFS sets itself is an error (`HTTPFSOwnedS3Headers`): `Host`, `Authorization`, `Range`,
+  `If-Match`, the `x-amz-*` it signs, and for GCS `x-goog-user-project` and `x-goog-if-generation-match`. So are two
+  that differ only by case. The error comes before any request is sent.
+- S3 signs a configured header where it signs such a header (`x-amz-*`, `x-goog-*`, `content-type`,
+  `content-md5`), with its runs of blanks made one space in the canonical request (`NormalizeHeaderValue`). The test
+  server now checks signatures that way too, and records each request's headers.
+- Tests:
+  - `extra_headers_go_over_a_request_s_own` in `pintail-httpfs` covers the merge, the override and `Range`.
+  - `configured_headers_are_checked_sent_and_signed` in `s3/auth.rs` covers the checks and the signed headers.
+  - `extra_http_headers_go_with_every_request` and `extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own`
+    in `crates/pintail/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
+    `map_concat`, the NULL errors, a signed S3 header, both S3 errors, and no request sent for them.
+- Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -243,3 +243,154 @@ fn an_s3_secret_s_verify_ssl_reaches_its_requests() {
     connection.query(&secret(false)).unwrap();
     assert_eq!(text(&mut connection, query), "9");
 }
+
+/// The headers of the requests `server` got since the last call with `method`, as the server saw them.
+fn take_requests(server: &TestServer, method: &str) -> Vec<Vec<(String, String)>> {
+    let mut requests = server.behaviour.requests.lock().unwrap();
+    let taken = requests
+        .iter()
+        .filter(|(m, _)| m == method)
+        .map(|(_, headers)| headers.clone())
+        .collect();
+    requests.clear();
+    taken
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn extra_http_headers_go_with_every_request() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("LOAD httpfs").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('extra_http_headers')::VARCHAR"),
+        "{}"
+    );
+    connection
+        .query("SET extra_http_headers = MAP {'X-Setting-One': 'one', 'X-Setting-Two': 'two'}")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    let heads = take_requests(&server, "HEAD");
+    assert!(!heads.is_empty());
+    for head in &heads {
+        assert_eq!(header(head, "x-setting-one"), Some("one"));
+    }
+    // the setting is the database's: another connection sends it too
+    let mut other = database.connect().unwrap();
+    connection
+        .query("SET extra_http_headers = MAP {'X-Setting-One': 'one', 'X-Setting-Two': 'two'}")
+        .unwrap();
+    assert_eq!(text(&mut other, &query), "3");
+    let gets = take_requests(&server, "GET");
+    assert!(!gets.is_empty());
+    for get in &gets {
+        assert_eq!(header(get, "x-setting-one"), Some("one"));
+        assert_eq!(header(get, "x-setting-two"), Some("two"));
+    }
+    // an HTTP secret's headers go over the setting's, a header at a time
+    connection
+        .query("CREATE SECRET h (TYPE http, EXTRA_HTTP_HEADERS MAP {'X-Setting-One': 'secret'})")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    for get in &take_requests(&server, "GET") {
+        assert_eq!(header(get, "x-setting-one"), Some("secret"));
+        assert_eq!(header(get, "x-setting-two"), Some("two"));
+    }
+    connection.query("DROP SECRET h").unwrap();
+    // SET replaces the map; map_concat adds to it
+    connection
+        .query("SET extra_http_headers = map_concat(current_setting('extra_http_headers'), MAP {'X-Setting-Three': 'three'})")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT current_setting('extra_http_headers')['X-Setting-One'] || current_setting('extra_http_headers')['X-Setting-Three']"
+        ),
+        "onethree"
+    );
+    // NULL is refused, as a whole and as a value, and a secret's NULL value fails its reads
+    let message = error(&mut connection, "SET extra_http_headers = NULL");
+    assert!(
+        message.contains("NULL is not a valid option for extra_http_headers"),
+        "{message}"
+    );
+    let message = error(&mut connection, "SET extra_http_headers = MAP {'X-Setting-Null': NULL}");
+    assert!(
+        message.contains("extra_http_headers value for \"X-Setting-Null\" must not be NULL"),
+        "{message}"
+    );
+    connection
+        .query("CREATE SECRET n (TYPE http, EXTRA_HTTP_HEADERS MAP {'X-Secret-Null': NULL})")
+        .unwrap();
+    let message = error(&mut connection, &query);
+    assert!(
+        message.contains("extra_http_headers value for \"X-Secret-Null\" must not be NULL"),
+        "{message}"
+    );
+}
+
+#[test]
+fn extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(pintail_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let secret = |headers: &str| {
+        format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'{headers})",
+            server.port
+        )
+    };
+    let query = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+    connection.query(&secret("")).unwrap();
+    connection
+        .query("SET extra_http_headers = MAP {'X-Amz-Meta-Layer': 'a  setting', 'X-Trace': 't'}")
+        .unwrap();
+    // the server checks the signature, which covers x-amz-meta-layer
+    assert_eq!(text(&mut connection, query), "9");
+    let gets = take_requests(&server, "GET");
+    assert!(!gets.is_empty());
+    for get in &gets {
+        assert_eq!(header(get, "x-amz-meta-layer"), Some("a  setting"));
+        assert_eq!(header(get, "x-trace"), Some("t"));
+        let authorization = header(get, "authorization").unwrap();
+        assert!(authorization.contains(";x-amz-meta-layer,"), "{authorization}");
+    }
+    // a secret's header of the same name but another case is two headers that differ only by case
+    connection
+        .query(&secret(", EXTRA_HTTP_HEADERS MAP {'x-amz-meta-layer': 'secret'}"))
+        .unwrap();
+    let message = error(&mut connection, query);
+    assert!(
+        message.contains("Configured S3 headers \"X-Amz-Meta-Layer\" and \"x-amz-meta-layer\" differ only by case"),
+        "{message}"
+    );
+    connection.query(&secret("")).unwrap();
+    // a header HTTPFS sets itself is refused, before any request
+    take_requests(&server, "GET");
+    connection
+        .query("SET extra_http_headers = MAP {'authorization': 'mine'}")
+        .unwrap();
+    let message = error(&mut connection, query);
+    assert!(
+        message.contains("Configured S3 header \"authorization\" conflicts with HTTPFS-owned header \"Authorization\""),
+        "{message}"
+    );
+    assert!(server.behaviour.requests.lock().unwrap().is_empty());
+}

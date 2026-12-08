@@ -165,9 +165,12 @@ fn is_retryable_received_response(response: &Response) -> bool {
 
 impl Requester {
     fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        let params = AuthParams::resolve(path, opener)?;
+        let http = HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?;
+        auth::check_configured_headers(&http.extra_headers, params.route.provider)?;
         Ok(Self {
-            params: Mutex::new(AuthParams::resolve(path, opener)?),
-            http: HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?,
+            params: Mutex::new(params),
+            http,
         })
     }
 
@@ -258,6 +261,7 @@ impl Requester {
                     content_type,
                     content_md5: &content_md5,
                     kms: operation.uses_kms(),
+                    configured: &self.http.extra_headers,
                     ..auth::Request::new(method.name(), &parsed.host, path, &query)
                 },
             );
