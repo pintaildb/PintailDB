@@ -2,6 +2,7 @@
 //
 //! The dot commands (`MetadataCommand`): `.mode`, `.headers`, `.read`, `.import`, ...
 
+use crate::highlight::HighlightElementType;
 use crate::renderers::{escape_c_string, quoted_string};
 use crate::table_metadata::{ColumnInfo, TableInfo};
 use crate::{Bail, CommandResult, InputMode, MetaOutcome, Output, Shell, string_to_int};
@@ -18,6 +19,9 @@ struct Command {
     description: &'static str,
     /// the shortest prefix that names the command; 0 is any
     match_size: usize,
+    /// the option list `.help` prints under the command; `None` (`nullptr`) hides the command
+    /// from `.help`
+    extra_description: Option<&'static str>,
 }
 
 const fn cmd(
@@ -27,6 +31,7 @@ const fn cmd(
     usage: &'static str,
     description: &'static str,
     match_size: usize,
+    extra_description: Option<&'static str>,
 ) -> Command {
     Command {
         name,
@@ -35,6 +40,7 @@ const fn cmd(
         usage,
         description,
         match_size,
+        extra_description,
     }
 }
 
@@ -44,22 +50,32 @@ fn unsupported(_: &mut Shell, _: &[String]) -> CommandResult {
 
 /// The commands in the order the C++ table lists them (the first that matches a prefix wins).
 const COMMANDS: &[Command] = &[
-    cmd("about", 0, Some(show_about), "", "Show the about message", 0),
+    cmd(
+        "about",
+        0,
+        Some(show_about),
+        "",
+        "Show information about PintailDB",
+        0,
+        Some(""),
+    ),
     cmd(
         "auto_format",
         2,
         Some(unsupported),
         "on|off",
-        "Toggle automatic formatting of SQL statements",
+        "Automatically format SQL before execution.  Default OFF",
         3,
+        Some(""),
     ),
     cmd(
         "bail",
         2,
         Some(toggle_bail),
-        "on|off|auto",
-        "Stop after hitting an error.  Default AUTO",
+        "on|off",
+        "Stop after hitting an error.  Default OFF",
         3,
+        Some(""),
     ),
     cmd(
         "binary",
@@ -68,6 +84,7 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Turn binary output on or off.  Default OFF",
         3,
+        Some(""),
     ),
     cmd(
         "cd",
@@ -76,6 +93,7 @@ const COMMANDS: &[Command] = &[
         "DIRECTORY",
         "Change the working directory to DIRECTORY",
         0,
+        Some(""),
     ),
     cmd(
         "changes",
@@ -84,6 +102,7 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Show number of rows changed by SQL",
         3,
+        Some(""),
     ),
     cmd(
         "columns",
@@ -92,6 +111,16 @@ const COMMANDS: &[Command] = &[
         "",
         "Column-wise rendering of query results",
         0,
+        Some(""),
+    ),
+    cmd(
+        "connect_command",
+        0,
+        None,
+        "COMMAND",
+        "Set the command executed by -connect",
+        0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
     ),
     cmd(
         "comment",
@@ -100,6 +129,7 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for comment values",
         0,
+        None,
     ),
     cmd(
         "constant",
@@ -108,6 +138,7 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for constant values",
         0,
+        None,
     ),
     cmd(
         "cont",
@@ -116,6 +147,7 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for continuation markers",
         0,
+        None,
     ),
     cmd(
         "cont_sel",
@@ -124,6 +156,7 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for continuation markers",
         0,
+        None,
     ),
     cmd(
         "decimal_sep",
@@ -132,6 +165,7 @@ const COMMANDS: &[Command] = &[
         "SEP",
         "Sets the decimal separator used when rendering numbers. Only for duckbox mode.",
         3,
+        Some(""),
     ),
     cmd(
         "databases",
@@ -140,6 +174,7 @@ const COMMANDS: &[Command] = &[
         "",
         "List names and files of attached databases",
         2,
+        Some(""),
     ),
     cmd(
         "dump",
@@ -148,6 +183,10 @@ const COMMANDS: &[Command] = &[
         "?TABLE?",
         "Render database content as SQL",
         0,
+        Some(concat!(
+            "Options:\n\t--newlines\tAllow unescaped newline characters in output\nTABLE is a LIKE pattern for the tables ",
+            "to dump\nAdditional LIKE patterns can be given in subsequent arguments"
+        )),
     ),
     cmd(
         "display_colors",
@@ -156,9 +195,30 @@ const COMMANDS: &[Command] = &[
         "[bold|underline]",
         "Display all terminal colors and their names",
         0,
+        Some(""),
     ),
-    cmd("echo", 2, Some(toggle_echo), "on|off", "Turn command echo on or off", 3),
-    cmd("edit", 0, None, "", "Opens an external text editor to edit a query.", 0),
+    cmd(
+        "echo",
+        2,
+        Some(toggle_echo),
+        "on|off",
+        "Turn command echo on or off",
+        3,
+        Some(""),
+    ),
+    cmd(
+        "edit",
+        0,
+        None,
+        "",
+        "Opens an external text editor to edit a query.",
+        0,
+        Some(concat!(
+            "Notes:\n\t* The editor is read from the environment variables\n\t  PINTAILDB_EDITOR, EDITOR, VISUAL in-order\n\t* ",
+            "If ",
+            "none of these are set, the default editor is vi\n\t* \\e can be used as an alias for .edit"
+        )),
+    ),
     cmd(
         "error",
         2,
@@ -166,6 +226,7 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for errors",
         0,
+        None,
     ),
     cmd(
         "excel",
@@ -174,6 +235,7 @@ const COMMANDS: &[Command] = &[
         "",
         "Display the output of next command in spreadsheet",
         0,
+        Some("--bom\tPut a UTF8 byte-order mark on intermediate file"),
     ),
     cmd(
         "exit",
@@ -182,6 +244,7 @@ const COMMANDS: &[Command] = &[
         "?CODE?",
         "Exit this program with return-code CODE",
         0,
+        Some(""),
     ),
     cmd(
         "headers",
@@ -190,14 +253,16 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Turn display of headers on or off",
         0,
+        Some(""),
     ),
     cmd(
         "help",
         0,
         Some(show_help),
         "?-all? ?PATTERN?",
-        "Show help text for PATTERN",
+        "Show help text for PATTERN (.help agent: the agent mode)",
         0,
+        Some(""),
     ),
     cmd(
         "highlight",
@@ -206,6 +271,7 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Toggle syntax highlighting in the shell on/off",
         0,
+        Some(""),
     ),
     cmd(
         "highlight_colors",
@@ -214,6 +280,7 @@ const COMMANDS: &[Command] = &[
         "OPTIONS",
         "Configure highlighting colors",
         0,
+        Some(""),
     ),
     cmd(
         "highlight_errors",
@@ -222,14 +289,16 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Turn highlighting of errors on or off",
         0,
+        Some(""),
     ),
     cmd(
         "highlight_mode",
         2,
         Some(set_highlight_mode),
         "mixed|dark|light",
-        "Toggle the highlighting mode",
+        "Toggle the highlight mode to dark or light mode",
         0,
+        Some(""),
     ),
     cmd(
         "highlight_results",
@@ -238,8 +307,19 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Turn highlighting of results on or off",
         0,
+        Some(""),
     ),
-    cmd("history", 0, Some(unsupported), "", "Print the command history", 0),
+    cmd(
+        "history",
+        0,
+        Some(unsupported),
+        "?N?",
+        "Show the command history with syntax highlighting",
+        0,
+        Some(
+            "If N is given, only the last N entries are shown.\nUse the shell_history() table function to query the history.",
+        ),
+    ),
     cmd(
         "import",
         0,
@@ -247,9 +327,33 @@ const COMMANDS: &[Command] = &[
         "FILE TABLE",
         "Import data from FILE into TABLE",
         0,
+        Some(concat!(
+            "Options:\n\t--csv\tImport data from CSV (read_csv)\n\t--json\tImport data from JSON ",
+            "(read_json)\n\t--parquet\tImport data from Parquet (read_parquet)\n\t--[parameter] [value]\tProvides a parameter ",
+            "to the reader function\n\tNotes:\n\t* If TABLE does not exist, it is created.\n\t* If file type is not selected, ",
+            "the input mode is derived from the file extension\n\t* Generic parameters are passed to the reader functions"
+        )),
     ),
-    cmd("indexes", 0, Some(show_indexes), "?TABLE?", "Show names of indexes", 0),
-    cmd("indices", 0, Some(show_indexes), "?TABLE?", "Show names of indexes", 0),
+    cmd(
+        "indexes",
+        0,
+        Some(show_indexes),
+        "?TABLE?",
+        "Show names of indexes",
+        0,
+        Some(
+            "Notes:\n\t* If TABLE is specified, only show indexes for\n\t  tables matching TABLE using the LIKE operator.",
+        ),
+    ),
+    cmd(
+        "indices",
+        0,
+        Some(show_indexes),
+        "?TABLE?",
+        "Show names of indexes",
+        0,
+        None,
+    ),
     cmd(
         "keyword",
         2,
@@ -257,8 +361,17 @@ const COMMANDS: &[Command] = &[
         "?COLOR?",
         "DEPRECATED: Sets the syntax highlighting color used for keywords",
         0,
+        None,
     ),
-    cmd("last", 1, Some(render_last), "", "Render the last result in full", 0),
+    cmd(
+        "last",
+        1,
+        Some(render_last),
+        "",
+        "Render the last result in full (after EXPLAIN ANALYZE: the full, expanded query tree)",
+        0,
+        Some(""),
+    ),
     cmd(
         "large_number_rendering",
         2,
@@ -266,6 +379,7 @@ const COMMANDS: &[Command] = &[
         "MODE",
         "Toggle readable rendering of large numbers (duckbox only)",
         0,
+        Some("Mode: all|footer|off"),
     ),
     cmd(
         "log",
@@ -274,6 +388,7 @@ const COMMANDS: &[Command] = &[
         "FILE|off",
         "Turn logging on or off.  FILE can be stderr/stdout",
         0,
+        Some(""),
     ),
     cmd(
         "manual",
@@ -282,6 +397,10 @@ const COMMANDS: &[Command] = &[
         "FUNCTION",
         "Show the manual page for a SQL function",
         0,
+        Some(concat!(
+            "Displays the signatures, descriptions and examples of all overloads of FUNCTION.\n",
+            "FUNCTION may be qualified: [database.][schema.]function."
+        )),
     ),
     cmd(
         "maxbytes",
@@ -290,6 +409,7 @@ const COMMANDS: &[Command] = &[
         "COUNT",
         "Sets the maximum number of bytes of rows for display (0 = all). Only for markdown mode in -agent mode.",
         0,
+        Some(""),
     ),
     cmd(
         "maxcellwidth",
@@ -298,14 +418,19 @@ const COMMANDS: &[Command] = &[
         "COUNT",
         "Sets the maximum number of characters per cell (0 = all). Only for markdown mode in -agent mode.",
         0,
+        Some(""),
     ),
     cmd(
         "maxrows",
         0,
         Some(set_max_rows),
         "COUNT",
-        "Sets the maximum number of rows for display (default: 40, -1 = all). Only for duckbox mode and for markdown mode in -agent mode.",
+        concat!(
+            "Sets the maximum number of rows for display (default: 40, -1 = all). Only for duckbox mode and for markdown ",
+            "mode in -agent mode."
+        ),
         0,
+        Some(""),
     ),
     cmd(
         "maxwidth",
@@ -314,8 +439,34 @@ const COMMANDS: &[Command] = &[
         "COUNT",
         "Sets the maximum width in characters. 0 defaults to terminal width. Only for duckbox mode.",
         0,
+        Some(""),
     ),
-    cmd("mode", 0, Some(set_output_mode), "MODE ?TABLE?", "Set output mode", 0),
+    cmd(
+        "mode",
+        0,
+        Some(set_output_mode),
+        "MODE ?TABLE?",
+        "Set output mode",
+        0,
+        Some(concat!(
+            "MODE is one of:\n\tascii\tColumns/rows delimited by 0x1F and 0x1E\n\tbox\tTables using unicode box-drawing ",
+            "characters\n\tcsv\tComma-separated values\n\tcolumn\tOutput in columns. (See .width)\n\tduckbox\tTables ",
+            "with extensive features\n\thtml\tHTML <table> code\n\tinsert\tSQL insert statements for TABLE\n\t",
+            "json\tResults in a JSON array\n\tjsonlines\tResults in a NDJSON\n\tlatex\tLaTeX tabular environment code\n\t",
+            "line\tOne value per line\n\tlist\tValues delimited by \"|\"\n\tmarkdown\tMarkdown table format\n\t",
+            "quote\tEscape answers as for SQL\n\ttable\tASCII-art table\n\ttabs\tTab-separated values\n\ttcl\tTCL list ",
+            "elements\n\ttrash\tNo output"
+        )),
+    ),
+    cmd(
+        "multiline",
+        1,
+        None,
+        "",
+        "Sets the render mode to multi-line",
+        0,
+        Some(""),
+    ),
     cmd(
         "nullvalue",
         2,
@@ -323,6 +474,7 @@ const COMMANDS: &[Command] = &[
         "STRING",
         "Use STRING in place of NULL values",
         0,
+        Some(""),
     ),
     cmd(
         "open",
@@ -331,14 +483,22 @@ const COMMANDS: &[Command] = &[
         "?OPTIONS? ?FILE?",
         "Close existing database and reopen FILE",
         2,
+        Some(concat!(
+            "Options:\n\t--new\tInitialize FILE to an empty database\n\t--nofollow\tDo not follow symbolic ",
+            "links\n\t--readonly\tOpen FILE in read-only mode\n\t--sql\tSet FILE using SQL"
+        )),
     ),
     cmd(
         "once",
         0,
         Some(set_output_once),
-        "?OPTIONS? ?FILE?",
+        "?FILE?",
         "Output for the next SQL command only to FILE",
         0,
+        Some(concat!(
+            "If FILE begins with '|' then open as a pipe\n\t--bom\tPut a UTF8 byte-order mark at the beginning\n\t-e\tSend ",
+            "output to the system text editor\n\t-x\tSend output as CSV to a spreadsheet (same as \".excel\")"
+        )),
     ),
     cmd(
         "output",
@@ -347,14 +507,24 @@ const COMMANDS: &[Command] = &[
         "?FILE?",
         "Send output to FILE or stdout if FILE is omitted",
         0,
+        Some(concat!(
+            "If FILE begins with '|' then open as a pipe\n\t--bom\tPut a UTF8 byte-order mark at the beginning\n\t-e\tSend ",
+            "output to the system text editor\n\t-x\tSend output as CSV to a spreadsheet (same as \".excel\")"
+        )),
     ),
     cmd(
         "pager",
         0,
         Some(set_pager),
-        "on|off|auto|COMMAND",
+        "OPTIONS",
         "Control pager usage for output",
         0,
+        Some(concat!(
+            "Options:\n\t[on|off|automatic]\tToggle pager mode (default: automatic)\n\tset_[row|column]_threshold ",
+            "THRESHOLD\tIn automatic mode, trigger the pager when the result has more rows/columns than ",
+            "this\n\t[pager_command]\tSet the pager command to invoke\nNote: Set PINTAILDB_PAGER or PAGER environment variable ",
+            "or <cmd> to configure default pager"
+        )),
     ),
     cmd(
         "print",
@@ -363,6 +533,7 @@ const COMMANDS: &[Command] = &[
         "STRING...",
         "Print literal STRING",
         3,
+        Some(""),
     ),
     cmd(
         "progress_bar",
@@ -371,6 +542,7 @@ const COMMANDS: &[Command] = &[
         "OPTIONS",
         "Configure the progress bar display",
         0,
+        Some("OPTIONS:\n\t--add [COMPONENT]\tAdd a component to the progress bar\n\t--clear\tClear all components"),
     ),
     cmd(
         "prompt",
@@ -379,9 +551,18 @@ const COMMANDS: &[Command] = &[
         "MAIN CONTINUE",
         "Replace the standard prompts",
         0,
+        Some(""),
     ),
-    cmd("quit", 0, Some(quit_process), "", "Exit this program", 0),
-    cmd("read", 2, Some(read_from_file), "FILE", "Read input from FILE", 3),
+    cmd("quit", 0, Some(quit_process), "", "Exit this program", 0, Some("")),
+    cmd(
+        "read",
+        2,
+        Some(read_from_file),
+        "FILE",
+        "Read input from FILE",
+        3,
+        Some(""),
+    ),
     cmd(
         "read_line_version",
         2,
@@ -389,6 +570,7 @@ const COMMANDS: &[Command] = &[
         "linenoise|fallback",
         "Sets the library used for processing interactive input",
         0,
+        Some(""),
     ),
     cmd(
         "render_completion",
@@ -397,6 +579,7 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Toggle displaying of completion prompts in the shell on/off",
         0,
+        Some(""),
     ),
     cmd(
         "render_errors",
@@ -405,6 +588,7 @@ const COMMANDS: &[Command] = &[
         "on|off",
         "Toggle rendering of errors in the shell on/off",
         0,
+        Some(""),
     ),
     cmd(
         "rows",
@@ -413,8 +597,17 @@ const COMMANDS: &[Command] = &[
         "",
         "Row-wise rendering of query results (default)",
         0,
+        Some(""),
     ),
-    cmd("safe_mode", 0, Some(enable_safe_mode), "", "Enable safe-mode", 0),
+    cmd(
+        "safe_mode",
+        0,
+        Some(enable_safe_mode),
+        "",
+        "Enable safe-mode",
+        0,
+        Some(""),
+    ),
     cmd(
         "separator",
         0,
@@ -422,8 +615,17 @@ const COMMANDS: &[Command] = &[
         "COL ?ROW?",
         "Change the column and row separators",
         0,
+        Some(""),
     ),
-    cmd("serve_command", 0, None, "COMMAND", "Set the command used by -serve", 0),
+    cmd(
+        "serve_command",
+        0,
+        None,
+        "COMMAND",
+        "Set the command executed by -serve",
+        0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
+    ),
     cmd(
         "schema",
         0,
@@ -431,6 +633,11 @@ const COMMANDS: &[Command] = &[
         "?PATTERN?",
         "Show the CREATE statements matching PATTERN",
         0,
+        Some(concat!(
+            "By default the schema is pretty-printed using the SQL formatter.\nOptions:\n\t--no-indent\tPrint the schema as ",
+            "it is stored, without formatting\n\t--no-format\tAlias for --no-indent\n\t--indent\tForce pretty-printing (the ",
+            "default)\n\t--format\tAlias for --indent"
+        )),
     ),
     cmd(
         "shell",
@@ -439,6 +646,7 @@ const COMMANDS: &[Command] = &[
         "CMD ARGS...",
         "Run CMD ARGS... in a system shell",
         0,
+        Some(""),
     ),
     cmd(
         "show",
@@ -447,14 +655,25 @@ const COMMANDS: &[Command] = &[
         "",
         "Show the current values for various settings",
         0,
+        Some(""),
+    ),
+    cmd(
+        "singleline",
+        1,
+        None,
+        "",
+        "Sets the render mode to single-line",
+        0,
+        Some(""),
     ),
     cmd(
         "startup_text",
         2,
         Some(unsupported),
         "none|version|all",
-        "Set the startup text",
+        "Start-up text to display. Set this as the first line in .pintaildbrc",
         0,
+        Some(""),
     ),
     cmd(
         "system",
@@ -463,6 +682,7 @@ const COMMANDS: &[Command] = &[
         "CMD ARGS...",
         "Run CMD ARGS... in a system shell",
         0,
+        Some(""),
     ),
     cmd(
         "tables",
@@ -471,6 +691,7 @@ const COMMANDS: &[Command] = &[
         "?TABLE?",
         "List names of tables matching LIKE pattern TABLE",
         2,
+        Some(""),
     ),
     cmd(
         "thousand_sep",
@@ -479,6 +700,7 @@ const COMMANDS: &[Command] = &[
         "SEP",
         "Sets the thousand separator used when rendering numbers. Only for duckbox mode.",
         4,
+        Some(""),
     ),
     cmd(
         "timer",
@@ -487,8 +709,19 @@ const COMMANDS: &[Command] = &[
         "on|off [DIGITS]",
         "Turn SQL timer on or off, DIGITS decimals for the real time (default 3)",
         0,
+        Some(""),
     ),
-    cmd("version", 1, Some(show_version), "", "Show the version", 0),
+    cmd("ui_command", 0, None, "[command]", "Set the UI command", 0, Some("")),
+    cmd("version", 1, Some(show_version), "", "Show the version", 0, Some("")),
+    cmd(
+        "web",
+        1,
+        None,
+        "",
+        "Open the last query profile (EXPLAIN ANALYZE) in a web browser",
+        0,
+        Some(""),
+    ),
     cmd(
         "width",
         0,
@@ -496,6 +729,7 @@ const COMMANDS: &[Command] = &[
         "NUM1 NUM2 ...",
         "Set minimum column widths for columnar output",
         0,
+        Some("Negative values right-justify"),
     ),
 ];
 
@@ -1006,33 +1240,128 @@ fn toggle_headers(shell: &mut Shell, args: &[String]) -> CommandResult {
     CommandResult::Success
 }
 
+/// `ShowHelp` (`.help ?-all? ?PATTERN?`).
 fn show_help(shell: &mut Shell, args: &[String]) -> CommandResult {
-    let pattern = args.get(1).filter(|a| *a != "-all");
-    let mut text = String::new();
-    for command in COMMANDS {
-        if command.run.is_none() {
-            continue;
-        }
-        if let Some(pattern) = pattern
-            && !command.name.contains(pattern.as_str())
-        {
-            continue;
-        }
-        let head = if command.usage.is_empty() {
-            format!(".{}", command.name)
-        } else {
-            format!(".{} {}", command.name, command.usage)
-        };
-        text += &format!("{head:<29}{}\n", command.description);
-    }
-    if text.is_empty() {
-        if let Some(pattern) = pattern {
+    // `.help agent` and `.help shortcuts` (the agent mode and linenoise's key table) are not
+    // ported: they fall through to the pattern match, which finds no command
+    if let Some(pattern) = args.get(1) {
+        if print_help(shell, Some(pattern)) == 0 {
             shell.print(&format!("Nothing matches '{pattern}'\n"));
         }
-        return CommandResult::Success;
+    } else {
+        print_help(shell, None);
+    }
+    CommandResult::Success
+}
+
+/// `ShouldPrintCommand`.
+fn should_print_command(command: &Command, glob_pattern: &str) -> bool {
+    if command.extra_description.is_none() || command.description.contains("DEPRECATED") {
+        return false;
+    }
+    glob_pattern.is_empty() || pintail_common::file_system::glob_match(command.name.as_bytes(), glob_pattern.as_bytes())
+}
+
+/// `PrintCommandInfo`: one line of `.help`.
+#[derive(Default)]
+struct PrintCommandInfo {
+    command_name: String,
+    first_part: String,
+    second_part: String,
+    first_part_highlight: Option<HighlightElementType>,
+}
+
+/// `ShellState::PrintHelp`: one line per command whose name matches `pattern*` (every command
+/// without a pattern), plus each command's extra description when a pattern is given (`-a`,
+/// `-all` and `--all` match every command). Returns the number of lines printed.
+pub(crate) fn print_help(shell: &mut Shell, pattern: Option<&str>) -> usize {
+    const MIN_SPACING: usize = 4;
+    const SPACING_PER_LAYER: usize = 2;
+    let print_extended = pattern.is_some();
+    let glob_pattern = match pattern {
+        None | Some("-a" | "-all" | "--all") => String::new(),
+        Some(pattern) => format!("{pattern}*"),
+    };
+    let mut print_info_list: Vec<PrintCommandInfo> = Vec::new();
+    for command in COMMANDS {
+        if !should_print_command(command, &glob_pattern) {
+            continue;
+        }
+        print_info_list.push(PrintCommandInfo {
+            command_name: format!(".{}", command.name),
+            first_part: format!(" {}", command.usage),
+            second_part: command.description.to_string(),
+            first_part_highlight: Some(HighlightElementType::StringConstant),
+        });
+        if !print_extended {
+            continue;
+        }
+        // the extra description: one line per `\n`; a tab right after the newline indents
+        // the line one more layer, a later tab splits it into the option and its description
+        let mut current = PrintCommandInfo::default();
+        let mut first_part = true;
+        let mut after_newline = true;
+        for c in command.extra_description.unwrap_or_default().chars() {
+            match c {
+                '\n' => {
+                    print_info_list.push(std::mem::take(&mut current));
+                    first_part = true;
+                    after_newline = true;
+                }
+                '\t' if after_newline => current.first_part += &" ".repeat(SPACING_PER_LAYER),
+                '\t' => {
+                    debug_assert!(first_part, "only one tab expected in the help of .{}", command.name);
+                    first_part = false;
+                }
+                c => {
+                    if after_newline {
+                        current.first_part += &" ".repeat(SPACING_PER_LAYER);
+                        if c == '-' {
+                            current.first_part_highlight = Some(HighlightElementType::StringConstant);
+                        }
+                    }
+                    after_newline = false;
+                    if first_part {
+                        current.first_part.push(c);
+                    } else {
+                        current.second_part.push(c);
+                    }
+                }
+            }
+        }
+        if !current.first_part.is_empty() {
+            print_info_list.push(current);
+        }
+    }
+    // align the descriptions after the widest option of the lines that have one
+    let max_lhs_size = print_info_list
+        .iter()
+        .filter(|info| !info.second_part.is_empty())
+        .map(|info| info.command_name.len() + info.first_part.len() + MIN_SPACING)
+        .max()
+        .unwrap_or(0);
+    let mut text = String::new();
+    for info in &print_info_list {
+        if !info.command_name.is_empty() {
+            text += &shell
+                .highlighter
+                .text(&info.command_name, HighlightElementType::Keyword);
+        }
+        let highlight = info.first_part_highlight.unwrap_or(HighlightElementType::None);
+        text += &shell.highlighter.text(&info.first_part, highlight);
+        if !info.second_part.is_empty() {
+            let lhs_size = info.command_name.len() + info.first_part.len();
+            text += &" ".repeat(max_lhs_size - lhs_size);
+        }
+        text += &info.second_part;
+        text.push('\n');
+    }
+    if !print_extended {
+        text += "\nRun .help --all for extended information\n";
+        text += "Run .help shortcuts for keyboard shortcuts\n";
     }
     shell.print(&text);
-    CommandResult::Success
+    print_info_list.len()
 }
 
 fn sql_identifier(name: &str) -> String {
@@ -1062,6 +1391,7 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
                 table_name = z.to_string();
             } else {
                 shell.print(&format!("ERROR: extra argument: \"{z}\".  Usage:\n"));
+                print_help(shell, Some("import"));
                 return CommandResult::Fail;
             }
         } else if z == "-v" {
@@ -1080,6 +1410,7 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
                 shell.print(&format!(
                     "ERROR: expected an argument for generic parameter: \"{key}\".  Usage:\n"
                 ));
+                print_help(shell, Some("import"));
                 return CommandResult::Fail;
             }
             i += 1;
@@ -1090,6 +1421,7 @@ fn import_data(shell: &mut Shell, args: &[String]) -> CommandResult {
     if table_name.is_empty() {
         let missing = if file_name.is_empty() { "FILE" } else { "TABLE" };
         shell.print(&format!("ERROR: missing {missing} argument. Usage:\n"));
+        print_help(shell, Some("import"));
         return CommandResult::Fail;
     }
     if function.is_empty() {
@@ -1389,12 +1721,14 @@ fn set_output_file(shell: &mut Shell, args: &[String], command: OutputCommand) -
                 file_mode = FileMode::TextEditor;
             } else {
                 shell.print(&format!("ERROR: unknown option: \"{arg}\".  Usage:\n"));
+                print_help(shell, Some(&args[0]));
                 return CommandResult::Fail;
             }
         } else if file.is_empty() {
             file = arg.clone();
         } else {
             shell.print(&format!("ERROR: extra parameter: \"{arg}\".  Usage:\n"));
+            print_help(shell, Some(&args[0]));
             return CommandResult::Fail;
         }
     }
