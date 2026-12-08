@@ -24,7 +24,7 @@ pub mod url;
 pub mod xml;
 
 use crate::client::{self, HttpParams, Method, RequestError, Response};
-use crate::{FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, status_message};
+use crate::{FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, status_message};
 use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -165,9 +165,12 @@ fn is_retryable_received_response(response: &Response) -> bool {
 
 impl Requester {
     fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        let params = AuthParams::resolve(path, opener)?;
+        let http = HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?;
+        auth::check_configured_headers(&http.extra_headers, params.route.provider)?;
         Ok(Self {
-            params: Mutex::new(AuthParams::resolve(path, opener)?),
-            http: HttpFileSystem::params(opener),
+            params: Mutex::new(params),
+            http,
         })
     }
 
@@ -258,6 +261,7 @@ impl Requester {
                     content_type,
                     content_md5: &content_md5,
                     kms: operation.uses_kms(),
+                    configured: &self.http.extra_headers,
                     ..auth::Request::new(method.name(), &parsed.host, path, &query)
                 },
             );
@@ -300,6 +304,26 @@ impl Requester {
             404 if missing_is_none => Ok(None),
             _ => Err(status_error(&self.params(), &get, Operation::Get, url)),
         }
+    }
+
+    /// `HTTPFileSystem::FullDownload` of an S3 object: a GET without a range; `None` for a 404 where
+    /// `missing_is_none`.
+    fn download(&self, url: &str, missing_is_none: bool) -> Result<Option<FileInfo>> {
+        let request_time = now_micros();
+        let response = self.send(url, Operation::Get, &[], &[])?;
+        let response_time = now_micros();
+        if response.status == 404 && missing_is_none {
+            return Ok(None);
+        }
+        if response.status != 200 {
+            return Err(status_error(&self.params(), &response, Operation::Get, url));
+        }
+        Ok(Some(FileInfo::from_response(
+            &response,
+            true,
+            request_time,
+            response_time,
+        )))
     }
 
     /// `AWSListObjectV2::Request`: a page of the keys under `prefix`, flat.
@@ -586,13 +610,18 @@ impl FileSystem for S3FileSystem {
                 upload: upload::Upload::new(path, config),
             }));
         }
-        let mut info = file_info_through_cache(path, opener, || requester.file_info(path, false))?
-            .expect("a missing object is an error here");
+        let (mut info, check) = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || requester.file_info(path, false)),
+            || requester.download(path, false),
+        )?
+        .expect("a missing object is an error here");
         let whole = info.body.take();
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
-            check: ReadCheck::new(&info.etag, opener),
+            check,
             info,
             whole: Mutex::new(whole),
         }))
@@ -654,13 +683,17 @@ impl FileSystem for S3FileSystem {
 
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
         let requester = Requester::new(path, opener)?;
-        Ok(
-            file_info_through_cache(path, opener, || requester.file_info(path, true))?.map(|info| FileStats {
-                size: info.size,
-                last_modified: info.last_modified,
-                is_directory: false,
-            }),
-        )
+        let info = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || requester.file_info(path, true)),
+            || requester.download(path, true),
+        )?;
+        Ok(info.map(|(info, _)| FileStats {
+            size: info.size,
+            last_modified: info.last_modified,
+            is_directory: false,
+        }))
     }
 
     /// `S3FileSystem::RemoveFile`: a DELETE of the object.

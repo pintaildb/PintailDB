@@ -352,6 +352,8 @@ struct SettingsOpener {
     connection_secrets: secret::ConnectionSecrets,
     /// `TryGetMetadataCache`: the database's, or the statement's own
     metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
+    /// `HTTPState`: the statement's whole-file downloads
+    downloads: Arc<pintail_common::file_system::DownloadCache>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -393,6 +395,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn metadata_cache(&self) -> Option<Arc<pintail_common::file_system::MetadataCache>> {
         Some(self.metadata_cache.clone())
+    }
+
+    fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
+        Some(self.downloads.clone())
     }
 }
 
@@ -2502,6 +2508,7 @@ impl ClientContext {
                     pintail_common::file_system::MetadataCacheMode::QueryLocal,
                 ))
             },
+            downloads: Arc::default(),
         }
     }
 
@@ -2520,9 +2527,14 @@ impl ClientContext {
                 "UBIGINT" => LogicalType::UBIGINT,
                 "FLOAT" => LogicalType::FLOAT,
                 "BOOLEAN" => LogicalType::BOOLEAN,
+                "MAP(VARCHAR, VARCHAR)" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
                 _ => LogicalType::VARCHAR,
             };
             let default_value = match default {
+                // a map starts empty (`extra_http_headers`)
+                None if setting.ty.starts_with("MAP") => {
+                    Value::new(ty.clone(), pintail_common::value::ValueData::List(Vec::new()))?
+                }
                 None => Value::null(ty.clone()),
                 Some(text) => match setting.ty {
                     "UBIGINT" => Value::ubigint(text.parse().unwrap_or(0)),
@@ -2531,19 +2543,71 @@ impl ClientContext {
                     _ => Value::varchar(text),
                 },
             };
-            // `SetS3URLStyle`: a style C++ does not know is refused when it is set
-            let on_set: Option<fn(&Value) -> Result<Value>> = (setting.name == "s3_url_style").then_some(|value| {
-                if !value.is_null() {
-                    pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
-                }
-                Ok(value.clone())
-            });
+            let on_set: Option<fn(&Value) -> Result<Value>> = match setting.name {
+                // `SetS3URLStyle`: a style C++ does not know is refused when it is set
+                "s3_url_style" => Some(|value| {
+                    if !value.is_null() {
+                        pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
+                    }
+                    Ok(value.clone())
+                }),
+                // `SetCACertFile`: not NULL, and a path is made absolute
+                "ca_cert_file" => Some(|value| {
+                    if value.is_null() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "NULL is not a valid option for ca_cert_file",
+                        ));
+                    }
+                    let path = value.try_to_string()?;
+                    if path.is_empty() {
+                        return Ok(Value::varchar(""));
+                    }
+                    let absolute = std::path::absolute(&path).map_err(|error| {
+                        Error::new(ErrorKind::Io, format!("Could not canonicalize \"{path}\": {error}"))
+                    })?;
+                    Ok(Value::varchar(absolute.to_string_lossy()))
+                }),
+                // `SetExtraHTTPHeaders`: not NULL, nor any header's value
+                "extra_http_headers" => Some(|value| {
+                    use pintail_common::value::ValueData;
+                    if value.is_null() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "NULL is not a valid option for extra_http_headers",
+                        ));
+                    }
+                    if let ValueData::List(entries) = value.data() {
+                        for entry in entries {
+                            if let ValueData::Struct(pair) = entry.data()
+                                && let [key, header] = pair.as_slice()
+                                && header.is_null()
+                            {
+                                return Err(Error::new(
+                                    ErrorKind::InvalidInput,
+                                    format!(
+                                        "extra_http_headers value for \"{}\" must not be NULL",
+                                        key.try_to_string()?
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(value.clone())
+                }),
+                _ => None,
+            };
             self.add_extension_option(settings::ExtensionOption {
                 name: setting.name.to_string(),
                 description: setting.description.to_string(),
                 ty,
                 default_value,
-                default_scope: pintail_parser::ast::SetScope::Session,
+                // `extra_http_headers` is set for the database unless a scope is given (`SetScope::GLOBAL`)
+                default_scope: if setting.name == "extra_http_headers" {
+                    pintail_parser::ast::SetScope::Global
+                } else {
+                    pintail_parser::ast::SetScope::Session
+                },
                 on_set,
             })?;
         }
@@ -6329,7 +6393,11 @@ impl ClientContext {
                 if pintail_core::planner::binder::has_subquery(value) {
                     return Err(Error::new(ErrorKind::Binder, "SET value cannot contain subqueries"));
                 }
-                let bound = bind_constant_expression(&self.catalog(), value).map_err(|error| {
+                // the value can read the session, as `current_setting('extra_http_headers')` does
+                let catalog = self.catalog();
+                let mut binder = Binder::new(&catalog);
+                binder.session = Some(self.session_values());
+                let bound = binder.bind_value_expression(value).map_err(|error| {
                     if error
                         .message
                         .contains("was not found because the FROM clause is missing")

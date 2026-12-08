@@ -1,6 +1,7 @@
 //! `http://` files read with SQL (docs/OBJECT_STORAGE_DESIGN.md, 4c): Parquet with range requests, CSV and JSON
 //! whole, from a server of the test's own (`pintail_httpfs::test_server`); the `http_*` settings, which load httpfs as C++ autoloads it;
-//! C++'s errors for a missing file and for a `*` in a URL.
+//! C++'s errors for a missing file and for a `*` in a URL; over TLS, the certificate checks (`ca_cert_file`,
+//! `enable_curl_server_cert_verification`, a secret's `verify_ssl`).
 
 use pintail::Database;
 use pintail_httpfs::test_server::TestServer;
@@ -143,4 +144,253 @@ fn an_http_setting_loads_httpfs() {
     assert_eq!(text(&mut connection, "SELECT current_setting('http_timeout')"), "5");
     connection.query("RESET http_retries").unwrap();
     assert_eq!(text(&mut connection, "SELECT current_setting('http_retries')"), "3");
+}
+
+fn error(connection: &mut pintail::Connection, sql: &str) -> String {
+    connection
+        .query(sql)
+        .err()
+        .unwrap_or_else(|| panic!("{sql} ran"))
+        .to_string()
+}
+
+#[test]
+fn https_checks_certificates_as_the_settings_and_secrets_say() {
+    let server = TestServer::start_tls();
+    server.put("t.csv", b"i\n1\n2\n3\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let dir = std::env::temp_dir().join(format!("pintail-https-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pintail_httpfs::test_server::TEST_CA_PEM).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // an unknown issuer is an IO error that names SSL
+    let message = error(&mut connection, &query);
+    assert!(message.contains("IO Error") && message.contains("SSL"), "{message}");
+    // `ca_cert_file`: not NULL, made absolute, and trusted in place of the default roots
+    let message = error(&mut connection, "SET ca_cert_file = NULL");
+    assert!(
+        message.contains("NULL is not a valid option for ca_cert_file"),
+        "{message}"
+    );
+    connection.query("SET ca_cert_file = 'README.md'").unwrap();
+    let current = text(&mut connection, "SELECT current_setting('ca_cert_file')");
+    assert!(
+        std::path::Path::new(&current).is_absolute() && current.ends_with("/README.md"),
+        "{current}"
+    );
+    connection.query("SET ca_cert_file = ''").unwrap();
+    assert_eq!(text(&mut connection, "SELECT current_setting('ca_cert_file')"), "");
+    connection
+        .query(&format!("SET ca_cert_file = '{}'", ca.display()))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection.query("RESET ca_cert_file").unwrap();
+    assert!(connection.query(&query).is_err());
+    // `enable_curl_server_cert_verification = false`: any certificate
+    connection
+        .query("SET enable_curl_server_cert_verification = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection.query("RESET enable_curl_server_cert_verification").unwrap();
+    // an HTTP secret's `verify_ssl` overrides the setting, for the URLs in its scope
+    connection
+        .query(&format!(
+            "CREATE SECRET h (TYPE http, VERIFY_SSL false, SCOPE 'https://127.0.0.1:{}')",
+            server.port
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection
+        .query("SET enable_curl_server_cert_verification = false")
+        .unwrap();
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET h (TYPE http, VERIFY_SSL true, SCOPE 'https://127.0.0.1:{}')",
+            server.port
+        ))
+        .unwrap();
+    assert!(connection.query(&query).is_err());
+    connection.query("DROP SECRET h").unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_s3_secret_s_verify_ssl_reaches_its_requests() {
+    let server = TestServer::start_tls();
+    *server.behaviour.credentials.lock().unwrap() = Some(pintail_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let secret = |verify: bool| {
+        format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', URL_STYLE 'path', VERIFY_SSL {verify})",
+            server.port
+        )
+    };
+    let query = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+    connection.query(&secret(true)).unwrap();
+    let message = error(&mut connection, query);
+    assert!(message.contains("SSL"), "{message}");
+    connection.query(&secret(false)).unwrap();
+    assert_eq!(text(&mut connection, query), "9");
+}
+
+/// The headers of the requests `server` got since the last call with `method`, as the server saw them.
+fn take_requests(server: &TestServer, method: &str) -> Vec<Vec<(String, String)>> {
+    let mut requests = server.behaviour.requests.lock().unwrap();
+    let taken = requests
+        .iter()
+        .filter(|(m, _)| m == method)
+        .map(|(_, headers)| headers.clone())
+        .collect();
+    requests.clear();
+    taken
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+#[test]
+fn extra_http_headers_go_with_every_request() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("LOAD httpfs").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('extra_http_headers')::VARCHAR"),
+        "{}"
+    );
+    connection
+        .query("SET extra_http_headers = MAP {'X-Setting-One': 'one', 'X-Setting-Two': 'two'}")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    let heads = take_requests(&server, "HEAD");
+    assert!(!heads.is_empty());
+    for head in &heads {
+        assert_eq!(header(head, "x-setting-one"), Some("one"));
+    }
+    // the setting is the database's: another connection sends it too
+    let mut other = database.connect().unwrap();
+    connection
+        .query("SET extra_http_headers = MAP {'X-Setting-One': 'one', 'X-Setting-Two': 'two'}")
+        .unwrap();
+    assert_eq!(text(&mut other, &query), "3");
+    let gets = take_requests(&server, "GET");
+    assert!(!gets.is_empty());
+    for get in &gets {
+        assert_eq!(header(get, "x-setting-one"), Some("one"));
+        assert_eq!(header(get, "x-setting-two"), Some("two"));
+    }
+    // an HTTP secret's headers go over the setting's, a header at a time
+    connection
+        .query("CREATE SECRET h (TYPE http, EXTRA_HTTP_HEADERS MAP {'X-Setting-One': 'secret'})")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    for get in &take_requests(&server, "GET") {
+        assert_eq!(header(get, "x-setting-one"), Some("secret"));
+        assert_eq!(header(get, "x-setting-two"), Some("two"));
+    }
+    connection.query("DROP SECRET h").unwrap();
+    // SET replaces the map; map_concat adds to it
+    connection
+        .query("SET extra_http_headers = map_concat(current_setting('extra_http_headers'), MAP {'X-Setting-Three': 'three'})")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT current_setting('extra_http_headers')['X-Setting-One'] || current_setting('extra_http_headers')['X-Setting-Three']"
+        ),
+        "onethree"
+    );
+    // NULL is refused, as a whole and as a value, and a secret's NULL value fails its reads
+    let message = error(&mut connection, "SET extra_http_headers = NULL");
+    assert!(
+        message.contains("NULL is not a valid option for extra_http_headers"),
+        "{message}"
+    );
+    let message = error(&mut connection, "SET extra_http_headers = MAP {'X-Setting-Null': NULL}");
+    assert!(
+        message.contains("extra_http_headers value for \"X-Setting-Null\" must not be NULL"),
+        "{message}"
+    );
+    connection
+        .query("CREATE SECRET n (TYPE http, EXTRA_HTTP_HEADERS MAP {'X-Secret-Null': NULL})")
+        .unwrap();
+    let message = error(&mut connection, &query);
+    assert!(
+        message.contains("extra_http_headers value for \"X-Secret-Null\" must not be NULL"),
+        "{message}"
+    );
+}
+
+#[test]
+fn extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(pintail_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let secret = |headers: &str| {
+        format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'{headers})",
+            server.port
+        )
+    };
+    let query = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+    connection.query(&secret("")).unwrap();
+    connection
+        .query("SET extra_http_headers = MAP {'X-Amz-Meta-Layer': 'a  setting', 'X-Trace': 't'}")
+        .unwrap();
+    // the server checks the signature, which covers x-amz-meta-layer
+    assert_eq!(text(&mut connection, query), "9");
+    let gets = take_requests(&server, "GET");
+    assert!(!gets.is_empty());
+    for get in &gets {
+        assert_eq!(header(get, "x-amz-meta-layer"), Some("a  setting"));
+        assert_eq!(header(get, "x-trace"), Some("t"));
+        let authorization = header(get, "authorization").unwrap();
+        assert!(authorization.contains(";x-amz-meta-layer,"), "{authorization}");
+    }
+    // a secret's header of the same name but another case is two headers that differ only by case
+    connection
+        .query(&secret(", EXTRA_HTTP_HEADERS MAP {'x-amz-meta-layer': 'secret'}"))
+        .unwrap();
+    let message = error(&mut connection, query);
+    assert!(
+        message.contains("Configured S3 headers \"X-Amz-Meta-Layer\" and \"x-amz-meta-layer\" differ only by case"),
+        "{message}"
+    );
+    connection.query(&secret("")).unwrap();
+    // a header HTTPFS sets itself is refused, before any request
+    take_requests(&server, "GET");
+    connection
+        .query("SET extra_http_headers = MAP {'authorization': 'mine'}")
+        .unwrap();
+    let message = error(&mut connection, query);
+    assert!(
+        message.contains("Configured S3 header \"authorization\" conflicts with HTTPFS-owned header \"Authorization\""),
+        "{message}"
+    );
+    assert!(server.behaviour.requests.lock().unwrap().is_empty());
 }
