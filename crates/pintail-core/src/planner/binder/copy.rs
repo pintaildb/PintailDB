@@ -3448,7 +3448,7 @@ impl Binder<'_> {
         let mut files = Vec::new();
         for pattern in &patterns {
             self.check_file_access(pattern)?;
-            files.extend(file_system::glob(pattern));
+            files.extend(file_system::try_glob(pattern)?);
         }
         let content_type = if text { LogicalType::VARCHAR } else { LogicalType::BLOB };
         let mut names = ["filename", "content", "size", "last_modified"]

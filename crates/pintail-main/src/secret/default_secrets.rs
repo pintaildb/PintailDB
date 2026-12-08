@@ -74,6 +74,8 @@ pub fn default_secret_types() -> Vec<SecretType> {
     }];
     #[cfg(feature = "httpfs")]
     types.extend(super::s3_secrets::secret_types());
+    #[cfg(feature = "azure")]
+    types.extend(super::azure_secrets::secret_types());
     types
 }
 
@@ -111,6 +113,8 @@ pub fn default_secret_functions() -> Vec<CreateSecretFunction> {
     functions.extend(super::s3_secrets::secret_functions());
     #[cfg(feature = "aws")]
     functions.extend(super::aws_secrets::secret_functions());
+    #[cfg(feature = "azure")]
+    functions.extend(super::azure_secrets::secret_functions());
     functions
 }
 

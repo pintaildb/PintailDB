@@ -137,6 +137,8 @@ impl RemoteStats {
 pub struct SecretValues {
     pub name: String,
     pub secret_type: String,
+    /// `GetProvider`
+    pub provider: String,
     /// by key, lower case
     pub values: Vec<(String, Value)>,
 }

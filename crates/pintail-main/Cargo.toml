@@ -15,16 +15,19 @@ pintail-core.workspace = true
 pintail-httpfs = { workspace = true, optional = true }
 pintail-excel = { workspace = true, optional = true }
 pintail-aws = { workspace = true, optional = true }
+pintail-azure = { workspace = true, optional = true }
 parking_lot.workspace = true
 
 [features]
-default = ["httpfs", "excel", "aws"]
+default = ["httpfs", "excel", "aws", "azure"]
 # the http(s):// file system (the C++ baseline's httpfs extension, built in)
 httpfs = ["dep:pintail-httpfs"]
 # read_xlsx (the C++ baseline's excel extension, built in)
 excel = ["dep:pintail-excel"]
 # the credential_chain secret provider and load_aws_credentials (the C++ baseline's aws extension, built in)
 aws = ["httpfs", "dep:pintail-aws"]
+# the az://, azure:// and abfss:// file systems and the azure secret (the C++ baseline's azure extension, built in)
+azure = ["dep:pintail-azure"]
 
 [lints]
 workspace = true

@@ -78,6 +78,8 @@ pub enum Method {
     Put,
     Post,
     Delete,
+    /// ADLS Gen2's append and flush (pintail-azure)
+    Patch,
 }
 
 impl Method {
@@ -89,6 +91,7 @@ impl Method {
             Method::Put => "PUT",
             Method::Post => "POST",
             Method::Delete => "DELETE",
+            Method::Patch => "PATCH",
         }
     }
 
@@ -107,6 +110,8 @@ pub struct Response {
     pub body: Bytes,
     /// The URL that answered, after redirects.
     pub url: String,
+    /// The reason phrase of the status line, as the server sent it (Azure's errors quote it)
+    pub reason: String,
 }
 
 impl Response {
@@ -368,7 +373,7 @@ async fn attempt(
     headers: &[(String, String)],
     body: &Bytes,
     params: &HttpParams,
-) -> Result<(u16, Vec<(String, String)>, Bytes), RequestError> {
+) -> Result<(u16, String, Vec<(String, String)>, Bytes), RequestError> {
     let mut sender = connect(target, params).await?;
     let mut request = hyper::Request::builder()
         .method(match method {
@@ -377,6 +382,7 @@ async fn attempt(
             Method::Put => hyper::Method::PUT,
             Method::Post => hyper::Method::POST,
             Method::Delete => hyper::Method::DELETE,
+            Method::Patch => hyper::Method::PATCH,
         })
         .uri(target.path_and_query.as_str())
         .header(
@@ -401,6 +407,13 @@ async fn attempt(
         .await
         .map_err(|error| RequestError(format!("Failed to read connection ({error})")))?;
     let status = response.status().as_u16();
+    // hyper keeps a reason phrase only where it is not the status's own
+    let reason = response
+        .extensions()
+        .get::<hyper::ext::ReasonPhrase>()
+        .map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned())
+        .or_else(|| response.status().canonical_reason().map(str::to_string))
+        .unwrap_or_default();
     let headers = response
         .headers()
         .iter()
@@ -425,7 +438,7 @@ async fn attempt(
             .or_default()
             .push(sender);
     }
-    Ok((status, headers, body))
+    Ok((status, reason, headers, body))
 }
 
 /// `HTTPUtil::Request`: `method` of `url`, with redirects followed and retries, waited for on this thread.
@@ -498,7 +511,7 @@ async fn follow_redirects(
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let target = Target::parse(&url)?;
-        let (status, response_headers, body) = tokio::time::timeout(
+        let (status, reason, response_headers, body) = tokio::time::timeout(
             Duration::from_secs(params.timeout.max(1)),
             attempt(method, &target, headers, body, params),
         )
@@ -525,6 +538,7 @@ async fn follow_redirects(
                     headers: response_headers,
                     body,
                     url,
+                    reason,
                 });
             }
         }
@@ -543,6 +557,7 @@ mod tests {
             headers: Vec::new(),
             body: Bytes::from(body.to_string()),
             url: String::new(),
+            reason: String::new(),
         };
         let timeout = "<Error><Code>RequestTimeout</Code><Message>m</Message></Error>";
         assert!(is_s3_request_timeout(&response(400, timeout)));

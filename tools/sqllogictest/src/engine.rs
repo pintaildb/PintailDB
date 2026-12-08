@@ -173,7 +173,7 @@ impl Connection for PintailConnection {
     fn load_extension(&mut self, name: &str) -> bool {
         // what pintail has compiled in; ICU changes the database once loaded, as `LOAD icu` does
         match name {
-            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" => true,
+            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" | "azure" => true,
             "icu" => self.query("LOAD icu").is_ok(),
             // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
             "httpfs" => self.query("LOAD httpfs").is_ok(),

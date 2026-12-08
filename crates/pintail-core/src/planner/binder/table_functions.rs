@@ -418,7 +418,7 @@ impl Binder<'_> {
                 for pattern in &patterns {
                     self.check_file_access(pattern)?;
                     files.extend(
-                        crate::execution::file_system::glob(pattern)
+                        crate::execution::file_system::try_glob(pattern)?
                             .iter()
                             .map(|file| format!("'{}'", file.replace('\'', "''"))),
                     );

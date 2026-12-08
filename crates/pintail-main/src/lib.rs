@@ -416,6 +416,7 @@ fn secret_values(
             return Ok(Some(pintail_common::file_system::SecretValues {
                 name: secret.name.clone(),
                 secret_type: secret.secret_type.clone(),
+                provider: secret.provider.clone(),
                 values: secret
                     .map
                     .iter()
@@ -456,7 +457,8 @@ fn block_prefetch_mode(value: Option<Value>) -> pintail_core::storage::buffer_po
         .unwrap_or_default()
 }
 
-/// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
+/// `VirtualFileSystem` of a new database: the local files, with the `httpfs` feature `http(s)://` and S3 ones, and
+/// with the `azure` feature `az://`, `azure://` and `abfss://` ones.
 fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     let file_system = pintail_common::file_system::VirtualFileSystem::new();
     #[cfg(feature = "httpfs")]
@@ -467,6 +469,15 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
         file_system
             .register(Arc::new(pintail_httpfs::S3FileSystem))
             .expect("a new file system has no S3 file system yet");
+    }
+    #[cfg(feature = "azure")]
+    {
+        file_system
+            .register(Arc::new(pintail_azure::AzureBlobFileSystem))
+            .expect("a new file system has no Azure blob file system yet");
+        file_system
+            .register(Arc::new(pintail_azure::AzureDfsFileSystem))
+            .expect("a new file system has no Azure DFS file system yet");
     }
     Arc::new(file_system)
 }
@@ -2539,6 +2550,8 @@ impl ClientContext {
         let names = pintail_httpfs::SETTINGS.iter().map(|setting| setting.name);
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
+        #[cfg(feature = "azure")]
+        let names = names.chain(pintail_azure::SETTINGS.iter().map(|setting| setting.name));
         SettingsOpener {
             settings: names
                 .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
@@ -2691,6 +2704,43 @@ impl ClientContext {
             pintail_parser::ast::SetScope::Session,
         ))?;
         self.home.secrets.load_aws_default_storage();
+        Ok(())
+    }
+
+    /// `LoadInternal` of the azure extension: its settings, once per database. Its file systems and secret type are
+    /// there from the start, as C++ autoloads the extension at the first `az://` path or `TYPE azure` secret.
+    #[cfg(feature = "azure")]
+    fn load_azure(&self) -> Result<()> {
+        if self.lookup_setting("azure_endpoint").is_some() {
+            return Ok(());
+        }
+        for setting in pintail_azure::SETTINGS {
+            let ty = match setting.ty {
+                "BOOLEAN" => LogicalType::BOOLEAN,
+                "INTEGER" => LogicalType::INTEGER,
+                "BIGINT" => LogicalType::BIGINT,
+                "UBIGINT" => LogicalType::UBIGINT,
+                _ => LogicalType::VARCHAR,
+            };
+            let default_value = match pintail_azure::setting_default(setting) {
+                None => Value::null(ty.clone()),
+                Some(text) => match setting.ty {
+                    "BOOLEAN" => Value::boolean(text == "true"),
+                    "INTEGER" => Value::integer(text.parse().unwrap_or(0)),
+                    "BIGINT" => Value::bigint(text.parse().unwrap_or(0)),
+                    "UBIGINT" => Value::ubigint(text.parse().unwrap_or(0)),
+                    _ => Value::varchar(text),
+                },
+            };
+            self.add_extension_option(settings::ExtensionOption {
+                name: setting.name.to_string(),
+                description: setting.description.to_string(),
+                ty,
+                default_value,
+                default_scope: pintail_parser::ast::SetScope::Session,
+                on_set: None,
+            })?;
+        }
         Ok(())
     }
 
@@ -6346,6 +6396,15 @@ impl ClientContext {
         {
             self.load_httpfs()?;
         }
+        #[cfg(feature = "azure")]
+        if let Statement::SetVariable { name, scope, .. } | Statement::ResetVariable { name, scope } = statement
+            && *scope != pintail_parser::ast::SetScope::Variable
+            && pintail_azure::SETTINGS
+                .iter()
+                .any(|setting| setting.name.eq_ignore_ascii_case(name))
+        {
+            self.load_azure()?;
+        }
         match statement {
             Statement::Export { database, info } => return self.export_database(database, info),
             // statistics here are made when they are needed, and in-memory tables have nothing to
@@ -7008,6 +7067,19 @@ impl ClientContext {
             {
                 if info.load_type == pintail_parser::ast::LoadType::Load {
                     self.load_aws()?;
+                }
+                return Ok(Self::success());
+            }
+            // azure is compiled in; loading it adds its settings
+            #[cfg(feature = "azure")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("azure") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_azure()?;
                 }
                 return Ok(Self::success());
             }
