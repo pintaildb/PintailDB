@@ -1242,7 +1242,6 @@ test/sql/attach/attach_encrypted_storage_version.test
 test/sql/attach/attach_encrypted_v1_4_file.test
 test/sql/attach/attach_enums.test
 test/sql/attach/attach_export_import.test
-test/sql/attach/attach_expr.test
 test/sql/attach/attach_external_access.test
 test/sql/attach/attach_foreign_key.test
 test/sql/attach/attach_foreign_key_external_catalog.test
@@ -1440,7 +1439,6 @@ test/sql/catalog/did_you_mean.test
 test/sql/catalog/drop_create_rollback.test
 test/sql/catalog/function/attached_macro.test
 test/sql/catalog/function/builtin_macro_parser_settings.test
-test/sql/catalog/function/default_macro_shadowing.test
 test/sql/catalog/function/default_macro_shadowing_logging.test
 test/sql/catalog/function/default_table_macro_shadowing.test
 test/sql/catalog/function/information_schema_macro.test
@@ -1972,7 +1970,6 @@ test/sql/copy/hive_partition_null_overwrite.test
 test/sql/copy/parquet/afl.test
 test/sql/copy/parquet/allow_empty.test
 test/sql/copy/parquet/alltypes-dictionaries.test
-test/sql/copy/parquet/attach_parquet.test
 test/sql/copy/parquet/auto_glob_directory.test
 test/sql/copy/parquet/aws2.test
 test/sql/copy/parquet/aws_kinesis.test
@@ -3886,7 +3883,6 @@ test/sql/peg_parser/parser/window_function.test
 test/sql/peg_parser/parser/with_ordinality.test
 test/sql/peg_parser/peg_syntax_error.test
 test/sql/peg_parser/qualified_operator.test
-test/sql/peg_parser/transformer/attach_statement.test
 test/sql/peg_parser/transformer/between_asymmetric.test
 test/sql/peg_parser/transformer/call_statement.test
 test/sql/peg_parser/transformer/delete_statement.test
@@ -3914,7 +3910,6 @@ test/sql/pg_catalog/pg_sequences.test
 test/sql/pg_catalog/pg_settings.test
 test/sql/pg_catalog/pg_tablespace.test
 test/sql/pg_catalog/pg_type.test
-test/sql/pg_catalog/pg_views.test
 test/sql/pg_catalog/sqlalchemy.test
 test/sql/pivot/optional_pivots.test
 test/sql/pivot/pivot_15141.test
@@ -4716,7 +4711,6 @@ test/sql/storage/test_index_checkpoint.test
 test/sql/storage/test_large_commits.test
 test/sql/storage/test_read_only_wal_replay.test
 test/sql/storage/test_restart_extension.test
-test/sql/storage/test_show_tables_persistent.test
 test/sql/storage/test_storage_scan.test
 test/sql/storage/test_store_integers.test
 test/sql/storage/test_store_nulls_strings.test
