@@ -1132,8 +1132,13 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
 - [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), and inet (the INET type, its casts,
+  `host`, `family`, `netmask`, `network`, `broadcast`, `+`/`-`, `<<=`/`>>=`, `html_escape`/`html_unescape`) as
+  `pintail-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
+  `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
+  (`pintail_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
+  overloads of the built-in operators that a call with an INET argument binds among.
 
 ## After v1: the C++ scheduler
 

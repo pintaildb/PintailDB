@@ -1460,7 +1460,8 @@ fn unimplemented_cast(source: &LogicalType, target: &LogicalType) -> Error {
 
 /// Whether [`cast_vector`] can cast `source` to `target`.
 pub fn has_cast(source: &LogicalType, target: &LogicalType) -> bool {
-    (target.id() == LogicalTypeId::Variant && contains_type(source))
+    extension_text_cast(source, target).is_some()
+        || (target.id() == LogicalTypeId::Variant && contains_type(source))
         || source == target
         || source.id() == LogicalTypeId::SqlNull
         // a parameter of a statement being prepared, which a cast gives its type instead
@@ -1533,6 +1534,22 @@ fn enum_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMode)
     Ok(())
 }
 
+/// The cast between VARCHAR and a type an extension added (`MapCastInfo` of the casts it registered): the text
+/// casts of the extension's type, and whether the cast is to VARCHAR.
+fn extension_text_cast(
+    from: &LogicalType,
+    to: &LogicalType,
+) -> Option<(std::sync::Arc<dyn pintail_common::types::ExtensionTypeText>, bool)> {
+    let plain_varchar = |ty: &LogicalType| ty.id() == LogicalTypeId::Varchar && ty.alias().is_none();
+    if plain_varchar(to) {
+        return pintail_common::types::extension_type_text(from).map(|text| (text, true));
+    }
+    if plain_varchar(from) {
+        return pintail_common::types::extension_type_text(to).map(|text| (text, false));
+    }
+    None
+}
+
 /// Casts `source` (of `count` rows) into `result`, whose type is the target type.
 pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: CastMode) -> Result<()> {
     let (from, to) = (source.logical_type().clone(), result.logical_type().clone());
@@ -1559,6 +1576,14 @@ pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: Cas
         }
         *result = Vector::constant_null(to);
         return Ok(());
+    }
+    // the casts an extension registered for its type
+    if let Some((text, to_varchar)) = extension_text_cast(&from, &to) {
+        return if to_varchar {
+            text.to_varchar(source, result, count)
+        } else {
+            text.from_varchar(source, result, count, mode == CastMode::Try)
+        };
     }
     // with ICU loaded, TIMESTAMPTZ meets the types without a zone in the session's time zone
     if let Some(zone) = super::icu::current()

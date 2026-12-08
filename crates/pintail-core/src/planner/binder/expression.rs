@@ -2877,6 +2877,14 @@ impl Binder<'_> {
                     .iter()
                     .map(|a| self.bind_expression(&a.expr))
                     .collect::<Result<Vec<_>>>()?;
+                // `ExtensionLoader::AddFunctionOverload`: the overloads an extension added to a built-in function,
+                // which take the types it registered (INET + HUGEINT); a call with an argument of such a type
+                // binds among them
+                if let Some(user) = self.user_scalar(&set.name)
+                    && children.iter().any(|child| self.is_user_type(&child.return_type))
+                {
+                    return self.bind_user_scalar_call(&user, children, function.is_operator);
+                }
                 match (set.name.as_str(), children.as_slice()) {
                     ("typeof", [child]) if child.return_type.id() != LogicalTypeId::Unknown => {
                         BoundExpr::constant(typeof_constant(&child.return_type))
