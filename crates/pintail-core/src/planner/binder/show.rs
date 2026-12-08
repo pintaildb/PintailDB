@@ -1822,6 +1822,16 @@ impl Binder<'_> {
             }
         }
         let entries = self.listed_entries();
+        // the default views of the system catalog, with the oids `pintaildb_views()` gives them after the entries
+        let default_views: Vec<(&str, String, i64)> = if entry_name == "view_name" {
+            crate::catalog::defaults::default_view_entries()
+                .iter()
+                .zip(1001 + entries.len() as i64..)
+                .map(|(view, oid)| (view.schema.as_str(), view.name.clone(), oid))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let schemas = self
             .listed_schemas()
             .into_iter()
@@ -1830,6 +1840,12 @@ impl Binder<'_> {
                     .iter()
                     .filter(|entry| entry.schema_oid == listed.oid)
                     .map(|entry| (entry.entry.name().to_string(), entry.oid))
+                    .chain(
+                        default_views
+                            .iter()
+                            .filter(|(schema, _, _)| listed.database == "system" && listed.display == *schema)
+                            .map(|(_, name, oid)| (name.clone(), *oid)),
+                    )
                     .collect(),
                 database: listed.database,
                 database_oid: listed.database_oid,
