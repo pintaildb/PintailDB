@@ -440,11 +440,14 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     Arc::new(file_system)
 }
 
-/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`.
+/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, and
+/// with the `encodings` feature `pintaildb_encodings()` (and the encodings, for the CSV reader).
 fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
     pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    #[cfg(feature = "encodings")]
+    pintail_encodings::register(&functions).expect("a new database has no pintaildb_encodings yet");
     Arc::new(functions)
 }
 
@@ -6849,6 +6852,7 @@ impl ClientContext {
                 ) && ["parquet", "json", "tpch", "tpcds"]
                     .iter()
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
+                    .chain(cfg!(feature = "encodings").then_some(&"encodings"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
