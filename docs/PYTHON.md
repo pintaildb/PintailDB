@@ -165,6 +165,12 @@ The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`
 
 A relation can be saved with `rel.create("table")`, `rel.insert_into("table")`, or `rel.create_view("name")`.
 
+A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. The
+relation's query is read in its place, with the Python objects it read when it was made, so a name reused later
+(`rel = con.sql("SELECT ... FROM rel")`) still means what it meant then. The relation must be of the same database: one
+made on `con` or on one of its cursors. A relation of another database, or of a closed connection, raises
+`InvalidInputException`.
+
 ## Loading data
 
 A file is read with SQL (`FROM 'data/*.parquet'`) or a relation (`con.read_parquet(...)`). For rows already in Python,
