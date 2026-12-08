@@ -357,7 +357,7 @@ pub fn record_batches(result: &QueryResult, batch_rows: usize) -> Result<Vec<Rec
     let batch_rows = batch_rows.max(1);
     let mut batches = Vec::new();
     for chunk in result.collection.chunks() {
-        let batch = chunk_batch(&mut chunk.clone(), &schema, &result.types)?;
+        let batch = chunk_batch(&mut chunk?.into_owned(), &schema, &result.types)?;
         let mut start = 0;
         while start < batch.num_rows() {
             let rows = batch_rows.min(batch.num_rows() - start);
@@ -697,6 +697,7 @@ mod tests {
         let mut batches = Vec::new();
         let mut start = 0;
         for chunk in result.collection.chunks() {
+            let chunk = chunk.unwrap();
             let rows = start..start + chunk.len();
             let columns = result
                 .types
@@ -773,7 +774,7 @@ mod tests {
         let result = connection
             .query("SELECT gen_random_uuid() AS u, 12345678901234567890123456789012345678901234::BIGNUM AS b")
             .unwrap();
-        let chunk = result.collection.chunks().next().unwrap();
+        let chunk = result.collection.chunks().next().unwrap().unwrap();
         for (index, ty) in result.types.iter().enumerate() {
             assert_eq!(arrow_type(ty), DataType::Utf8);
             // the path `column_array` takes for them, not the values
@@ -791,7 +792,7 @@ mod tests {
         let mut connection = database.connect().unwrap();
         let result = connection.query(EVERY_TYPE).unwrap();
         let schema = Arc::new(arrow_schema(&result));
-        let mut chunk = result.collection.chunks().next().unwrap().clone();
+        let mut chunk = result.collection.chunks().next().unwrap().unwrap().into_owned();
         let rows = chunk.len();
         // every third row, backwards: the children of the lists are gathered, not read in place
         let picked: Vec<u32> = (0..rows as u32).rev().step_by(3).collect();

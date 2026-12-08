@@ -74,7 +74,7 @@ fn fuzz(fixture: &str, seed: u64, rounds: usize) {
                     |result| {
                         (0..result.row_count())
                             .map(|row| {
-                                let values = result.collection.row(row);
+                                let values = result.collection.row(row).unwrap();
                                 let schema = values[0].try_to_string().unwrap_or_default();
                                 let name = values[1].try_to_string().unwrap_or_default();
                                 format!("\"{schema}\".\"{name}\"")

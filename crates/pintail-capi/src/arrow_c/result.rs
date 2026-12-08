@@ -67,7 +67,7 @@ impl ArrowResult {
         let mut pieces: Vec<ArrayRef> = Vec::new();
         let mut rows = 0;
         while rows < STANDARD_VECTOR_SIZE && self.next_chunk < collection.chunk_count() {
-            let chunk = collection.chunk(self.next_chunk);
+            let chunk = collection.chunk(self.next_chunk)?;
             let available = chunk.len().saturating_sub(self.next_row);
             if available == 0 {
                 self.next_chunk += 1;
@@ -76,7 +76,7 @@ impl ArrowResult {
             }
             let count = available.min(STANDARD_VECTOR_SIZE - rows);
             let piece = if self.next_row == 0 && count == chunk.len() {
-                export::chunk_array(chunk, &self.options)?
+                export::chunk_array(&chunk, &self.options)?
             } else {
                 export::chunk_array(&chunk.range(self.next_row, count), &self.options)?
             };

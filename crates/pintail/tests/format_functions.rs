@@ -6,7 +6,7 @@ use pintail::Database;
 fn text(sql: &str) -> String {
     let mut connection = Database::open_in_memory().unwrap().connect().unwrap();
     let result = connection.query(sql).unwrap();
-    result.collection.row(0)[0].try_to_string().unwrap()
+    result.collection.row(0).unwrap()[0].try_to_string().unwrap()
 }
 
 #[test]
@@ -39,7 +39,7 @@ fn a_float_parameter_widens_as_well() {
     connection.query("PREPARE p AS SELECT format('{}', ?)").unwrap();
     let result = connection.query("EXECUTE p(0.1::FLOAT)").unwrap();
     assert_eq!(
-        result.collection.row(0)[0].try_to_string().unwrap(),
+        result.collection.row(0).unwrap()[0].try_to_string().unwrap(),
         "0.10000000149011612"
     );
 }

@@ -129,7 +129,7 @@ fn run(connection: &mut Connection, sql: &str) -> Result<Vec<Vec<String>>> {
     let result = connection.query(sql)?;
     let (rows, columns) = (result.collection.len(), result.names.len());
     let text = |row, column| {
-        let value = result.collection.get_value(column, row);
+        let value = result.collection.get_value(column, row).unwrap();
         if value.is_null() {
             String::new()
         } else {

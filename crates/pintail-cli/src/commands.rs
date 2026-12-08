@@ -1179,13 +1179,12 @@ fn run_list_query(shell: &mut Shell, query: &str) -> CommandResult {
 }
 
 fn render_last(shell: &mut Shell, _: &[String]) -> CommandResult {
-    let Some(result) = shell.last_result.take() else {
+    let Some(result) = shell.last_result.lock().ok().and_then(|last| last.clone()) else {
         shell.eprint("No result to render\n");
         return CommandResult::Fail;
     };
     let mode = shell.mode;
     shell.render_result(mode, &result, true);
-    shell.last_result = Some(result);
     CommandResult::Success
 }
 
@@ -1310,7 +1309,9 @@ fn open_database(shell: &mut Shell, args: &[String]) -> CommandResult {
     // close the current database first, so the file is free to open again
     shell.conn = None;
     shell.db = None;
-    shell.last_result = None;
+    if let Ok(mut last) = shell.last_result.lock() {
+        *last = None;
+    }
     shell.db_filename = file.clone();
     shell.read_only = read_only;
     if let Err(error) = shell.open_db() {

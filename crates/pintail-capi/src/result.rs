@@ -89,7 +89,7 @@ pub(crate) fn translate(
     let mut data = Box::new(match result {
         Ok(result) => {
             let chunks = (0..result.collection.chunk_count())
-                .filter(|&i| !result.collection.chunk(i).is_empty())
+                .filter(|&i| result.collection.chunk_rows(i) > 0)
                 .collect();
             ResultData {
                 names: result.names.iter().map(|name| c_string(name)).collect(),
@@ -167,6 +167,8 @@ fn write_values<S: NativeType, D: Copy>(
 ) {
     let mut row = 0;
     for chunk in result.collection.chunks() {
+        // a chunk in a temporary file that can't be read leaves its rows zeroed
+        let Ok(chunk) = chunk else { return };
         let unified = chunk.column(column).to_unified(chunk.len());
         let data = unified.data::<S>();
         for i in 0..chunk.len() {
@@ -190,6 +192,8 @@ fn write_strings<D: Copy>(
 ) {
     let mut row = 0;
     for chunk in result.collection.chunks() {
+        // a chunk in a temporary file that can't be read leaves its rows zeroed
+        let Ok(chunk) = chunk else { return };
         let unified = chunk.column(column).to_unified(chunk.len());
         for i in 0..chunk.len() {
             target[row] = if unified.is_valid(i) {
@@ -221,6 +225,7 @@ fn translate_column(result: &QueryResult, column: &mut pintaildb_column, col: us
     }
     let mut row = 0;
     for chunk in result.collection.chunks() {
+        let Ok(chunk) = chunk else { return false };
         let unified = chunk.column(col).to_unified(chunk.len());
         for i in 0..chunk.len() {
             nullmask[row] = !unified.is_valid(i);
@@ -535,7 +540,10 @@ fn chunk_handle(data: &ResultData, index: usize) -> pintaildb_data_chunk {
     let Some(result) = &data.result else {
         return std::ptr::null_mut();
     };
-    let mut chunk = result.collection.chunk(index).clone();
+    let Ok(chunk) = result.collection.chunk(index) else {
+        return std::ptr::null_mut();
+    };
+    let mut chunk = chunk.into_owned();
     prepare_chunk(&mut chunk);
     ffi::into_handle(chunk)
 }

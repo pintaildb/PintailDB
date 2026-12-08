@@ -12,7 +12,7 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
     let result = connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     let mut rows: Vec<String> = (0..result.row_count())
         .map(|row| {
-            let values = result.collection.row(row);
+            let values = result.collection.row(row).unwrap();
             let fields: Vec<String> = values.iter().map(|v| v.try_to_string().unwrap_or_default()).collect();
             fields.join("|")
         })

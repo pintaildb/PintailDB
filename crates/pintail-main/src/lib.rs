@@ -34,6 +34,7 @@ use pintail_core::catalog::{DatabaseList, DatabaseListing};
 use pintail_core::execution::alter::{execute_alter, execute_create_index};
 use pintail_core::execution::expression_executor::evaluate_scalar;
 use pintail_core::execution::physical::PhysicalResultCollector;
+pub use pintail_core::execution::result_collection::ResultCollection;
 use pintail_core::execution::result_stream::{ResultSender, StreamItem, result_stream};
 use pintail_core::execution::{create_plan, execute_plan_with};
 use pintail_core::optimizer::join_order::estimate_plan;
@@ -1970,8 +1971,9 @@ fn error_as_json(error: &Error) -> Error {
 pub struct MaterializedQueryResult {
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
-    pub collection: ColumnDataCollection,
-    /// what the rows take of `memory_limit` (COLUMN_DATA) while the result is kept
+    /// the rows, in memory and, past what `memory_limit` let the query keep there, in temporary files
+    pub collection: ResultCollection,
+    /// what the rows in memory take of `memory_limit` (COLUMN_DATA) while the result is kept
     memory: Option<storage::buffer_pool::Offloadable>,
 }
 
@@ -1980,11 +1982,7 @@ impl MaterializedQueryResult {
     /// of the buffer manager, which it writes to a temporary file when the pool needs room
     /// ([`storage::buffer_pool::Offloadable`]).
     fn count_memory(&mut self, pool: &Arc<storage::buffer_pool::BufferPool>) {
-        let bytes: usize = self
-            .collection
-            .chunks()
-            .map(pintail_core::execution::temporary::estimated_bytes)
-            .sum();
+        let bytes = self.collection.memory_bytes();
         // less than a block goes uncounted, as clients that stream a result (the CLI) keep no more than that
         if bytes < storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE as usize {
             return;
@@ -2004,8 +2002,15 @@ impl MaterializedQueryResult {
         self.types.len()
     }
 
-    /// The value at `column`, `row` (`GetValue`).
+    /// The value at `column`, `row` (`GetValue`). A row in a temporary file that can't be read gives NULL; use
+    /// [`Self::try_value`] to see why.
     pub fn value(&self, column: usize, row: usize) -> Value {
+        self.try_value(column, row)
+            .unwrap_or_else(|_| Value::null(self.types[column].clone()))
+    }
+
+    /// The value at `column`, `row`, or the error of reading it from a temporary file.
+    pub fn try_value(&self, column: usize, row: usize) -> Result<Value> {
         self.collection.get_value(column, row)
     }
 }
@@ -3123,11 +3128,13 @@ impl ClientContext {
                 names: result.names,
                 types: result.types,
             })?;
-            let collection = &result.collection;
-            (0..collection.chunk_count())
-                .map(|index| collection.chunk(index))
-                .filter(|chunk| !chunk.is_empty())
-                .try_for_each(|chunk| on_item(StreamItem::Chunk(chunk.clone())))
+            result.collection.chunks().try_for_each(|chunk| {
+                let chunk = chunk?;
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                on_item(StreamItem::Chunk(chunk.into_owned()))
+            })
         })
     }
 
@@ -3304,7 +3311,7 @@ impl ClientContext {
             memory: None,
             names: Vec::new(),
             types: Vec::new(),
-            collection: ColumnDataCollection::new(Vec::new()),
+            collection: ResultCollection::new(Vec::new()),
         };
         self.current_query = sql.to_string();
         let last = statements.len().saturating_sub(1);
@@ -5760,7 +5767,7 @@ impl ClientContext {
             memory: None,
             names: vec!["explain_key".to_string(), "explain_value".to_string()],
             types,
-            collection,
+            collection: collection.into(),
         })
     }
 
@@ -6049,7 +6056,7 @@ impl ClientContext {
             memory: None,
             names,
             types,
-            collection,
+            collection: collection.into(),
         })
     }
 
@@ -7052,12 +7059,12 @@ impl ClientContext {
             .next();
             self.pending_profile = Some((phases, root));
         }
-        let collection = collector.result.into_inner();
+        let collection = collector.take_result()?;
         // the result has the statement's types, which a collector of e.g. CREATE TABLE lacks
         let collection = if collection.types() == bound.types.as_slice() {
             collection
         } else {
-            ColumnDataCollection::new(bound.types.clone())
+            ResultCollection::new(bound.types.clone())
         };
         Ok(MaterializedQueryResult {
             memory: None,
@@ -7738,7 +7745,7 @@ impl ClientContext {
             memory: None,
             names: vec!["Success".to_string()],
             types: vec![LogicalType::BOOLEAN],
-            collection: ColumnDataCollection::new(vec![LogicalType::BOOLEAN]),
+            collection: ResultCollection::new(vec![LogicalType::BOOLEAN]),
         }
     }
 }

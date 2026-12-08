@@ -321,7 +321,7 @@ impl ClientContext {
             memory: None,
             names: vec!["Success".to_string()],
             types,
-            collection,
+            collection: collection.into(),
         })
     }
 
