@@ -25,6 +25,7 @@ use std::path::{Path as FilePath, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
+mod chain;
 pub mod explore;
 mod format;
 pub mod kernel;
@@ -365,6 +366,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
     let api = Router::new()
         .route("/info", get(info))
         .route("/run", post(run_sql))
+        .route("/run-notebook", post(run_notebook))
         .route("/results/{id}", get(next_page))
         .route("/results/{id}", delete(close_result))
         .route("/cancel", post(cancel))
@@ -1003,74 +1005,176 @@ async fn run_sql(State(app): State<Arc<App>>, Json(request): Json<RunRequest>) -
     let ran = {
         let sql = sql.clone();
         tokio::task::spawn_blocking(move || {
-            let names: Vec<&str> = request.params.iter().map(|p| p.name.as_str()).collect();
-            let rewritten = params::rewrite(&sql, &names);
-            let sql = rewritten.text.as_str();
-            // whether the rows are a query's, which can be charted, exported and planned again, or a statement's
-            // (`Count`, `Success`)
-            let last = explore::last_statement(&worker.database, sql).ok();
-            let query = last.as_deref().is_some_and(explore::is_query);
-            // a named cell whose last statement is a query makes its view too; another runs as it is
-            let script = match (&request.view, &last) {
-                (Some(name), Some(last)) if query => named::Script::new(sql, last, name, request.forget.as_deref()),
-                (None, _) => request
-                    .forget
-                    .as_deref()
-                    .and_then(|old| named::Script::forgetting(sql, old)),
-                _ => None,
+            let cell = CellRun {
+                sql: &sql,
+                view: request.view.as_deref(),
+                forget: request.forget.as_deref(),
+                params: &request.params,
+                setup: &setup,
+                rows,
+                run: request.run.as_deref(),
             };
-            let viewed = script.is_some() && request.view.is_some();
-            // the inputs first, when there are any; then the cell, as a script that knows where its parts came from
-            let script = match script {
-                _ if setup.is_empty() => script,
-                script => {
-                    let mut script = script.unwrap_or_else(|| named::Script::plain(sql));
-                    script.prepend(&setup);
-                    Some(script)
-                }
-            };
-            let text = script.as_ref().map_or(sql, |s| s.text.as_str());
-            match worker.kernel.run_as(text, rows, request.run.as_deref()) {
-                Ok(page) => Ok((page, query, viewed)),
-                Err(failure) => Err((failure, script.map(|s| Box::new((s, rewritten))))),
-            }
+            run_cell(&worker, &cell)
         })
         .await
     };
     match ran {
-        Ok(Ok((page, query, viewed))) => {
-            let mut response = arrow_response(&page);
+        Ok(Ok(ran)) => {
+            let mut response = arrow_response(&ran.page);
             let headers = response.headers_mut();
             headers.insert(
                 "x-query",
-                HeaderValue::from_static(if query { "true" } else { "false" }),
+                HeaderValue::from_static(if ran.query { "true" } else { "false" }),
             );
-            if viewed && let Some(Ok(name)) = view.as_deref().map(HeaderValue::from_str) {
+            if ran.viewed
+                && let Some(Ok(name)) = view.as_deref().map(HeaderValue::from_str)
+            {
                 headers.insert("x-view", name);
             }
             response
         }
-        Ok(Err((Failure::Sql(e), Some(found)))) => {
-            let (script, rewritten) = *found;
-            let located = location::locate(&e.message, &script.text)
-                .map(|l| script.locate_in_cell(l, &rewritten.text))
-                .map(|l| {
-                    let (offset, length) = rewritten.to_cell(l.offset, l.length);
-                    let (line, column) = location::line_and_column(&sql, offset);
-                    location::Located {
-                        message: l.message,
-                        line,
-                        column,
-                        offset,
-                        length,
-                    }
-                });
-            // a place only in the script (no place in the cell) isn't shown: its lines are the script's
-            let shown = located.is_some().then_some(sql.as_str());
-            sql_error_at(&e, located, shown)
-        }
-        Ok(Err((failure, _))) => failure_response(Ok(Err(failure)), Some(&sql)),
+        Ok(Err(CellFailure {
+            failure: Failure::Sql(e),
+            located,
+            in_cell,
+        })) => sql_error_at(&e, located, in_cell.then_some(sql.as_str())),
+        Ok(Err(CellFailure { failure, .. })) => failure_response(Ok(Err(failure)), Some(&sql)),
         Err(e) => failure_response(Err(e), Some(&sql)),
+    }
+}
+
+/// A cell to run: its SQL, its name, and the notebook's inputs.
+pub(crate) struct CellRun<'a> {
+    pub sql: &'a str,
+    /// the cell's name: its last statement, a query, is kept as a temporary view of that name too ([`named`])
+    pub view: Option<&'a str>,
+    /// the view an earlier name of the cell made, dropped first
+    pub forget: Option<&'a str>,
+    /// the notebook's inputs, which the cell's `$name`s read ([`params`])
+    pub params: &'a [params::Param],
+    /// the statements that set them ([`params::setup`])
+    pub setup: &'a str,
+    pub rows: usize,
+    /// the page's name for the run, to stop it by
+    pub run: Option<&'a str>,
+}
+
+/// What [`run_cell`] ran: the first rows, whether they are a query's, and whether the cell's view was made.
+pub(crate) struct Ran {
+    pub page: Page,
+    pub query: bool,
+    pub viewed: bool,
+}
+
+/// Why [`run_cell`] failed, and for an engine error where it is in the cell as written.
+pub(crate) struct CellFailure {
+    pub failure: Failure,
+    pub located: Option<location::Located>,
+    /// whether the error's lines are the cell's (else they are SQL the cell didn't write, and are left out)
+    pub in_cell: bool,
+}
+
+/// Runs a cell on the kernel (call it off the async threads): its inputs set first, `$name`s read from them, and its
+/// last statement kept as its view when it is named.
+pub(crate) fn run_cell(app: &App, cell: &CellRun<'_>) -> Result<Ran, CellFailure> {
+    let names: Vec<&str> = cell.params.iter().map(|p| p.name.as_str()).collect();
+    let rewritten = params::rewrite(cell.sql, &names);
+    let sql = rewritten.text.as_str();
+    // whether the rows are a query's, which can be charted, exported and planned again, or a statement's
+    // (`Count`, `Success`)
+    let last = explore::last_statement(&app.database, sql).ok();
+    let query = last.as_deref().is_some_and(explore::is_query);
+    // a named cell whose last statement is a query makes its view too; another runs as it is
+    let script = match (cell.view, &last) {
+        (Some(name), Some(last)) if query => named::Script::new(sql, last, name, cell.forget),
+        (None, _) => cell.forget.and_then(|old| named::Script::forgetting(sql, old)),
+        _ => None,
+    };
+    let viewed = script.is_some() && cell.view.is_some();
+    // the inputs first, when there are any; then the cell, as a script that knows where its parts came from
+    let script = match script {
+        _ if cell.setup.is_empty() => script,
+        script => {
+            let mut script = script.unwrap_or_else(|| named::Script::plain(sql));
+            script.prepend(cell.setup);
+            Some(script)
+        }
+    };
+    let text = script.as_ref().map_or(sql, |s| s.text.as_str());
+    match app.kernel.run_as(text, cell.rows, cell.run) {
+        Ok(page) => Ok(Ran { page, query, viewed }),
+        Err(Failure::Sql(e)) => {
+            let (located, in_cell) = match &script {
+                Some(script) => {
+                    let located = location::locate(&e.message, &script.text)
+                        .map(|l| script.locate_in_cell(l, &rewritten.text))
+                        .map(|l| {
+                            let (offset, length) = rewritten.to_cell(l.offset, l.length);
+                            let (line, column) = location::line_and_column(cell.sql, offset);
+                            location::Located {
+                                message: l.message,
+                                line,
+                                column,
+                                offset,
+                                length,
+                            }
+                        });
+                    // a place only in the script (no place in the cell) isn't shown: its lines are the script's
+                    let in_cell = located.is_some();
+                    (located, in_cell)
+                }
+                None => (location::locate(&e.message, cell.sql), true),
+            };
+            Err(CellFailure {
+                failure: Failure::Sql(e),
+                located,
+                in_cell,
+            })
+        }
+        Err(failure) => Err(CellFailure {
+            failure,
+            located: None,
+            in_cell: true,
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunNotebookRequest {
+    /// the notebook to run, as a path in the folder
+    path: String,
+    /// values for its inputs, by name
+    #[serde(default)]
+    args: std::collections::BTreeMap<String, String>,
+    /// the inputs of the notebook running it, which an arg `$name` reads
+    #[serde(default)]
+    params: Vec<params::Param>,
+    /// the path of the notebook running it, which the run may not come back to
+    from: Option<String>,
+    /// the page's name for this run, to stop it by (`/api/cancel`)
+    run: Option<String>,
+}
+
+/// `POST /api/run-notebook` with `{"path", "args", "params", "from", "run"}`: runs that notebook's cells in order on
+/// this connection ([`chain`]), and answers with the cells it ran and, when it stopped early, why and where.
+async fn run_notebook(State(app): State<Arc<App>>, Json(request): Json<RunNotebookRequest>) -> Response {
+    if request.path.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "no notebook is named to run");
+    }
+    let ran = tokio::task::spawn_blocking(move || {
+        chain::run(
+            &app,
+            request.path.trim(),
+            &request.args,
+            &request.params,
+            request.from.as_deref(),
+            request.run.as_deref(),
+        )
+    })
+    .await;
+    match ran {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "the kernel thread stopped"),
     }
 }
 

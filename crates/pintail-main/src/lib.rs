@@ -422,6 +422,23 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     Arc::new(file_system)
 }
 
+/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`.
+fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
+    let functions = pintail_core::function::udf::UserFunctions::default();
+    #[cfg(feature = "excel")]
+    pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    Arc::new(functions)
+}
+
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
+fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
+    #[allow(unused_mut)]
+    let mut scans = pintail_core::planner::binder::ReplacementScans::default();
+    #[cfg(feature = "excel")]
+    scans.0.push(pintail_excel::replacement_scan());
+    scans
+}
+
 impl DatabaseInstance {
     /// What the rows of its tables in memory take, and those of the databases attached to it, counted against
     /// `memory_limit` as IN_MEMORY_TABLE (C++ keeps them in blocks of the buffer manager), within the part of the
@@ -477,8 +494,8 @@ impl DatabaseInstance {
             transaction_number: AtomicU64::new(0),
             hidden: false,
             attach_options: Vec::new(),
-            user_functions: Arc::default(),
-            replacement_scans: RwLock::default(),
+            user_functions: new_user_functions(),
+            replacement_scans: RwLock::new(new_replacement_scans()),
             table_memory: Mutex::new(None),
         }
     }
@@ -2926,6 +2943,7 @@ impl ClientContext {
             pivot_limit: self.setting_text("pivot_limit").parse().unwrap_or(100_000),
             pivot_filter_threshold: self.setting_text("pivot_filter_threshold").parse().unwrap_or(20),
             scalar_subquery_error: self.setting_text("scalar_subquery_error_on_multiple_rows") != "false",
+            delim_join_as_cte: self.setting_text("delim_join_as_cte") != "false",
             show_behavior: match self.setting_text("show_behavior").to_uppercase().as_str() {
                 "SETTING" => ShowBehavior::Setting,
                 "TABLE" => ShowBehavior::Table,
@@ -6797,6 +6815,7 @@ impl ClientContext {
                     pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
                 ) && ["parquet", "json", "tpch", "tpcds"]
                     .iter()
+                    .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
@@ -10465,11 +10484,17 @@ mod tests {
         assert!(unfiltered.contains("LEFT"), "{unfiltered}");
         let rows = [["1", "3"], ["2", "3"], ["3", "NULL"], ["NULL", "NULL"]];
         assert_eq!(run(&mut context, sql), rows);
-        // a filter keeps the join that is deepest, and the one above the aggregate goes
+        // a filter keeps the join that is deepest, as a SEMI join with the distinct keys of the left side's CTE
+        // (`delim_join_as_cte`), and the one above the aggregate goes
         let sql = "SELECT k, (SELECT sum(w) FROM b WHERE b.k = a.k) FROM a WHERE v > 15 ORDER BY v";
         let filtered = plan(&mut context, sql);
-        assert_eq!(delim_gets(&filtered), 1, "{filtered}");
-        assert!(filtered.contains("Join Type: LEFT"), "{filtered}");
+        assert_eq!(delim_gets(&filtered), 0, "{filtered}");
+        assert!(filtered.contains("__pintaildb_delim_"), "{filtered}");
+        assert!(filtered.contains("Join Type: SEMI"), "{filtered}");
+        assert!(
+            filtered.contains("Join Type: LEFT") || filtered.contains("Join Type: RIGHT"),
+            "{filtered}"
+        );
         assert!(!filtered.contains("SINGLE"), "{filtered}");
         assert_eq!(run(&mut context, sql), [["2", "3"], ["3", "NULL"], ["NULL", "NULL"]]);
         // what an empty subquery gives has to survive: no NULL here, or NULL turned into something
@@ -10813,6 +10838,44 @@ mod tests {
         );
         // a failing expression keeps failing
         assert!(context.query("SELECT 1 FROM big WHERE (i::TINYINT) IS NULL").is_err());
+    }
+
+    #[test]
+    fn scalar_subqueries_read_a_delim_cte() {
+        let mut context = ClientContext::new(DatabaseInstance::new());
+        run(
+            &mut context,
+            "SET profiling_renderer_settings = MAP {'operator_casing': 'upper'}",
+        );
+        run(&mut context, "CREATE TABLE a (x INTEGER, k INTEGER)");
+        run(&mut context, "CREATE TABLE b (y INTEGER, k INTEGER)");
+        run(
+            &mut context,
+            "INSERT INTO a VALUES (1, 1), (2, 1), (3, 2), (4, NULL), (5, 4)",
+        );
+        run(
+            &mut context,
+            "INSERT INTO b VALUES (10, 1), (20, 1), (30, 2), (40, NULL)",
+        );
+        let query = "SELECT x, (SELECT min(y) FROM b WHERE b.k = a.k) AS m FROM a WHERE x > 1 ORDER BY x";
+        let expected = [["2", "10"], ["3", "30"], ["4", "NULL"], ["5", "NULL"]];
+        // the left side is a CTE, read once more for the distinct values of `k`
+        let explained = run(&mut context, &format!("EXPLAIN {query}"));
+        assert!(explained[0][1].contains("__pintaildb_delim_"), "{explained:?}");
+        assert!(!explained[0][1].contains("DELIM_JOIN"), "{explained:?}");
+        assert_eq!(run(&mut context, query), expected);
+        // a filter on the subquery's value rejects its NULLs: an INNER join
+        assert_eq!(
+            run(
+                &mut context,
+                "SELECT x FROM a WHERE x * 10 <= (SELECT min(y) FROM b WHERE b.k = a.k) ORDER BY x"
+            ),
+            [["1"], ["3"]]
+        );
+        run(&mut context, "SET delim_join_as_cte = false");
+        let explained = run(&mut context, &format!("EXPLAIN {query}"));
+        assert!(!explained[0][1].contains("__pintaildb_delim_"), "{explained:?}");
+        assert_eq!(run(&mut context, query), expected);
     }
 
     #[test]

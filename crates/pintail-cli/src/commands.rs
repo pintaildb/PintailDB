@@ -606,6 +606,7 @@ pub fn do_meta_command(shell: &mut Shell, line: &str) -> MetaOutcome {
     if args.is_empty() {
         return MetaOutcome::Ok;
     }
+    shell.clear_temp_file();
     let outcome = match find_command(&args[0]) {
         Err(message) => {
             shell.print_error(message.trim_end_matches('\n'));
@@ -1349,19 +1350,43 @@ fn single_value(shell: &mut Shell, sql: &str) -> Result<String, String> {
     Ok(value.try_to_string().unwrap_or_default())
 }
 
+/// `OutputCommand`: the command that sets the output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputCommand {
+    Output,
+    Once,
+    Excel,
+}
+
 /// `ShellState::SetOutputFile`.
-fn set_output_file(shell: &mut Shell, args: &[String], once: bool) -> CommandResult {
+fn set_output_file(shell: &mut Shell, args: &[String], command: OutputCommand) -> CommandResult {
+    #[derive(PartialEq)]
+    enum FileMode {
+        Default,
+        TextEditor,
+        Spreadsheet,
+    }
     if shell.safe_mode {
         shell.eprint(".output/.once/.excel cannot be used in -safe mode\n");
         return CommandResult::Fail;
     }
     let mut file = String::new();
     let mut bom = false;
+    let mut file_mode = if command == OutputCommand::Excel {
+        FileMode::Spreadsheet
+    } else {
+        FileMode::Default
+    };
     for arg in &args[1..] {
-        if arg.starts_with('-') {
-            let option = arg.trim_start_matches('-');
+        if let Some(option) = arg.strip_prefix('-') {
+            // `-x` or `--x`
+            let option = option.strip_prefix('-').unwrap_or(option);
             if option == "bom" {
                 bom = true;
+            } else if command != OutputCommand::Excel && option == "x" {
+                file_mode = FileMode::Spreadsheet;
+            } else if command != OutputCommand::Excel && option == "e" {
+                file_mode = FileMode::TextEditor;
             } else {
                 shell.print(&format!("ERROR: unknown option: \"{arg}\".  Usage:\n"));
                 return CommandResult::Fail;
@@ -1376,8 +1401,24 @@ fn set_output_file(shell: &mut Shell, args: &[String], once: bool) -> CommandRes
     if file.is_empty() {
         file = "stdout".to_string();
     }
-    shell.out_count = if once { 2 } else { 0 };
+    shell.out_count = if command == OutputCommand::Output { 0 } else { 2 };
     shell.reset_output();
+    if file_mode != FileMode::Default {
+        shell.do_xdg_open = true;
+        shell.push_output_mode();
+        if file_mode == FileMode::Spreadsheet {
+            // spreadsheet mode: output as CSV
+            shell.new_temp_file("csv");
+            shell.echo = false;
+            shell.mode = crate::RenderMode::Csv;
+            shell.col_separator = crate::SEP_COMMA.to_string();
+            shell.row_separator = crate::SEP_CRLF.to_string();
+        } else {
+            // text editor mode
+            shell.new_temp_file("txt");
+        }
+        file = shell.temp_file.clone();
+    }
     if file == "stdout" {
         return CommandResult::Success;
     }
@@ -1401,13 +1442,8 @@ fn set_output_file(shell: &mut Shell, args: &[String], once: bool) -> CommandRes
     }
 }
 
-fn set_output_excel(shell: &mut Shell, _: &[String]) -> CommandResult {
-    if shell.safe_mode {
-        shell.eprint(".output/.once/.excel cannot be used in -safe mode\n");
-        return CommandResult::Fail;
-    }
-    shell.eprint("Command \"excel\" is unsupported in the current version of the CLI\n");
-    CommandResult::Fail
+fn set_output_excel(shell: &mut Shell, args: &[String]) -> CommandResult {
+    set_output_file(shell, args, OutputCommand::Excel)
 }
 
 /// `ToggleLog`: the log goes nowhere yet; only the checks are ported.
@@ -1435,11 +1471,11 @@ fn set_pager(shell: &mut Shell, args: &[String]) -> CommandResult {
 }
 
 fn set_output(shell: &mut Shell, args: &[String]) -> CommandResult {
-    set_output_file(shell, args, false)
+    set_output_file(shell, args, OutputCommand::Output)
 }
 
 fn set_output_once(shell: &mut Shell, args: &[String]) -> CommandResult {
-    set_output_file(shell, args, true)
+    set_output_file(shell, args, OutputCommand::Once)
 }
 
 fn print_arguments(shell: &mut Shell, args: &[String]) -> CommandResult {

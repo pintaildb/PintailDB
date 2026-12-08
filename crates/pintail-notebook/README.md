@@ -23,7 +23,8 @@ write `pintail ./notebook`.
 
 ## Notebooks
 
-A notebook is a `.pnb` file: JSON with its cells (SQL or Markdown) and the database it was saved with, as a path
+A notebook is a `.pnb` file: JSON with its cells (SQL, Markdown, inputs, and run cells, which run another notebook
+of the folder on this connection) and the database it was saved with, as a path
 from the notebook's folder when the database is under it, else absolute. Results are not saved.
 
 ```json
@@ -72,7 +73,9 @@ editor completes table and column names (after `t.` the columns of `t`) and func
 
 A result has three tabs:
 
-- **Table**: the rows. **Filter rows** keeps the loaded rows whose text has what is typed, in any column or one;
+- **Table**: the rows, under one bar: the tabs (`SqlCell` passes them to `ResultGrid` as the `lead` snippet, and
+  Export as `trail`), then **Filter rows**, **Columns**, **Copy** and **Export** (`.tool` buttons, `app.css`). On
+  Chart and Plan the tabs and Export are a row of their own in `SqlCell`. **Filter rows** keeps the loaded rows whose text has what is typed, in any column or one;
   a header sorts them. Both work on the rows in the page, not by running SQL again.
 - **Chart**: a FacetViz chart of the rows the cell has loaded. Pick the x column, one or more number columns, a
   column to split into one series per value, an aggregate over equal x values (sum, avg, count, min, max, or none),
@@ -205,6 +208,7 @@ SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only
 | `DELETE /api/notebooks/{path}?version=v` | deletes it if the file is at `v`; 409 with its version if not |
 | `POST /api/rename` `{"from", "to", "base_version", "copy"}` | moves (with `copy`, copies) a notebook at `base_version` to a name not taken; the new version |
 | `POST /api/run` `{"sql", "rows", "run", "view", "forget", "params"}` | runs the SQL when the connection is free (runs wait in turn); the first `rows` rows of the last statement's result. `run` names it for `/api/cancel`; the `x-query` header says whether the rows are a query's. `view` makes the last statement, a query, a temporary view of that name too (`x-view` says it did); `forget` drops a view first. `params` (`[{"name", "type", "value"}]`, `type` one of `text`, `number`, `date`, `boolean`) are the notebook's inputs: each is set with `SET VARIABLE` first, from a literal the server writes and checks, and `$name` in the SQL reads it (`getvariable`); a value not of its kind is a 400 |
+| `POST /api/run-notebook` `{"path", "args", "params", "from", "run"}` | runs notebook `path` of the folder ([`chain`](src/chain.rs)): its SQL cells in order on the notebook's connection, named cells making their views, with its inputs as saved or as `args` gives them by name (`"$name"`: the value of input `name` of `params`, the running notebook's inputs); its run cells run their notebooks in turn, at most 8 deep, and a loop back to a notebook running (`from` included) is refused. Answers `{"steps": [{"path", "cell", "depth", "kind", "view", "ms"}], "error": {"path", "cell", "message", "kind", "line", "column"}}`, `error` only when it stopped; `run` names it for `/api/cancel` |
 | `GET /api/results/{id}?rows=n` | the next `n` rows of the open result |
 | `DELETE /api/results/{id}` | closes the result; its query stops |
 | `POST /api/cancel` `{"run"}` | stops run `run`, running or waiting; with no body, the running query |

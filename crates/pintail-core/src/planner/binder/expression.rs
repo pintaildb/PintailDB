@@ -1164,6 +1164,9 @@ impl Binder<'_> {
         };
         let mut plan = plan;
         flatten_subqueries(&mut plan, &mut self.next_table_index);
+        if self.options.delim_join_as_cte {
+            crate::planner::delim_join_cte::rewrite_delim_joins(&mut plan, &mut self.next_table_index);
+        }
         let raw = plan.clone();
         let mut plan = optimize(plan, self.options.optimizer);
         resolve_column_bindings(&mut plan)?;

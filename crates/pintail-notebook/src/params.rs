@@ -93,7 +93,8 @@ pub fn setup(params: &[Param]) -> Result<String, String> {
     let mut out = String::new();
     for param in params {
         check_name(&param.name)?;
-        out.push_str(&format!("SET VARIABLE {} = {};\n", param.name, literal(param)?));
+        // quoted, so a name that is a keyword (`$where`, `$order`) is a name too; a checked name holds no quote
+        out.push_str(&format!("SET VARIABLE \"{}\" = {};\n", param.name, literal(param)?));
     }
     Ok(out)
 }
@@ -225,7 +226,7 @@ mod tests {
         assert!(setup(&[bad]).is_err());
         assert_eq!(
             setup(&[param(Kind::Number, Some("3"))]).unwrap(),
-            "SET VARIABLE p = 3;\n"
+            "SET VARIABLE \"p\" = 3;\n"
         );
     }
 

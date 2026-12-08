@@ -4,6 +4,7 @@
   // the result is done. Once the scrollbar stands for the rows in proportion, a scrollbar left at the bottom would
   // ask for more forever: then each scroll asks for one page at most, and a button for the next.
   import type { Table } from 'apache-arrow';
+  import type { Snippet } from 'svelte';
   import { columnOf, real, type Column } from './format';
   import ColumnProfile from './ColumnProfile.svelte';
   import { profile } from './profile';
@@ -23,8 +24,13 @@
     /** the columns hidden, by name: kept by the cell, and in the notebook file */
     hidden?: string[];
     onhidden?: (names: string[]) => void;
+    /** drawn first in the toolbar (the cell's tabs), and last (its Export): one bar over the table */
+    lead?: Snippet;
+    trail?: Snippet;
   }
-  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0), hidden = [], onhidden }: Props = $props();
+  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0), hidden = [], onhidden, lead, trail }: Props = $props();
+  // the Columns menu's search, with many columns
+  let findColumn = $state('');
 
   const ROW = 28;
   const HEAD = 44;
@@ -526,11 +532,13 @@
   });
 </script>
 
-<div class="wrap">
-{#if rowCount > 0}
+<div class="wrap" class:full={!!lead}>
+{#if rowCount > 0 || lead || trail}
   <div class="bar">
+  {@render lead?.()}
   {#if rowCount > 1 || filtering}
   <div class="filter" role="search">
+    <svg class="glass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>
     <input
       type="search"
       placeholder="Filter rows"
@@ -547,32 +555,50 @@
           setFilter(filterTyped);
         }
       }} />
+    <span class="divide" aria-hidden="true"></span>
     <select aria-label="Filter in" value={filterColumn} onchange={(e) => ((filterColumn = Number(e.currentTarget.value)), (selected = null))}>
-      <option value={-1}>any column</option>
-      {#each columns as c, i (i)}<option value={i}>{c.name}</option>{/each}
+      <option value={-1}>in any column</option>
+      {#each columns as c, i (i)}<option value={i}>in {c.name}</option>{/each}
     </select>
   </div>
   {/if}
-  <span class="sp"></span>
+  <div class="actions">
   {#if copyNote}<span class="copied" role="status">{copyNote}</span>{/if}
+  {#if rowCount > 0}
   <details class="copy columns" bind:this={columnsMenu}>
-    <summary aria-label={hiddenCount ? `Columns, ${hiddenCount} hidden` : 'Columns'}>Columns{#if hiddenCount}<span class="hid">{` · ${hiddenCount} hidden`}</span>{/if}</summary>
+    <summary class="tool" aria-label={hiddenCount ? `Columns, ${hiddenCount} hidden` : 'Columns'}
+      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M6 2.5v11M10 2.5v11" stroke="currentColor" stroke-width="1.4" /></svg>Columns{#if hiddenCount}<span class="hid">{hiddenCount} hidden</span>{/if}</summary>
     <div class="menu" role="group" aria-label="Columns shown">
+      {#if columns.length > 5}
+        <label class="find"
+          ><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg
+          ><input type="search" placeholder="Find a column" aria-label="Find a column" bind:value={findColumn} /></label>
+      {/if}
       {#each columns as c, ci (ci)}
-        <label class="col"><input type="checkbox" checked={!isHidden(ci)} disabled={!isHidden(ci) && kept.length === 1} onchange={(e) => setHidden(c.name, !e.currentTarget.checked)} /> <span>{c.name}</span><span class="type">{c.type}</span></label>
+        {#if !findColumn.trim() || c.name.toLowerCase().includes(findColumn.trim().toLowerCase())}
+          <label class="col" class:off={isHidden(ci)}><input type="checkbox" checked={!isHidden(ci)} disabled={!isHidden(ci) && kept.length === 1} onchange={(e) => setHidden(c.name, !e.currentTarget.checked)} /> <span>{c.name}</span><span class="type">{c.type}</span></label>
+        {/if}
       {/each}
-      {#if hiddenCount}<button type="button" class="all" onclick={() => onhidden?.([])}>Show all columns</button>{/if}
+      <div class="foot">
+        {#if hiddenCount}<button type="button" class="all" onclick={() => onhidden?.([])}>Show all</button>{/if}
+        <span>{hiddenCount ? `${hiddenCount} of ${columns.length} hidden` : `${columns.length} ${columns.length === 1 ? 'column' : 'columns'}`}</span>
+      </div>
       <p>Hidden columns aren't shown, copied, filtered on or put in a report; the notebook keeps which.</p>
     </div>
   </details>
+  <span class="divider" aria-hidden="true"></span>
   <details class="copy" bind:this={copyMenu}>
-    <summary>Copy</summary>
+    <summary class="tool"
+      ><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></svg>Copy<svg class="caret" viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /></svg></summary>
     <div class="menu">
-      <button type="button" onclick={() => copyTable('tsv')}>Table as tab-separated text</button>
-      <button type="button" onclick={() => copyTable('markdown')}>Table as Markdown</button>
-      <p>The {filtering ? 'rows the filter keeps' : done ? 'rows' : 'rows loaded so far'}, with the column names{shownCount > MAX_COPY_ROWS ? `; the first ${fmt.format(MAX_COPY_ROWS)}` : ''}. Shift+click or Shift+arrows pick a range of cells; ⌘/Ctrl+C copies it.</p>
+      <button type="button" onclick={() => copyTable('tsv')}>Tab-separated text<span class="why">for a spreadsheet</span></button>
+      <button type="button" onclick={() => copyTable('markdown')}>Markdown table<span class="why">for a doc</span></button>
+      <p>The {filtering ? `${fmt.format(shownCount)} rows the filter keeps` : done ? 'rows' : 'rows loaded so far'}{shownCount > MAX_COPY_ROWS ? ` (the first ${fmt.format(MAX_COPY_ROWS)})` : ''}, {kept.length} shown {kept.length === 1 ? 'column' : 'columns'}, with their names. Shift+click or Shift+arrows pick cells; ⌘/Ctrl+C copies them.</p>
     </div>
   </details>
+  {/if}
+  {@render trail?.()}
+  </div>
   </div>
 {/if}
 <div class="frame">
@@ -733,36 +759,50 @@
 
 <style>
   .wrap { width: fit-content; max-width: 100%; min-width: min(100%, 420px); }
-  .bar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; flex-wrap: wrap; }
-  .bar .sp { flex: 1; }
+  /* with the cell's tabs in its bar, the bar spans the cell; the table under it stays as wide as its columns */
+  .wrap.full { width: auto; }
+  .bar { display: flex; align-items: center; gap: 6px 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  /* Columns, Copy and Export keep together at the right, also when the bar wraps */
+  .actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
   .copied { color: var(--mute); font-size: 12.5px; }
   .copy { position: relative; }
-  .copy summary { list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px; font: 500 13px Inter, system-ui, sans-serif; color: var(--ink); background: var(--bg); white-space: nowrap; }
-  .copy summary::-webkit-details-marker { display: none; }
-  .copy summary::after { content: ' ▾'; color: var(--mute); }
-  .copy summary:hover { border-color: var(--ink); }
-  .copy summary:focus-visible, .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .copy .menu button:focus-visible, .prof:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .copy[open] { z-index: 6; }
-  .columns .hid { color: var(--mute); font-weight: 400; }
-  .columns .menu { max-height: 320px; overflow: auto; }
-  .columns .col { display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-size: 13px; cursor: pointer; border-radius: 6px; }
-  .columns .col:hover { background: var(--panel); }
+  /* the count of hidden columns: a blue pill on the button */
+  .columns .hid { font: 600 11px Inter, system-ui, sans-serif; color: var(--bg); background: var(--cell-on-bar); border-radius: 9px; padding: 1px 6px; }
+  .divider { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+  .columns .menu { max-height: 360px; overflow: auto; width: 280px; }
+  .columns .find { display: flex; align-items: center; gap: 6px; height: 30px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; margin: 2px 2px 4px; color: var(--mute); }
+  .columns .find input { flex: 1; min-width: 0; border: 0; outline: none; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; }
+  .columns .find:focus-within { border-color: var(--kw); }
+  .columns .col { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 13px; cursor: pointer; border-radius: 6px; }
+  .columns .col:hover { background: var(--active); }
+  .columns .col input { accent-color: var(--cell-on-bar); }
   .columns .col span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .columns .type { font: 11px var(--mono); color: var(--mute); }
+  .columns .col.off span:first-of-type { color: var(--mute); text-decoration: line-through; }
+  .columns .type { font: 11px var(--mono); color: var(--type); }
   .columns .col input:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
-  .copy .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 260px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
-  .copy .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 6px 10px; border-radius: 6px; cursor: pointer; }
+  .columns .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--line); margin-top: 4px; padding: 4px 4px 0; font-size: 12px; color: var(--mute); }
+  .columns .foot span { margin-left: auto; padding: 4px 6px; }
+  .copy .menu .all { width: auto; color: var(--kw); font-weight: 500; font-size: 12.5px; padding: 4px 6px; }
+  .copy .menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; width: 280px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 4px; box-shadow: 0 8px 28px rgb(0 0 0 / 0.12); }
+  .copy .menu button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); font: 13px Inter, system-ui, sans-serif; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
   .copy .menu button:hover { background: var(--active); }
-  .copy .menu p { margin: 4px 10px; font-size: 11.5px; color: var(--mute); }
+  .copy .menu .why { font-size: 11.5px; color: var(--mute); }
+  .copy .menu p { margin: 4px 10px 6px; font-size: 11.5px; line-height: 1.45; color: var(--mute); }
   .prof { position: absolute; top: 5px; right: 8px; z-index: 1; width: 18px; height: 18px; display: grid; place-items: center; border: 0; border-radius: 4px; padding: 0; background: none; color: var(--mute); opacity: 0.45; cursor: pointer; }
   .th:hover .prof, .prof:focus-visible { opacity: 1; }
   .prof:hover { background: var(--active); color: var(--ink); }
   .prof.on { opacity: 1; color: var(--cell-on-bar); }
   .td.inrange { background: var(--cell-on-tint); }
-  .filter { display: flex; gap: 6px; flex: 1; min-width: 240px; }
-  .filter input { flex: 1; min-width: 0; max-width: 320px; font: 13px Inter, system-ui, sans-serif; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
-  .filter select { font: 13px Inter, system-ui, sans-serif; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); max-width: 180px; }
-  .filter input:focus-visible, .filter select:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  /* one box: the glass, what to find, and where */
+  .filter { display: flex; align-items: center; flex: 1 1 240px; max-width: 400px; min-width: 240px; height: 32px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .filter:focus-within { border-color: var(--kw); box-shadow: 0 0 0 2px var(--cell-on-cursor-line); }
+  .filter .glass { flex: none; margin: 0 6px 0 10px; color: var(--mute); }
+  .filter input { flex: 1; min-width: 72px; height: 100%; border: 0; outline: none; background: none; font: 13px Inter, system-ui, sans-serif; color: var(--ink); padding: 0; }
+  .filter .divide { width: 1px; align-self: stretch; background: var(--line); }
+  .filter select { flex: 0 1 auto; height: 100%; max-width: 130px; border: 0; background: var(--panel); color: var(--mute); font: 13px Inter, system-ui, sans-serif; padding: 0 8px; cursor: pointer; }
+  .filter select:focus-visible { outline: 2px solid var(--kw); outline-offset: -2px; }
   .frame { position: relative; }
   .grid { width: fit-content; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: 8px; position: relative; font-size: 13px; outline: none; }
   .grid:focus-visible { border-color: var(--ink); }
