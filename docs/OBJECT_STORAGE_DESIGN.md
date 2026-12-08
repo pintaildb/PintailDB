@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -221,7 +221,7 @@ The `http_*` settings and `force_download`, `auto_fallback_to_full_download`, `a
 one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.rs` reads Parquet (a selective
 query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
 the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
-file (C++'s `http_metadata_cache`), and no ETag check between reads; `force_download` and
+file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads; `force_download` and
 `enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
 (`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
@@ -248,7 +248,7 @@ from settings, a secret scoped elsewhere, globs over paged listings, a corrected
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
 `s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
-the sizes a listing gives are not kept, so each matched file is HEADed when opened; the region a request learned is
+the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens; S3's retryable error codes in 4xx answers are not retried (5xx and 429 are, by the client).
 Not yet run against MinIO or AWS (§7, question 3). `test/sql/secrets/secret_autoloading_errors.test` left
 `known_passing.txt`: it expects `CREATE SECRET (TYPE S3)` to fail for want of httpfs, which is built in here, as in a
@@ -378,6 +378,29 @@ none. Left: the setting `storage_block_prefetch` exists but is not consulted (be
   writes in order.
 - Left: none of PintailDB's own writers writes one file from several threads yet, so today the gain is for callers
   that do (the C API's file system); C++'s `RemoveFiles` also splits by credential-refresh identity, which we lack.
+
+**Done, phase 346:** the HTTP metadata cache, as C++'s `HTTPMetadataCache`. Opening a remote file more than once no
+longer sends a HEAD each time.
+- `pintail_common::file_system::MetadataCache` keeps, by path, a file's size, ETag, last-modified time and freshness
+  deadline. `FileOpener::metadata_cache` gives the cache to use (`TryGetMetadataCache`). It is the statement's own,
+  which goes when the statement ends. With `enable_http_metadata_cache` it is the database's instead, kept across
+  queries.
+- HTTP and S3 opens, `stats` and `file_exists` look there before sending a HEAD, and put what the HEAD said there.
+  A statement's cache keeps an answer only while it is fresh (`CanReuseCachedData`). The database's cache keeps it
+  regardless (`OverridesResponseCachePolicy`).
+- Freshness follows C++'s `ComputeCacheValidUntil` and `ApplyCachePolicy`: `s-maxage`, `max-age` or `Expires` less
+  the age (`Age`, the request's time, `Date`). `no-cache`, `no-store`, `private` and `Vary: *` mean never fresh.
+  An answer that says nothing of freshness is kept.
+- Opening an S3 object for writing drops its entry.
+- An S3 glob puts each listed object with its size, ETag and `LastModified` into the cache, so its files open with no
+  HEAD. C++ hands the listing to the handle instead (`ExtendedOpenFileInfo`), and the handle caches it; the requests
+  are the same.
+- Tests:
+  - Unit tests in `pintail-httpfs` cover the freshness rules and opens under each cache.
+  - `the_metadata_cache_spares_head_requests` in `crates/pintail/tests/s3.rs` checks a glob and `read_text` of it
+    with no HEAD, one HEAD a query for a file read twice, none across queries with the setting, and a write that
+    drops the entry.
+- Left: the ETag check between reads (`If-Match`, `unsafe_disable_etag_checks`), and object versions.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -24,10 +24,11 @@ pub mod url;
 pub mod xml;
 
 use crate::client::{self, HttpParams, Method, RequestError, Response};
-use crate::{FileInfo, HttpFileSystem, status_message};
+use crate::{FileInfo, HttpFileSystem, file_info_through_cache, status_message};
 use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use pintail_common::file_system::metadata_cache::now_micros;
 use pintail_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags, glob_match};
 use pintail_common::{Error, ErrorKind, Result};
 use url::ParsedUrl;
@@ -222,9 +223,11 @@ impl Requester {
     /// `HTTPFileHandle::RequestFileInfo` and `RetryFileInfoWithRange` of an S3 file: what S3 says of `url`, `None`
     /// when it has no such object and `missing_is_none`.
     fn file_info(&self, url: &str, missing_is_none: bool) -> Result<Option<FileInfo>> {
+        let request_time = now_micros();
         let head = self.send(url, Operation::Head, &[], &[])?;
+        let response_time = now_micros();
         if head.status == 200 {
-            return Ok(Some(FileInfo::from_response(&head, false)));
+            return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
         }
         if head.status == 404 && missing_is_none {
             return Ok(None);
@@ -233,10 +236,12 @@ impl Requester {
             return Err(status_error(&self.params(), &head, Operation::Head, url));
         }
         let range = [("Range".to_string(), "bytes=0-1".to_string())];
+        let request_time = now_micros();
         let get = self.send(url, Operation::Get, &[], &range)?;
+        let response_time = now_micros();
         match get.status {
-            206 | 202 => Ok(Some(FileInfo::from_response(&get, false))),
-            200 => Ok(Some(FileInfo::from_response(&get, true))),
+            206 | 202 => Ok(Some(FileInfo::from_response(&get, false, request_time, response_time))),
+            200 => Ok(Some(FileInfo::from_response(&get, true, request_time, response_time))),
             404 if missing_is_none => Ok(None),
             _ => Err(status_error(&self.params(), &get, Operation::Get, url)),
         }
@@ -459,6 +464,31 @@ fn segments_match(key: &[&str], pattern: &[&str]) -> bool {
 #[derive(Debug, Default)]
 pub struct S3FileSystem;
 
+/// What a listing says of an object, in the opener's metadata cache, so that opening it sends no HEAD. C++ hands it
+/// to the handle the glob's caller opens (`ExtendedOpenFileInfo`, which skips the HEAD when it has the size, ETag and
+/// last-modified time), and the handle puts it in the cache; here it goes in at once, for an object with all three.
+fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObject) {
+    let Some(cache) = opener.metadata_cache() else {
+        return;
+    };
+    let (Ok(size), Some(last_modified)) = (object.size.parse::<u64>(), xml::parse_iso8601(&object.last_modified))
+    else {
+        return;
+    };
+    if object.etag.is_empty() {
+        return;
+    }
+    cache.insert(
+        path,
+        pintail_common::file_system::CachedMetadata {
+            size,
+            last_modified: Some(last_modified),
+            etag: object.etag.clone(),
+            valid_until: None,
+        },
+    );
+}
+
 impl FileSystem for S3FileSystem {
     fn name(&self) -> &str {
         "S3FileSystem"
@@ -485,6 +515,10 @@ impl FileSystem for S3FileSystem {
         }
         let requester = Requester::new(path, opener)?;
         if writing {
+            // what was known of the object is not what it will be (`Initialize` of a handle open for writing)
+            if let Some(cache) = opener.metadata_cache() {
+                cache.erase(path);
+            }
             let config = upload_config(opener, &requester.params())?;
             // the URL must name an object
             ParsedUrl::parse(path, &requester.params())?;
@@ -494,8 +528,7 @@ impl FileSystem for S3FileSystem {
                 upload: upload::Upload::new(path, config),
             }));
         }
-        let mut info = requester
-            .file_info(path, false)?
+        let mut info = file_info_through_cache(path, opener, || requester.file_info(path, false))?
             .expect("a missing object is an error here");
         let whole = info.body.take();
         Ok(Box::new(S3File {
@@ -537,7 +570,9 @@ impl FileSystem for S3FileSystem {
                 }
                 let segments: Vec<&str> = key.split('/').collect();
                 if segments_match(&segments, &pattern_segments) {
-                    result.push(format!("{}{}/{key}", parsed.prefix, parsed.bucket));
+                    let path = format!("{}{}/{key}", parsed.prefix, parsed.bucket);
+                    remember_listed(opener, &path, object);
+                    result.push(path);
                 }
             }
             if page.continuation_token.is_empty() {
@@ -560,11 +595,13 @@ impl FileSystem for S3FileSystem {
 
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
         let requester = Requester::new(path, opener)?;
-        Ok(requester.file_info(path, true)?.map(|info| FileStats {
-            size: info.size,
-            last_modified: info.last_modified,
-            is_directory: false,
-        }))
+        Ok(
+            file_info_through_cache(path, opener, || requester.file_info(path, true))?.map(|info| FileStats {
+                size: info.size,
+                last_modified: info.last_modified,
+                is_directory: false,
+            }),
+        )
     }
 
     /// `S3FileSystem::RemoveFile`: a DELETE of the object.

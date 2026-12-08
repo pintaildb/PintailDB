@@ -119,6 +119,9 @@ pub struct DatabaseInstance {
     secrets: secret::SecretManager,
     /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
     file_system: Arc<pintail_common::file_system::VirtualFileSystem>,
+    /// `HTTPFileSystem::global_metadata_cache`: what the remote file systems learned of files, kept across queries
+    /// while `enable_http_metadata_cache` is set
+    http_metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
     /// `BufferManager::GetBufferPool`: the memory that `memory_limit` bounds, of all its connections and of
     /// the databases attached to it, which share it
     buffer_pool: Arc<storage::buffer_pool::BufferPool>,
@@ -347,6 +350,8 @@ struct SettingsOpener {
     db: std::sync::Weak<DatabaseInstance>,
     secret_settings: secret::SecretSettings,
     connection_secrets: secret::ConnectionSecrets,
+    /// `TryGetMetadataCache`: the database's, or the statement's own
+    metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -384,6 +389,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
         Some(self.db.upgrade()?.file_system.remote_stats().clone())
+    }
+
+    fn metadata_cache(&self) -> Option<Arc<pintail_common::file_system::MetadataCache>> {
+        Some(self.metadata_cache.clone())
     }
 }
 
@@ -494,6 +503,9 @@ impl DatabaseInstance {
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
             file_system: new_file_system(),
+            http_metadata_cache: Arc::new(pintail_common::file_system::MetadataCache::new(
+                pintail_common::file_system::MetadataCacheMode::Global,
+            )),
             // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
             buffer_pool: storage::buffer_pool::BufferPool::new(
                 pintail_core::execution::temporary::default_memory_limit(),
@@ -2483,6 +2495,13 @@ impl ClientContext {
             db: Arc::downgrade(&self.home),
             secret_settings: self.secret_settings(),
             connection_secrets: self.connection_secrets.clone(),
+            metadata_cache: if self.setting_text("enable_http_metadata_cache") == "true" {
+                self.home.http_metadata_cache.clone()
+            } else {
+                Arc::new(pintail_common::file_system::MetadataCache::new(
+                    pintail_common::file_system::MetadataCacheMode::QueryLocal,
+                ))
+            },
         }
     }
 

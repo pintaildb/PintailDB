@@ -595,6 +595,76 @@ fn read_text_and_read_blob_read_remote_files() {
 }
 
 #[test]
+fn the_metadata_cache_spares_head_requests() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    for name in ["a", "b", "c"] {
+        server.put(&format!("bucket/csv/{name}.csv"), b"i\n1\n2\n".to_vec());
+    }
+    // unsigned requests: a server of its own
+    let http = TestServer::start();
+    http.put("plain.csv", b"i\n1\n2\n3\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let heads = || server.behaviour.heads.load(Ordering::SeqCst);
+    // the listing of a glob says what a HEAD would: no HEAD for its files, and their times are the same
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/csv/*.csv'"), "9");
+    assert_eq!(heads(), 0, "HEADs after a glob");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT string_agg(DISTINCT last_modified::VARCHAR) FROM read_text('s3://bucket/csv/*.csv')"
+        ),
+        "2015-10-21 07:28:00+00"
+    );
+    assert_eq!(heads(), 0, "HEADs after read_text of a glob");
+    // a file named outright: a query asks once, however often it opens the file; the next query asks again
+    let url = http.url("plain.csv");
+    let heads = || http.behaviour.heads.load(Ordering::SeqCst);
+    let query = format!("SELECT (SELECT sum(i) FROM '{url}') + (SELECT count(*) FROM '{url}')");
+    assert_eq!(text(&mut connection, &query), "9");
+    let once = heads();
+    assert_eq!(once, 1, "HEADs of one query");
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 2 * once);
+    // the database's cache keeps it across queries, while `enable_http_metadata_cache` is set
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 3 * once);
+    connection.query("RESET enable_http_metadata_cache").unwrap();
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 4 * once);
+    // a write drops what the cache knew of the object
+    let heads = || server.behaviour.heads.load(Ordering::SeqCst);
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/csv/a.csv'"),
+        "2"
+    );
+    let before = heads();
+    connection
+        .query("COPY (SELECT range AS i FROM range(5)) TO 's3://bucket/csv/a.csv' (HEADER)")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/csv/a.csv'"),
+        "5"
+    );
+    assert!(heads() > before, "the object written is asked for again");
+}
+
+#[test]
 fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-prefetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
