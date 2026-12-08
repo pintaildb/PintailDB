@@ -282,7 +282,10 @@ Each phase is its own branch, with the next free phase number.
 ## 9. Testing
 
 - `pytest` suite in `crates/pintail-python/tests`, run in CI against the built wheel on each platform.
-- A subset of the C++ baseline's own Python tests (`cpp-baseline/tools/pythonpkg/tests/fast`), adapted to the
-  `pintail` module, as a parity check, tracked like the SQL corpus.
+- The C++ baseline's own Python tests (`tests/fast` of its Python package, kept in a repository of their own), run
+  unchanged against `pintail` as a parity check and tracked like the SQL corpus: `third_party/cpp-baseline/python_tests`
+  (phase 360). Its README has the counts and the failures by cause. On 2026-12-08, 1,961 of 7,266 tests passed; the
+  biggest gaps are a newer name for `arrow()` (`to_arrow_table`), the `TimeZone` setting, the module-level default
+  connection, file writers on relations, and a hang when a query names a relation of its own connection.
 - `cargo clippy --workspace --all-targets -- -D warnings` covers the Rust side; `ruff` and `mypy`
   (against the stubs) cover the Python layer.
