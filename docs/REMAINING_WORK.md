@@ -1001,8 +1001,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
     which prints `RANGE` boxes where the engine prints an indented plan
   - [ ] `getenv` and `shell_history` (functions the shell extension registers; the shell can register them
     itself), `-serve` / `-connect` (the quack protocol), agent mode, `.manual`, `.edit`, `.log`, the pager,
-    `.progress_bar`, `.prompt`, autocomplete, highlighting of duckbox results, the `.help` layout,
+    `.progress_bar`, `.prompt`, highlighting of duckbox results, the `.help` layout,
     `pragma_version` / `version()` (the shell prints the crate version)
+  - [x] autocomplete: Tab completes dot commands from the command table and SQL with `sql_auto_complete`
+    (the baseline's autocomplete extension, built in: all 27 files of `test/sql/function/autocomplete` pass)
+  - [ ] the shell's grammar extension (`shell_grammar_extension.cpp`: a bare expression list or table name
+    runs as a query, `tbl;` is `SELECT * FROM tbl`); without it Tab offers no `;` after a bare name.
+    linenoise cycles through tied completions in place, rustyline lists them on a second Tab
   - [ ] engine gaps the tests reach: `SET TimeZone` (ICU, item 50), `integer_division`,
     `preserve_identifier_case`, `lock_configuration`, CSV cardinality estimates for pipes
 - [ ] 43. **Rust API** (`crates/pintail`)

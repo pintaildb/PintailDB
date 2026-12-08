@@ -169,4 +169,97 @@ mod tests {
         assert_eq!(texts, [".shell", ".show"]);
         assert!(completions(None, "# comment").is_empty());
     }
+
+    fn connection() -> pintail::Connection {
+        let db = pintail::Database::open_in_memory().unwrap();
+        let mut conn = db.connect().unwrap();
+        conn.query("CREATE TABLE my_table(my_column INTEGER, other_column VARCHAR)").unwrap();
+        conn
+    }
+
+    /// What one Tab inserts: the offered completions with their replacement range.
+    fn tab(conn: &mut pintail::Connection, line: &str) -> (usize, Vec<Completion>) {
+        offered(completions(Some(conn), line), line)
+    }
+
+    #[test]
+    fn sql_without_a_connection_completes_nothing() {
+        assert!(completions(None, "SEL").is_empty());
+    }
+
+    #[test]
+    fn keywords_complete_in_the_case_of_the_prefix() {
+        let mut conn = connection();
+        let (start, found) = tab(&mut conn, "SEL");
+        assert_eq!(start, 0);
+        assert_eq!(found[0].text, "SELECT ");
+        assert_eq!(found[0].extra_char, Some(' '));
+        let (_, found) = tab(&mut conn, "sel");
+        assert_eq!(found[0].text, "select ");
+    }
+
+    #[test]
+    fn a_table_name_is_a_clear_winner() {
+        let mut conn = connection();
+        let line = "SELECT * FROM my_t";
+        let (start, found) = tab(&mut conn, line);
+        assert_eq!(start, "SELECT * FROM ".len());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "my_table");
+    }
+
+    #[test]
+    fn columns_complete_after_select() {
+        let mut conn = connection();
+        let found = completions(Some(&mut conn), "SELECT my_col");
+        assert_eq!(found[0].text, "my_column");
+        assert_eq!(found[0].start, "SELECT ".len());
+    }
+
+    #[test]
+    fn statements_after_a_semicolon_complete_on_their_own() {
+        let mut conn = connection();
+        let line = "SELECT 1; DEL";
+        let (start, found) = tab(&mut conn, line);
+        assert_eq!(start, "SELECT 1; ".len());
+        assert_eq!(found[0].text, "DELETE ");
+    }
+
+    #[test]
+    fn file_names_complete_inside_a_string_literal() {
+        let dir = std::env::temp_dir().join(format!("pintail-cli-completion-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("lineitem.parquet"), b"").unwrap();
+        let mut conn = connection();
+        let prefix = format!("SELECT * FROM '{}/", dir.display());
+        let line = format!("{prefix}linei");
+        let (start, found) = tab(&mut conn, &line);
+        assert_eq!(start, prefix.len());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "lineitem.parquet'");
+        assert_eq!(found[0].extra_char, Some('\''));
+        // a directory ends in a separator, so the next Tab goes on inside it
+        let found = completions(Some(&mut conn), &format!("{prefix}nes"));
+        assert_eq!(found[0].text, "nested/");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quotes_in_the_line_reach_sql_auto_complete_intact() {
+        let mut conn = connection();
+        // the line is passed as a SQL string literal: its own quote must not end that literal
+        let found = completions(Some(&mut conn), "SELECT 'it''s', my_col");
+        assert_eq!(found[0].text, "my_column");
+        assert_eq!(found[0].start, "SELECT 'it''s', ".len());
+    }
+
+    #[test]
+    fn completion_starts_after_multibyte_characters() {
+        let mut conn = connection();
+        let line = "SELECT 'é', my_col";
+        let found = completions(Some(&mut conn), line);
+        assert_eq!(found[0].text, "my_column");
+        assert!(line.is_char_boundary(found[0].start));
+        assert_eq!(&line[found[0].start..], "my_col");
+    }
 }
