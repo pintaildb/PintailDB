@@ -421,6 +421,23 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     Arc::new(file_system)
 }
 
+/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`.
+fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
+    let functions = pintail_core::function::udf::UserFunctions::default();
+    #[cfg(feature = "excel")]
+    pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    Arc::new(functions)
+}
+
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
+fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
+    #[allow(unused_mut)]
+    let mut scans = pintail_core::planner::binder::ReplacementScans::default();
+    #[cfg(feature = "excel")]
+    scans.0.push(pintail_excel::replacement_scan());
+    scans
+}
+
 impl DatabaseInstance {
     /// What the rows of its tables in memory take, and those of the databases attached to it, counted against
     /// `memory_limit` as IN_MEMORY_TABLE (C++ keeps them in blocks of the buffer manager), within the part of the
@@ -476,8 +493,8 @@ impl DatabaseInstance {
             transaction_number: AtomicU64::new(0),
             hidden: false,
             attach_options: Vec::new(),
-            user_functions: Arc::default(),
-            replacement_scans: RwLock::default(),
+            user_functions: new_user_functions(),
+            replacement_scans: RwLock::new(new_replacement_scans()),
             table_memory: Mutex::new(None),
         }
     }
@@ -6790,6 +6807,7 @@ impl ClientContext {
                     pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
                 ) && ["parquet", "json", "tpch", "tpcds"]
                     .iter()
+                    .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
