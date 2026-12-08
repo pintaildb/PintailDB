@@ -398,7 +398,8 @@ fn attaches_remote_database_files_read_only() {
     }
     let server = TestServer::start();
     server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
-    let cpp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
+    let cpp =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
     server.put("bucket/db/cpp.db", std::fs::read(cpp).unwrap());
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
         key_id: "key".into(),
@@ -422,7 +423,9 @@ fn attaches_remote_database_files_read_only() {
     assert_eq!(text(&mut connection, "SELECT * FROM cpp.tbl"), "42");
 
     // a larger one: no mode given is read-only
-    connection.query("ATTACH 's3://bucket/db/big.pintaildb' AS big").unwrap();
+    connection
+        .query("ATTACH 's3://bucket/db/big.pintaildb' AS big")
+        .unwrap();
     assert_eq!(
         text(&mut connection, "SELECT sum(i) FROM big.t WHERE s LIKE '%7'"),
         "12500100000"
@@ -443,8 +446,11 @@ fn attaches_remote_database_files_read_only() {
 
     // read-write is the file system's refusal; a missing file is C++'s error
     assert!(
-        error(&mut connection, "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)")
-            .contains("Cannot open an HTTP file for both reading and writing")
+        error(
+            &mut connection,
+            "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)"
+        )
+        .contains("Cannot open an HTTP file for both reading and writing")
     );
     assert_eq!(
         error(&mut connection, "ATTACH 's3://bucket/db/none.pintaildb' AS none"),
@@ -843,4 +849,92 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     assert!(remote_only.0 <= never.0, "{remote_only:?} {never:?}");
     assert!(forced.1 < blocks, "{forced:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn force_download_gets_a_file_whole_with_one_request() {
+    let dir = std::env::temp_dir().join(format!("pintail-force-download-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let local = dir.join("t.parquet");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "COPY (SELECT range AS i, range::VARCHAR AS s FROM range(20000)) TO '{}' (ROW_GROUP_SIZE 5000)",
+            local.display()
+        ))
+        .unwrap();
+    let data = std::fs::read(&local).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let http = TestServer::start();
+    http.put("t.parquet", data.clone());
+    let b = http.behaviour.clone();
+    let counts = || {
+        (
+            b.heads.swap(0, Ordering::SeqCst),
+            b.gets.swap(0, Ordering::SeqCst),
+            b.body_bytes.swap(0, Ordering::SeqCst),
+        )
+    };
+    let url = http.url("t.parquet");
+    // the query opens the file twice
+    let query = format!("SELECT (SELECT sum(i) FROM '{url}') + (SELECT count(*) FROM '{url}')");
+    let expected = (0..20000u64).sum::<u64>() + 20000;
+    // by ranges: a HEAD, and a GET for each part read
+    assert_eq!(text(&mut connection, &query), expected.to_string());
+    let (heads, gets, _) = counts();
+    assert_eq!(heads, 1);
+    assert!(gets > 1, "{gets} GETs by ranges");
+    // `force_download`: no HEAD, and one GET of the whole file, which the query's handles share
+    connection.query("SET force_download = true").unwrap();
+    assert_eq!(text(&mut connection, &query), expected.to_string());
+    assert_eq!(counts(), (0, 1, data.len()));
+    // the next query downloads it again
+    assert_eq!(text(&mut connection, &query), expected.to_string());
+    assert_eq!(counts(), (0, 1, data.len()));
+    // a file that is not there is the GET's 404
+    let missing = http.url("missing.parquet");
+    let message = error(&mut connection, &format!("SELECT * FROM '{missing}'"));
+    assert!(
+        message.contains(&format!("HTTP GET error on '{missing}' (HTTP 404 Not Found)")),
+        "{message}"
+    );
+    counts();
+    // `force_download_threshold`: a file smaller than it is downloaded whole after its HEAD
+    connection.query("RESET force_download").unwrap();
+    connection
+        .query(&format!("SET force_download_threshold = {}", data.len() + 1))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), expected.to_string());
+    assert_eq!(counts(), (1, 1, data.len()));
+    connection
+        .query(&format!("SET force_download_threshold = {}", data.len()))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), expected.to_string());
+    let (heads, gets, _) = counts();
+    assert_eq!(heads, 1);
+    assert!(gets > 1, "{gets} GETs by ranges for a file of the threshold's size");
+    connection.query("RESET force_download_threshold").unwrap();
+    // and S3 objects
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.parquet", data.clone());
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET force_download = true",
+            server.port
+        ))
+        .unwrap();
+    let query = "SELECT (SELECT sum(i) FROM 's3://bucket/t.parquet') + (SELECT count(*) FROM 's3://bucket/t.parquet')";
+    assert_eq!(text(&mut connection, query), expected.to_string());
+    let b = &server.behaviour;
+    assert_eq!(b.heads.load(Ordering::SeqCst), 0);
+    assert_eq!(b.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(b.body_bytes.load(Ordering::SeqCst), data.len());
 }

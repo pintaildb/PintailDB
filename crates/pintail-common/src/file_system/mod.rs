@@ -11,10 +11,12 @@
 //! read by their callers (`execution/file_system.rs`). The [`FileOpener`] is what C++'s is: the client's state
 //! (its settings) brought down to the file system, which knows nothing of the client.
 
+pub mod download_cache;
 mod local;
 pub mod metadata_cache;
 mod virtual_fs;
 
+pub use download_cache::{Download, DownloadCache};
 pub use local::LocalFileSystem;
 pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
 pub use virtual_fs::VirtualFileSystem;
@@ -85,6 +87,11 @@ pub trait FileOpener {
     /// `TryGetMetadataCache`: where the remote file systems keep what they learn of files, by
     /// `enable_http_metadata_cache` the database's (across queries) or the query's; `None` for no cache.
     fn metadata_cache(&self) -> Option<std::sync::Arc<MetadataCache>> {
+        None
+    }
+
+    /// `HTTPState::TryGetState`: the query's whole-file downloads, shared by the handles it opens; `None` for none.
+    fn download_cache(&self) -> Option<std::sync::Arc<DownloadCache>> {
         None
     }
 }

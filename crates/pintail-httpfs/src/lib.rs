@@ -13,8 +13,11 @@
 //! What an open learns goes into the opener's metadata cache (the query's, or the database's with
 //! `enable_http_metadata_cache`), and an open that finds it there sends no HEAD.
 //!
-//! Differences from C++, for now: no full download up
-//! front (`force_download`), no object versions, no `extra_http_headers`,
+//! With `force_download`, an open downloads the whole file with one GET and sends no HEAD; a file smaller than
+//! `force_download_threshold`, or one the server gives no size for, is downloaded whole after its HEAD. The handles
+//! of one query share a file's download (the opener's download cache).
+//!
+//! Differences from C++, for now: no object versions, no `extra_http_headers`,
 //! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
@@ -27,7 +30,7 @@ use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
 use pintail_common::file_system::metadata_cache::now_micros;
-use pintail_common::file_system::{CachedMetadata, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintail_common::file_system::{CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
 use pintail_common::{Error, ErrorKind, Result};
 pub use s3::S3FileSystem;
 pub use status::status_message;
@@ -84,6 +87,12 @@ pub const SETTINGS: &[Setting] = &[
         "BOOLEAN",
         Some("false"),
         "Forces upfront download of file",
+    ),
+    setting(
+        "force_download_threshold",
+        "UBIGINT",
+        Some("0"),
+        "Forces upfront download of files smaller than the given size in bytes",
     ),
     setting(
         "auto_fallback_to_full_download",
@@ -272,6 +281,15 @@ impl FileInfo {
         }
     }
 
+    /// `InitializeFromCacheEntry` of a whole file: its size is what came.
+    fn from_download(download: &Download) -> Self {
+        Self {
+            size: download.body.len() as u64,
+            body: Some(download.body.clone()),
+            ..Self::from_cached(download.metadata.clone())
+        }
+    }
+
     /// `GetCacheEntry`.
     fn cache_entry(&self) -> CachedMetadata {
         CachedMetadata {
@@ -432,6 +450,103 @@ fn file_info_through_cache(
         }
     }
     Ok(info)
+}
+
+/// A boolean setting of the opener, false where it has none.
+fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
+    opener
+        .setting(name)
+        .and_then(|value| value.try_to_string().ok())
+        .is_some_and(|value| value == "true")
+}
+
+/// How a handle gets its file (`TryInitializeRead`, `InitializeFileInfo`): the whole of it up front with
+/// `force_download`, else its metadata, and the whole of it after where it is smaller than `force_download_threshold`
+/// or the server gave no size. `head` asks the server (or the metadata cache) of the file, `None` where it is not
+/// there; `get` downloads it, through the query's download cache, which the handles of a file share, `None` where it
+/// is not there and the caller asked for that (`ReturnNullIfNotExists`).
+fn open_file_info(
+    url: &str,
+    opener: &dyn FileOpener,
+    head: impl FnOnce() -> Result<Option<FileInfo>>,
+    get: impl FnOnce() -> Result<Option<FileInfo>>,
+) -> Result<Option<(FileInfo, ReadCheck)>> {
+    if opener_flag(opener, "force_download") {
+        let info = full_download(url, opener, get)?;
+        return Ok(info.map(|info| (info, ReadCheck::default())));
+    }
+    let Some(mut info) = head()? else {
+        return Ok(None);
+    };
+    if info.body.is_some() {
+        return Ok(Some((info, ReadCheck::default())));
+    }
+    let threshold = opener
+        .setting("force_download_threshold")
+        .and_then(|value| value.try_to_string().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if info.size == 0 || info.size < threshold {
+        // what is read is the download, whatever ETag the HEAD saw
+        let Some(whole) = full_download(url, opener, get)? else {
+            return Ok(None);
+        };
+        info.size = whole.size;
+        info.body = whole.body;
+        return Ok(Some((info, ReadCheck::default())));
+    }
+    let check = ReadCheck::new(&info.etag, opener);
+    Ok(Some((info, check)))
+}
+
+/// `HTTPFileSystem::FullDownload`: the whole of `url`, from the query's download cache where another handle got it,
+/// else by `get`; `None` where `get` found no file (which is not kept).
+fn full_download(
+    url: &str,
+    opener: &dyn FileOpener,
+    get: impl FnOnce() -> Result<Option<FileInfo>>,
+) -> Result<Option<FileInfo>> {
+    // the error of a download: `None` for no file
+    let fetch = || -> std::result::Result<Download, Option<Error>> {
+        let mut info = get().map_err(Some)?.ok_or(None)?;
+        let body = info.body.take().unwrap_or_default();
+        Ok(Download {
+            metadata: CachedMetadata {
+                size: body.len() as u64,
+                ..info.cache_entry()
+            },
+            body,
+        })
+    };
+    let download = match opener.download_cache() {
+        Some(cache) => cache.get_or_download(url, fetch),
+        None => fetch().map(std::sync::Arc::new),
+    };
+    match download {
+        Ok(download) => Ok(Some(FileInfo::from_download(&download))),
+        Err(None) => Ok(None),
+        Err(Some(error)) => Err(error),
+    }
+}
+
+/// `HTTPFileSystem::FullDownload` of an `http(s)://` file: a GET without a range; `None` for a 404 where
+/// `missing_is_none`.
+fn download_file(url: &str, params: &HttpParams, missing_is_none: bool) -> Result<Option<FileInfo>> {
+    let request_time = now_micros();
+    let response = client::request(Method::Get, url, &[], params).map_err(|e| request_error(e, Method::Get, url))?;
+    let response_time = now_micros();
+    if response.status == 404 && missing_is_none {
+        return Ok(None);
+    }
+    if response.status != 200 {
+        return Err(status_error(&response, Method::Get, url));
+    }
+    Ok(Some(FileInfo::from_response(
+        &response,
+        true,
+        request_time,
+        response_time,
+    )))
 }
 
 /// `HTTPFileHandle::RequestFileInfo` and `RetryFileInfoWithRange`: what the server says of `url`, or `None` where it
@@ -678,7 +793,13 @@ impl FileSystem for HttpFileSystem {
             ));
         }
         let params = Self::params(opener);
-        let Some(mut info) = file_info_through_cache(path, opener, || file_info(path, &params))? else {
+        let Some((mut info, check)) = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || file_info(path, &params)),
+            || download_file(path, &params, false),
+        )?
+        else {
             // `RequestFileInfo`: a file that is not there is the HEAD's 404
             return Err(Error::new(
                 ErrorKind::Http,
@@ -688,7 +809,7 @@ impl FileSystem for HttpFileSystem {
         let whole = info.body.take();
         Ok(Box::new(HttpFile {
             url: path.to_string(),
-            check: ReadCheck::new(&info.etag, opener),
+            check,
             info,
             params,
             whole: Mutex::new(whole),
@@ -723,13 +844,17 @@ impl FileSystem for HttpFileSystem {
     /// `GetStatsIfExists`: from an open with `FILE_FLAGS_NULL_IF_NOT_EXISTS`.
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
         let params = Self::params(opener);
-        Ok(
-            file_info_through_cache(path, opener, || file_info(path, &params))?.map(|info| FileStats {
-                size: info.size,
-                last_modified: info.last_modified,
-                is_directory: false,
-            }),
-        )
+        let info = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || file_info(path, &params)),
+            || download_file(path, &params, true),
+        )?;
+        Ok(info.map(|(info, _)| FileStats {
+            size: info.size,
+            last_modified: info.last_modified,
+            is_directory: false,
+        }))
     }
 
     fn remove_file(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
@@ -907,6 +1032,39 @@ mod tests {
         assert!(check.headers().is_empty());
         let check = ReadCheck::new("\"abc\"", &NoOpener);
         assert_eq!(check.headers(), vec![("If-Match".to_string(), "\"abc\"".to_string())]);
+    }
+
+    #[test]
+    fn a_file_without_a_size_or_with_force_download_is_read_whole() {
+        let server = TestServer::start();
+        server.put("empty.bin", Vec::new());
+        server.put("f.bin", data());
+        let fs = HttpFileSystem;
+        let b = &server.behaviour;
+        let counts = || (b.heads.swap(0, Ordering::SeqCst), b.gets.swap(0, Ordering::SeqCst));
+        // a HEAD that gives no size: the file is downloaded (and read from memory after)
+        let empty = fs.open(&server.url("empty.bin"), OpenFlags::READ, &NoOpener).unwrap();
+        assert_eq!(counts(), (1, 1));
+        assert_eq!(empty.size().unwrap(), 0);
+        assert_eq!(empty.read_at(&mut [0u8; 4], 0).unwrap(), 0);
+        // `force_download`, without a download cache: a GET for each open, none for reads
+        let force = Settings(vec![("force_download", "true")]);
+        let file = fs.open(&server.url("f.bin"), OpenFlags::READ, &force).unwrap();
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &force).unwrap();
+        assert_eq!(counts(), (0, 2));
+        assert_eq!(file.size().unwrap(), 100_000);
+        assert_eq!(file.version_tag().unwrap(), "\"v1\"");
+        let mut buf = vec![0u8; 10];
+        assert_eq!(file.read_at(&mut buf, 99_995).unwrap(), 5);
+        assert_eq!(buf[..5], data()[99_995..]);
+        assert_eq!(counts(), (0, 0));
+        // `force_download_threshold`: the size the HEAD gave decides
+        let small = Settings(vec![("force_download_threshold", "100001")]);
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &small).unwrap();
+        assert_eq!(counts(), (1, 1));
+        let large = Settings(vec![("force_download_threshold", "100000")]);
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &large).unwrap();
+        assert_eq!(counts(), (1, 0));
     }
 
     #[test]

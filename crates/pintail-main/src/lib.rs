@@ -352,6 +352,8 @@ struct SettingsOpener {
     connection_secrets: secret::ConnectionSecrets,
     /// `TryGetMetadataCache`: the database's, or the statement's own
     metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
+    /// `HTTPState`: the statement's whole-file downloads
+    downloads: Arc<pintail_common::file_system::DownloadCache>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -393,6 +395,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn metadata_cache(&self) -> Option<Arc<pintail_common::file_system::MetadataCache>> {
         Some(self.metadata_cache.clone())
+    }
+
+    fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
+        Some(self.downloads.clone())
     }
 }
 
@@ -2502,6 +2508,7 @@ impl ClientContext {
                     pintail_common::file_system::MetadataCacheMode::QueryLocal,
                 ))
             },
+            downloads: Arc::default(),
         }
     }
 

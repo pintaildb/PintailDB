@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -221,8 +221,8 @@ The `http_*` settings and `force_download`, `auto_fallback_to_full_download`, `a
 one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.rs` reads Parquet (a selective
 query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
 the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
-file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` and
-`enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
+file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
+365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
 (`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
@@ -432,6 +432,31 @@ longer sends a HEAD each time.
     a stale cache entry and checks the error, the recovery, and the setting.
 - Left: object versions (`s3_version_id_pinning`, GCS generations); a full download's cached copy is not checked
   against the ETag (`ValidateCachedFile`), as it is the handle's own.
+
+**Done, phase 365:** whole-file downloads, as C++'s `FullDownload`.
+- `force_download`: an HTTP or S3 open sends no HEAD. It downloads the whole file with one GET and reads from memory
+  after (`TryInitializeRead`). Size, ETag and last-modified time come from that GET. The metadata cache is neither
+  read nor filled. A missing file is the GET's error (`HTTP GET error on '...' (HTTP 404 Not Found)`).
+- `stats` gets a file's size the way an open does, as C++ opens a handle for it. So a statement's size check and its
+  opens share one GET. There a missing file is no file (`ReturnNullIfNotExists`), not an error.
+- `force_download_threshold` (UBIGINT, default 0, added to the extension's settings): after the HEAD, a file smaller
+  than it is downloaded whole. So is a file whose HEAD gives no size. This is `InitializeFileInfo`: C++ always has a
+  query state there, so a size of 0 always downloads.
+- Reads of a download made after a HEAD have no ETag check: the download is the version the handle reads. C++ clears the
+  condition there, since servers can give HEAD and GET different ETags.
+- The handles of one statement share a file's download. `pintail_common::file_system::DownloadCache` is C++'s
+  `HTTPState` file states, and `FileOpener::download_cache` gives the statement's. A handle that opens a file while
+  another downloads it waits for that download (`StartCachedFileDownload`). A failed download leaves nothing behind.
+  The next statement downloads again (`HTTPState::QueryEnd`).
+- Tests:
+  - `download_cache.rs` covers one download for many handles, threads included, and a retry after a failure.
+  - `a_file_without_a_size_or_with_force_download_is_read_whole` in `pintail-httpfs` covers both settings and a file
+    of no size.
+  - `force_download_gets_a_file_whole_with_one_request` in `crates/pintail/tests/s3.rs` reads a Parquet file twice in
+    a query over HTTP and over S3. It checks for no HEAD, one GET of exactly the file's bytes, a new GET for the next
+    query, the 404, and the threshold on either side of the file's size.
+- Left: a read answered with 200 instead of a range keeps the file for its own handle only; C++ puts it in the
+  query's downloads (`force_full_download`).
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not
