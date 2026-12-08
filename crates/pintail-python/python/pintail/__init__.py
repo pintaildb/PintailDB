@@ -63,6 +63,7 @@ from pintail._default import (
     limit as limit,
     order as order,
     distinct as distinct,
+    write_csv as write_csv,
 )
 from pintail.exceptions import (
     Warning as Warning,
@@ -88,6 +89,7 @@ from pintail.exceptions import (
     SequenceException as SequenceException,
     TransactionException as TransactionException,
     IOException as IOException,
+    ConnectionException as ConnectionException,
     InterruptException as InterruptException,
     OutOfMemoryException as OutOfMemoryException,
     SerializationException as SerializationException,
@@ -155,6 +157,7 @@ __all__ = [
     "limit",
     "order",
     "distinct",
+    "write_csv",
     "apilevel",
     "threadsafety",
     "paramstyle",
@@ -182,6 +185,7 @@ __all__ = [
     "SequenceException",
     "TransactionException",
     "IOException",
+    "ConnectionException",
     "InterruptException",
     "OutOfMemoryException",
     "SerializationException",
