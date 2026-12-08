@@ -2491,7 +2491,10 @@ impl ClientContext {
     /// statement starts.
     fn file_opener(&self) -> SettingsOpener {
         #[cfg(feature = "httpfs")]
-        let names = pintail_httpfs::SETTINGS.iter().map(|setting| setting.name);
+        let names = pintail_httpfs::SETTINGS
+            .iter()
+            .map(|setting| setting.name)
+            .chain(pintail_httpfs::DATABASE_SETTINGS.iter().copied());
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
         SettingsOpener {

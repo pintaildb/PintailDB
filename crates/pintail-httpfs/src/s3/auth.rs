@@ -624,21 +624,7 @@ fn normalize_header_value(value: &str) -> String {
 /// `GetS3DeleteContentMD5`: the base64 MD5 of a body, for `Content-MD5`.
 pub fn content_md5(body: &[u8]) -> String {
     use md5::Digest as _;
-    let digest = md5::Md5::digest(body);
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(24);
-    for chunk in digest.chunks(3) {
-        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let triple = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
-        for index in 0..4 {
-            if index <= chunk.len() {
-                result.push(ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char);
-            } else {
-                result.push('=');
-            }
-        }
-    }
-    result
+    crate::client::base64(&md5::Md5::digest(body))
 }
 
 /// `S3RequestUtil::GetPayloadHash`: the hex SHA-256 of a body, empty for an empty one.

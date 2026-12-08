@@ -19,7 +19,10 @@
 //!
 //! `extra_http_headers` (the setting, then a secret's) are added to every request.
 //!
-//! Differences from C++, for now: no object versions, no `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
+//! Requests go through `http_proxy` (the setting, or a secret's) where one is set.
+//!
+//! Differences from C++, for now: no object versions, no HTTP logging; the client is this crate's own
+//! (`client.rs`), not curl or httplib.
 
 pub mod client;
 pub mod s3;
@@ -58,6 +61,9 @@ const fn setting(
         description,
     }
 }
+
+/// The settings of the database (not of the extension) the file systems read: the proxy's (`HTTPParams::Initialize`).
+pub const DATABASE_SETTINGS: &[&str] = &["http_proxy", "http_proxy_username", "http_proxy_password"];
 
 /// `HTTPSettings::Register` and `S3Settings::Register`: the settings of the extension, in the order C++ registers
 /// them. Those this crate reads are marked in [`HttpFileSystem::params`] and `s3::auth`; the S3 settings it has no
@@ -228,9 +234,54 @@ impl HttpFileSystem {
         if let Some(headers) = opener.setting("extra_http_headers") {
             merge_extra_headers(&mut params.extra_headers, &headers)?;
         }
-        let Some(secret) = opener.secret(path, types)? else {
-            return Ok(params);
+        // `HTTPParams::Initialize`: the database's proxy
+        let text = |name: &str| {
+            opener
+                .setting(name)
+                .filter(|value| !value.is_null())
+                .and_then(|value| value.try_to_string().ok())
+                .unwrap_or_default()
         };
+        let (mut proxy, mut username, mut password) = (
+            text("http_proxy"),
+            text("http_proxy_username"),
+            text("http_proxy_password"),
+        );
+        let secret = opener.secret(path, types)?;
+        let key = |key: &str| {
+            secret.as_ref().and_then(|secret| {
+                secret
+                    .values
+                    .iter()
+                    .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
+                    .map(|(_, value)| value)
+            })
+        };
+        // `ReadSecrets`: the secret's proxy, where it names one, and its credentials, where it has them
+        if let Some(secret_proxy) = key("http_proxy").and_then(|value| value.try_to_string().ok())
+            && !secret_proxy.is_empty()
+        {
+            proxy = secret_proxy;
+        }
+        if let Some(value) = key("http_proxy_username").and_then(|value| value.try_to_string().ok()) {
+            username = value;
+        }
+        if let Some(value) = key("http_proxy_password").and_then(|value| value.try_to_string().ok()) {
+            password = value;
+        }
+        if !proxy.is_empty() {
+            let (host, port) =
+                client::Proxy::parse(&proxy).map_err(|message| Error::new(ErrorKind::InvalidInput, message))?;
+            params.proxy = Some(client::Proxy {
+                host,
+                port,
+                username,
+                password,
+            });
+        }
+        if secret.is_none() {
+            return Ok(params);
+        }
         let key = |key: &str| {
             secret
                 .values
@@ -1211,7 +1262,11 @@ mod tests {
         let url = server.url("f.bin");
         let fs = HttpFileSystem;
         // the Mozilla roots do not trust the test CA
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        let error = fs
+            .open(&url, OpenFlags::READ, &NoOpener)
+            .err()
+            .expect("the open fails")
+            .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         assert!(error.contains("UnknownIssuer"), "{error}");
         // `ca_cert_file` trusts it, and only it
@@ -1235,7 +1290,11 @@ mod tests {
             .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // a connection made with one trust is not used for a request of another
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        let error = fs
+            .open(&url, OpenFlags::READ, &NoOpener)
+            .err()
+            .expect("the open fails")
+            .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // verification off: any certificate
         let off = Settings(vec![("enable_curl_server_cert_verification", "false")]);

@@ -985,8 +985,9 @@ fn default_value(setting: &SettingDefinition) -> Option<Value> {
         | "disabled_compression_methods"
         | "disabled_filesystems"
         | "disabled_optimizers"
-        | "http_proxy"
         | "profiling_output" => return Some(Value::varchar("")),
+        // `HTTPProxySetting::ResetGlobal`: the `HTTP_PROXY` environment variable
+        "http_proxy" => return Some(Value::varchar(std::env::var("HTTP_PROXY").unwrap_or_default())),
         "allowed_configs"
         | "allowed_directories"
         | "allowed_paths"

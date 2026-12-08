@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -224,7 +224,7 @@ the retries and the disabled file system. Left for later: no metadata cache, so 
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
 365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
 phase 370); no extra headers
-(`http_headers` secrets) (done in phase 371), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
+(`http_headers` secrets) (done in phase 371), proxy settings (done in phase 391) or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
 
@@ -505,6 +505,28 @@ longer sends a HEAD each time.
     in `crates/pintail/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
     `map_concat`, the NULL errors, a signed S3 header, both S3 errors, and no request sent for them.
 - Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
+
+**Done, phase 391:** HTTP proxies, as C++'s curl client uses them.
+- The database's `http_proxy`, `http_proxy_username` and `http_proxy_password` reach the file systems
+  (`HTTPParams::Initialize`). `http_proxy` starts as the `HTTP_PROXY` environment variable
+  (`HTTPProxySetting::ResetGlobal`).
+- The best secret for a URL overrides them (`ReadSecrets`): an `http` secret for `http(s)://`, an S3 one for S3. A
+  non-empty `HTTP_PROXY` replaces the proxy; `HTTP_PROXY_USERNAME` and `HTTP_PROXY_PASSWORD` replace the
+  credentials where the secret has them.
+- `[http://]host[:port]` is parsed as `ParseHTTPProxyHost` parses it, port 80 by default, with C++'s two errors.
+- Plain HTTP requests go to the proxy in absolute form. HTTPS goes through a `CONNECT` tunnel, with TLS inside it.
+  With a user name, requests (or the `CONNECT`) carry `Proxy-Authorization: Basic`. A tunnel the proxy refuses is
+  `CONNECT tunnel failed, response N`.
+- Idle connections are kept apart by proxy and credentials, as `HTTPTransportConfig` compares them.
+- `TestProxy` in the test server is such a proxy: it passes requests on, opens tunnels, can require credentials
+  (407), and keeps each connection's first request. The test server takes absolute-form targets.
+- Tests:
+  - `proxies_parse_as_cpp_parses_them` in `client.rs` covers the parsing, its errors and the Basic credentials.
+  - `requests_go_through_the_http_proxy` in `crates/pintail/tests/httpfs.rs` covers SQL: plain HTTP in absolute
+    form, a 407 then the settings' credentials, HTTPS through `CONNECT`, a secret's proxy and credentials, none
+    after it is dropped, and the parse error.
+  - `s3_requests_go_through_a_secret_s_proxy` covers an S3 secret's proxy.
+- Left: no HTTPS proxy (`https://` in `http_proxy`), as C++ has none either; no `NO_PROXY`.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

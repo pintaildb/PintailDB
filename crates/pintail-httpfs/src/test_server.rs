@@ -12,6 +12,9 @@
 //! last, and bulk deletes (`POST /bucket/?delete`, whose `Content-MD5` must be its body's). A signed request's
 //! `x-amz-content-sha256` must be its body's.
 //!
+//! [`TestProxy`] is an HTTP proxy in front of it, as curl uses one: plain requests in absolute form, HTTPS through
+//! `CONNECT`, Basic authentication if asked for.
+//!
 //! [`TestServer::start_tls`] serves the same over TLS, with a certificate for `127.0.0.1` and `localhost` issued by
 //! [`TEST_CA_PEM`], which no client trusts unless told to.
 
@@ -208,6 +211,13 @@ impl TestServer {
             let (Some(method), Some(path)) = (parts.next().map(str::to_string), parts.next().map(str::to_string))
             else {
                 return;
+            };
+            // a request through a proxy names its target whole (absolute form)
+            let path = match path.split_once("://") {
+                Some((_, rest)) => rest
+                    .find('/')
+                    .map_or_else(|| "/".to_string(), |start| rest[start..].to_string()),
+                None => path,
             };
             let mut range = None;
             let mut headers = Vec::new();
@@ -688,4 +698,103 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+/// An HTTP proxy for tests: it passes a plain request on as it came (the server takes the absolute form), opens a
+/// tunnel for `CONNECT`, and with [`TestProxy::credentials`] set refuses a connection whose first request lacks them
+/// (407). It keeps the head of the first request of each connection.
+#[derive(Debug, Clone)]
+pub struct TestProxy {
+    pub port: u16,
+    /// `user:password` a connection's first request must carry as Basic authentication
+    pub credentials: Arc<Mutex<Option<String>>>,
+    /// the head (request line and headers) of the first request of each connection
+    pub requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let proxy = Self {
+            port: listener.local_addr().unwrap().port(),
+            credentials: Arc::default(),
+            requests: Arc::default(),
+        };
+        let shared = proxy.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = shared.clone();
+                std::thread::spawn(move || shared.serve(stream));
+            }
+        });
+        proxy
+    }
+
+    /// `http_proxy` for it.
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn serve(&self, client: std::net::TcpStream) {
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            head += &line;
+            if line == "\r\n" {
+                break;
+            }
+        }
+        self.requests.lock().unwrap().push(head.clone());
+        let mut client = client;
+        if let Some(credentials) = &*self.credentials.lock().unwrap() {
+            let expected = format!(
+                "proxy-authorization: basic {}",
+                crate::client::base64(credentials.as_bytes())
+            );
+            if !head
+                .lines()
+                .any(|line| line.to_ascii_lowercase() == expected.to_ascii_lowercase())
+            {
+                let _ = client.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+        }
+        let mut words = head.split_whitespace();
+        let (Some(method), Some(target)) = (words.next(), words.next()) else {
+            return;
+        };
+        let authority = if method == "CONNECT" {
+            target.to_string()
+        } else {
+            let Some((_, rest)) = target.split_once("://") else {
+                return;
+            };
+            rest.split('/').next().unwrap_or_default().to_string()
+        };
+        let Ok(server) = std::net::TcpStream::connect(&authority) else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            return;
+        };
+        let mut upstream = server.try_clone().unwrap();
+        if method == "CONNECT" {
+            let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        } else {
+            let _ = upstream.write_all(head.as_bytes());
+        }
+        // what the client sends after, as it comes; and what the server sends, back
+        let mut downstream = client.try_clone().unwrap();
+        let mut server = server;
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut server, &mut downstream);
+            let _ = downstream.shutdown(std::net::Shutdown::Both);
+        });
+        let _ = std::io::copy(&mut reader, &mut upstream);
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+    }
 }
