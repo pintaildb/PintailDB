@@ -3,11 +3,15 @@
 //
 //! An S3 URL taken apart (`ParsedS3Url`): its bucket and key, and the host and encoded path a request for it goes to,
 //! path-style (`host/bucket/key`) or virtual-hosted (`bucket.host/key`). URL parameters (`?s3_region=...`) are
-//! C++'s deprecated behaviour, off by default there: here, as there by default, a `?` is part of the key.
+//! C++'s deprecated behaviour, off by default: then a `?` is part of the key. With
+//! `s3_enable_deprecated_url_parameters` (and not `s3_url_compatibility_mode`) the query is taken off the key, and
+//! may choose a version of the object.
 
 use super::auth::{AuthParams, UrlStyle};
 use super::endpoint::Endpoint;
+use pintail_common::file_system::ObjectVersion;
 use pintail_common::{Error, ErrorKind, Result};
+use std::collections::HashMap;
 
 fn io(message: &str) -> Error {
     Error::new(ErrorKind::Io, message)
@@ -54,6 +58,31 @@ pub fn decode(input: &str) -> Result<String> {
     })
 }
 
+/// `S3Url::ParseQueryParameters`: the parameters of a URL's query, decoded; one given twice is an error.
+pub fn parse_query_parameters(query: &str) -> Result<HashMap<String, String>> {
+    let mut result = HashMap::new();
+    for parameter in query.split('&') {
+        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        if key.is_empty() {
+            continue;
+        }
+        let key = decode(key)?;
+        if result.contains_key(&key) {
+            return Err(io(&format!("Duplicate S3 URL query parameter '{key}'")));
+        }
+        result.insert(key, decode(value)?);
+    }
+    Ok(result)
+}
+
+/// `S3Url::GetDisplayUrl`: `url` as errors show it, without its query where that holds URL parameters.
+pub fn display_url<'a>(url: &'a str, params: &AuthParams) -> &'a str {
+    if !params.url_parameters {
+        return url;
+    }
+    url.split_once('?').map_or(url, |(url, _)| url)
+}
+
 /// `ParsedS3Url`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
@@ -69,6 +98,10 @@ pub struct ParsedUrl {
     /// the encoded path of the bucket (listing), ending in `/`
     pub encoded_bucket_path: String,
     pub use_ssl: bool,
+    /// the URL parameters, where they are taken (not part of the key)
+    pub query_string: String,
+    /// `GetObjectVersion`: the version the URL parameters choose
+    pub object_version: Option<ObjectVersion>,
 }
 
 impl ParsedUrl {
@@ -83,8 +116,16 @@ impl ParsedUrl {
         if bucket.is_empty() {
             return Err(io("URL needs to contain a bucket name"));
         }
-        // with URL parameters off, the rest is the key, a `?` and all
-        let key = url[slash..].to_string();
+        // with URL parameters off, the rest is the key, a `?` and all; with them, what follows a `?` is the query
+        let mut query_string = String::new();
+        let mut key = url[slash..].to_string();
+        if params.url_parameters
+            && let Some(question) = url.find('?')
+            && question + 1 < url.len()
+        {
+            query_string = url[question + 1..].to_string();
+            key = url[slash..question.max(slash)].to_string();
+        }
         if key.is_empty() {
             return Err(io("URL needs to contain key"));
         }
@@ -123,6 +164,11 @@ impl ParsedUrl {
             format!("{encoded_path}/")
         };
         encoded_path += &encode(&key, false);
+        let object_version = if query_string.is_empty() {
+            None
+        } else {
+            super::version::parse_object_version(params.route.provider, &mut parse_query_parameters(&query_string)?)?
+        };
         Ok(Self {
             prefix,
             bucket,
@@ -131,6 +177,8 @@ impl ParsedUrl {
             encoded_path,
             encoded_bucket_path,
             use_ssl: endpoint.uses_ssl(),
+            query_string,
+            object_version,
         })
     }
 
@@ -173,6 +221,32 @@ pub fn query(parameters: &[(&str, &str)]) -> String {
 mod tests {
     use super::super::auth::tests_support::settings;
     use super::*;
+
+    #[test]
+    fn url_parameters_come_off_the_key() {
+        let mut params = settings(&[("s3_endpoint", "http://localhost:9000"), ("s3_url_style", "path")]);
+        let url = ParsedUrl::parse("s3://bucket/a?b.csv?s3_version_id=v1", &params).unwrap();
+        assert_eq!(url.key, "a?b.csv?s3_version_id=v1");
+        assert_eq!(url.object_version, None);
+        params.url_parameters = true;
+        let url = ParsedUrl::parse("s3://bucket/a.csv?s3_version_id=v%201&s3_region=x", &params).unwrap();
+        assert_eq!(url.key, "a.csv");
+        assert_eq!(url.query_string, "s3_version_id=v%201&s3_region=x");
+        assert_eq!(url.object_version, Some(ObjectVersion::S3VersionId("v 1".into())));
+        assert_eq!(url.object_url(""), "http://localhost:9000/bucket/a.csv");
+        assert_eq!(
+            display_url("s3://bucket/a.csv?s3_region=x", &params),
+            "s3://bucket/a.csv"
+        );
+        assert_eq!(
+            parse_query_parameters("a=1&b&&c=x%3Dy").unwrap(),
+            HashMap::from([
+                ("a".to_string(), "1".to_string()),
+                ("b".to_string(), String::new()),
+                ("c".to_string(), "x=y".to_string())
+            ])
+        );
+    }
 
     #[test]
     fn encodes_as_cpp() {

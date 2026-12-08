@@ -3,11 +3,12 @@
 // @ rust-port-baseline
 //
 //! The HTTP client of the file systems: HTTP/1.1 over TCP, or over TLS (`tokio-rustls`; the Mozilla roots, or those
-//! of `ca_cert_file`; no certificate check where verification is off), on a small tokio runtime of its own. The engine's threads are not async: a request is sent on the
-//! runtime and its thread waits for the answer, which works from any thread, also one inside another runtime (the
-//! server's). Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request
-//! that fails to connect, or gets a status that may pass, is sent again (`http_retries`, waiting `http_retry_wait_ms`
-//! times `http_retry_backoff` to the power of the attempt).
+//! of `ca_cert_file`; no certificate check where verification is off), on a small tokio runtime of its own. The
+//! engine's threads are not async: a request is sent on the runtime and its thread waits for the answer, which works
+//! from any thread, also one inside another runtime (the server's). Requests go through `http_proxy` where one is set.
+//! Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request that fails
+//! to connect, or gets a status that may pass, is sent again (`http_retries`, waiting `http_retry_wait_ms` times
+//! `http_retry_backoff` to the power of the attempt).
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -39,8 +40,69 @@ pub struct HttpParams {
     /// `extra_http_headers` of the setting and the secret, by name as given: the file systems add them to their
     /// requests (the client sends what it is given)
     pub extra_headers: Vec<(String, String)>,
+    /// `http_proxy` (the setting, or a secret's): the proxy requests go through; none where it is empty
+    pub proxy: Option<Proxy>,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
+    /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
+    pub logger: Logger,
+}
+
+/// An HTTP proxy (`http_proxy`, `http_proxy_username`, `http_proxy_password`): plain HTTP requests go to it in
+/// absolute form, HTTPS through a `CONNECT` tunnel, as curl sends them; with a user name, with Basic authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proxy {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl Proxy {
+    /// `HTTPUtil::ParseHTTPProxyHost`: `[http://]host[:port]`, port 80 where none is given.
+    pub fn parse(value: &str) -> Result<(String, u16), String> {
+        let address = value.strip_prefix("http://").unwrap_or(value);
+        let parts: Vec<&str> = address.split(':').collect();
+        match parts.as_slice() {
+            [host] => Ok((host.to_string(), 80)),
+            [host, port] => {
+                let port = port
+                    .parse::<u16>()
+                    .map_err(|_| format!("Failed to parse port from http_proxy '{value}'"))?;
+                Ok((host.to_string(), port))
+            }
+            _ => Err(format!("Failed to parse http_proxy '{value}' into a host and port")),
+        }
+    }
+
+    /// `Proxy-Authorization`, where there is a user name.
+    fn authorization(&self) -> Option<String> {
+        (!self.username.is_empty()).then(|| {
+            format!(
+                "Basic {}",
+                base64(format!("{}:{}", self.username, self.password).as_bytes())
+            )
+        })
+    }
+}
+
+/// Base64 (RFC 4648, padded).
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                result.push(ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char);
+            } else {
+                result.push('=');
+            }
+        }
+    }
+    result
 }
 
 /// The counters a request is added to when it ends, if any; parameters that differ in them alone are the same.
@@ -48,6 +110,26 @@ pub struct HttpParams {
 pub struct Stats(pub Option<Arc<pintail_common::file_system::RemoteStats>>);
 
 impl PartialEq for Stats {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// The logger of the statement that sends a request, if any; parameters that differ in it alone are the same.
+#[derive(Clone, Default)]
+pub struct Logger(pub Option<Arc<dyn pintail_common::file_system::HttpLogger>>);
+
+impl std::fmt::Debug for Logger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Logger(Some)"
+        } else {
+            "Logger(None)"
+        })
+    }
+}
+
+impl PartialEq for Logger {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
@@ -65,7 +147,9 @@ impl Default for HttpParams {
             ca_cert_file: String::new(),
             verify_ssl: true,
             extra_headers: Vec::new(),
+            proxy: None,
             stats: Stats::default(),
+            logger: Logger::default(),
         }
     }
 }
@@ -313,13 +397,28 @@ impl Target {
         )
     }
 
-    /// The idle connections a request with `params` may use: those to its origin, and over TLS, made with the same
-    /// trust (`HTTPFSConnectionConfig::Matches`).
+    /// The idle connections a request with `params` may use: those to its origin through the same proxy, and over
+    /// TLS, made with the same trust (`HTTPFSConnectionConfig::Matches`).
     fn pool_key(&self, params: &HttpParams) -> String {
+        let mut key = self.origin();
+        if let Some(proxy) = &params.proxy {
+            key += &format!(
+                " proxy {}:{} {}:{}",
+                proxy.host, proxy.port, proxy.username, proxy.password
+            );
+        }
         if self.tls {
-            format!("{} {} {}", self.origin(), params.verify_ssl, params.ca_cert_file)
+            key += &format!(" {} {}", params.verify_ssl, params.ca_cert_file);
+        }
+        key
+    }
+
+    /// `host:port` as `CONNECT` names it.
+    fn connect_authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
         } else {
-            self.origin()
+            format!("{}:{}", self.host, self.port)
         }
     }
 }
@@ -338,10 +437,19 @@ async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, Request
             return Ok(sender);
         }
     }
-    let tcp = tokio::net::TcpStream::connect((target.host.as_str(), target.port))
+    let (host, port) = match &params.proxy {
+        Some(proxy) => (proxy.host.as_str(), proxy.port),
+        None => (target.host.as_str(), target.port),
+    };
+    let mut tcp = tokio::net::TcpStream::connect((host, port))
         .await
         .map_err(|error| RequestError(format!("Could not establish connection ({error})")))?;
     let _ = tcp.set_nodelay(true);
+    if target.tls
+        && let Some(proxy) = &params.proxy
+    {
+        tunnel(&mut tcp, target, proxy).await?;
+    }
     if target.tls {
         let name = rustls_pki_types::ServerName::try_from(target.host.clone())
             .map_err(|error| RequestError(format!("Invalid host name \"{}\": {error}", target.host)))?;
@@ -353,6 +461,40 @@ async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, Request
     } else {
         handshake(hyper_util::rt::TokioIo::new(tcp)).await
     }
+}
+
+/// A `CONNECT` tunnel through `proxy` to `target`, on `tcp`: what goes over it after is the target's.
+async fn tunnel(tcp: &mut tokio::net::TcpStream, target: &Target, proxy: &Proxy) -> Result<(), RequestError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authority = target.connect_authority();
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(authorization) = proxy.authorization() {
+        request += &format!("Proxy-Authorization: {authorization}\r\n");
+    }
+    request += "\r\n";
+    let failed = |error: std::io::Error| RequestError(format!("CONNECT tunnel failed ({error})"));
+    tcp.write_all(request.as_bytes()).await.map_err(failed)?;
+    // the proxy's answer, a byte at a time: what follows it is the target's, which speaks only when spoken to
+    let mut answer = Vec::new();
+    while !answer.ends_with(b"\r\n\r\n") {
+        let byte = tcp.read_u8().await.map_err(failed)?;
+        answer.push(byte);
+        if answer.len() > 64 * 1024 {
+            return Err(RequestError(
+                "CONNECT tunnel failed, the proxy's answer is too long".into(),
+            ));
+        }
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(RequestError(format!("CONNECT tunnel failed, response {status}")));
+    }
+    Ok(())
 }
 
 async fn handshake<T>(io: T) -> Result<Sender, RequestError>
@@ -384,17 +526,23 @@ async fn attempt(
             Method::Delete => hyper::Method::DELETE,
             Method::Patch => hyper::Method::PATCH,
         })
-        .uri(target.path_and_query.as_str())
-        .header(
-            hyper::header::USER_AGENT,
-            concat!("pintail/", env!("CARGO_PKG_VERSION")),
-        );
+        // through a proxy, a plain request names its target whole
+        .uri(match &params.proxy {
+            Some(_) if !target.tls => format!("http://{}{}", target.authority, target.path_and_query),
+            _ => target.path_and_query.clone(),
+        })
+        .header(hyper::header::USER_AGENT, USER_AGENT);
     // a signed request (S3) gives the Host it signed, which is the URL's
     if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
         request = request.header(hyper::header::HOST, target.authority.as_str());
     }
     if !params.keep_alive {
         request = request.header(hyper::header::CONNECTION, "close");
+    }
+    if !target.tls
+        && let Some(authorization) = params.proxy.as_ref().and_then(Proxy::authorization)
+    {
+        request = request.header(hyper::header::PROXY_AUTHORIZATION, authorization);
     }
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());
@@ -441,6 +589,9 @@ async fn attempt(
     Ok((status, reason, headers, body))
 }
 
+/// The `User-Agent` of every request.
+const USER_AGENT: &str = concat!("pintail/", env!("CARGO_PKG_VERSION"));
+
 /// `HTTPUtil::Request`: `method` of `url`, with redirects followed and retries, waited for on this thread.
 pub fn request(
     method: Method,
@@ -477,8 +628,25 @@ async fn request_with_retries(
     params: HttpParams,
 ) -> Result<Response, RequestError> {
     let mut tries = 0u64;
+    let logger = params.logger.0.clone().filter(|logger| logger.should_log());
     loop {
+        // `SendRequestOnce`: an attempt is timed and logged where requests are
+        let (start, tick) = (std::time::SystemTime::now(), std::time::Instant::now());
         let result = follow_redirects(method, &url, &headers, &body, &params).await;
+        if let Some(logger) = &logger {
+            let mut sent = vec![("User-Agent".to_string(), USER_AGENT.to_string())];
+            sent.extend(headers.iter().cloned());
+            let attempt = crate::log::Attempt {
+                method,
+                url: &url,
+                headers: &sent,
+                start,
+                duration: tick.elapsed(),
+                body_length: body.len() as u64,
+                outcome: result.as_ref(),
+            };
+            logger.log(&crate::log::message(&attempt, logger.redact()));
+        }
         let retry = method.idempotent()
             && match &result {
                 Ok(response) => is_retryable_status(response.status) || is_s3_request_timeout(response),
@@ -549,6 +717,45 @@ async fn follow_redirects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxies_parse_as_cpp_parses_them() {
+        assert_eq!(Proxy::parse("proxy.local"), Ok(("proxy.local".to_string(), 80)));
+        assert_eq!(
+            Proxy::parse("http://proxy.local:3128"),
+            Ok(("proxy.local".to_string(), 3128))
+        );
+        assert_eq!(
+            Proxy::parse("proxy.local:port"),
+            Err("Failed to parse port from http_proxy 'proxy.local:port'".to_string())
+        );
+        assert_eq!(
+            Proxy::parse("https://proxy.local:1"),
+            Err("Failed to parse http_proxy 'https://proxy.local:1' into a host and port".to_string())
+        );
+        let proxy = Proxy {
+            host: "h".into(),
+            port: 1,
+            username: "Aladdin".into(),
+            password: "open sesame".into(),
+        };
+        assert_eq!(
+            proxy.authorization().as_deref(),
+            Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+        );
+        assert_eq!(
+            Proxy {
+                username: String::new(),
+                ..proxy
+            }
+            .authorization(),
+            None
+        );
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+    }
 
     #[test]
     fn s3_s_request_timeout_is_retried() {

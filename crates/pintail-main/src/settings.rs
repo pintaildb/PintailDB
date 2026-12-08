@@ -985,8 +985,9 @@ fn default_value(setting: &SettingDefinition) -> Option<Value> {
         | "disabled_compression_methods"
         | "disabled_filesystems"
         | "disabled_optimizers"
-        | "http_proxy"
         | "profiling_output" => return Some(Value::varchar("")),
+        // `HTTPProxySetting::ResetGlobal`: the `HTTP_PROXY` environment variable
+        "http_proxy" => return Some(Value::varchar(std::env::var("HTTP_PROXY").unwrap_or_default())),
         "allowed_configs"
         | "allowed_directories"
         | "allowed_paths"
@@ -1198,6 +1199,7 @@ pub fn set_variable(
             Some(on_set) => on_set(&value)?,
             None => value,
         };
+        check_disabled_for_good(&option.name, index, &value, global)?;
         let target = if is_global { global } else { session };
         target.0.insert(index, value);
         return Ok(());
@@ -1244,6 +1246,23 @@ pub fn set_variable(
     }
     let target = if is_global { global } else { session };
     target.0.insert(index, value);
+    Ok(())
+}
+
+/// `S3URLParametersOption::Set`: an option that, once set to false for the database, keeps it: NULL and true can be
+/// changed, an explicit false cannot.
+fn check_disabled_for_good(name: &str, index: usize, next: &Value, global: &SettingValues) -> Result<()> {
+    const DISABLED_FOR_GOOD: &[&str] = &["s3_enable_deprecated_url_parameters"];
+    if !DISABLED_FOR_GOOD.iter().any(|option| option.eq_ignore_ascii_case(name)) {
+        return Ok(());
+    }
+    let is_false = |value: &Value| matches!(value.data(), pintail_common::value::ValueData::Bool(false));
+    if global.0.get(&index).is_some_and(is_false) && !is_false(next) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{name} cannot be changed after being explicitly disabled"),
+        ));
+    }
     Ok(())
 }
 
@@ -1302,6 +1321,7 @@ pub fn reset_variable(
         // as the session's value
         let (index, option) = find_extension_option(name, global).ok_or_else(|| unrecognized(name))?;
         let default = option.default_value.clone();
+        check_disabled_for_good(&option.name, index, &default, global)?;
         if extension_scope(option, scope) {
             if default.is_null() {
                 global.0.remove(&index);

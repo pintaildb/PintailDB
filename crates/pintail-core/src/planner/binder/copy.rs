@@ -943,7 +943,7 @@ impl Binder<'_> {
         // a file larger than a buffer is sniffed from its start: a buffer of it, or twice as much, and so on, until
         // what sniffing finds doesn't depend on what comes after (C++'s sniffer reads on into the buffers after the
         // first), short of all of it, which is then what sniffing all of the file finds, or its error
-        let start = match crate::execution::csv::streamed_size(path, &arguments.options) {
+        let start = match crate::execution::csv::try_streamed_size(path, &arguments.options)? {
             Some(file_size) => {
                 let mut size = crate::execution::csv::buffer_size(&arguments.options).max(1);
                 loop {

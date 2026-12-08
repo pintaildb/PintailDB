@@ -18,7 +18,7 @@ mod virtual_fs;
 
 pub use download_cache::{Download, DownloadCache};
 pub use local::LocalFileSystem;
-pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
+pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode, ObjectVersion};
 pub use virtual_fs::VirtualFileSystem;
 
 use crate::value::Value;
@@ -100,6 +100,23 @@ pub trait FileOpener {
     fn download_cache(&self) -> Option<std::sync::Arc<DownloadCache>> {
         None
     }
+
+    /// `HTTPParams::logger`: where the HTTP client logs the requests of this client's statement; `None` for nowhere.
+    fn http_logger(&self) -> Option<std::sync::Arc<dyn HttpLogger>> {
+        None
+    }
+}
+
+/// The logger of a statement as the HTTP client logs to it (`HTTPUtil::LogRequest`): what it lives below cannot name
+/// the log manager, so this is what it is given.
+pub trait HttpLogger: Send + Sync {
+    /// `ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL)`: whether requests are logged at all.
+    fn should_log(&self) -> bool;
+    /// `HTTPParams::ShouldRedactLogs` (`redact_http_logs`): whether header values, user info and query strings are
+    /// left out of what is logged.
+    fn redact(&self) -> bool;
+    /// `WriteLog(HTTPLogType::NAME, HTTPLogType::LEVEL, message)`; failing to log does not fail the request.
+    fn log(&self, message: &str);
 }
 
 /// What a database's remote file systems did: bytes and requests over HTTP(S) and S3, counted as they end.

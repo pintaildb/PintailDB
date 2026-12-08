@@ -165,6 +165,8 @@ struct Config {
     requester_pays: bool,
     user_project: String,
     kms_key_id: String,
+    /// `s3_enable_deprecated_url_parameters`, set to true
+    url_parameters: bool,
 }
 
 /// `S3AuthParams`: the provider, the credentials, where requests go and how URLs are addressed.
@@ -187,6 +189,87 @@ pub struct AuthParams {
     pub user_project: String,
     /// `s3_kms_key_id`: uploads are encrypted with this KMS key (`x-amz-server-side-encryption`)
     pub kms_key_id: String,
+    /// `ParseURLParameters`: the query of a URL holds parameters, not part of the key
+    /// (`s3_enable_deprecated_url_parameters`, and not `s3_url_compatibility_mode`)
+    pub url_parameters: bool,
+}
+
+/// `S3Settings::LegacyURLBehaviorHint`: what an error of a URL with a `?` adds while URL parameters are off.
+pub fn legacy_url_hint() -> &'static str {
+    "\nS3 URL parameters are disabled by default: '?' and the following text are part of the object key. If this \
+     workflow requires legacy behavior, opt in with SET s3_enable_deprecated_url_parameters = true. URL \
+     compatibility mode must also be disabled to interpret URL parameters. The setting cannot be re-enabled in this \
+     database instance after it has been explicitly set to false."
+}
+
+/// `S3Url::ReadQueryParams`: what the parameters of `query` say over the secret and the settings.
+fn read_query_parameters(query: &str, config: &mut Config) -> Result<()> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    let mut parameters = super::url::parse_query_parameters(query)?;
+    let mut take = |name: &str| parameters.remove(name);
+    let flag = |name: &str, value: String| match value.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(Error::new(
+            ErrorKind::Io,
+            format!("Incorrect setting found for {name}, allowed values are: 'true' or 'false'"),
+        )),
+    };
+    if let Some(region) = take("s3_region") {
+        config.region = region;
+    }
+    if let Some(key) = take("s3_access_key_id") {
+        config.access_key_id = key;
+    }
+    if let Some(secret) = take("s3_secret_access_key") {
+        config.secret_access_key = secret;
+    }
+    if let Some(token) = take("s3_session_token") {
+        config.session_token = token;
+    }
+    if let Some(use_ssl) = take("s3_use_ssl") {
+        config.use_ssl = flag("s3_use_ssl", use_ssl)?;
+    }
+    if let Some(endpoint) = take("s3_endpoint") {
+        config.set_endpoint(endpoint);
+    }
+    if let Some(style) = take("s3_url_style") {
+        config.url_style = style;
+    }
+    if let Some(requester_pays) = take("s3_requester_pays") {
+        config.requester_pays = flag("s3_requester_pays", requester_pays)?;
+    }
+    // an empty key clears a secret's; SSE-C itself is not ported
+    if let Some(key) = take("s3_sse_c_key")
+        && !key.is_empty()
+    {
+        return Err(Error::new(
+            ErrorKind::NotImplemented,
+            "SSE-C keys (s3_sse_c_key) are not supported yet",
+        ));
+    }
+    let gcs = config.route.provider == Provider::Gcs;
+    if gcs && let Some(project) = take("gcs_user_project") {
+        config.user_project = project;
+    }
+    // the version is checked here, and taken by `S3Url::Parse`
+    super::version::parse_object_version(config.route.provider, &mut parameters)?;
+    if !parameters.is_empty() {
+        let mut supported = String::from(
+            "'s3_region', 's3_access_key_id', 's3_secret_access_key', 's3_session_token',\n's3_endpoint', \
+             's3_url_style', 's3_use_ssl', 's3_requester_pays', 's3_sse_c_key', 's3_version_id'",
+        );
+        if gcs {
+            supported += ", 'gcs_user_project', 'gcs_generation'";
+        }
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!("Invalid query parameters found. Supported parameters are:\n{supported}"),
+        ));
+    }
+    Ok(())
 }
 
 /// `EndpointIsAWS`.
@@ -229,7 +312,19 @@ impl AuthParams {
             None => opener.secret(path, &SECRET_TYPES)?,
         };
         let reader = Reader { secret, opener };
-        Self::finish(Self::read_config(route, &reader))
+        let mut config = Self::read_config(route, &reader);
+        // `ApplyAuthQueryParameters`
+        config.url_parameters = opener
+            .setting("s3_enable_deprecated_url_parameters")
+            .and_then(|value| value.try_to_string().ok())
+            .is_some_and(|value| value == "true");
+        if config.url_parameters
+            && !config.compatibility_mode
+            && let Some((_, query)) = path.split_once('?')
+        {
+            read_query_parameters(query, &mut config)?;
+        }
+        Self::finish(config)
     }
 
     /// `S3AuthResolver::ReadConfig`.
@@ -250,6 +345,7 @@ impl AuthParams {
             requester_pays: false,
             user_project: String::new(),
             kms_key_id: String::new(),
+            url_parameters: false,
         };
         reader.text("region", "s3_region", &mut config.region);
         reader.text("key_id", "s3_access_key_id", &mut config.access_key_id);
@@ -370,6 +466,7 @@ impl AuthParams {
             requester_pays: config.requester_pays,
             user_project: config.user_project,
             kms_key_id: config.kms_key_id,
+            url_parameters: config.url_parameters && !config.compatibility_mode,
         })
     }
 
@@ -382,6 +479,11 @@ impl AuthParams {
         }
         result.r2_profile = result.route.provider == Provider::R2 || endpoint_is_r2(&result.endpoint);
         Ok(result)
+    }
+
+    /// Whether requests carry a GCS bearer token, not an HMAC signature (`S3AuthType::BEARER`).
+    pub(crate) fn is_bearer(&self) -> bool {
+        self.auth_type() == AuthType::Bearer
     }
 
     /// `S3Provider::GetAuthType`.
@@ -630,21 +732,7 @@ fn normalize_header_value(value: &str) -> String {
 /// `GetS3DeleteContentMD5`: the base64 MD5 of a body, for `Content-MD5`.
 pub fn content_md5(body: &[u8]) -> String {
     use md5::Digest as _;
-    let digest = md5::Md5::digest(body);
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(24);
-    for chunk in digest.chunks(3) {
-        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let triple = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
-        for index in 0..4 {
-            if index <= chunk.len() {
-                result.push(ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char);
-            } else {
-                result.push('=');
-            }
-        }
-    }
-    result
+    crate::client::base64(&md5::Md5::digest(body))
 }
 
 /// `S3RequestUtil::GetPayloadHash`: the hex SHA-256 of a body, empty for an empty one.
@@ -785,6 +873,72 @@ mod tests {
     use super::tests_support::Settings;
     use super::*;
     use pintail_common::file_system::NoOpener;
+
+    #[test]
+    fn url_parameters_override_the_settings_when_enabled() {
+        let resolve = |path: &str, enabled: &'static str| {
+            AuthParams::resolve(
+                path,
+                &Settings(vec![
+                    ("s3_enable_deprecated_url_parameters", enabled),
+                    ("s3_region", "eu-west-1"),
+                ]),
+            )
+        };
+        // off: the query is part of the key, and nothing is read from it
+        let off = resolve("s3://b/k?s3_region=us-west-2&anything=1", "false").unwrap();
+        assert_eq!((off.region.as_str(), off.url_parameters), ("eu-west-1", false));
+        let on = resolve(
+            "s3://b/k?s3_region=us-west-2&s3_access_key_id=id&s3_endpoint=127.0.0.1:9&s3_use_ssl=false&s3_url_style=path",
+            "true",
+        )
+        .unwrap();
+        assert_eq!(on.region, "us-west-2");
+        assert_eq!(on.access_key_id, "id");
+        assert_eq!(on.endpoint.authority(), "127.0.0.1:9");
+        assert!(!on.endpoint.uses_ssl() && on.url_parameters && on.style == UrlStyle::Path);
+        let message = |path: &str| resolve(path, "true").unwrap_err().message;
+        assert_eq!(
+            message("s3://b/k?s3_bogus=1"),
+            "Invalid query parameters found. Supported parameters are:\n's3_region', 's3_access_key_id', \
+             's3_secret_access_key', 's3_session_token',\n's3_endpoint', 's3_url_style', 's3_use_ssl', \
+             's3_requester_pays', 's3_sse_c_key', 's3_version_id'"
+        );
+        assert!(message("gs://b/k?bogus").ends_with("'s3_version_id', 'gcs_user_project', 'gcs_generation'"));
+        assert_eq!(
+            message("s3://b/k?s3_use_ssl=yes"),
+            "Incorrect setting found for s3_use_ssl, allowed values are: 'true' or 'false'"
+        );
+        assert_eq!(
+            message("s3://b/k?s3_region=a&s3_region=b"),
+            "Duplicate S3 URL query parameter 's3_region'"
+        );
+        assert_eq!(
+            message("s3://b/k?gcs_generation=1"),
+            "gcs_generation is only supported for GCS URLs"
+        );
+        assert_eq!(
+            message("gs://b/k?gcs_generation=1&s3_version_id=opaque"),
+            "gcs_generation and s3_version_id cannot be combined"
+        );
+        assert_eq!(message("s3://b/k?s3_version_id="), "s3_version_id cannot be empty");
+        for generation in ["0", "-1", "1.0", "1e3", "18446744073709551616", ""] {
+            assert_eq!(
+                message(&format!("gs://b/k?gcs_generation={generation}")),
+                "gcs_generation must be a positive uint64 decimal"
+            );
+        }
+        // compatibility mode keeps the query in the key
+        let compatible = AuthParams::resolve(
+            "s3://b/k?s3_region=us-west-2",
+            &Settings(vec![
+                ("s3_enable_deprecated_url_parameters", "true"),
+                ("s3_url_compatibility_mode", "true"),
+            ]),
+        )
+        .unwrap();
+        assert!(!compatible.url_parameters && compatible.region.is_empty());
+    }
 
     #[test]
     fn content_md5_is_base64() {

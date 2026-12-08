@@ -720,12 +720,20 @@ pub fn buffer_size(options: &CsvReadOptions) -> usize {
 /// The size of the file at `path`, if it is larger than a buffer and is read as it is: one that is read a buffer at
 /// a time.
 pub fn streamed_size(path: &str, options: &CsvReadOptions) -> Option<u64> {
+    try_streamed_size(path, options).ok().flatten()
+}
+
+/// [`streamed_size`], with the error a remote file fails to open with (see
+/// [`super::file_system::try_plain_file_size`]): the binder's, which reads the file next and would fail with it.
+pub fn try_streamed_size(path: &str, options: &CsvReadOptions) -> Result<Option<u64>> {
     let encoding = options.encoding.as_deref().unwrap_or("utf-8").to_lowercase();
     if !matches!(encoding.as_str(), "utf-8" | "utf8") {
-        return None;
+        return Ok(None);
     }
-    let size = super::file_system::plain_file_size(path, options.compression)?;
-    (size > buffer_size(options) as u64).then_some(size)
+    let Some(size) = super::file_system::try_plain_file_size(path, options.compression)? else {
+        return Ok(None);
+    };
+    Ok((size > buffer_size(options) as u64).then_some(size))
 }
 
 /// `CSVIterator::ROWS_PER_THREAD`: a thread scans as many bytes of a file as this many lines of the longest size

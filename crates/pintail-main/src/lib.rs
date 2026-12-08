@@ -354,6 +354,8 @@ struct SettingsOpener {
     metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
     /// `HTTPState`: the statement's whole-file downloads
     downloads: Arc<pintail_common::file_system::DownloadCache>,
+    /// `HTTPParams::logger`: the connection's, for the requests its statement sends
+    http_log: Arc<pintail_core::logging::HttpLog>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -399,6 +401,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
         Some(self.downloads.clone())
+    }
+
+    fn http_logger(&self) -> Option<Arc<dyn pintail_common::file_system::HttpLogger>> {
+        Some(self.http_log.clone())
     }
 }
 
@@ -2541,7 +2547,10 @@ impl ClientContext {
     /// statement starts.
     fn file_opener(&self) -> SettingsOpener {
         #[cfg(feature = "httpfs")]
-        let names = pintail_httpfs::SETTINGS.iter().map(|setting| setting.name);
+        let names = pintail_httpfs::SETTINGS
+            .iter()
+            .map(|setting| setting.name)
+            .chain(pintail_httpfs::DATABASE_SETTINGS.iter().copied());
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
         #[cfg(feature = "azure")]
@@ -2561,6 +2570,10 @@ impl ClientContext {
                 ))
             },
             downloads: Arc::default(),
+            http_log: Arc::new(pintail_core::logging::HttpLog {
+                target: self.log_target.clone(),
+                redact: self.setting_text("redact_http_logs") != "false",
+            }),
         }
     }
 
@@ -2654,8 +2667,12 @@ impl ClientContext {
                 description: setting.description.to_string(),
                 ty,
                 default_value,
-                // `extra_http_headers` is set for the database unless a scope is given (`SetScope::GLOBAL`)
-                default_scope: if setting.name == "extra_http_headers" {
+                // `extra_http_headers` and the URL parameters are set for the database unless a scope is given
+                // (`SetScope::GLOBAL`)
+                default_scope: if matches!(
+                    setting.name,
+                    "extra_http_headers" | "s3_enable_deprecated_url_parameters"
+                ) {
                     pintail_parser::ast::SetScope::Global
                 } else {
                     pintail_parser::ast::SetScope::Session
