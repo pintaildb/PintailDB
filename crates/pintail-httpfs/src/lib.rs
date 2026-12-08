@@ -10,7 +10,10 @@
 //! for its size, ETag and last-modified time (a ranged GET of its first bytes where HEAD is refused), and read with
 //! range requests; a server that answers a range with the whole file has it kept, and served from memory after.
 //!
-//! Differences from C++, for now: no metadata cache across opens (`enable_http_metadata_cache`), no full download up
+//! What an open learns goes into the opener's metadata cache (the query's, or the database's with
+//! `enable_http_metadata_cache`), and an open that finds it there sends no HEAD.
+//!
+//! Differences from C++, for now: no full download up
 //! front (`force_download`), no ETag check between reads (`unsafe_disable_etag_checks`), no `extra_http_headers`,
 //! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
@@ -23,7 +26,8 @@ pub mod test_server;
 use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
-use pintail_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintail_common::file_system::metadata_cache::now_micros;
+use pintail_common::file_system::{CachedMetadata, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
 use pintail_common::{Error, ErrorKind, Result};
 pub use s3::S3FileSystem;
 pub use status::status_message;
@@ -228,36 +232,210 @@ struct FileInfo {
     size: u64,
     etag: String,
     last_modified: Option<i64>,
+    /// `cache_valid_until`: until when the server said its answer is fresh, in microseconds since 1970
+    valid_until: Option<i64>,
     /// the whole file, where the server sent it all
     body: Option<Bytes>,
 }
 
 impl FileInfo {
-    /// `HTTPFileHandle::ReadFileInfo`.
-    fn from_response(response: &Response, whole: bool) -> Self {
+    /// `HTTPFileHandle::ReadFileInfo`, of a response to a request sent at `request_time` and answered at
+    /// `response_time` (microseconds since 1970).
+    fn from_response(response: &Response, whole: bool, request_time: i64, response_time: i64) -> Self {
         let size = content_range_size(response)
             .or_else(|| content_length(response))
             .unwrap_or(0);
-        let last_modified = response
-            .header("last-modified")
-            .and_then(|text| httpdate::parse_http_date(text).ok())
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|since| i64::try_from(since.as_micros()).ok());
+        let last_modified = response.header("last-modified").and_then(http_date_micros);
         Self {
             size,
             etag: response.header("etag").unwrap_or_default().to_string(),
             last_modified,
+            valid_until: response_valid_until(response, request_time, response_time),
             body: whole.then(|| response.body.clone()),
         }
     }
+
+    /// `InitializeFromCacheEntry`.
+    fn from_cached(entry: CachedMetadata) -> Self {
+        Self {
+            size: entry.size,
+            etag: entry.etag,
+            last_modified: entry.last_modified,
+            valid_until: entry.valid_until,
+            body: None,
+        }
+    }
+
+    /// `GetCacheEntry`.
+    fn cache_entry(&self) -> CachedMetadata {
+        CachedMetadata {
+            size: self.size,
+            last_modified: self.last_modified,
+            etag: self.etag.clone(),
+            valid_until: self.valid_until,
+        }
+    }
+}
+
+/// An HTTP date (`Last-Modified`, `Expires`, `Date`) in microseconds since 1970.
+fn http_date_micros(text: &str) -> Option<i64> {
+    let time = httpdate::parse_http_date(text.trim()).ok()?;
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_micros()).ok()
+}
+
+/// `GetCacheControlDirectives`: the directives of every `Cache-Control` header, trimmed.
+fn cache_control_directives(response: &Response) -> Vec<&str> {
+    response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(str::trim)
+        .collect()
+}
+
+/// `HasCacheControlDirective`.
+fn has_cache_control_directive(response: &Response, name: &str) -> bool {
+    cache_control_directives(response).into_iter().any(|directive| {
+        let directive_name = directive.split_once('=').map_or(directive, |(name, _)| name);
+        directive_name.trim().eq_ignore_ascii_case(name)
+    })
+}
+
+/// `TryGetCacheControlSeconds`: the seconds of the directive `name`, `Ok(None)` where it is not there, and `Err` where
+/// it is there twice or its value is not a number of seconds.
+fn cache_control_seconds(response: &Response, name: &str) -> std::result::Result<Option<i64>, ()> {
+    let mut found = None;
+    for directive in cache_control_directives(response) {
+        let Some((directive_name, value)) = directive.split_once('=') else {
+            continue;
+        };
+        if !directive_name.trim().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if found.is_some() {
+            return Err(());
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .unwrap_or(value);
+        found = Some(non_negative_seconds(value).ok_or(())?);
+    }
+    Ok(found)
+}
+
+/// `TryParseNonNegativeSeconds`.
+fn non_negative_seconds(text: &str) -> Option<i64> {
+    text.trim().parse::<i64>().ok().filter(|seconds| *seconds >= 0)
+}
+
+/// `HTTPFileSystem::ComputeCacheValidUntil` (RFC 9111): until when a response is fresh, by `s-maxage`, `max-age` or
+/// `Expires`, less its age; `Some(i64::MIN)` where it is not fresh at all, `None` where it says nothing of it.
+fn compute_cache_valid_until(response: &Response, request_time: i64, response_time: i64) -> Option<i64> {
+    const NEVER: Option<i64> = Some(i64::MIN);
+    const MICROS_PER_SEC: i64 = 1_000_000;
+    if has_cache_control_directive(response, "no-cache") {
+        return NEVER;
+    }
+    let Ok(mut lifetime) = cache_control_seconds(response, "s-maxage") else {
+        return NEVER;
+    };
+    if lifetime.is_none() {
+        let Ok(max_age) = cache_control_seconds(response, "max-age") else {
+            return NEVER;
+        };
+        lifetime = max_age;
+    }
+    let expires = response.header("expires");
+    if lifetime.is_none()
+        && let Some(expires) = expires.and_then(http_date_micros)
+    {
+        let reference = match response.header("date") {
+            Some(date) => http_date_micros(date),
+            None => Some(response_time),
+        };
+        if let Some(micros) = reference.and_then(|reference| expires.checked_sub(reference)) {
+            lifetime = Some(micros / MICROS_PER_SEC);
+        }
+    }
+    let Some(lifetime) = lifetime else {
+        return if expires.is_some() { NEVER } else { None };
+    };
+    // its age: `Age`, the time the request took, and how old `Date` says it is
+    let age = response.header("age").and_then(non_negative_seconds).unwrap_or(0);
+    let (Some(age_micros), Some(delay)) = (age.checked_mul(MICROS_PER_SEC), response_time.checked_sub(request_time))
+    else {
+        return NEVER;
+    };
+    let Some(mut current_age) = age_micros.checked_add(delay.max(0)) else {
+        return NEVER;
+    };
+    if let Some(date) = response.header("date").and_then(http_date_micros) {
+        let Some(apparent) = response_time.checked_sub(date) else {
+            return NEVER;
+        };
+        current_age = current_age.max(apparent.max(0));
+    }
+    match lifetime.checked_mul(MICROS_PER_SEC) {
+        Some(freshness) if lifetime > 0 && current_age < freshness => {
+            response_time.checked_add(freshness - current_age).or(NEVER)
+        }
+        _ => NEVER,
+    }
+}
+
+/// `HTTPFileHandle::ApplyCachePolicy`: [`compute_cache_valid_until`], and never fresh where the response is not to be
+/// stored (`no-store`), not to be shared (`private`) or varies by any request header (`Vary: *`; no extra headers are
+/// sent, so no other `Vary` matters).
+fn response_valid_until(response: &Response, request_time: i64, response_time: i64) -> Option<i64> {
+    let vary_any = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("vary"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|field| field.trim() == "*");
+    if has_cache_control_directive(response, "no-store") || has_cache_control_directive(response, "private") || vary_any
+    {
+        return Some(i64::MIN);
+    }
+    compute_cache_valid_until(response, request_time, response_time)
+}
+
+/// `HTTPFileHandle::Initialize` with `TryGetMetadataCache`: what `fetch` says of `url`, unless the opener's cache has
+/// it (fresh, for a query's cache); what it says goes into the cache where that keeps it (always for the database's
+/// cache, while fresh for a query's: `CanReuseCachedData`).
+fn file_info_through_cache(
+    url: &str,
+    opener: &dyn FileOpener,
+    fetch: impl FnOnce() -> Result<Option<FileInfo>>,
+) -> Result<Option<FileInfo>> {
+    let cache = opener.metadata_cache();
+    if let Some(cache) = &cache
+        && let Some(entry) = cache.find(url, now_micros())
+    {
+        return Ok(Some(FileInfo::from_cached(entry)));
+    }
+    let info = fetch()?;
+    if let (Some(cache), Some(info)) = (&cache, &info) {
+        let entry = info.cache_entry();
+        if cache.overrides_response_cache_policy() || entry.is_fresh(now_micros()) {
+            cache.insert(url, entry);
+        }
+    }
+    Ok(info)
 }
 
 /// `HTTPFileHandle::RequestFileInfo` and `RetryFileInfoWithRange`: what the server says of `url`, or `None` where it
 /// says there is no such file.
 fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
+    let request_time = now_micros();
     let head = client::request(Method::Head, url, &[], params).map_err(|e| request_error(e, Method::Head, url))?;
+    let response_time = now_micros();
     if head.status == 200 {
-        return Ok(Some(FileInfo::from_response(&head, false)));
+        return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
     }
     if head.status == 404 {
         return Ok(None);
@@ -267,10 +445,12 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     }
     // a server that refuses HEAD: the first two bytes, whose Content-Range has the size
     let range = [("Range".to_string(), "bytes=0-1".to_string())];
+    let request_time = now_micros();
     let get = client::request(Method::Get, url, &range, params).map_err(|e| request_error(e, Method::Get, url))?;
+    let response_time = now_micros();
     match get.status {
-        206 | 202 => Ok(Some(FileInfo::from_response(&get, false))),
-        200 => Ok(Some(FileInfo::from_response(&get, true))),
+        206 | 202 => Ok(Some(FileInfo::from_response(&get, false, request_time, response_time))),
+        200 => Ok(Some(FileInfo::from_response(&get, true, request_time, response_time))),
         404 => Ok(None),
         _ => Err(status_error(&get, Method::Get, url)),
     }
@@ -388,7 +568,7 @@ impl FileSystem for HttpFileSystem {
             ));
         }
         let params = Self::params(opener);
-        let Some(mut info) = file_info(path, &params)? else {
+        let Some(mut info) = file_info_through_cache(path, opener, || file_info(path, &params))? else {
             // `RequestFileInfo`: a file that is not there is the HEAD's 404
             return Err(Error::new(
                 ErrorKind::Http,
@@ -431,11 +611,14 @@ impl FileSystem for HttpFileSystem {
 
     /// `GetStatsIfExists`: from an open with `FILE_FLAGS_NULL_IF_NOT_EXISTS`.
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
-        Ok(file_info(path, &Self::params(opener))?.map(|info| FileStats {
-            size: info.size,
-            last_modified: info.last_modified,
-            is_directory: false,
-        }))
+        let params = Self::params(opener);
+        Ok(
+            file_info_through_cache(path, opener, || file_info(path, &params))?.map(|info| FileStats {
+                size: info.size,
+                last_modified: info.last_modified,
+                is_directory: false,
+            }),
+        )
     }
 
     fn remove_file(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
@@ -470,6 +653,125 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| pintail_common::value::Value::varchar(*value))
         }
+    }
+
+    /// An opener with a metadata cache, and the settings at their defaults.
+    struct Cached(std::sync::Arc<pintail_common::file_system::MetadataCache>);
+
+    impl FileOpener for Cached {
+        fn metadata_cache(&self) -> Option<std::sync::Arc<pintail_common::file_system::MetadataCache>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn cache(mode: pintail_common::file_system::MetadataCacheMode) -> Cached {
+        Cached(std::sync::Arc::new(pintail_common::file_system::MetadataCache::new(
+            mode,
+        )))
+    }
+
+    fn response(headers: &[(&str, &str)]) -> Response {
+        Response {
+            status: 200,
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            body: Bytes::new(),
+            url: String::new(),
+        }
+    }
+
+    #[test]
+    fn freshness_follows_cache_control_expires_and_age() {
+        const SEC: i64 = 1_000_000;
+        // Wed, 21 Oct 2015 07:28:00 GMT
+        let date = 1_445_412_480 * SEC;
+        let at = |headers: &[(&str, &str)], sent: i64, answered: i64| {
+            response_valid_until(&response(headers), sent, answered)
+        };
+        // nothing said: no deadline
+        assert_eq!(at(&[], 0, 0), None);
+        assert_eq!(at(&[("Cache-Control", "public")], 0, 0), None);
+        // max-age from the response, less the time the request took and `Age`
+        assert_eq!(at(&[("Cache-Control", "max-age=60")], 0, 2 * SEC), Some(60 * SEC));
+        assert_eq!(at(&[("cache-control", "public, MAX-AGE=\"60\"")], 0, 0), Some(60 * SEC));
+        assert_eq!(
+            at(&[("Cache-Control", "max-age=60"), ("Age", "10")], 0, 0),
+            Some(50 * SEC)
+        );
+        // s-maxage wins
+        assert_eq!(at(&[("Cache-Control", "max-age=60, s-maxage=5")], 0, 0), Some(5 * SEC));
+        // stale, or not to be kept
+        for headers in [
+            &[("Cache-Control", "max-age=0")][..],
+            &[("Cache-Control", "max-age=10"), ("Age", "10")],
+            &[("Cache-Control", "max-age=60, max-age=10")],
+            &[("Cache-Control", "max-age=-1")],
+            &[("Cache-Control", "max-age=60, no-cache")],
+            &[("Cache-Control", "max-age=60, no-store")],
+            &[("Cache-Control", "private, max-age=60")],
+            &[("Cache-Control", "max-age=60"), ("Vary", "Accept, *")],
+            &[("Expires", "0")],
+        ] {
+            assert_eq!(at(headers, 0, 0), Some(i64::MIN), "{headers:?}");
+        }
+        // a Vary that names a header is fine, as none is sent
+        assert_eq!(
+            at(&[("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding")], 0, 0),
+            Some(60 * SEC)
+        );
+        // Expires against Date, and the apparent age Date gives
+        let expires = [
+            ("Date", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("Expires", "Wed, 21 Oct 2015 07:29:00 GMT"),
+        ];
+        assert_eq!(at(&expires, date, date), Some(date + 60 * SEC));
+        assert_eq!(at(&expires, date, date + 20 * SEC), Some(date + 60 * SEC));
+        assert_eq!(at(&expires, date, date + 60 * SEC), Some(i64::MIN));
+    }
+
+    #[test]
+    fn an_open_finds_what_the_cache_has() {
+        use pintail_common::file_system::MetadataCacheMode;
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        let heads = || server.behaviour.heads.load(Ordering::SeqCst);
+        // without a cache, each open asks
+        fs.open(&url, OpenFlags::READ, &NoOpener).unwrap();
+        fs.stats(&url, &NoOpener).unwrap();
+        assert_eq!(heads(), 2);
+        // a query's cache: once, and the answer is the same
+        let query = cache(MetadataCacheMode::QueryLocal);
+        let file = fs.open(&url, OpenFlags::READ, &query).unwrap();
+        let again = fs.open(&url, OpenFlags::READ, &query).unwrap();
+        assert_eq!(heads(), 3);
+        assert_eq!(again.size().unwrap(), 100_000);
+        assert_eq!(again.version_tag().unwrap(), file.version_tag().unwrap());
+        assert_eq!(again.last_modified().unwrap(), file.last_modified().unwrap());
+        let stats = fs.stats(&url, &query).unwrap().unwrap();
+        assert_eq!(stats.size, 100_000);
+        assert_eq!(heads(), 3);
+        let mut buf = vec![0u8; 10];
+        assert_eq!(again.read_at(&mut buf, 10).unwrap(), 10);
+        assert_eq!(buf, data()[10..20]);
+        // a missing file is not kept
+        let missing = server.url("none.bin");
+        assert!(fs.stats(&missing, &query).unwrap().is_none());
+        assert!(fs.stats(&missing, &query).unwrap().is_none());
+        assert_eq!(heads(), 5);
+        // what the server says is not to be kept: a query's cache asks each time, the database's keeps it anyway
+        *server.behaviour.cache_control.lock().unwrap() = Some("no-store".to_string());
+        let query = cache(MetadataCacheMode::QueryLocal);
+        fs.open(&url, OpenFlags::READ, &query).unwrap();
+        fs.open(&url, OpenFlags::READ, &query).unwrap();
+        assert_eq!(heads(), 7);
+        let global = cache(MetadataCacheMode::Global);
+        fs.open(&url, OpenFlags::READ, &global).unwrap();
+        fs.open(&url, OpenFlags::READ, &global).unwrap();
+        assert_eq!(heads(), 8);
     }
 
     fn data() -> Vec<u8> {

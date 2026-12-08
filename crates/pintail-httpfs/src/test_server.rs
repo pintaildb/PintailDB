@@ -68,6 +68,8 @@ pub struct Behaviour {
     pub bulk_deletes: Mutex<Vec<usize>>,
     /// a bulk delete answers this key (`/bucket/key`) with an `<Error>`, and leaves it
     pub refuse_delete: Mutex<Option<String>>,
+    /// a `Cache-Control` header for the answers to HEAD and GET of files
+    pub cache_control: Mutex<Option<String>>,
 }
 
 /// A running server; it stops with the process.
@@ -289,7 +291,8 @@ impl TestServer {
         );
         for (key, size) in &keys[start.min(end)..end] {
             body += &format!(
-                "<Contents><Key>{}</Key><Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>",
+                "<Contents><Key>{}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified><Size>{size}</Size>\
+                 <ETag>&quot;v1&quot;</ETag></Contents>",
                 key.replace(' ', "%20")
             );
         }
@@ -505,7 +508,11 @@ impl TestServer {
         let Some(data) = files.get(path) else {
             return status_only("404 Not Found");
         };
-        let common = "ETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n";
+        let mut common =
+            String::from("ETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
+        if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
+            common += &format!("Cache-Control: {cache_control}\r\n");
+        }
         let (status, body, extra) = match range {
             Some((start, end)) if !b.ignore_ranges.load(Ordering::SeqCst) && start < data.len() => {
                 let end = end.min(data.len() - 1);

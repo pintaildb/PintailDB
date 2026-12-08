@@ -172,6 +172,9 @@ pub struct ListedObject {
     /// URL-encoded (`encoding-type=url`)
     pub key: String,
     pub size: String,
+    /// ISO 8601, as `2009-10-12T17:50:30.000Z`
+    pub last_modified: String,
+    pub etag: String,
 }
 
 /// `S3ListObjectsV2Result`.
@@ -199,6 +202,8 @@ pub fn parse_listing(input: &str) -> Option<Listing> {
                 result.objects.push(ListedObject {
                     key,
                     size: child.child_text("Size").unwrap_or_default(),
+                    last_modified: child.child_text("LastModified").unwrap_or_default(),
+                    etag: child.child_text("ETag").unwrap_or_default(),
                 });
             }
             "CommonPrefixes" => {
@@ -210,6 +215,38 @@ pub fn parse_listing(input: &str) -> Option<Listing> {
         }
     }
     Some(result)
+}
+
+/// A listing's `LastModified` (`2009-10-12T17:50:30.000Z`, which C++ casts to TIMESTAMP) in microseconds since 1970;
+/// `None` for anything else.
+pub fn parse_iso8601(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let text = text.strip_suffix('Z').unwrap_or(text);
+    let (date, time) = text.split_once('T')?;
+    let mut date_parts = date.splitn(3, '-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    let (clock, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let mut clock_parts = clock.splitn(3, ':');
+    let hour: i64 = clock_parts.next()?.parse().ok()?;
+    let minute: i64 = clock_parts.next()?.parse().ok()?;
+    let second: i64 = clock_parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    if !fraction.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let micros: i64 = format!("{fraction:0<6}").get(..6)?.parse().ok()?;
+    // days from 1970-01-01 of the proleptic Gregorian date (Howard Hinnant's `days_from_civil`)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + hour) * 60 + minute) * 60_000_000 + second * 1_000_000 + micros)
 }
 
 /// What a multipart upload's start or end answered (`S3XMLResponse` of `S3XMLResponseParser::TryParse`).
@@ -389,7 +426,8 @@ mod tests {
     fn reads_listings() {
         let body = "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
                     <Name>b</Name><IsTruncated>true</IsTruncated>\
-                    <Contents><Key>a%2Fb.csv</Key><Size>10</Size><ETag>&quot;e&quot;</ETag></Contents>\
+                    <Contents><Key>a%2Fb.csv</Key><LastModified>2009-10-12T17:50:30.000Z</LastModified>\
+                    <Size>10</Size><ETag>&quot;e&quot;</ETag></Contents>\
                     <Contents><Key>c.csv</Key><Size>0</Size></Contents>\
                     <CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>\
                     <NextContinuationToken>tok/=</NextContinuationToken></ListBucketResult>";
@@ -399,6 +437,9 @@ mod tests {
             (listing.objects[0].key.as_str(), listing.objects[0].size.as_str()),
             ("a%2Fb.csv", "10")
         );
+        assert_eq!(listing.objects[0].etag, "\"e\"");
+        assert_eq!(listing.objects[0].last_modified, "2009-10-12T17:50:30.000Z");
+        assert_eq!(listing.objects[1].etag, "");
         assert_eq!(listing.common_prefixes, vec!["dir/"]);
         assert_eq!(listing.continuation_token, "tok/=");
         assert_eq!(
@@ -406,5 +447,24 @@ mod tests {
             None
         );
         assert_eq!(parse_listing("<ListBucketResult/>").unwrap(), Listing::default());
+    }
+
+    #[test]
+    fn reads_listing_times() {
+        // 2009-10-12 17:50:30 UTC
+        assert_eq!(parse_iso8601("2009-10-12T17:50:30.000Z"), Some(1_255_369_830_000_000));
+        assert_eq!(parse_iso8601("2015-10-21T07:28:00Z"), Some(1_445_412_480_000_000));
+        assert_eq!(parse_iso8601("2000-02-29T00:00:00.5Z"), Some(951_782_400_500_000));
+        assert_eq!(parse_iso8601("1969-12-31T23:59:59.000Z"), Some(-1_000_000));
+        for bad in [
+            "",
+            "2009-10-12",
+            "2009-13-12T00:00:00Z",
+            "2009-10-12T25:00:00Z",
+            "x-10-12T00:00:00Z",
+            "2009-10-12T00:00:00.1aZ",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad}");
+        }
     }
 }
