@@ -106,7 +106,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
             use sqllogictest::engine::ReferenceEngine;
             Ok((
                 Box::new(ReferenceEngine),
-                format!("C++ PintailDB {}", ReferenceEngine::version()),
+                format!("C++ baseline {}", ReferenceEngine::version()),
             ))
         }
         #[cfg(not(feature = "reference"))]

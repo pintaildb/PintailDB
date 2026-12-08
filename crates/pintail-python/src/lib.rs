@@ -48,11 +48,19 @@ struct ResultSet {
     /// the error the query failed with after its rows so far were read in ([`Self::drain`]), raised once they are
     /// fetched
     failed: Option<pintail::Error>,
+    /// the session's `TimeZone` when the statement ran, which TIMESTAMP WITH TIME ZONE values are given in
+    time_zone: Option<String>,
+}
+
+/// The connection's `TimeZone` (there with ICU, which [`connect`] loads).
+pub(crate) fn time_zone(connection: &pintail::Connection) -> Option<String> {
+    connection.setting("TimeZone")?.try_to_string().ok()
 }
 
 impl ResultSet {
-    fn new(result: &QueryResult) -> pintail::Result<Self> {
+    fn new(result: &QueryResult, time_zone: Option<String>) -> pintail::Result<Self> {
         Ok(Self {
+            time_zone,
             names: result.names.clone(),
             types: result.types.clone(),
             schema: Arc::new(pintail::arrow_schema_of(&result.names, &result.types)),
@@ -138,6 +146,8 @@ impl ResultSet {
 
     /// Up to `limit` more rows as tuples, a column of a batch at a time.
     fn fetch(&mut self, t: &PyTypes<'_>, limit: usize) -> PyResult<Vec<Py<PyAny>>> {
+        let zoned = t.in_zone(self.time_zone.as_deref())?;
+        let t = &zoned;
         let mut rows = Vec::new();
         while rows.len() < limit {
             let row = self.row;
@@ -261,7 +271,7 @@ impl Parameters {
 
 impl PyConnection {
     fn new(database: Arc<Database>, mut connection: pintail::Connection) -> Self {
-        let scans = Arc::new(ScanState::default());
+        let scans = Arc::new(ScanState::new(database.clone()));
         let scan = scans.clone();
         connection.add_replacement(move |name| scan.scan(name));
         let interrupt = connection.interrupt_handle();
@@ -367,6 +377,8 @@ impl PyConnection {
         }
         self.stop_stream(py);
         *lock(&self.result) = None;
+        // the connection is free: no stream holds it now
+        let zone = lock(&self.connection).as_ref().and_then(time_zone);
         self.begin_scans(py, None);
         let active = stream::start(self.connection.clone(), run);
         let channel = active.channel.clone();
@@ -426,6 +438,7 @@ impl PyConnection {
                 interrupt: Some(self.interrupt.clone()),
                 sql: sql.to_string(),
                 failed: None,
+                time_zone: zone,
             });
         }
         Ok(())
@@ -511,7 +524,8 @@ impl PyConnection {
                 };
                 last = Some(result);
             }
-            last.map(|result| ResultSet::new(&result)).transpose()
+            last.map(|result| ResultSet::new(&result, time_zone(connection)))
+                .transpose()
         })?;
         match outcome {
             Err(e) => {
@@ -775,6 +789,18 @@ impl PyConnection {
         self.arrow(py, rows_per_batch)
     }
 
+    /// The same as `arrow` (the C++ baseline's newer name).
+    #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
+    fn to_arrow_table<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.arrow(py, batch_size)
+    }
+
+    /// The same as `fetch_record_batch` (the C++ baseline's newer name).
+    #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
+    fn to_arrow_reader<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.fetch_record_batch(py, batch_size)
+    }
+
     /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow).
     fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, ARROW_BATCH_ROWS)?.call_method0("to_pandas")
@@ -811,8 +837,10 @@ impl PyConnection {
     }
 
     /// Runs `query`. A query that returns rows (the last statement, when there are several) becomes a
-    /// `Relation`, bound now and run when its rows are asked for; any other statement runs now, and gives `None`.
-    fn sql(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
+    /// `Relation`, bound now and run when its rows are asked for, named `alias` if one is given; any other statement
+    /// runs now, and gives `None`.
+    #[pyo3(signature = (query, *, alias = ""))]
+    fn sql(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
         let py = slf.py();
         let this = slf.get();
         let (outcome, _) = this.engine(py, None, |c| c.extract_statements(query))?;
@@ -836,17 +864,24 @@ impl PyConnection {
             return Ok(None);
         }
         let relation = pintail::Relation::from_sql(last);
-        relation::bind(py, slf, relation, relation::unnamed(), HashMap::new()).map(Some)
+        let alias = if alias.is_empty() {
+            relation::unnamed()
+        } else {
+            alias.to_owned()
+        };
+        relation::bind(py, slf, relation, alias, HashMap::new()).map(Some)
     }
 
     /// The same as `sql`.
-    fn query(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
-        Self::sql(slf, query)
+    #[pyo3(signature = (query, *, alias = ""))]
+    fn query(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query, alias)
     }
 
     /// The same as `sql`.
-    fn from_query(slf: &Bound<'_, Self>, query: &str) -> PyResult<Option<relation::PyRelation>> {
-        Self::sql(slf, query)
+    #[pyo3(signature = (query, *, alias = ""))]
+    fn from_query(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query, alias)
     }
 
     /// The table or view `table_name` (`schema.name` for one in another schema) as a relation.
@@ -1169,6 +1204,8 @@ fn connect(
         let mut connection = database.connect()?;
         // the table function the replacement scan reads Python objects with, for every connection of the database
         scan::register(&mut connection)?;
+        // ICU, which the C++ baseline's package builds in: the `TimeZone` and `Calendar` settings, for the database
+        connection.query("LOAD icu")?;
         Ok((database, connection))
     });
     let (database, connection) = opened.map_err(|e| error::engine(py, &e, None))?;

@@ -45,6 +45,11 @@ impl QueryOutput {
 pub trait Engine: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Whose names the engine knows the baseline's functions and messages by (pintail renamed them).
+    fn names(&self) -> crate::parser::Names {
+        crate::parser::Names::Pintail
+    }
+
     /// Opens a database; `None` means in-memory.
     fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String>;
 
@@ -168,8 +173,11 @@ impl Connection for PintailConnection {
     fn load_extension(&mut self, name: &str) -> bool {
         // what pintail has compiled in; ICU changes the database once loaded, as `LOAD icu` does
         match name {
-            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" | "avro" => true,
+            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" | "azure" | "encodings" | "avro" => true,
             "icu" => self.query("LOAD icu").is_ok(),
+            // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
+            "httpfs" => self.query("LOAD httpfs").is_ok(),
+            "aws" => self.query("LOAD aws").is_ok(),
             _ => false,
         }
     }
@@ -219,6 +227,10 @@ mod reference {
     impl Engine for ReferenceEngine {
         fn name(&self) -> &str {
             "reference"
+        }
+
+        fn names(&self) -> crate::parser::Names {
+            crate::parser::Names::Baseline
         }
 
         fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String> {

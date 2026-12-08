@@ -62,3 +62,50 @@ fn table_info_reads_the_columns() {
     assert!(con.table_info(None, Some("main"), "missing").unwrap().is_none());
     assert!(con.table_info(Some("no_such_catalog"), None, "t").is_err());
 }
+
+#[test]
+fn replacement_scans_bind_queries() {
+    fn query(sql: &str) -> Option<Result<Replacement, Error>> {
+        Some(Ok(Replacement::Query {
+            sql: sql.into(),
+            scope: None,
+        }))
+    }
+    let db = Database::open_in_memory().unwrap();
+    let mut con = db.connect().unwrap();
+    con.query("CREATE TABLE t AS SELECT * FROM range(5) r(i)").unwrap();
+    db.add_replacement_scan(|name| match name {
+        "small" => query("SELECT i, i * 10 AS j FROM t WHERE i < 3"),
+        "nested" => query("SELECT j FROM small WHERE i = 2"),
+        "two" => query("SELECT 1; SELECT 2"),
+        "itself" => query("SELECT * FROM itself"),
+        // `hidden` is there only inside the query of `scoped`
+        "scoped" => Some(Ok(Replacement::Query {
+            sql: "SELECT v + 1 AS w FROM hidden".into(),
+            scope: Some(std::sync::Arc::new(|name: &str| {
+                (name == "hidden").then(|| {
+                    Ok(Replacement::Query {
+                        sql: "SELECT 41 AS v".into(),
+                        scope: None,
+                    })
+                })
+            })),
+        })),
+        _ => None,
+    });
+    let result = con.query("SELECT sum(j) FROM small").unwrap();
+    assert_eq!(column(&result, 0), vec![Value::hugeint(30)]);
+    // the query is a subquery of the name, or of its alias, and can name others
+    let result = con
+        .query("SELECT s.j, n.j FROM small s JOIN nested n USING (j)")
+        .unwrap();
+    assert_eq!(column(&result, 0), vec![Value::bigint(20)]);
+    let result = con.query("SELECT small.i FROM small ORDER BY 1 DESC LIMIT 1").unwrap();
+    assert_eq!(column(&result, 0), vec![Value::bigint(2)]);
+    assert!(con.query("SELECT * FROM two").is_err());
+    let result = con.query("SELECT w FROM scoped").unwrap();
+    assert_eq!(column(&result, 0), vec![Value::integer(42)]);
+    assert!(con.query("SELECT * FROM hidden").is_err());
+    let error = con.query("SELECT * FROM itself").unwrap_err();
+    assert!(error.message.contains("read in one another"), "{}", error.message);
+}

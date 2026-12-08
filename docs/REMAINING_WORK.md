@@ -1116,8 +1116,8 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
 (`pintail-ext-host`). Extensions PintailDB ships stay compiled in.
 
 - [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
-  - [ ] agree on `unsafe` in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only, and add it to
-    CLAUDE.md
+  - [x] `unsafe` is allowed in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only (agreed
+    2026-12-08; CLAUDE.md §3)
   - [ ] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
     (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
     `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a
@@ -1132,8 +1132,36 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
 - [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), aws (the `credential_chain` secret
+  provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`
+  (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), and azure (`az://`,
+  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintail-azure` (phase 376; what differs from the
+  C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6).
+  - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
+    `test/sql/proxy` files with squid
+  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
+    (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
+  - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
+- [x] 51a. encodings (phase 378): `pintail-encodings`, compiled in behind the default `encodings` feature of
+  `pintail-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
+  Python's codec names as aliases, in any case), and `pintaildb_encodings()` lists them with the reader's own
+  three. The tables are data read out of the extension's generated maps by `tools/generate.py`
+  (`data/tables.zst`, 260 KB); a table is unpacked the first time a file is read in it. The CSV reader takes
+  encodings from outside through `ExternalEncodings` in `execution/csv.rs`. All 9 upstream test files pass (with
+  the baseline's name for `pintaildb_encodings()` read as ours), and the 990 sample files decode byte for byte as the
+  extension's `Decode` does over its own maps. Against the C++ baseline 2.0.1 with the extension loaded, files in
+  Shift-JIS, GBK, Big5, EUC-JP, KOI8-R, windows-1251, cp037 and latin1 read the same, `pintaildb_encodings()` lists
+  the same 1,351 names and sizes, and a byte a table does not map gives the same "This file is not <encoding>
+  encoded" error (which now names the encoding the options give, not always utf-8). Left:
+  - [ ] the CSV reader decodes a file in another encoding whole, not a buffer at a time, as it does latin-1 and
+    utf-16; a file larger than memory in one of them is not streamed
+  - [ ] `test/sql/copy/csv/test_encodings.test_slow:21` expects 'Shift-JIS' to be refused, which holds only
+    without the extension; with it built in, `shift-jis` is one of its names
+  - [ ] the error for an unknown encoding does not list the encodings there are, as the C++ baseline's does
+  - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
+    where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
+    "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
 
 ## After v1: the C++ scheduler
 

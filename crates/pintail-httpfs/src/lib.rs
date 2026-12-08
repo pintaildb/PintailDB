@@ -13,9 +13,13 @@
 //! What an open learns goes into the opener's metadata cache (the query's, or the database's with
 //! `enable_http_metadata_cache`), and an open that finds it there sends no HEAD.
 //!
-//! Differences from C++, for now: no full download up
-//! front (`force_download`), no object versions, no `extra_http_headers`,
-//! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
+//! With `force_download`, an open downloads the whole file with one GET and sends no HEAD; a file smaller than
+//! `force_download_threshold`, or one the server gives no size for, is downloaded whole after its HEAD. The handles
+//! of one query share a file's download (the opener's download cache).
+//!
+//! `extra_http_headers` (the setting, then a secret's) are added to every request.
+//!
+//! Differences from C++, for now: no object versions, no `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
 pub mod s3;
@@ -27,7 +31,7 @@ use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
 use pintail_common::file_system::metadata_cache::now_micros;
-use pintail_common::file_system::{CachedMetadata, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintail_common::file_system::{CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
 use pintail_common::{Error, ErrorKind, Result};
 pub use s3::S3FileSystem;
 pub use status::status_message;
@@ -80,10 +84,22 @@ pub const SETTINGS: &[Setting] = &[
         "Keep alive connections. Setting this to false can help when running into connection failures",
     ),
     setting(
+        "extra_http_headers",
+        "MAP(VARCHAR, VARCHAR)",
+        None,
+        "Extra HTTP headers added to every request",
+    ),
+    setting(
         "force_download",
         "BOOLEAN",
         Some("false"),
         "Forces upfront download of file",
+    ),
+    setting(
+        "force_download_threshold",
+        "UBIGINT",
+        Some("0"),
+        "Forces upfront download of files smaller than the given size in bytes",
     ),
     setting(
         "auto_fallback_to_full_download",
@@ -96,6 +112,12 @@ pub const SETTINGS: &[Setting] = &[
         "BOOLEAN",
         Some("false"),
         "Allow '*' character in URLs users can query",
+    ),
+    setting(
+        "enable_curl_server_cert_verification",
+        "BOOLEAN",
+        Some("true"),
+        "Enable server side certificate verification for CURL backend.",
     ),
     setting(
         "enable_server_cert_verification",
@@ -114,6 +136,12 @@ pub const SETTINGS: &[Setting] = &[
         "BOOLEAN",
         Some("false"),
         "Disable checks on ETag consistency",
+    ),
+    setting(
+        "httpfs_enable_credential_refresh",
+        "BOOLEAN",
+        Some("true"),
+        "Enable credential refresh for HTTPFS S3 secrets",
     ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
@@ -189,9 +217,93 @@ impl HttpFileSystem {
         if let Some(file) = text("ca_cert_file") {
             params.ca_cert_file = file;
         }
+        // the default client is curl's (`HTTPFSCurlUtil::GetDefaultVerifySSL`); `enable_server_cert_verification` is
+        // httplib's, which this client is not
+        if let Some(verify) = text("enable_curl_server_cert_verification") {
+            params.verify_ssl = verify != "false";
+        }
         params.stats = client::Stats(opener.remote_stats());
         params
     }
+
+    /// [`HttpFileSystem::params`] of a request of `path`, with `extra_http_headers` and what the best secret of
+    /// `types` for it says (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`), and its
+    /// `extra_http_headers` are merged over the setting's, a header at a time.
+    pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
+        let mut params = Self::params(opener);
+        if let Some(headers) = opener.setting("extra_http_headers") {
+            merge_extra_headers(&mut params.extra_headers, &headers)?;
+        }
+        let Some(secret) = opener.secret(path, types)? else {
+            return Ok(params);
+        };
+        let key = |key: &str| {
+            secret
+                .values
+                .iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
+                .map(|(_, value)| value)
+        };
+        if let Some(verify) = key("verify_ssl").and_then(|value| value.try_to_string().ok()) {
+            params.verify_ssl = !verify.eq_ignore_ascii_case("false");
+        }
+        if let Some(headers) = key("extra_http_headers") {
+            merge_extra_headers(&mut params.extra_headers, headers)?;
+        }
+        Ok(params)
+    }
+}
+
+/// `MergeExtraHeaders`: the headers of the map `headers` over those of `target`, by name as given.
+fn merge_extra_headers(target: &mut Vec<(String, String)>, headers: &pintail_common::value::Value) -> Result<()> {
+    use pintail_common::value::ValueData;
+    if headers.is_null() {
+        return Ok(());
+    }
+    let ValueData::List(entries) = headers.data() else {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "extra_http_headers must be a MAP(VARCHAR, VARCHAR), got \"{}\"",
+                headers.logical_type()
+            ),
+        ));
+    };
+    for entry in entries {
+        let ValueData::Struct(pair) = entry.data() else {
+            continue;
+        };
+        let [key, value] = pair.as_slice() else {
+            continue;
+        };
+        let key = key.try_to_string()?;
+        if value.is_null() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("extra_http_headers value for \"{key}\" must not be NULL"),
+            ));
+        }
+        let value = value.try_to_string()?;
+        match target.iter_mut().find(|(name, _)| *name == key) {
+            Some(slot) => slot.1 = value,
+            None => target.push((key, value)),
+        }
+    }
+    Ok(())
+}
+
+/// `HTTPRequestSnapshot::CreateRequest`: a request's own headers, and `extra_http_headers` over them; a `Range` of
+/// those only on a request that reads a range (`RunHeadRequest` and `RunGetRequest` drop it).
+fn with_extra_headers(headers: &[(String, String)], params: &HttpParams, ranged: bool) -> Vec<(String, String)> {
+    let mut result = headers.to_vec();
+    for (name, value) in &params.extra_headers {
+        if !ranged && name.eq_ignore_ascii_case("range") {
+            continue;
+        }
+        result.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+        result.push((name.clone(), value.clone()));
+    }
+    result
 }
 
 /// The error of a request that got no response (`HTTPUtil::Request`, its last lines).
@@ -269,6 +381,15 @@ impl FileInfo {
             last_modified: entry.last_modified,
             valid_until: entry.valid_until,
             body: None,
+        }
+    }
+
+    /// `InitializeFromCacheEntry` of a whole file: its size is what came.
+    fn from_download(download: &Download) -> Self {
+        Self {
+            size: download.body.len() as u64,
+            body: Some(download.body.clone()),
+            ..Self::from_cached(download.metadata.clone())
         }
     }
 
@@ -434,11 +555,111 @@ fn file_info_through_cache(
     Ok(info)
 }
 
+/// A boolean setting of the opener, false where it has none.
+fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
+    opener
+        .setting(name)
+        .and_then(|value| value.try_to_string().ok())
+        .is_some_and(|value| value == "true")
+}
+
+/// How a handle gets its file (`TryInitializeRead`, `InitializeFileInfo`): the whole of it up front with
+/// `force_download`, else its metadata, and the whole of it after where it is smaller than `force_download_threshold`
+/// or the server gave no size. `head` asks the server (or the metadata cache) of the file, `None` where it is not
+/// there; `get` downloads it, through the query's download cache, which the handles of a file share, `None` where it
+/// is not there and the caller asked for that (`ReturnNullIfNotExists`).
+fn open_file_info(
+    url: &str,
+    opener: &dyn FileOpener,
+    head: impl FnOnce() -> Result<Option<FileInfo>>,
+    get: impl FnOnce() -> Result<Option<FileInfo>>,
+) -> Result<Option<(FileInfo, ReadCheck)>> {
+    if opener_flag(opener, "force_download") {
+        let info = full_download(url, opener, get)?;
+        return Ok(info.map(|info| (info, ReadCheck::default())));
+    }
+    let Some(mut info) = head()? else {
+        return Ok(None);
+    };
+    if info.body.is_some() {
+        return Ok(Some((info, ReadCheck::default())));
+    }
+    let threshold = opener
+        .setting("force_download_threshold")
+        .and_then(|value| value.try_to_string().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if info.size == 0 || info.size < threshold {
+        // what is read is the download, whatever ETag the HEAD saw
+        let Some(whole) = full_download(url, opener, get)? else {
+            return Ok(None);
+        };
+        info.size = whole.size;
+        info.body = whole.body;
+        return Ok(Some((info, ReadCheck::default())));
+    }
+    let check = ReadCheck::new(&info.etag, opener);
+    Ok(Some((info, check)))
+}
+
+/// `HTTPFileSystem::FullDownload`: the whole of `url`, from the query's download cache where another handle got it,
+/// else by `get`; `None` where `get` found no file (which is not kept).
+fn full_download(
+    url: &str,
+    opener: &dyn FileOpener,
+    get: impl FnOnce() -> Result<Option<FileInfo>>,
+) -> Result<Option<FileInfo>> {
+    // the error of a download: `None` for no file
+    let fetch = || -> std::result::Result<Download, Option<Error>> {
+        let mut info = get().map_err(Some)?.ok_or(None)?;
+        let body = info.body.take().unwrap_or_default();
+        Ok(Download {
+            metadata: CachedMetadata {
+                size: body.len() as u64,
+                ..info.cache_entry()
+            },
+            body,
+        })
+    };
+    let download = match opener.download_cache() {
+        Some(cache) => cache.get_or_download(url, fetch),
+        None => fetch().map(std::sync::Arc::new),
+    };
+    match download {
+        Ok(download) => Ok(Some(FileInfo::from_download(&download))),
+        Err(None) => Ok(None),
+        Err(Some(error)) => Err(error),
+    }
+}
+
+/// `HTTPFileSystem::FullDownload` of an `http(s)://` file: a GET without a range; `None` for a 404 where
+/// `missing_is_none`.
+fn download_file(url: &str, params: &HttpParams, missing_is_none: bool) -> Result<Option<FileInfo>> {
+    let request_time = now_micros();
+    let headers = with_extra_headers(&[], params, false);
+    let response =
+        client::request(Method::Get, url, &headers, params).map_err(|e| request_error(e, Method::Get, url))?;
+    let response_time = now_micros();
+    if response.status == 404 && missing_is_none {
+        return Ok(None);
+    }
+    if response.status != 200 {
+        return Err(status_error(&response, Method::Get, url));
+    }
+    Ok(Some(FileInfo::from_response(
+        &response,
+        true,
+        request_time,
+        response_time,
+    )))
+}
+
 /// `HTTPFileHandle::RequestFileInfo` and `RetryFileInfoWithRange`: what the server says of `url`, or `None` where it
 /// says there is no such file.
 fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     let request_time = now_micros();
-    let head = client::request(Method::Head, url, &[], params).map_err(|e| request_error(e, Method::Head, url))?;
+    let headers = with_extra_headers(&[], params, false);
+    let head = client::request(Method::Head, url, &headers, params).map_err(|e| request_error(e, Method::Head, url))?;
     let response_time = now_micros();
     if head.status == 200 {
         return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
@@ -452,6 +673,7 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     // a server that refuses HEAD: the first two bytes, whose Content-Range has the size
     let range = [("Range".to_string(), "bytes=0-1".to_string())];
     let request_time = now_micros();
+    let range = with_extra_headers(&range, params, true);
     let get = client::request(Method::Get, url, &range, params).map_err(|e| request_error(e, Method::Get, url))?;
     let response_time = now_micros();
     match get.status {
@@ -607,6 +829,7 @@ impl FileHandle for HttpFile {
         })?;
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
+        let headers = with_extra_headers(&headers, &self.params, true);
         let response = client::request(Method::Get, &self.url, &headers, &self.params)
             .map_err(|e| request_error(e, Method::Get, &self.url))?;
         self.check.check(&self.url, &response)?;
@@ -677,8 +900,14 @@ impl FileSystem for HttpFileSystem {
                 "Writing to HTTP files not implemented",
             ));
         }
-        let params = Self::params(opener);
-        let Some(mut info) = file_info_through_cache(path, opener, || file_info(path, &params))? else {
+        let params = Self::params_for(path, opener, &["http"])?;
+        let Some((mut info, check)) = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || file_info(path, &params)),
+            || download_file(path, &params, false),
+        )?
+        else {
             // `RequestFileInfo`: a file that is not there is the HEAD's 404
             return Err(Error::new(
                 ErrorKind::Http,
@@ -688,7 +917,7 @@ impl FileSystem for HttpFileSystem {
         let whole = info.body.take();
         Ok(Box::new(HttpFile {
             url: path.to_string(),
-            check: ReadCheck::new(&info.etag, opener),
+            check,
             info,
             params,
             whole: Mutex::new(whole),
@@ -722,14 +951,18 @@ impl FileSystem for HttpFileSystem {
 
     /// `GetStatsIfExists`: from an open with `FILE_FLAGS_NULL_IF_NOT_EXISTS`.
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
-        let params = Self::params(opener);
-        Ok(
-            file_info_through_cache(path, opener, || file_info(path, &params))?.map(|info| FileStats {
-                size: info.size,
-                last_modified: info.last_modified,
-                is_directory: false,
-            }),
-        )
+        let params = Self::params_for(path, opener, &["http"])?;
+        let info = open_file_info(
+            path,
+            opener,
+            || file_info_through_cache(path, opener, || file_info(path, &params)),
+            || download_file(path, &params, true),
+        )?;
+        Ok(info.map(|(info, _)| FileStats {
+            size: info.size,
+            last_modified: info.last_modified,
+            is_directory: false,
+        }))
     }
 
     fn remove_file(&self, _path: &str, _opener: &dyn FileOpener) -> Result<()> {
@@ -790,6 +1023,7 @@ mod tests {
                 .collect(),
             body: Bytes::new(),
             url: String::new(),
+            reason: String::new(),
         }
     }
 
@@ -907,6 +1141,149 @@ mod tests {
         assert!(check.headers().is_empty());
         let check = ReadCheck::new("\"abc\"", &NoOpener);
         assert_eq!(check.headers(), vec![("If-Match".to_string(), "\"abc\"".to_string())]);
+    }
+
+    #[test]
+    fn extra_headers_go_over_a_request_s_own() {
+        let params = HttpParams {
+            extra_headers: vec![
+                ("X-One".to_string(), "1".to_string()),
+                ("range".to_string(), "bytes=0-0".to_string()),
+                ("If-Match".to_string(), "\"mine\"".to_string()),
+            ],
+            ..HttpParams::default()
+        };
+        let own = vec![
+            ("Range".to_string(), "bytes=5-9".to_string()),
+            ("if-match".to_string(), "\"v1\"".to_string()),
+        ];
+        // a ranged read: every configured header, over the request's own whatever their case
+        let ranged = with_extra_headers(&own, &params, true);
+        let get = |headers: &[(String, String)], name: &str| {
+            headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get(&ranged, "range"), ["bytes=0-0"]);
+        assert_eq!(get(&ranged, "if-match"), ["\"mine\""]);
+        assert_eq!(get(&ranged, "x-one"), ["1"]);
+        // a HEAD or a whole GET: no configured Range
+        let whole = with_extra_headers(&[], &params, false);
+        assert_eq!(get(&whole, "range"), Vec::<String>::new());
+        assert_eq!(get(&whole, "x-one"), ["1"]);
+        // the setting, then a secret's, a header at a time
+        let map = |pairs: &[(&str, Option<&str>)]| {
+            use pintail_common::types::LogicalType;
+            use pintail_common::value::{Value, ValueData};
+            let entries = pairs
+                .iter()
+                .map(|(key, value)| {
+                    Value::struct_value(vec![
+                        ("key".into(), Value::varchar(*key)),
+                        (
+                            "value".into(),
+                            value.map_or_else(|| Value::null(LogicalType::VARCHAR), Value::varchar),
+                        ),
+                    ])
+                })
+                .collect();
+            Value::new(
+                LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
+                ValueData::List(entries),
+            )
+            .unwrap()
+        };
+        let mut headers = Vec::new();
+        merge_extra_headers(&mut headers, &map(&[("A", Some("1")), ("B", Some("2"))])).unwrap();
+        merge_extra_headers(&mut headers, &map(&[("A", Some("3")), ("a", Some("4"))])).unwrap();
+        assert_eq!(
+            headers,
+            [("A", "3"), ("B", "2"), ("a", "4")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        let error = merge_extra_headers(&mut headers, &map(&[("N", None)])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("extra_http_headers value for \"N\" must not be NULL"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn server_certificates_are_checked_unless_verification_is_off() {
+        let server = TestServer::start_tls();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        // the Mozilla roots do not trust the test CA
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        assert!(error.contains("UnknownIssuer"), "{error}");
+        // `ca_cert_file` trusts it, and only it
+        let dir = std::env::temp_dir().join(format!("pintail-certs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, crate::test_server::TEST_CA_PEM).unwrap();
+        let not_a_bundle = dir.join("readme.txt");
+        std::fs::write(&not_a_bundle, "no certificates here").unwrap();
+        let ca: &'static str = Box::leak(ca.to_string_lossy().into_owned().into_boxed_str());
+        let not_a_bundle: &'static str = Box::leak(not_a_bundle.to_string_lossy().into_owned().into_boxed_str());
+        let trusted = Settings(vec![("ca_cert_file", ca)]);
+        let file = fs.open(&url, OpenFlags::READ, &trusted).unwrap();
+        let mut buf = vec![0u8; 10];
+        assert_eq!(file.read_at(&mut buf, 5).unwrap(), 10);
+        assert_eq!(buf, data()[5..15]);
+        let error = fs
+            .open(&url, OpenFlags::READ, &Settings(vec![("ca_cert_file", not_a_bundle)]))
+            .err()
+            .expect("the open fails")
+            .to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        // a connection made with one trust is not used for a request of another
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        // verification off: any certificate
+        let off = Settings(vec![("enable_curl_server_cert_verification", "false")]);
+        assert_eq!(fs.open(&url, OpenFlags::READ, &off).unwrap().size().unwrap(), 100_000);
+        // `enable_server_cert_verification` is the httplib client's, not this one's
+        let httplib = Settings(vec![("enable_server_cert_verification", "false")]);
+        assert!(fs.open(&url, OpenFlags::READ, &httplib).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_without_a_size_or_with_force_download_is_read_whole() {
+        let server = TestServer::start();
+        server.put("empty.bin", Vec::new());
+        server.put("f.bin", data());
+        let fs = HttpFileSystem;
+        let b = &server.behaviour;
+        let counts = || (b.heads.swap(0, Ordering::SeqCst), b.gets.swap(0, Ordering::SeqCst));
+        // a HEAD that gives no size: the file is downloaded (and read from memory after)
+        let empty = fs.open(&server.url("empty.bin"), OpenFlags::READ, &NoOpener).unwrap();
+        assert_eq!(counts(), (1, 1));
+        assert_eq!(empty.size().unwrap(), 0);
+        assert_eq!(empty.read_at(&mut [0u8; 4], 0).unwrap(), 0);
+        // `force_download`, without a download cache: a GET for each open, none for reads
+        let force = Settings(vec![("force_download", "true")]);
+        let file = fs.open(&server.url("f.bin"), OpenFlags::READ, &force).unwrap();
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &force).unwrap();
+        assert_eq!(counts(), (0, 2));
+        assert_eq!(file.size().unwrap(), 100_000);
+        assert_eq!(file.version_tag().unwrap(), "\"v1\"");
+        let mut buf = vec![0u8; 10];
+        assert_eq!(file.read_at(&mut buf, 99_995).unwrap(), 5);
+        assert_eq!(buf[..5], data()[99_995..]);
+        assert_eq!(counts(), (0, 0));
+        // `force_download_threshold`: the size the HEAD gave decides
+        let small = Settings(vec![("force_download_threshold", "100001")]);
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &small).unwrap();
+        assert_eq!(counts(), (1, 1));
+        let large = Settings(vec![("force_download_threshold", "100000")]);
+        fs.open(&server.url("f.bin"), OpenFlags::READ, &large).unwrap();
+        assert_eq!(counts(), (1, 0));
     }
 
     #[test]

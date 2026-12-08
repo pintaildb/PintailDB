@@ -794,13 +794,38 @@ pub type AppendedRows = (
 );
 
 /// What a [`ReplacementScan`] reads in place of a table (the `TableRef` that `ReplacementScan::function` returns).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Replacement {
     /// rows: the names and types of their columns, and their chunks
     Rows(AppendedRows),
     /// `TableFunctionRef`: a call of the table function `name`, with constants for its arguments
     /// (`ConstantExpression::FromValue` of each)
     TableFunction { name: String, parameters: Vec<Value> },
+    /// a SELECT, bound in place of the table as a subquery (`SubqueryRef`), as the C++ baseline's Python package
+    /// reads a relation of the same database by its SQL. While it binds, a name in it that the catalog doesn't have
+    /// is looked up in `scope` first (the objects the relation read when it was made), then in the session's scans.
+    Query {
+        sql: String,
+        scope: Option<ReplacementScan>,
+    },
+}
+
+impl std::fmt::Debug for Replacement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rows(rows) => f.debug_tuple("Rows").field(rows).finish(),
+            Self::TableFunction { name, parameters } => f
+                .debug_struct("TableFunction")
+                .field("name", name)
+                .field("parameters", parameters)
+                .finish(),
+            Self::Query { sql, scope } => f
+                .debug_struct("Query")
+                .field("sql", sql)
+                .field("scope", &scope.is_some())
+                .finish(),
+        }
+    }
 }
 
 /// `ReplacementScan`: for a table name, what to read in its place, if the scan has anything; an error stops the
@@ -1167,6 +1192,10 @@ pub struct Binder<'a> {
     correlated: Arc<Mutex<Vec<CorrelatedColumn>>>,
     /// The recursive CTEs whose recursive part is being bound, innermost last.
     working_tables: Vec<WorkingTable>,
+    /// the scan of the query a replacement scan gave ([`Replacement::Query`]) being bound, and how many such queries
+    /// enclose this binder
+    replacement_scope: Option<ReplacementScan>,
+    replacement_depth: usize,
     /// RETURNING of a MERGE can read `merge_action`
     merge_action_column: bool,
     /// DELETE ... RETURNING: the statement gives the `rowid` of each row after its columns
@@ -1272,6 +1301,8 @@ impl<'a> Binder<'a> {
             outer_contexts: Vec::new(),
             correlated: Arc::default(),
             working_tables: Vec::new(),
+            replacement_scope: None,
+            replacement_depth: 0,
             merge_action_column: false,
             returning_row_id: false,
             pending_outer_aggregate: None,
@@ -1381,6 +1412,8 @@ impl<'a> Binder<'a> {
         binder.session = self.session.clone();
         binder.correlated = self.correlated.clone();
         binder.working_tables = self.working_tables.clone();
+        binder.replacement_scope = self.replacement_scope.clone();
+        binder.replacement_depth = self.replacement_depth;
         binder
     }
 

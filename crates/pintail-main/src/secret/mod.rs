@@ -11,8 +11,12 @@
 //! another connection creates inside a transaction is visible to the others before it commits; a
 //! rollback still undoes what a transaction did to `memory` and `connection`. Extensions cannot be
 //! loaded, so a type or provider of one is the error with the install hint, but for httpfs's S3
-//! types, which are compiled in.
+//! types and the azure extension's type, which are compiled in.
 
+#[cfg(feature = "aws")]
+pub mod aws_secrets;
+#[cfg(feature = "azure")]
+mod azure_secrets;
 pub mod default_secrets;
 pub mod key_value;
 #[cfg(feature = "httpfs")]
@@ -25,6 +29,7 @@ pub(crate) use statements::BoundCreateSecret;
 
 use parking_lot::Mutex;
 use pintail_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
+use pintail_common::value::Value;
 use pintail_common::{Error, ErrorKind, Result};
 use pintail_core::execution::file_system::FileAccess;
 use pintail_parser::ast::sql_quoted_identifier as quoted;
@@ -136,7 +141,17 @@ pub struct SecretSettings {
     pub file_access: Option<FileAccess>,
     /// `disabled_filesystems` has `LocalFileSystem`
     pub local_file_system_disabled: bool,
+    /// the settings of [`PROVIDER_SETTINGS`] the connection has, which providers and storages read
+    pub values: Vec<(String, Value)>,
+    /// the connection's logger, for the warnings a provider logs (`DUCKDB_LOG_WARNING(context)`)
+    pub log: Option<Arc<pintail_core::logging::LogTarget>>,
 }
+
+/// The settings secret providers and storages of extensions read (`ClientContext::TryGetCurrentSetting`).
+#[cfg(feature = "aws")]
+pub(crate) const PROVIDER_SETTINGS: &[&str] = &aws_secrets::SETTINGS;
+#[cfg(not(feature = "aws"))]
+pub(crate) const PROVIDER_SETTINGS: &[&str] = &[];
 
 /// The secrets of the `connection` storage of one connection (`ConnectionSecretState`), by the
 /// lower-case name.
@@ -172,6 +187,9 @@ enum Storage {
     LocalFile,
     Memory,
     Connection,
+    /// the aws extension's `aws_default`, once `LOAD aws` added it
+    #[cfg(feature = "aws")]
+    AwsDefault,
 }
 
 impl Storage {
@@ -180,6 +198,8 @@ impl Storage {
             Self::LocalFile => LOCAL_FILE_STORAGE_NAME,
             Self::Memory => TEMPORARY_STORAGE_NAME,
             Self::Connection => CONNECTION_STORAGE_NAME,
+            #[cfg(feature = "aws")]
+            Self::AwsDefault => aws_secrets::STORAGE_NAME,
         }
     }
 
@@ -192,6 +212,8 @@ impl Storage {
             Self::LocalFile => LOCAL_FILE_STORAGE_OFFSET,
             Self::Memory => TEMPORARY_STORAGE_OFFSET,
             Self::Connection => CONNECTION_STORAGE_OFFSET,
+            #[cfg(feature = "aws")]
+            Self::AwsDefault => aws_secrets::TIE_BREAK_OFFSET,
         }
     }
 }
@@ -209,6 +231,9 @@ struct ManagerState {
     memory: BTreeMap<String, SecretEntry>,
     /// `LocalFileSecretStorage`, when persistent secrets are allowed
     local_file: Option<LocalFileStorage>,
+    /// `AwsDefaultSecretStorage`, once `LOAD aws` loaded it
+    #[cfg(feature = "aws")]
+    aws_default: Option<aws_secrets::DefaultStorage>,
 }
 
 /// `SecretStorage::SelectBestMatch`: the better of `entry` and `best` for `path`, by the length of
@@ -341,7 +366,20 @@ impl SecretManager {
         }
         storages.push(Storage::Memory);
         storages.push(Storage::Connection);
+        #[cfg(feature = "aws")]
+        if state.aws_default.is_some() {
+            storages.push(Storage::AwsDefault);
+        }
         storages
+    }
+
+    /// `AwsDefaultSecretStorage::Register` (`LOAD aws`): the storage of the default AWS secrets, once.
+    #[cfg(feature = "aws")]
+    pub fn load_aws_default_storage(&self) {
+        let mut state = self.state.lock();
+        if state.aws_default.is_none() {
+            state.aws_default = Some(aws_secrets::DefaultStorage::default());
+        }
     }
 
     /// `SecretManager::GetSecretStorage`.
@@ -418,6 +456,7 @@ impl SecretManager {
             name: info.name.clone(),
             scope: info.scope.clone(),
             options,
+            settings: settings.clone(),
         };
         let secret = (function.function)(&input)?;
         Self::register_secret(
@@ -502,6 +541,15 @@ impl SecretManager {
     ) -> Result<Option<SecretUndo>> {
         let key = secret.name.to_lowercase();
         match backend {
+            #[cfg(feature = "aws")]
+            Storage::AwsDefault => {
+                state
+                    .aws_default
+                    .as_mut()
+                    .expect("registered")
+                    .store(secret, on_conflict)?;
+                Ok(None)
+            }
             Storage::Connection => {
                 let mut secrets = connection.lock();
                 let before = secrets.get(&key).cloned();
@@ -590,6 +638,8 @@ impl SecretManager {
             Storage::Memory => state.memory.get(key).cloned(),
             Storage::Connection => connection.lock().get(key).cloned(),
             Storage::LocalFile => state.local_file.as_mut().expect("registered").get(key)?,
+            #[cfg(feature = "aws")]
+            Storage::AwsDefault => state.aws_default.as_ref().expect("registered").get(key),
         })
     }
 
@@ -662,6 +712,11 @@ impl SecretManager {
             return Ok(None);
         };
         match backend {
+            #[cfg(feature = "aws")]
+            Storage::AwsDefault => {
+                state.aws_default.as_mut().expect("registered").drop_secret();
+                Ok(None)
+            }
             Storage::Connection => {
                 let mut secrets = connection.lock();
                 match secrets.remove(&key) {
@@ -721,6 +776,8 @@ impl SecretManager {
                 }
                 Storage::Memory => result.extend(state.memory.values().cloned()),
                 Storage::Connection => result.extend(connection.lock().values().cloned()),
+                #[cfg(feature = "aws")]
+                Storage::AwsDefault => result.extend(state.aws_default.as_ref().expect("registered").all()),
             }
         }
         Ok(result)
@@ -746,6 +803,14 @@ impl SecretManager {
                 }
                 Storage::Memory => state.memory.values().cloned().collect(),
                 Storage::Connection => connection.lock().values().cloned().collect(),
+                #[cfg(feature = "aws")]
+                Storage::AwsDefault => state
+                    .aws_default
+                    .as_mut()
+                    .expect("registered")
+                    .lookup(secret_type, settings)
+                    .into_iter()
+                    .collect(),
             };
             let mut storage_best = None;
             for entry in entries
@@ -761,6 +826,61 @@ impl SecretManager {
             }
         }
         Ok(best.map(|(entry, _)| entry))
+    }
+
+    /// httpfs's `TryRefreshS3SecretForPath` and `CreateS3SecretFunctions::TryRefreshS3Secret`: the best secret of
+    /// each of `types` for `path` that has `refresh_info` is made again by its provider from those options, and
+    /// replaces itself where it is stored. Whether any was.
+    pub fn refresh_secret(
+        &self,
+        path: &str,
+        types: &[&str],
+        settings: &SecretSettings,
+        connection: &ConnectionSecrets,
+    ) -> Result<bool> {
+        let mut refreshed = false;
+        for secret_type in types {
+            let Some(entry) = self.lookup_secret(path, secret_type, settings, connection)? else {
+                continue;
+            };
+            let secret = &entry.secret;
+            let Some((_, info)) = secret.map.get("refresh_info") else {
+                continue;
+            };
+            // `GenerateRefreshSecretInfo`
+            let options = match info.data() {
+                pintail_common::value::ValueData::Struct(values) => info
+                    .logical_type()
+                    .struct_children()
+                    .iter()
+                    .zip(values)
+                    .map(|((name, _), value)| (name.to_lowercase(), value.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let bound = BoundCreateSecret {
+                secret_type: secret.secret_type.clone(),
+                provider: secret.provider.clone(),
+                storage: entry.storage_mode.clone(),
+                name: secret.name.clone(),
+                scope: secret.scope.clone(),
+                options,
+                on_conflict: OnConflict::Replace,
+                persist_type: entry.persist_type,
+            };
+            self.create_secret(&bound, settings, connection).map_err(|error| {
+                Error::new(
+                    error.kind,
+                    format!(
+                        "Exception thrown while trying to refresh secret {}. To fix this, please recreate or remove \
+                         the secret and try again. Error: '{error}'",
+                        secret.name
+                    ),
+                )
+            })?;
+            refreshed = true;
+        }
+        Ok(refreshed)
     }
 
     /// Undoes what a transaction that rolls back did to the secrets (`TransactionRollback`).

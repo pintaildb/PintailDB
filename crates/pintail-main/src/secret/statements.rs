@@ -145,6 +145,11 @@ impl ClientContext {
                 .setting_text("disabled_filesystems")
                 .split(',')
                 .any(|name| name.trim() == "LocalFileSystem"),
+            values: super::PROVIDER_SETTINGS
+                .iter()
+                .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
+                .collect(),
+            log: Some(self.log_target.clone()),
         }
     }
 

@@ -137,6 +137,12 @@ fn expressions(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 }
 
 impl PyRelation {
+    /// What a query that names this relation reads in its place ([`crate::arrow_io::ScanState`]): the connection it
+    /// was made on, its query, and the Python objects the query reads.
+    pub(crate) fn source(&self) -> (&Py<PyConnection>, &str, &HashMap<String, Py<PyAny>>) {
+        (&self.connection, self.relation.sql(), &self.objects)
+    }
+
     /// A relation over this one's rows, with the same connection and objects.
     fn derive(&self, py: Python<'_>, relation: Relation, objects: Option<&PyRelation>) -> PyResult<PyRelation> {
         let mut all: HashMap<String, Py<PyAny>> =
@@ -151,7 +157,7 @@ impl PyRelation {
     fn run(&self, py: Python<'_>, sql: &str) -> PyResult<ResultSet> {
         let (outcome, _) = self.connection.get().engine(py, Some(&self.objects), |c| {
             let result = c.query(sql)?;
-            ResultSet::new(&result)
+            ResultSet::new(&result, crate::time_zone(c))
         })?;
         outcome.map_err(|e| error::engine(py, &e, Some(sql)))
     }
@@ -506,6 +512,18 @@ impl PyRelation {
     #[pyo3(signature = (rows_per_batch = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
     fn fetch_arrow_table<'py>(&self, py: Python<'py>, rows_per_batch: usize) -> PyResult<Bound<'py, PyAny>> {
         self.arrow(py, rows_per_batch)
+    }
+
+    /// The same as `arrow` (the C++ baseline's newer name).
+    #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
+    fn to_arrow_table<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.arrow(py, batch_size)
+    }
+
+    /// The same as `fetch_record_batch` (the C++ baseline's newer name).
+    #[pyo3(signature = (batch_size = 1000000))] // ARROW_BATCH_ROWS, as a literal so the signature Python sees shows it
+    fn to_arrow_reader<'py>(&self, py: Python<'py>, batch_size: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.fetch_record_batch(py, batch_size)
     }
 
     /// The rows as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.

@@ -4255,11 +4255,6 @@ const PARTITIONED_MERGE_GROUPS: usize = 10_000;
 /// double its entries first.
 const SINK_GROUPS: usize = (1 << 16) - STANDARD_VECTOR_SIZE;
 
-/// From how many groups the table of a thread's state that leaves its groups to partitions is given the room it
-/// has at [`SINK_GROUPS`], at once: an aggregate with this many groups on a thread mostly has many more, and a
-/// table that doubles its way there puts its groups in again each time.
-const SINK_RESERVE_GROUPS: usize = 8192;
-
 /// How many partitions the groups of threads' tables go into when they leave them, a power of two: many, so that
 /// a partition's table stays small enough for the caches and threads that are slower (efficiency cores) take fewer
 /// of them, as C++ grows its radix bits up to `MAXIMUM_FINAL_SINK_RADIX_BITS` as partitions fill. Partitions with
@@ -4926,19 +4921,10 @@ impl PhysicalAggregate {
             }
         }
         if state.may_flush && !state.full {
+            // the table grows by doubling up to there, as C++'s does (`RadixHTAdaptivity::TryGrow`): room for all of
+            // them at once would sit unused on each thread of an aggregate of a few thousand groups more
             if state.table.as_ref().is_some_and(|table| table.len() >= SINK_GROUPS) {
                 self.flush_table(state)?;
-            }
-            let room = SINK_GROUPS + STANDARD_VECTOR_SIZE;
-            if let Some(table) = state
-                .table
-                .as_mut()
-                .filter(|table| table.len() >= SINK_RESERVE_GROUPS && table.capacity() < room * 2)
-            {
-                table.reserve(room)?;
-                for states in &mut state.states {
-                    states.reserve(room.saturating_sub(states.len()));
-                }
             }
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
