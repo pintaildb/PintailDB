@@ -2,8 +2,8 @@
 // cpp-baseline-httpfs/src/http/httpfs_httplib_client.cpp, at the pintaildb-httpfs commit ../cpp-baseline pins
 // @ rust-port-baseline
 //
-//! The HTTP client of the file systems: HTTP/1.1 over TCP, or over TLS (`tokio-rustls`, the Mozilla roots and
-//! `ca_cert_file`), on a small tokio runtime of its own. The engine's threads are not async: a request is sent on the
+//! The HTTP client of the file systems: HTTP/1.1 over TCP, or over TLS (`tokio-rustls`; the Mozilla roots, or those
+//! of `ca_cert_file`; no certificate check where verification is off), on a small tokio runtime of its own. The engine's threads are not async: a request is sent on the
 //! runtime and its thread waits for the answer, which works from any thread, also one inside another runtime (the
 //! server's). Connections are kept per host and used again (`http_keep_alive`), redirects are followed, and a request
 //! that fails to connect, or gets a status that may pass, is sent again (`http_retries`, waiting `http_retry_wait_ms`
@@ -31,8 +31,11 @@ pub struct HttpParams {
     pub retry_backoff: f64,
     /// `http_keep_alive`
     pub keep_alive: bool,
-    /// `ca_cert_file`: CA certificates (PEM) trusted besides the Mozilla roots
+    /// `ca_cert_file`: the CA certificates (PEM) trusted, in place of the Mozilla roots
     pub ca_cert_file: String,
+    /// `VerifyServerCertificate`: whether a server's certificate is checked (`enable_curl_server_cert_verification`,
+    /// or a secret's `verify_ssl`)
+    pub verify_ssl: bool,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
 }
@@ -57,6 +60,7 @@ impl Default for HttpParams {
             retry_backoff: 4.0,
             keep_alive: true,
             ca_cert_file: String::new(),
+            verify_ssl: true,
             stats: Stats::default(),
         }
     }
@@ -138,10 +142,11 @@ const MAX_REDIRECTS: usize = 10;
 
 type Sender = SendRequest<http_body_util::Full<Bytes>>;
 
-/// The client: the runtime, the TLS configurations by `ca_cert_file`, and the idle connections by origin.
+/// The client: the runtime, the TLS configurations by `ca_cert_file` and verification, and the idle connections by
+/// origin and TLS configuration.
 struct Client {
     runtime: tokio::runtime::Runtime,
-    tls: Mutex<HashMap<String, Arc<ClientConfig>>>,
+    tls: Mutex<HashMap<(String, bool), Arc<ClientConfig>>>,
     idle: Mutex<HashMap<String, Vec<Sender>>>,
 }
 
@@ -159,34 +164,98 @@ fn client() -> &'static Client {
     })
 }
 
-/// The TLS configuration that trusts the Mozilla roots and the certificates of `ca_cert_file`.
-fn tls_config(ca_cert_file: &str) -> Result<Arc<ClientConfig>, RequestError> {
-    if let Some(config) = client().tls.lock().get(ca_cert_file) {
-        return Ok(config.clone());
-    }
+/// `GetCertificateBundle`: the certificates of `ca_cert_file` (read once for each TLS configuration).
+fn read_certificates(ca_cert_file: &str) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, RequestError> {
     use rustls_pki_types::CertificateDer;
     use rustls_pki_types::pem::PemObject;
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if !ca_cert_file.is_empty() {
-        let certificates = CertificateDer::pem_file_iter(ca_cert_file)
-            .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
-            .map_err(|error| {
-                RequestError(format!(
-                    "Failed to read the CA certificate file \"{ca_cert_file}\": {error}"
-                ))
-            })?;
-        roots.add_parsable_certificates(certificates);
+    CertificateDer::pem_file_iter(ca_cert_file)
+        .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
+        .map_err(|error| {
+            RequestError(format!(
+                "Failed to read the CA certificate file \"{ca_cert_file}\": {error}"
+            ))
+        })
+}
+
+/// The TLS configuration of a connection: one that trusts the certificates of `ca_cert_file`, or the Mozilla roots
+/// where it is empty (C++ reads the system's bundle), or one that checks no certificate where `verify_ssl` is off
+/// (`CURLOPT_SSL_VERIFYPEER` and `VERIFYHOST` 0).
+fn tls_config(ca_cert_file: &str, verify_ssl: bool) -> Result<Arc<ClientConfig>, RequestError> {
+    let key = (ca_cert_file.to_string(), verify_ssl);
+    if let Some(config) = client().tls.lock().get(&key) {
+        return Ok(config.clone());
     }
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|error| RequestError(error.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .map_err(|error| RequestError(error.to_string()))?;
+    let config = if verify_ssl {
+        let mut roots = RootCertStore::empty();
+        if ca_cert_file.is_empty() {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        } else {
+            roots.add_parsable_certificates(read_certificates(ca_cert_file)?);
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    } else {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateCheck(provider)))
+            .with_no_client_auth()
+    };
     let config = Arc::new(config);
-    client().tls.lock().insert(ca_cert_file.to_string(), config.clone());
+    client().tls.lock().insert(key, config.clone());
     Ok(config)
+}
+
+/// A server certificate verifier that takes any certificate, for verification turned off. The handshake's signatures
+/// are still checked against the certificate the server sent.
+#[derive(Debug)]
+struct NoCertificateCheck(Arc<tokio_rustls::rustls::crypto::CryptoProvider>);
+
+impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoCertificateCheck {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<tokio_rustls::rustls::client::danger::ServerCertVerified, tokio_rustls::rustls::Error> {
+        Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        tokio_rustls::rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<tokio_rustls::rustls::client::danger::HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        tokio_rustls::rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// The parts of a URL a request needs.
@@ -234,12 +303,26 @@ impl Target {
             self.port
         )
     }
+
+    /// The idle connections a request with `params` may use: those to its origin, and over TLS, made with the same
+    /// trust (`HTTPFSConnectionConfig::Matches`).
+    fn pool_key(&self, params: &HttpParams) -> String {
+        if self.tls {
+            format!("{} {} {}", self.origin(), params.verify_ssl, params.ca_cert_file)
+        } else {
+            self.origin()
+        }
+    }
 }
 
 /// A connection to `target`: an idle one, or a new one.
 async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, RequestError> {
     if params.keep_alive {
-        let idle = client().idle.lock().get_mut(&target.origin()).and_then(Vec::pop);
+        let idle = client()
+            .idle
+            .lock()
+            .get_mut(&target.pool_key(params))
+            .and_then(Vec::pop);
         if let Some(mut sender) = idle
             && sender.ready().await.is_ok()
         {
@@ -253,7 +336,7 @@ async fn connect(target: &Target, params: &HttpParams) -> Result<Sender, Request
     if target.tls {
         let name = rustls_pki_types::ServerName::try_from(target.host.clone())
             .map_err(|error| RequestError(format!("Invalid host name \"{}\": {error}", target.host)))?;
-        let stream = tokio_rustls::TlsConnector::from(tls_config(&params.ca_cert_file)?)
+        let stream = tokio_rustls::TlsConnector::from(tls_config(&params.ca_cert_file, params.verify_ssl)?)
             .connect(name, tcp)
             .await
             .map_err(|error| RequestError(format!("SSL connection failed ({error})")))?;
@@ -331,7 +414,12 @@ async fn attempt(
         .map_err(|error| RequestError(format!("Failed to read connection ({error})")))?
         .to_bytes();
     if params.keep_alive && !sender.is_closed() {
-        client().idle.lock().entry(target.origin()).or_default().push(sender);
+        client()
+            .idle
+            .lock()
+            .entry(target.pool_key(params))
+            .or_default()
+            .push(sender);
     }
     Ok((status, headers, body))
 }

@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -206,7 +206,7 @@ local-only), and the cache key of a Parquet footer (`canonicalize`, local paths 
 
 **Done, 4c (phase 281):** `crates/pintail-httpfs` (about 1.2k lines) reads `http://` and `https://` files, ported
 from `pintaildb-httpfs` (cloned to `../cpp-baseline-httpfs` as the baseline). `client.rs` is the client of §4.2: a tokio
-runtime of two workers, `hyper` 1 over `tokio-rustls` (Mozilla's roots plus `ca_cert_file`), a pool of idle
+runtime of two workers, `hyper` 1 over `tokio-rustls` (Mozilla's roots, or `ca_cert_file` in their place), a pool of idle
 keep-alive connections per origin, a timeout per attempt, redirects (up to 10), and C++'s retries
 (`wait * backoff^tries`; 408, 418, 429 and 5xx other than 501, 505 and 511). `HttpFileSystem` sizes a file with
 HEAD, and when the server refuses HEAD, with a GET of `bytes=0-1` (C++'s fallback); it reads with range GETs, and
@@ -222,7 +222,8 @@ one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.
 query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
 the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
-365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
+365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
+phase 370); no extra headers
 (`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
@@ -457,6 +458,31 @@ longer sends a HEAD each time.
     query, the 404, and the threshold on either side of the file's size.
 - Left: a read answered with 200 instead of a range keeps the file for its own handle only; C++ puts it in the
   query's downloads (`force_full_download`).
+
+**Done, phase 370:** server certificate checks, as C++'s curl client makes them.
+- `enable_curl_server_cert_verification` (BOOLEAN, default true, added to the extension's settings) turns the check
+  off. A connection then takes any certificate: `CURLOPT_SSL_VERIFYPEER` and `VERIFYHOST` 0. rustls still checks
+  the handshake's signatures against the certificate sent.
+- `enable_server_cert_verification` stays as it was: in C++ it is the httplib client's setting, and this client
+  stands in for curl, the default.
+- A secret's `verify_ssl` overrides the setting (`ReadSecrets`, `override_verify_ssl`). For `http(s)://` URLs this
+  is the best `http` secret for the URL; for S3 URLs, the best `s3`/`r2`/`gcs`/`aws` secret.
+- `ca_cert_file` is now the whole set of trusted certificates, in place of the Mozilla roots, as C++ uses it in
+  place of the system's bundle. A file with none trusts nothing. `SET ca_cert_file = NULL` is C++'s error, and a
+  path is made absolute when it is set (`SetCACertFile`).
+- Idle connections are kept by origin and, over TLS, by trust (verification and `ca_cert_file`). A connection made
+  with verification off is not used for a request that checks (`HTTPFSConnectionConfig::Matches`).
+- `TestServer::start_tls` serves over TLS, with a certificate issued by a test CA (`TEST_CA_PEM`).
+- Tests:
+  - `server_certificates_are_checked_unless_verification_is_off` in `pintail-httpfs` covers the default roots,
+    `ca_cert_file` with the CA and with a file of none, the pool, and either setting.
+  - `https_checks_certificates_as_the_settings_and_secrets_say` and `an_s3_secret_s_verify_ssl_reaches_its_requests`
+    in `crates/pintail/tests/httpfs.rs` cover the same through SQL: `SET ca_cert_file` (NULL, a relative path, the
+    CA), the setting, and an `http` and an S3 secret's `verify_ssl` either way.
+- Left: C++ reads `ca_cert_file` through the database's file system, so `allowed_paths` applies to it; here the
+  client reads it directly. C++ with no `ca_cert_file` uses the first system bundle it finds (`/etc/ssl/...`); here
+  it is the Mozilla roots compiled in. `enable_curl_server_cert_verification` is not marked deprecated in
+  `pintaildb_settings()`, as it is in C++.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

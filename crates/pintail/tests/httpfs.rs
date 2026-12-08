@@ -1,6 +1,7 @@
 //! `http://` files read with SQL (docs/OBJECT_STORAGE_DESIGN.md, 4c): Parquet with range requests, CSV and JSON
 //! whole, from a server of the test's own (`pintail_httpfs::test_server`); the `http_*` settings, which load httpfs as C++ autoloads it;
-//! C++'s errors for a missing file and for a `*` in a URL.
+//! C++'s errors for a missing file and for a `*` in a URL; over TLS, the certificate checks (`ca_cert_file`,
+//! `enable_curl_server_cert_verification`, a secret's `verify_ssl`).
 
 use pintail::Database;
 use pintail_httpfs::test_server::TestServer;
@@ -143,4 +144,102 @@ fn an_http_setting_loads_httpfs() {
     assert_eq!(text(&mut connection, "SELECT current_setting('http_timeout')"), "5");
     connection.query("RESET http_retries").unwrap();
     assert_eq!(text(&mut connection, "SELECT current_setting('http_retries')"), "3");
+}
+
+fn error(connection: &mut pintail::Connection, sql: &str) -> String {
+    connection
+        .query(sql)
+        .err()
+        .unwrap_or_else(|| panic!("{sql} ran"))
+        .to_string()
+}
+
+#[test]
+fn https_checks_certificates_as_the_settings_and_secrets_say() {
+    let server = TestServer::start_tls();
+    server.put("t.csv", b"i\n1\n2\n3\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let dir = std::env::temp_dir().join(format!("pintail-https-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pintail_httpfs::test_server::TEST_CA_PEM).unwrap();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // an unknown issuer is an IO error that names SSL
+    let message = error(&mut connection, &query);
+    assert!(message.contains("IO Error") && message.contains("SSL"), "{message}");
+    // `ca_cert_file`: not NULL, made absolute, and trusted in place of the default roots
+    let message = error(&mut connection, "SET ca_cert_file = NULL");
+    assert!(
+        message.contains("NULL is not a valid option for ca_cert_file"),
+        "{message}"
+    );
+    connection.query("SET ca_cert_file = 'README.md'").unwrap();
+    let current = text(&mut connection, "SELECT current_setting('ca_cert_file')");
+    assert!(
+        std::path::Path::new(&current).is_absolute() && current.ends_with("/README.md"),
+        "{current}"
+    );
+    connection.query("SET ca_cert_file = ''").unwrap();
+    assert_eq!(text(&mut connection, "SELECT current_setting('ca_cert_file')"), "");
+    connection
+        .query(&format!("SET ca_cert_file = '{}'", ca.display()))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection.query("RESET ca_cert_file").unwrap();
+    assert!(connection.query(&query).is_err());
+    // `enable_curl_server_cert_verification = false`: any certificate
+    connection
+        .query("SET enable_curl_server_cert_verification = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection.query("RESET enable_curl_server_cert_verification").unwrap();
+    // an HTTP secret's `verify_ssl` overrides the setting, for the URLs in its scope
+    connection
+        .query(&format!(
+            "CREATE SECRET h (TYPE http, VERIFY_SSL false, SCOPE 'https://127.0.0.1:{}')",
+            server.port
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    connection
+        .query("SET enable_curl_server_cert_verification = false")
+        .unwrap();
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET h (TYPE http, VERIFY_SSL true, SCOPE 'https://127.0.0.1:{}')",
+            server.port
+        ))
+        .unwrap();
+    assert!(connection.query(&query).is_err());
+    connection.query("DROP SECRET h").unwrap();
+    assert_eq!(text(&mut connection, &query), "6");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_s3_secret_s_verify_ssl_reaches_its_requests() {
+    let server = TestServer::start_tls();
+    *server.behaviour.credentials.lock().unwrap() = Some(pintail_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let secret = |verify: bool| {
+        format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', URL_STYLE 'path', VERIFY_SSL {verify})",
+            server.port
+        )
+    };
+    let query = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+    connection.query(&secret(true)).unwrap();
+    let message = error(&mut connection, query);
+    assert!(message.contains("SSL"), "{message}");
+    connection.query(&secret(false)).unwrap();
+    assert_eq!(text(&mut connection, query), "9");
 }

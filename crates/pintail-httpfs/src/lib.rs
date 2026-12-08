@@ -107,6 +107,12 @@ pub const SETTINGS: &[Setting] = &[
         "Allow '*' character in URLs users can query",
     ),
     setting(
+        "enable_curl_server_cert_verification",
+        "BOOLEAN",
+        Some("true"),
+        "Enable server side certificate verification for CURL backend.",
+    ),
+    setting(
         "enable_server_cert_verification",
         "BOOLEAN",
         Some("false"),
@@ -198,8 +204,30 @@ impl HttpFileSystem {
         if let Some(file) = text("ca_cert_file") {
             params.ca_cert_file = file;
         }
+        // the default client is curl's (`HTTPFSCurlUtil::GetDefaultVerifySSL`); `enable_server_cert_verification` is
+        // httplib's, which this client is not
+        if let Some(verify) = text("enable_curl_server_cert_verification") {
+            params.verify_ssl = verify != "false";
+        }
         params.stats = client::Stats(opener.remote_stats());
         params
+    }
+
+    /// [`HttpFileSystem::params`] of a request of `path`, with what the best secret of `types` for it says
+    /// (`ReadSecrets`): its `verify_ssl` overrides the setting (`override_verify_ssl`).
+    pub fn params_for(path: &str, opener: &dyn FileOpener, types: &[&str]) -> Result<HttpParams> {
+        let mut params = Self::params(opener);
+        let verify = opener.secret(path, types)?.and_then(|secret| {
+            secret
+                .values
+                .into_iter()
+                .find(|(name, value)| name.eq_ignore_ascii_case("verify_ssl") && !value.is_null())
+                .and_then(|(_, value)| value.try_to_string().ok())
+        });
+        if let Some(verify) = verify {
+            params.verify_ssl = !verify.eq_ignore_ascii_case("false");
+        }
+        Ok(params)
     }
 }
 
@@ -792,7 +820,7 @@ impl FileSystem for HttpFileSystem {
                 "Writing to HTTP files not implemented",
             ));
         }
-        let params = Self::params(opener);
+        let params = Self::params_for(path, opener, &["http"])?;
         let Some((mut info, check)) = open_file_info(
             path,
             opener,
@@ -843,7 +871,7 @@ impl FileSystem for HttpFileSystem {
 
     /// `GetStatsIfExists`: from an open with `FILE_FLAGS_NULL_IF_NOT_EXISTS`.
     fn stats(&self, path: &str, opener: &dyn FileOpener) -> Result<Option<FileStats>> {
-        let params = Self::params(opener);
+        let params = Self::params_for(path, opener, &["http"])?;
         let info = open_file_info(
             path,
             opener,
@@ -1032,6 +1060,47 @@ mod tests {
         assert!(check.headers().is_empty());
         let check = ReadCheck::new("\"abc\"", &NoOpener);
         assert_eq!(check.headers(), vec![("If-Match".to_string(), "\"abc\"".to_string())]);
+    }
+
+    #[test]
+    fn server_certificates_are_checked_unless_verification_is_off() {
+        let server = TestServer::start_tls();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        // the Mozilla roots do not trust the test CA
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap_err().to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        assert!(error.contains("UnknownIssuer"), "{error}");
+        // `ca_cert_file` trusts it, and only it
+        let dir = std::env::temp_dir().join(format!("pintail-certs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("ca.pem");
+        std::fs::write(&ca, crate::test_server::TEST_CA_PEM).unwrap();
+        let not_a_bundle = dir.join("readme.txt");
+        std::fs::write(&not_a_bundle, "no certificates here").unwrap();
+        let ca: &'static str = Box::leak(ca.to_string_lossy().into_owned().into_boxed_str());
+        let not_a_bundle: &'static str = Box::leak(not_a_bundle.to_string_lossy().into_owned().into_boxed_str());
+        let trusted = Settings(vec![("ca_cert_file", ca)]);
+        let file = fs.open(&url, OpenFlags::READ, &trusted).unwrap();
+        let mut buf = vec![0u8; 10];
+        assert_eq!(file.read_at(&mut buf, 5).unwrap(), 10);
+        assert_eq!(buf, data()[5..15]);
+        let error = fs
+            .open(&url, OpenFlags::READ, &Settings(vec![("ca_cert_file", not_a_bundle)]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        // a connection made with one trust is not used for a request of another
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap_err().to_string();
+        assert!(error.contains("SSL connection failed"), "{error}");
+        // verification off: any certificate
+        let off = Settings(vec![("enable_curl_server_cert_verification", "false")]);
+        assert_eq!(fs.open(&url, OpenFlags::READ, &off).unwrap().size().unwrap(), 100_000);
+        // `enable_server_cert_verification` is the httplib client's, not this one's
+        let httplib = Settings(vec![("enable_server_cert_verification", "false")]);
+        assert!(fs.open(&url, OpenFlags::READ, &httplib).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2538,13 +2538,33 @@ impl ClientContext {
                     _ => Value::varchar(text),
                 },
             };
-            // `SetS3URLStyle`: a style C++ does not know is refused when it is set
-            let on_set: Option<fn(&Value) -> Result<Value>> = (setting.name == "s3_url_style").then_some(|value| {
-                if !value.is_null() {
-                    pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
-                }
-                Ok(value.clone())
-            });
+            let on_set: Option<fn(&Value) -> Result<Value>> = match setting.name {
+                // `SetS3URLStyle`: a style C++ does not know is refused when it is set
+                "s3_url_style" => Some(|value| {
+                    if !value.is_null() {
+                        pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
+                    }
+                    Ok(value.clone())
+                }),
+                // `SetCACertFile`: not NULL, and a path is made absolute
+                "ca_cert_file" => Some(|value| {
+                    if value.is_null() {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "NULL is not a valid option for ca_cert_file",
+                        ));
+                    }
+                    let path = value.try_to_string()?;
+                    if path.is_empty() {
+                        return Ok(Value::varchar(""));
+                    }
+                    let absolute = std::path::absolute(&path).map_err(|error| {
+                        Error::new(ErrorKind::Io, format!("Could not canonicalize \"{path}\": {error}"))
+                    })?;
+                    Ok(Value::varchar(absolute.to_string_lossy()))
+                }),
+                _ => None,
+            };
             self.add_extension_option(settings::ExtensionOption {
                 name: setting.name.to_string(),
                 description: setting.description.to_string(),

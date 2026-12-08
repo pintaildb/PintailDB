@@ -167,7 +167,7 @@ impl Requester {
     fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
         Ok(Self {
             params: Mutex::new(AuthParams::resolve(path, opener)?),
-            http: HttpFileSystem::params(opener),
+            http: HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?,
         })
     }
 
