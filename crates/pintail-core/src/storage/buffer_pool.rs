@@ -18,7 +18,7 @@ use pintail_common::string_util::bytes_to_human_readable;
 use pintail_common::{Error, ErrorKind, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Memory that C++ keeps in blocks of the buffer manager, which it writes to a temporary file when the pool needs
@@ -99,6 +99,44 @@ pub struct BufferPool {
     /// what C++ keeps in blocks it can write to a temporary file and Pintail can't (in-memory tables, kept rows of
     /// operators, results), by [`Offloadable`]: its tag, what is counted in memory and what counts as offloaded
     offloadable: Mutex<HashMap<u64, (MemoryTag, usize, usize)>>,
+    /// `storage_block_prefetch`, as the instance's last statement saw it
+    block_prefetch: AtomicU8,
+}
+
+/// `StorageBlockPrefetch`: when a scan, or the load of a database, reads the blocks it is about to pin ahead of time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StorageBlockPrefetch {
+    /// files that are not on a local disk (the default)
+    #[default]
+    RemoteOnly = 0,
+    Never = 1,
+    /// every database file
+    AlwaysPrefetch = 2,
+    /// every database file, and runs of one block too, for tests
+    DebugForceAlways = 3,
+}
+
+impl StorageBlockPrefetch {
+    /// The value of the setting, as `EnumUtil::FromString` takes it (any case).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "REMOTE_ONLY" => Some(Self::RemoteOnly),
+            "NEVER" => Some(Self::Never),
+            "ALWAYS_PREFETCH" => Some(Self::AlwaysPrefetch),
+            "DEBUG_FORCE_ALWAYS" => Some(Self::DebugForceAlways),
+            _ => None,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Never,
+            2 => Self::AlwaysPrefetch,
+            3 => Self::DebugForceAlways,
+            _ => Self::RemoteOnly,
+        }
+    }
 }
 
 impl BufferPool {
@@ -115,7 +153,18 @@ impl BufferPool {
             temporary_memory: Arc::default(),
             connections: AtomicUsize::new(1),
             offloadable: Mutex::default(),
+            block_prefetch: AtomicU8::new(StorageBlockPrefetch::RemoteOnly as u8),
         })
+    }
+
+    /// `storage_block_prefetch`, as last set.
+    pub fn block_prefetch(&self) -> StorageBlockPrefetch {
+        StorageBlockPrefetch::from_u8(self.block_prefetch.load(Ordering::Relaxed))
+    }
+
+    /// `storage_block_prefetch` from now on, for every file of the instance.
+    pub fn set_block_prefetch(&self, mode: StorageBlockPrefetch) {
+        self.block_prefetch.store(mode as u8, Ordering::Relaxed);
     }
 
     /// `GetMaxMemory`

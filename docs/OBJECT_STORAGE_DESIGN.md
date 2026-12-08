@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -346,7 +346,21 @@ blocks. Like C++ it is best effort: it stops at the first run that fails, or tha
 scan then reads those blocks one at a time. A local database is untouched. In `crates/pintail/tests/s3.rs` a
 1,000,000-row database of 30 blocks scanned over HTTP takes 21 GETs, where it took 35 before, and a second scan
 none. Left: the setting `storage_block_prefetch` exists but is not consulted (behaviour is always C++'s default,
-`REMOTE_ONLY`); no local disk cache of remote blocks (§7 question 5).
+`REMOTE_ONLY`) (done in phase 345); no local disk cache of remote blocks (§7 question 5).
+
+**Done, phase 345:** `storage_block_prefetch` is consulted, as C++'s `SingleFileBlockManager::Prefetch` does it.
+- The instance's `BufferPool` holds the mode (`StorageBlockPrefetch`). Each statement sets it from the setting, and
+  loading a database file sets it from the instance's settings, so `SET` before `ATTACH` applies to the load.
+- `BufferManager::prefetch_enabled` decides by the mode: never (`NEVER`), every file (`ALWAYS_PREFETCH`,
+  `DEBUG_FORCE_ALWAYS`), or a remote file only (`REMOTE_ONLY`, the default). A row group's scan
+  (`RegisterScanIO`) asks it before it prefetches.
+- Loading a database prefetches its metadata blocks before the catalog is read
+  (`SingleFileCheckpointReader::LoadFromStorage`), counted as metadata.
+- The runs follow C++'s `RegisterPrefetch`: a lone block at the end of adjacent ids joins the run before it, when
+  that run is within 32 MiB, rather than being read alone. `DEBUG_FORCE_ALWAYS` reads runs of one block as well.
+- In `crates/pintail/tests/s3.rs`, the 30-block scan over HTTP takes 35 GETs with `NEVER`, 22 by default and 24
+  with `DEBUG_FORCE_ALWAYS`. Attaching it takes 5 GETs either way, as its few metadata blocks are not adjacent. A
+  local file prefetched with `ALWAYS_PREFETCH` gives the same result.
 
 **Done, phase 337:** S3 bulk delete and concurrent upload parts, as C++'s httpfs does them.
 - `FileSystem::remove_files` (`RemoveFiles`) removes one file at a time unless a file system does better. The

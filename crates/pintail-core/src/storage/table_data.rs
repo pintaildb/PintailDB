@@ -1043,9 +1043,9 @@ impl DiskTable {
     }
 
     /// `RowGroup::RegisterScanIO` and `Prefetch`: the blocks of `columns` in `group` read in runs before the scan
-    /// pins them one by one, for a remote file (the buffer manager does nothing for a local one).
+    /// pins them one by one, where `storage_block_prefetch` asks for it (by default for a remote file).
     fn prefetch(&self, group: usize, columns: &[usize]) -> Result<()> {
-        if !self.buffer.block_manager().is_remote() {
+        if !self.buffer.prefetch_enabled() {
             return Ok(());
         }
         let mut blocks = Vec::new();
