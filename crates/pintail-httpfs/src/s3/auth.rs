@@ -15,6 +15,48 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
 
+/// `S3SSECustomerKey`: an SSE-C key, as sent (base64 of 256 bits), and the base64 MD5 of its bits.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SseCustomerKey {
+    key: String,
+    key_md5: String,
+}
+
+impl std::fmt::Debug for SseCustomerKey {
+    /// The key is not shown, so that no error or log made from these parameters gives it away.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SseCustomerKey")
+            .field("key_md5", &self.key_md5)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SseCustomerKey {
+    /// `S3SSECustomerKey::Create`: the key of `key`, which must be canonical base64 of 32 bytes. The error does not
+    /// repeat it.
+    pub fn create(key: &str) -> Result<Self> {
+        let error = || invalid("SSE_C_KEY must be a valid base64-encoded 256-bit key");
+        let decoded = crate::client::base64_decode(key).ok_or_else(error)?;
+        if decoded.len() != 32 || crate::client::base64(&decoded) != key {
+            return Err(error());
+        }
+        use md5::Digest as _;
+        Ok(Self {
+            key: key.to_string(),
+            key_md5: crate::client::base64(&md5::Md5::digest(&decoded)),
+        })
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn key_md5(&self) -> &str {
+        &self.key_md5
+    }
+}
+
 /// `S3ProviderType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -165,6 +207,8 @@ struct Config {
     requester_pays: bool,
     user_project: String,
     kms_key_id: String,
+    /// the secret's `sse_c_key`, or the URL's `s3_sse_c_key` (`None` for none)
+    sse_c_key: Option<String>,
     /// `s3_enable_deprecated_url_parameters`, set to true
     url_parameters: bool,
 }
@@ -189,6 +233,8 @@ pub struct AuthParams {
     pub user_project: String,
     /// `s3_kms_key_id`: uploads are encrypted with this KMS key (`x-amz-server-side-encryption`)
     pub kms_key_id: String,
+    /// `sse_c_key` (a secret's only, there is no setting): objects are encrypted and read with this key (SSE-C)
+    pub sse_customer_key: Option<SseCustomerKey>,
     /// `ParseURLParameters`: the query of a URL holds parameters, not part of the key
     /// (`s3_enable_deprecated_url_parameters`, and not `s3_url_compatibility_mode`)
     pub url_parameters: bool,
@@ -241,14 +287,22 @@ fn read_query_parameters(query: &str, config: &mut Config) -> Result<()> {
     if let Some(requester_pays) = take("s3_requester_pays") {
         config.requester_pays = flag("s3_requester_pays", requester_pays)?;
     }
-    // an empty key clears a secret's; SSE-C itself is not ported
-    if let Some(key) = take("s3_sse_c_key")
-        && !key.is_empty()
-    {
-        return Err(Error::new(
-            ErrorKind::NotImplemented,
-            "SSE-C keys (s3_sse_c_key) are not supported yet",
-        ));
+    if let Some(key) = take("s3_sse_c_key") {
+        if key.is_empty() {
+            // an empty key clears a secret's
+            config.sse_c_key = None;
+        } else {
+            // a `+` of base64 is a space once decoded, unless it was written `%2B`; a key has no spaces
+            let key = key.replace(' ', "+");
+            SseCustomerKey::create(&key).map_err(|_| {
+                Error::new(
+                    ErrorKind::Io,
+                    "Incorrect setting found for s3_sse_c_key, expected a base64-encoded 256-bit key \
+                     (percent-encode '+' as %2B, '/' as %2F and '=' as %3D)",
+                )
+            })?;
+            config.sse_c_key = Some(key);
+        }
     }
     let gcs = config.route.provider == Provider::Gcs;
     if gcs && let Some(project) = take("gcs_user_project") {
@@ -339,6 +393,7 @@ impl AuthParams {
             requester_pays: false,
             user_project: String::new(),
             kms_key_id: String::new(),
+            sse_c_key: None,
             url_parameters: false,
         };
         reader.text("region", "s3_region", &mut config.region);
@@ -346,6 +401,7 @@ impl AuthParams {
         reader.text("secret", "s3_secret_access_key", &mut config.secret_access_key);
         reader.text("session_token", "s3_session_token", &mut config.session_token);
         reader.text("kms_key_id", "s3_kms_key_id", &mut config.kms_key_id);
+        config.sse_c_key = reader.secret_key("sse_c_key").and_then(|key| key.try_to_string().ok());
         reader.flag("use_ssl", "s3_use_ssl", &mut config.use_ssl);
         reader.flag(
             "s3_use_global_endpoint",
@@ -445,8 +501,27 @@ impl AuthParams {
                 }
             }
         }
+        let sse_customer_key = config.sse_c_key.as_deref().map(SseCustomerKey::create).transpose()?;
+        let r2_profile = config.route.provider == Provider::R2 || endpoint_is_r2(&endpoint);
+        if sse_customer_key.is_some() {
+            if !config.kms_key_id.is_empty() {
+                return Err(invalid("SSE_C_KEY and KMS_KEY_ID cannot be configured together"));
+            }
+            // `SupportsSSECustomerKey`: the S3 profile, not GCS's or R2's
+            if config.route.provider == Provider::Gcs || r2_profile {
+                return Err(invalid("SSE_C_KEY is only supported for S3-compatible endpoints"));
+            }
+            if !endpoint.uses_ssl() {
+                return Err(invalid("SSE_C_KEY requires an HTTPS endpoint"));
+            }
+            if config.access_key_id.is_empty() || config.secret_access_key.is_empty() {
+                return Err(invalid(
+                    "SSE_C_KEY requires both KEY_ID and SECRET for signed S3 requests",
+                ));
+            }
+        }
         Ok(Self {
-            r2_profile: config.route.provider == Provider::R2 || endpoint_is_r2(&endpoint),
+            r2_profile,
             route: config.route,
             region: config.region,
             access_key_id: config.access_key_id,
@@ -460,6 +535,7 @@ impl AuthParams {
             requester_pays: config.requester_pays,
             user_project: config.user_project,
             kms_key_id: config.kms_key_id,
+            sse_customer_key,
             url_parameters: config.url_parameters && !config.compatibility_mode,
         })
     }
@@ -627,6 +703,9 @@ pub struct Request<'a> {
     pub content_md5: &'a str,
     /// `uses_kms_headers`: an upload (PUT of an object, or a multipart upload's start)
     pub kms: bool,
+    /// `uses_sse_customer_headers`: a request of an object's contents (HEAD, GET, PUT, and a multipart upload's start,
+    /// parts and completion)
+    pub sse_customer: bool,
     /// `extra_http_headers`, checked by [`check_configured_headers`]: sent, and signed where S3 signs such a header
     pub configured: &'a [(String, String)],
 }
@@ -644,6 +723,7 @@ impl<'a> Request<'a> {
             content_type: "",
             content_md5: "",
             kms: false,
+            sse_customer: false,
             configured: &[],
         }
     }
@@ -784,6 +864,22 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
                 headers.push((
                     "x-amz-server-side-encryption-aws-kms-key-id".into(),
                     params.kms_key_id.clone(),
+                ));
+            }
+            if request.sse_customer
+                && let Some(key) = &params.sse_customer_key
+            {
+                headers.push((
+                    "x-amz-server-side-encryption-customer-algorithm".into(),
+                    "AES256".into(),
+                ));
+                headers.push((
+                    "x-amz-server-side-encryption-customer-key".into(),
+                    key.key().to_string(),
+                ));
+                headers.push((
+                    "x-amz-server-side-encryption-customer-key-md5".into(),
+                    key.key_md5().to_string(),
                 ));
             }
             if params.requester_pays && params.route.provider != Provider::Gcs {
@@ -932,6 +1028,120 @@ mod tests {
         )
         .unwrap();
         assert!(!compatible.url_parameters && compatible.region.is_empty());
+    }
+
+    /// C++'s test keys (`s3_sse_test.cpp`) and their MD5s.
+    const SSE_C_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const SSE_C_KEY_MD5: &str = "hRasmdxgYDKV3nvbahU1MA==";
+    const URL_SSE_C_KEY: &str = "NGC+MSAeaf7aoO7ouZl/XHwpmf2v5ZMlPNZUr0361xQ=";
+    const URL_SSE_C_KEY_MD5: &str = "stVppzwFuOlcRX0E+I8krg==";
+
+    #[test]
+    fn sse_c_keys_are_checked_and_sent_with_object_requests() {
+        let key = SseCustomerKey::create(SSE_C_KEY).unwrap();
+        assert_eq!((key.key(), key.key_md5()), (SSE_C_KEY, SSE_C_KEY_MD5));
+        assert!(!format!("{key:?}").contains(SSE_C_KEY));
+        // not base64, 31 bytes, and base64 that is not as it would be written: the error does not repeat the key
+        for bad in [
+            "SSE_C_KEY_SENTINEL_NOT_BASE64!",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZQ==",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWa=",
+            "",
+        ] {
+            assert_eq!(
+                SseCustomerKey::create(bad).unwrap_err().to_string(),
+                "Invalid Input Error: SSE_C_KEY must be a valid base64-encoded 256-bit key"
+            );
+        }
+        // a key comes from a secret or the URL; the URL's here, with URL parameters on
+        let resolve = |path: &str, extra: &[(&'static str, &'static str)]| {
+            let mut settings = vec![
+                ("s3_enable_deprecated_url_parameters", "true"),
+                ("s3_access_key_id", "id"),
+                ("s3_secret_access_key", "secret"),
+                ("s3_region", "us-east-1"),
+                ("s3_endpoint", "https://127.0.0.1:9"),
+            ];
+            // the opener gives the first of a name: the test's own first
+            settings.splice(0..0, extra.iter().copied());
+            AuthParams::resolve(path, &Settings(settings))
+        };
+        // `+` is a space once decoded, and is put back
+        let encoded = "s3://b/k?s3_sse_c_key=NGC%2BMSAeaf7aoO7ouZl%2FXHwpmf2v5ZMlPNZUr0361xQ%3D";
+        let plus = "s3://b/k?s3_sse_c_key=NGC+MSAeaf7aoO7ouZl/XHwpmf2v5ZMlPNZUr0361xQ=";
+        for path in [encoded, plus] {
+            let params = resolve(path, &[]).unwrap();
+            assert_eq!(
+                params.sse_customer_key.as_ref().map(SseCustomerKey::key_md5),
+                Some(URL_SSE_C_KEY_MD5)
+            );
+        }
+        assert_eq!(resolve("s3://b/k?s3_sse_c_key=", &[]).unwrap().sse_customer_key, None);
+        assert_eq!(
+            resolve("s3://b/k?s3_sse_c_key=not-a-key", &[]).unwrap_err().to_string(),
+            "IO Error: Incorrect setting found for s3_sse_c_key, expected a base64-encoded 256-bit key \
+             (percent-encode '+' as %2B, '/' as %2F and '=' as %3D)"
+        );
+        // C++'s checks, in its order, before any request
+        let message =
+            |path: &str, extra: &[(&'static str, &'static str)]| resolve(path, extra).unwrap_err().to_string();
+        assert_eq!(
+            message(encoded, &[("s3_kms_key_id", "kms")]),
+            "Invalid Input Error: SSE_C_KEY and KMS_KEY_ID cannot be configured together"
+        );
+        assert_eq!(
+            message(&encoded.replace("s3://", "r2://"), &[]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(encoded, &[("s3_endpoint", "https://acct.r2.cloudflarestorage.com")]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(&encoded.replace("s3://", "gs://"), &[]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(encoded, &[("s3_endpoint", "http://127.0.0.1:9")]),
+            "Invalid Input Error: SSE_C_KEY requires an HTTPS endpoint"
+        );
+        assert_eq!(
+            message(&format!("{encoded}&s3_secret_access_key="), &[]),
+            "Invalid Input Error: SSE_C_KEY requires both KEY_ID and SECRET for signed S3 requests"
+        );
+        // the three headers, signed, on the requests that ask for them only
+        let params = resolve(encoded, &[]).unwrap();
+        let stamps = Some(("20240101", "20240101T000000Z"));
+        for sse_customer in [true, false] {
+            let headers = create_headers(
+                &params,
+                &Request {
+                    stamps,
+                    sse_customer,
+                    ..Request::new("GET", "127.0.0.1:9", "/b/k", "")
+                },
+            );
+            let expected = if sse_customer {
+                ["AES256", URL_SSE_C_KEY, URL_SSE_C_KEY_MD5]
+            } else {
+                ["", "", ""]
+            };
+            assert_eq!(
+                [
+                    header(&headers, "x-amz-server-side-encryption-customer-algorithm"),
+                    header(&headers, "x-amz-server-side-encryption-customer-key"),
+                    header(&headers, "x-amz-server-side-encryption-customer-key-md5"),
+                ],
+                expected
+            );
+            assert_eq!(
+                header(&headers, "Authorization").contains(
+                    "x-amz-server-side-encryption-customer-algorithm;x-amz-server-side-encryption-customer-key;\
+                     x-amz-server-side-encryption-customer-key-md5"
+                ),
+                sse_customer
+            );
+        }
     }
 
     #[test]

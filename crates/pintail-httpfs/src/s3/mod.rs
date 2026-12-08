@@ -17,7 +17,7 @@
 //! With `s3_enable_deprecated_url_parameters` (off by default, as in C++), a URL's query holds parameters that
 //! override the secret and settings (`?s3_region=...`) or choose a version, and a glob passes it on to what it finds.
 //!
-//! Differences from C++, for now: no `s3_url_scheme_aliases`, SSE-C keys or credential refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
+//! Differences from C++, for now: no `s3_url_scheme_aliases` or credential refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
 //! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
@@ -98,6 +98,14 @@ impl Operation {
     /// `uses_kms_headers`: the requests that create an object.
     fn uses_kms(self) -> bool {
         matches!(self, Self::Put | Self::CreateMultipart)
+    }
+
+    /// `uses_sse_customer_headers`: the requests of an object's contents, not listings or deletes.
+    fn uses_sse_customer(self) -> bool {
+        matches!(
+            self,
+            Self::Head | Self::Get | Self::Put | Self::CreateMultipart | Self::UploadPart | Self::CompleteMultipart
+        )
     }
 }
 
@@ -289,6 +297,7 @@ impl Requester {
                     content_type,
                     content_md5: &content_md5,
                     kms: operation.uses_kms(),
+                    sse_customer: operation.uses_sse_customer(),
                     configured: &self.http.extra_headers,
                     ..auth::Request::new(method.name(), &parsed.host, path, &query)
                 },

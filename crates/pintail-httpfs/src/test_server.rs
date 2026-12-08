@@ -124,6 +124,8 @@ pub struct Behaviour {
     pub fail_completions: AtomicUsize,
     /// each request's method and headers (names in lower case), in the order they came
     pub requests: Mutex<Vec<Request>>,
+    /// each request's path and query, in the same order
+    pub targets: Mutex<Vec<String>>,
     /// every content each file has had, oldest first: version `vN` (`x-amz-version-id`), generation `N`
     /// (`x-goog-generation`), and `versionId=vN` reads it
     pub versions: Mutex<HashMap<String, Vec<Vec<u8>>>>,
@@ -265,6 +267,7 @@ impl TestServer {
                 .lock()
                 .unwrap()
                 .push((method.clone(), headers.clone()));
+            self.behaviour.targets.lock().unwrap().push(path.clone());
             let head = method == "HEAD";
             if head {
                 self.behaviour.heads.fetch_add(1, Ordering::SeqCst);
