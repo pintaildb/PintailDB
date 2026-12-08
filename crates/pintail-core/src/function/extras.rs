@@ -1098,7 +1098,18 @@ fn time_bucket(args: &DataChunk, result: &mut Vector) -> Result<()> {
     // ICU's `GetTimeBucketFunction<timestamp_tz_ns_t>`: the bucket of the microseconds, as TIMESTAMPTZ
     if args.columns()[1].logical_type().id() == LogicalTypeId::TimestampTzNs {
         let mut columns = args.columns().to_vec();
-        columns[1] = super::icu::functions::truncated_micros(&columns[1], args.len());
+        // `ICUTimeBucketOffsetFunction` with a width that is not constant reads the nanoseconds as they are, as
+        // microseconds (it has no `TruncCast` there); the baseline's results are those
+        let raw = columns.len() == 3
+            && columns[2].logical_type().id() == LogicalTypeId::Interval
+            && columns[0].vector_type() != pintail_common::vector::VectorType::Constant;
+        if raw {
+            let mut micros = Vector::new(LogicalType::new(LogicalTypeId::TimestampTz), args.len().max(1));
+            executor::unary::<i64, i64>(&columns[1], &mut micros, args.len(), |v| v);
+            columns[1] = micros;
+        } else {
+            columns[1] = super::icu::functions::truncated_micros(&columns[1], args.len());
+        }
         return super::icu::functions::time_bucket(&DataChunk::from_columns(columns, args.len()), result);
     }
     let ty = result.logical_type().clone();

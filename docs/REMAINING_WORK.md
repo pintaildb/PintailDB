@@ -1009,7 +1009,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] the shell's grammar extension (`shell_grammar_extension.cpp`: a bare expression list or table name
     runs as a query, `tbl;` is `SELECT * FROM tbl`); without it Tab offers no `;` after a bare name.
     linenoise cycles through tied completions in place, rustyline lists them on a second Tab
-  - [ ] engine gaps the tests reach: `SET TimeZone` (ICU, item 50), `integer_division`,
+  - [ ] engine gaps the tests reach (`SET TimeZone` works since item 50): `integer_division`,
     `preserve_identifier_case`, `lock_configuration`, CSV cardinality estimates for pipes
 - [ ] 43. **Rust API** (`crates/pintail`)
   - [x] `Appender` (rows into a table, flushed as an INSERT: constraints, triggers and the WAL as for any INSERT)
@@ -1137,7 +1137,28 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
-- [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
+- [x] 50. ICU: time zones and collations, built in (phases 181, 190, 197 and 389). All `sql/timezone` files pass
+  (`test_icu_calendar_properties` with `--slow`). Phase 389 added what the remaining ICU tests reach:
+  - `make_timestamptz` and `make_timestamp` errors as ICU raises them, `date_sub` of TIMESTAMPTZ with ICU's
+    `fieldDifference` (months and years), era, decade, century and millennium of ICU years (counted from 1 BC)
+  - the unary ICU `date_part` specializations (`epoch`, `era`, `julian`, `isoyear`, `timezone*`) and named
+    arguments of `date_part` / `date_trunc`
+  - `CONSISTENT_WITHIN_QUERY` per overload in `pintaildb_functions()` and in the index binder, which refuses keys
+    that read the session's time zone (casts, `strftime`, `strptime`, zoned date parts)
+  - no monotone rewrites, zone-map ranges or statistics bounds for the TIMESTAMPTZ parts ICU leaves unannotated
+    (`year`, `decade`, `century`, `millennium`, `yearweek`; `date_trunc`, `date_diff`, `date_sub` of those units);
+    calendar fields that pass `i64` at the ends of the range (`isoyear` of the largest TIMESTAMPTZ in a zone east
+    of UTC)
+  - `time_bucket` of TIMESTAMPTZ_NS with an offset as the C++ baseline computes it, `range` of TIMESTAMPTZ that
+    overflows failing at bind
+  - [ ] `test/sql/optimizer/consistent_within_query_optimizations.test`: needs functions that are consistent within
+    a query (`age`, `now`, `date_diff(.., now())`) folded at plan time, with prepared statements planned again at
+    each execution
+  - not ICU, in files that require it: `summarize_nanosecond_types` (`avg` of TIME_NS), `extension_function_error`
+    (tpch), `variant_cast_pushdown_semantics` (VARIANT to ENUM error), `table_at_clause` (AT clauses),
+    `test_value_functions` (`user`), `set_statement` (quoting in the option error), `set_scoped_time_zone_schema`
+    (`SET LOCAL SCHEMA`), the slow `pintaildb_functions()` test (parameter names `col0`); `autoloading_types`,
+    `install_and_load` and `prepared_time_zone_remote_catalog` need other extensions
 - [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
   COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), aws (the `credential_chain` secret
   provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`

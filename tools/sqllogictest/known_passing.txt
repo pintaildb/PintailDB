@@ -263,6 +263,7 @@ test/fuzzer/sqlsmith/subquery_binding_error.test
 test/fuzzer/sqlsmith/test_abs_overflow.test
 test/fuzzer/sqlsmith/timestamp_diff_overflow.test
 test/fuzzer/sqlsmith/timestamp_overflow.test
+test/fuzzer/sqlsmith/timestamptz_double_cast.test
 test/fuzzer/sqlsmith/timestamptz_null_range.test
 test/fuzzer/sqlsmith/validity_mask_out_of_bounds.test
 test/fuzzer/sqlsmith/window-leadlag-overflow.test
@@ -713,6 +714,7 @@ test/optimizer/statistics/constant_or_null_conjunction_effects.test
 test/optimizer/statistics/current_domain_cardinality.test
 test/optimizer/statistics/current_domain_join.test
 test/optimizer/statistics/large_join_cardinality.test
+test/optimizer/statistics/monotonicity_annotations.test
 test/optimizer/statistics/positive_join_cardinality.test
 test/optimizer/statistics/right_semi_join_filter.test
 test/optimizer/statistics/selected_join_statistics.test
@@ -723,6 +725,7 @@ test/optimizer/statistics/statistics_all_null_comparison.test
 test/optimizer/statistics/statistics_between.test
 test/optimizer/statistics/statistics_case.test
 test/optimizer/statistics/statistics_case_convert.test
+test/optimizer/statistics/statistics_cast_infinity.test
 test/optimizer/statistics/statistics_coalesce.test
 test/optimizer/statistics/statistics_contains.test
 test/optimizer/statistics/statistics_count_not_null_join_pruning.test
@@ -740,6 +743,7 @@ test/optimizer/statistics/statistics_join_multicolumn.test
 test/optimizer/statistics/statistics_join_null.test
 test/optimizer/statistics/statistics_join_ungrouped_aggregate_limit.test
 test/optimizer/statistics/statistics_least_greatest.test
+test/optimizer/statistics/statistics_monotone_infinity.test
 test/optimizer/statistics/statistics_null_comparison.test
 test/optimizer/statistics/statistics_numeric.test
 test/optimizer/statistics/statistics_numeric_comparison_pruning.test
@@ -2914,6 +2918,8 @@ test/sql/function/timestamp/current_timestamp.test
 test/sql/function/timestamp/date_sub_diff.test
 test/sql/function/timestamp/date_trunc_fixed_overflow.test
 test/sql/function/timestamp/epoch.test
+test/sql/function/timestamp/icu_datepart_calendar_statistics.test
+test/sql/function/timestamp/icu_function_stability.test
 test/sql/function/timestamp/icu_get_time_overflow.test
 test/sql/function/timestamp/icu_timestamptz_ns_to_date_min.test
 test/sql/function/timestamp/icu_try_cast_varchar_timestamptz_range.test
@@ -2930,11 +2936,14 @@ test/sql/function/timestamp/test_icu_dateadd_ns.test
 test/sql/function/timestamp/test_icu_datediff.test
 test/sql/function/timestamp/test_icu_datepart.test
 test/sql/function/timestamp/test_icu_datepart_ns.test
+test/sql/function/timestamp/test_icu_datesub.test
 test/sql/function/timestamp/test_icu_datetrunc.test
+test/sql/function/timestamp/test_icu_makedate.test
 test/sql/function/timestamp/test_icu_strftime.test
 test/sql/function/timestamp/test_icu_strptime.test
 test/sql/function/timestamp/test_icu_time_bucket_repeated_local_time.test
 test/sql/function/timestamp/test_icu_time_bucket_timestamptz.test
+test/sql/function/timestamp/test_icu_time_bucket_timestamptz_ns.test
 test/sql/function/timestamp/test_last_modified.test
 test/sql/function/timestamp/test_now.test
 test/sql/function/timestamp/test_now_prepared.test
@@ -3052,6 +3061,7 @@ test/sql/index/art/create_drop/test_art_many_versions.test
 test/sql/index/art/create_drop/test_art_recreate_unique_index_local_identity.test
 test/sql/index/art/create_drop/test_art_single_value.test
 test/sql/index/art/create_index_session_dependent.test
+test/sql/index/art/create_index_time_zone_dependent.test
 test/sql/index/art/index_macro_dependency.test
 test/sql/index/art/insert_update_delete/test_art_sel_vector.test
 test/sql/index/art/insert_update_delete/test_art_simple_update.test
@@ -4239,6 +4249,7 @@ test/sql/sql_export/function_result_types.test
 test/sql/sql_export/geometry_values.test
 test/sql/sql_export/grouped_mark_roundtrip.test
 test/sql/sql_export/grouped_tuple_mark_roundtrip.test
+test/sql/sql_export/icu_datepart_roundtrip.test
 test/sql/sql_export/json_ordering.test
 test/sql/sql_export/legacy_source_serialization.test
 test/sql/sql_export/mark_collation.test
@@ -5016,6 +5027,7 @@ test/sql/table_function/external_resource_types.test
 test/sql/table_function/external_resources_type_pruning.test
 test/sql/table_function/external_resources_where_pruning.test
 test/sql/table_function/glob_prepared.test
+test/sql/table_function/icu_range_timestamptz.test
 test/sql/table_function/icu_range_timestamptz_lateral_empty.test
 test/sql/table_function/information_schema.test
 test/sql/table_function/information_schema_fkey_constraint_names.test

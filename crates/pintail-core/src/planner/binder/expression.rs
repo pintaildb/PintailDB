@@ -2488,10 +2488,10 @@ impl Binder<'_> {
                     return bind_unnest(children?);
                 }
                 if is_generic_function(&function.name.name) {
-                    let children = function
-                        .args
+                    let ordered = crate::function::dates::date_function_arguments(&function.name.name, &function.args)?;
+                    let children = ordered
                         .iter()
-                        .map(|a| self.bind_expression(&a.expr))
+                        .map(|a| self.bind_expression(a))
                         .collect::<Result<Vec<_>>>()?;
                     // `BindMinMax` under `default_collation`: the strings compare collated
                     let lower = function.name.name.to_ascii_lowercase();

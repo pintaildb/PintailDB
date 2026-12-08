@@ -1900,6 +1900,7 @@ impl Binder<'_> {
                     Value,
                 );
                 let mut functions: Vec<Row> = Vec::new();
+                let icu = crate::function::icu::current().is_some();
                 let builtin = |name: &str,
                                kind: &'static str,
                                catalog_type: u8,
@@ -1925,7 +1926,7 @@ impl Binder<'_> {
                         true,
                         text(if volatile {
                             "VOLATILE"
-                        } else if crate::planner::expression::CONSISTENT_WITHIN_QUERY_FUNCTIONS.contains(&name) {
+                        } else if crate::planner::expression::is_consistent_within_query(name, arguments, icu) {
                             "CONSISTENT_WITHIN_QUERY"
                         } else {
                             "CONSISTENT"
