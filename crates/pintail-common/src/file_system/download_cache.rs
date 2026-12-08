@@ -17,10 +17,13 @@ pub struct Download {
     pub metadata: CachedMetadata,
 }
 
+/// The state of one path: empty until its download is done, which handles of the path wait for.
+type DownloadSlot = Arc<Mutex<Option<Arc<Download>>>>;
+
 /// `HTTPState`'s per-path file states: one query's downloads, gone when it ends.
 #[derive(Debug, Default)]
 pub struct DownloadCache {
-    files: Mutex<HashMap<String, Arc<Mutex<Option<Arc<Download>>>>>>,
+    files: Mutex<HashMap<String, DownloadSlot>>,
 }
 
 impl DownloadCache {

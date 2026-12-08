@@ -2062,6 +2062,7 @@ dependencies = [
 name = "pintail-common"
 version = "1.0.0"
 dependencies = [
+ "bytes",
  "criterion",
  "hashbrown",
  "libc",

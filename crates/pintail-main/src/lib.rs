@@ -6391,7 +6391,11 @@ impl ClientContext {
                 if pintail_core::planner::binder::has_subquery(value) {
                     return Err(Error::new(ErrorKind::Binder, "SET value cannot contain subqueries"));
                 }
-                let bound = bind_constant_expression(&self.catalog(), value).map_err(|error| {
+                // the value can read the session, as `current_setting('extra_http_headers')` does
+                let catalog = self.catalog();
+                let mut binder = Binder::new(&catalog);
+                binder.session = Some(self.session_values());
+                let bound = binder.bind_value_expression(value).map_err(|error| {
                     if error
                         .message
                         .contains("was not found because the FROM clause is missing")
