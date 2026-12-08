@@ -6,8 +6,8 @@ PintailDB in-process from Python, through a DB API 2.0 (PEP 249) connection.
 pip install pintaildb
 ```
 
-The full guide is [docs/PYTHON.md](https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON.md), and the design is
-[docs/PYTHON_PACKAGE_DESIGN.md](https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON_PACKAGE_DESIGN.md).
+The full guide is [docs/PYTHON.md](https://github.com/pintaildb/PintailDB/blob/main/docs/PYTHON.md), and the design is
+[docs/PYTHON_PACKAGE_DESIGN.md](https://github.com/pintaildb/PintailDB/blob/main/docs/PYTHON_PACKAGE_DESIGN.md).
 
 ```python
 import pintail
