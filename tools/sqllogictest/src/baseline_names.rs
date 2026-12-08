@@ -72,14 +72,23 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
         while i < bytes.len() && is_word(bytes[i]) {
             i += 1;
         }
-        let Some(to) = names.get(&text[start..i]) else {
-            continue;
+        let word = &text[start..i];
+        // a name written in capitals, as EXPLAIN prints a function, is the map's name in capitals
+        let to = match names.get(word) {
+            Some(to) => Cow::Borrowed(*to),
+            None if word.bytes().any(|b| b.is_ascii_uppercase()) && !word.bytes().any(|b| b.is_ascii_lowercase()) => {
+                match names.get(word.to_ascii_lowercase().as_str()) {
+                    Some(to) => Cow::Owned(to.to_ascii_uppercase()),
+                    None => continue,
+                }
+            }
+            None => continue,
         };
         if (words == Words::Compound && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
             continue;
         }
         out.push_str(&text[copied..start]);
-        out.push_str(to);
+        out.push_str(&to);
         copied = i;
         changed = true;
     }
@@ -151,5 +160,11 @@ mod tests {
         let text = format!("{product} version 1\t{tables}");
         assert_eq!(translate(&text, Words::Compound), format!("{product} version 1\tpintaildb_tables"));
         assert_eq!(translate(&text, Words::All), "PintailDB version 1\tpintaildb_tables");
+    }
+
+    #[test]
+    fn names_in_capitals() {
+        let types = baseline("pintaildb_types").to_ascii_uppercase();
+        assert_eq!(translate(&format!("Function: {types}"), Words::Compound), "Function: PINTAILDB_TYPES");
     }
 }
