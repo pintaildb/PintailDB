@@ -35,7 +35,9 @@ use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
 use pintail_common::file_system::metadata_cache::now_micros;
-use pintail_common::file_system::{CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintail_common::file_system::{
+    CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, ObjectVersion, OpenFlags,
+};
 use pintail_common::{Error, ErrorKind, Result};
 pub use s3::S3FileSystem;
 pub use status::status_message;
@@ -143,6 +145,12 @@ pub const SETTINGS: &[Setting] = &[
         "BOOLEAN",
         Some("false"),
         "Disable checks on ETag consistency",
+    ),
+    setting(
+        "s3_version_id_pinning",
+        "BOOLEAN",
+        Some("false"),
+        "Pin S3 reads to a specific object version for consistency",
     ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
@@ -391,6 +399,8 @@ struct FileInfo {
     valid_until: Option<i64>,
     /// the whole file, where the server sent it all
     body: Option<Bytes>,
+    /// `object_version`: the version the store served, where it keeps them (S3 with `s3_version_id_pinning`, GCS)
+    object_version: Option<ObjectVersion>,
 }
 
 impl FileInfo {
@@ -407,6 +417,7 @@ impl FileInfo {
             last_modified,
             valid_until: response_valid_until(response, request_time, response_time),
             body: whole.then(|| response.body.clone()),
+            object_version: None,
         }
     }
 
@@ -418,6 +429,7 @@ impl FileInfo {
             last_modified: entry.last_modified,
             valid_until: entry.valid_until,
             body: None,
+            object_version: entry.object_version,
         }
     }
 
@@ -437,6 +449,7 @@ impl FileInfo {
             last_modified: self.last_modified,
             etag: self.etag.clone(),
             valid_until: self.valid_until,
+            object_version: self.object_version.clone(),
         }
     }
 }
@@ -593,7 +606,7 @@ fn file_info_through_cache(
 }
 
 /// A boolean setting of the opener, false where it has none.
-fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
+pub(crate) fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
     opener
         .setting(name)
         .and_then(|value| value.try_to_string().ok())
@@ -815,7 +828,27 @@ impl ReadCheck {
         ))
     }
 
-    fn forget(&self, url: &str) {
+    /// `ApplyReadCondition` of a read that names its object version (`condition = {}`): it asks for no ETag, and
+    /// still checks the one it gets.
+    pub(crate) fn without_condition(self) -> Self {
+        Self {
+            condition: None,
+            ..self
+        }
+    }
+
+    /// A check whose object version is checked in place of the ETag (`validate_etag = false`): it only forgets the
+    /// file when that check fails.
+    pub(crate) fn without_etag(self) -> Self {
+        Self {
+            etag: String::new(),
+            condition: None,
+            ..self
+        }
+    }
+
+    /// `EraseGlobalCacheEntry`.
+    pub(crate) fn forget(&self, url: &str) {
         if let Some(cache) = &self.global_cache {
             cache.erase(url);
         }

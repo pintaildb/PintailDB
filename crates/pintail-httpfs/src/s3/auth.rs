@@ -378,6 +378,11 @@ impl AuthParams {
         Ok(result)
     }
 
+    /// Whether requests carry a GCS bearer token, not an HMAC signature (`S3AuthType::BEARER`).
+    pub(crate) fn is_bearer(&self) -> bool {
+        self.auth_type() == AuthType::Bearer
+    }
+
     /// `S3Provider::GetAuthType`.
     fn auth_type(&self) -> AuthType {
         if self.route.provider == Provider::Gcs && !self.bearer_token.is_empty() {

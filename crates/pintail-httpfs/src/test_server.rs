@@ -124,6 +124,9 @@ pub struct Behaviour {
     pub fail_completions: AtomicUsize,
     /// each request's method and headers (names in lower case), in the order they came
     pub requests: Mutex<Vec<Request>>,
+    /// every content each file has had, oldest first: version `vN` (`x-amz-version-id`), generation `N`
+    /// (`x-goog-generation`), and `versionId=vN` reads it
+    pub versions: Mutex<HashMap<String, Vec<Vec<u8>>>>,
 }
 
 /// A request's method and its headers.
@@ -197,7 +200,16 @@ impl TestServer {
     }
 
     pub fn put(&self, name: &str, data: Vec<u8>) {
-        self.files.lock().unwrap().insert(format!("/{name}"), data);
+        self.store(format!("/{name}"), data);
+    }
+
+    /// The file at `path` now has `data`, a new version of it; the number of that version.
+    fn store(&self, path: String, data: Vec<u8>) -> usize {
+        let mut versions = self.behaviour.versions.lock().unwrap();
+        let history = versions.entry(path.clone()).or_default();
+        history.push(data.clone());
+        self.files.lock().unwrap().insert(path, data);
+        history.len()
     }
 
     fn serve(&self, stream: impl std::io::Read + Write) {
@@ -279,13 +291,22 @@ impl TestServer {
                     }
                     ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, &headers, body),
                     _ => {
-                        let if_match = headers
-                            .iter()
-                            .find(|(name, _)| name == "if-match")
-                            .map(|(_, value)| value.clone());
-                        // a file's query string (a presigned URL's, say) is not part of its name
-                        let file = path.split_once('?').map_or(path.as_str(), |(file, _)| file);
-                        self.answer(head, &percent_decode(file), range, if_match.as_deref())
+                        let header = |wanted: &str| {
+                            headers
+                                .iter()
+                                .find(|(name, _)| name == wanted)
+                                .map(|(_, value)| value.as_str())
+                        };
+                        // a file's query string (a presigned URL's, say) is not part of its name; `versionId` picks
+                        // a version of it
+                        let (file, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+                        let version_id = query.split('&').find_map(|p| p.strip_prefix("versionId="));
+                        let conditions = Conditions {
+                            if_match: header("if-match"),
+                            generation_match: header("x-goog-if-generation-match"),
+                            version_id,
+                        };
+                        self.answer(head, &percent_decode(file), range, &conditions)
                     }
                 },
             };
@@ -519,10 +540,7 @@ impl TestServer {
                 if parts.values().rev().skip(1).any(|part| part.len() < 5 << 20) {
                     return Self::s3_error("400 Bad Request", "EntityTooSmall", "", "");
                 }
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert(object, parts.into_values().flatten().collect());
+                self.store(object, parts.into_values().flatten().collect());
                 b.completed_uploads.fetch_add(1, Ordering::SeqCst);
                 respond(
                     "200 OK",
@@ -539,8 +557,12 @@ impl TestServer {
             }
             ("PUT", None, None, None) => {
                 b.object_puts.fetch_add(1, Ordering::SeqCst);
-                self.files.lock().unwrap().insert(path, body);
-                respond("200 OK", "ETag: \"v1\"\r\n", "")
+                let version = self.store(path, body);
+                respond(
+                    "200 OK",
+                    &format!("ETag: \"v1\"\r\nx-amz-version-id: v{version}\r\n"),
+                    "",
+                )
             }
             ("DELETE", None, None, None) => {
                 b.deletes.fetch_add(1, Ordering::SeqCst);
@@ -621,7 +643,7 @@ impl TestServer {
         response
     }
 
-    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, if_match: Option<&str>) -> Vec<u8> {
+    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, conditions: &Conditions<'_>) -> Vec<u8> {
         let b = &self.behaviour;
         let status_only = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
         if b.fail_next
@@ -633,10 +655,31 @@ impl TestServer {
         if head && b.refuse_head.load(Ordering::SeqCst) {
             return status_only("405 Method Not Allowed");
         }
-        let files = self.files.lock().unwrap();
-        let Some(data) = files.get(path) else {
+        let Some(current) = self.files.lock().unwrap().get(path).cloned() else {
             return status_only("404 Not Found");
         };
+        let (version, data) = {
+            let versions = b.versions.lock().unwrap();
+            let history = versions.get(path);
+            match conditions.version_id {
+                None => (history.map_or(1, Vec::len), current),
+                Some(id) => {
+                    let wanted = id.strip_prefix('v').and_then(|number| number.parse::<usize>().ok());
+                    match wanted.and_then(|number| Some((number, history?.get(number.checked_sub(1)?)?.clone()))) {
+                        Some(found) => found,
+                        None => return Self::s3_error("404 Not Found", "NoSuchVersion", "", ""),
+                    }
+                }
+            }
+        };
+        let data = &data;
+        if conditions
+            .generation_match
+            .is_some_and(|wanted| wanted != version.to_string())
+        {
+            return status_only("412 Precondition Failed");
+        }
+        let if_match = conditions.if_match;
         let etag = b
             .etags
             .lock()
@@ -650,8 +693,10 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
-        let mut common =
-            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
+        let mut common = format!(
+            "ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
+             x-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
+        );
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");
         }
@@ -680,6 +725,16 @@ impl TestServer {
         }
         response
     }
+}
+
+/// What a read asks of the version it gets.
+struct Conditions<'a> {
+    /// `If-Match`
+    if_match: Option<&'a str>,
+    /// `x-goog-if-generation-match`
+    generation_match: Option<&'a str>,
+    /// `versionId`
+    version_id: Option<&'a str>,
 }
 
 /// `%XX` decoded.
@@ -757,10 +812,7 @@ impl TestProxy {
                 "proxy-authorization: basic {}",
                 crate::client::base64(credentials.as_bytes())
             );
-            if !head
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case(&expected))
-            {
+            if !head.lines().any(|line| line.eq_ignore_ascii_case(&expected)) {
                 let _ = client.write_all(
                     b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );

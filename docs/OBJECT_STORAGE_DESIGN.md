@@ -431,8 +431,8 @@ longer sends a HEAD each time.
   - `reads_check_the_etag_the_open_saw` in `pintail-httpfs` covers both errors, a new open, and the setting.
   - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintail/tests/s3.rs` changes an object under
     a stale cache entry and checks the error, the recovery, and the setting.
-- Left: object versions (`s3_version_id_pinning`, GCS generations); a full download's cached copy is not checked
-  against the ETag (`ValidateCachedFile`), as it is the handle's own.
+- Left: object versions (`s3_version_id_pinning`, GCS generations) (done in phase 398); a full download's cached
+  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own.
 
 **Done, phase 365:** whole-file downloads, as C++'s `FullDownload`.
 - `force_download`: an HTTP or S3 open sends no HEAD. It downloads the whole file with one GET and reads from memory
@@ -557,6 +557,29 @@ longer sends a HEAD each time.
 - `a_csv_file_is_asked_for_once` in `crates/pintail/tests/httpfs.rs` counts one HEAD for a missing file and one
   for a file that is there. The HTTP logging test now expects exactly three attempts with `http_retries = 2`, as
   C++'s `http_log_timing.test` does.
+
+**Done, phase 398:** object versions, as C++'s `HTTPObjectVersion` keeps them (`crates/pintail-httpfs/src/s3/version.rs`).
+- The metadata cache keeps the version a store served (`CachedMetadata.object_version`), so the database's cache
+  carries it across queries.
+- S3 answers with `x-amz-version-id`. With `s3_version_id_pinning` (a new setting, off by default), a handle keeps
+  the version its open saw, or the cache had, and its reads and downloads ask for it with `versionId`, signed.
+  Those reads send no `If-Match`, and still check the ETag they get.
+- GCS answers with `x-goog-generation` (a positive decimal; two that differ are an error). It is kept always, and
+  reads check it in place of the ETag (`GCS generation on reading file ... was initially N and now it returned M`),
+  which drops the database cache's entry.
+  - With a bearer token, reads also send `x-goog-if-generation-match`, and a 412 is C++'s `Object version ...
+    changed after it was opened` error.
+  - HMAC-signed requests don't send it, as GCS refuses it on them.
+- A GCS handle's version tag (for the caches of file contents) is `gcs-generation:N`.
+- The test server keeps every version of a file: answers carry `x-amz-version-id: vN` and `x-goog-generation: N`,
+  a read can ask for `versionId=vN`, and `x-goog-if-generation-match` is checked.
+- Tests:
+  - `version.rs` covers parsing, the provider rules and the version tag.
+  - `s3_version_id_pinning_reads_the_version_a_file_was_opened_at` and `gcs_reads_check_the_generation_they_opened`
+    in `crates/pintail/tests/s3.rs` cover SQL.
+- Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
+  (`s3_enable_deprecated_url_parameters`), not taken here. A cached copy of a whole file is not checked against the
+  version (`ValidateCachedFile`).
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

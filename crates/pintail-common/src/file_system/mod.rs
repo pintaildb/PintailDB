@@ -18,7 +18,7 @@ mod virtual_fs;
 
 pub use download_cache::{Download, DownloadCache};
 pub use local::LocalFileSystem;
-pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
+pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode, ObjectVersion};
 pub use virtual_fs::VirtualFileSystem;
 
 use crate::value::Value;

@@ -12,19 +12,24 @@
 //! the file completes and dropping it unclosed aborts. `remove_file` is a DELETE, and `remove_files` bulk deletes
 //! (`POST ?delete`, a bucket and its credentials at a time).
 //!
+//! Object versions are kept as [`version`] says: S3's with `s3_version_id_pinning`, GCS generations always.
+//!
 //! Differences from C++, for now: no URL parameters (`s3_enable_deprecated_url_parameters`; off by default in C++
-//! too), no `s3_url_scheme_aliases`, object versions (`s3_version_id_pinning`), SSE-C keys, credential refresh or
-//! `extra_http_headers`; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
+//! too), so no version chosen in the URL (`?s3_version_id=`); no `s3_url_scheme_aliases`, SSE-C keys or credential
+//! refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
 //! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
 pub mod endpoint;
 pub mod upload;
 pub mod url;
+mod version;
 pub mod xml;
 
 use crate::client::{self, HttpParams, Method, RequestError, Response};
-use crate::{FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, status_message};
+use crate::{
+    FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, open_file_info, opener_flag, status_message,
+};
 use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -142,6 +147,8 @@ fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
 struct Requester {
     params: Mutex<AuthParams>,
     http: HttpParams,
+    /// `s3_version_id_pinning`
+    pinning: bool,
 }
 
 /// `S3RequestUtil::IsRetryableReceivedResponse`: a 429 or 5xx, or an error document (even with a 200) whose code says
@@ -171,6 +178,7 @@ impl Requester {
         Ok(Self {
             params: Mutex::new(params),
             http,
+            pinning: opener_flag(opener, "s3_version_id_pinning"),
         })
     }
 
@@ -286,7 +294,10 @@ impl Requester {
         let head = self.send(url, Operation::Head, &[], &[])?;
         let response_time = now_micros();
         if head.status == 200 {
-            return Ok(Some(FileInfo::from_response(&head, false, request_time, response_time)));
+            return Ok(Some(self.with_version(
+                FileInfo::from_response(&head, false, request_time, response_time),
+                &head,
+            )?));
         }
         if head.status == 404 && missing_is_none {
             return Ok(None);
@@ -298,32 +309,42 @@ impl Requester {
         let request_time = now_micros();
         let get = self.send(url, Operation::Get, &[], &range)?;
         let response_time = now_micros();
-        match get.status {
-            206 | 202 => Ok(Some(FileInfo::from_response(&get, false, request_time, response_time))),
-            200 => Ok(Some(FileInfo::from_response(&get, true, request_time, response_time))),
-            404 if missing_is_none => Ok(None),
-            _ => Err(status_error(&self.params(), &get, Operation::Get, url)),
-        }
+        let info = match get.status {
+            206 | 202 => FileInfo::from_response(&get, false, request_time, response_time),
+            200 => FileInfo::from_response(&get, true, request_time, response_time),
+            404 if missing_is_none => return Ok(None),
+            _ => return Err(status_error(&self.params(), &get, Operation::Get, url)),
+        };
+        Ok(Some(self.with_version(info, &get)?))
     }
 
-    /// `HTTPFileSystem::FullDownload` of an S3 object: a GET without a range; `None` for a 404 where
-    /// `missing_is_none`.
-    fn download(&self, url: &str, missing_is_none: bool) -> Result<Option<FileInfo>> {
+    /// `ReadFileInfo`'s `object_version`: `info` with the version `response` says it is of, where it is kept.
+    fn with_version(&self, mut info: FileInfo, response: &Response) -> Result<FileInfo> {
+        info.object_version = version::handle_version(self.params().route.provider, response, self.pinning)?;
+        Ok(info)
+    }
+
+    /// `HTTPFileSystem::FullDownload` of an S3 object: a GET without a range, of the version `version` reads;
+    /// `None` for a 404 where `missing_is_none`.
+    fn download(&self, url: &str, missing_is_none: bool, version: &version::VersionRead) -> Result<Option<FileInfo>> {
         let request_time = now_micros();
-        let response = self.send(url, Operation::Get, &[], &[])?;
+        let response = self.send(url, Operation::Get, &version.query(), &version.headers())?;
         let response_time = now_micros();
         if response.status == 404 && missing_is_none {
             return Ok(None);
         }
+        version.check(url, self.params().route.provider, &response)?;
         if response.status != 200 {
             return Err(status_error(&self.params(), &response, Operation::Get, url));
         }
-        Ok(Some(FileInfo::from_response(
+        let mut info = self.with_version(
+            FileInfo::from_response(&response, true, request_time, response_time),
             &response,
-            true,
-            request_time,
-            response_time,
-        )))
+        )?;
+        if info.object_version.is_none() {
+            info.object_version = version.implied_version();
+        }
+        Ok(Some(info))
     }
 
     /// `AWSListObjectV2::Request`: a page of the keys under `prefix`, flat.
@@ -348,6 +369,8 @@ struct S3File {
     requester: Requester,
     info: FileInfo,
     check: ReadCheck,
+    /// what reads send and check of the object's version
+    version: version::VersionRead,
     /// the whole object, once S3 sent it all
     whole: Mutex<Option<Bytes>>,
 }
@@ -378,7 +401,15 @@ impl FileHandle for S3File {
         let end = offset + len as u64 - 1;
         let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
         headers.extend(self.check.headers());
-        let response = self.requester.send(&self.url, Operation::Get, &[], &headers)?;
+        headers.extend(self.version.headers());
+        let response = self
+            .requester
+            .send(&self.url, Operation::Get, &self.version.query(), &headers)?;
+        let provider = self.requester.params().route.provider;
+        if let Err(error) = self.version.check(&self.url, provider, &response) {
+            self.check.forget(&self.url);
+            return Err(error);
+        }
         self.check.check(&self.url, &response)?;
         match response.status {
             206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
@@ -411,8 +442,9 @@ impl FileHandle for S3File {
         Ok(self.info.last_modified)
     }
 
+    /// `S3FileSystem::GetVersionTag`.
     fn version_tag(&self) -> Result<String> {
-        Ok(self.info.etag.clone())
+        Ok(version::version_tag(self.info.object_version.as_ref(), &self.info.etag))
     }
 
     fn sync(&self) -> Result<()> {
@@ -567,6 +599,7 @@ fn remember_listed(opener: &dyn FileOpener, path: &str, object: &xml::ListedObje
             last_modified: Some(last_modified),
             etag: object.etag.clone(),
             valid_until: None,
+            object_version: None,
         },
     );
 }
@@ -610,18 +643,37 @@ impl FileSystem for S3FileSystem {
                 upload: upload::Upload::new(path, config),
             }));
         }
+        let etag_checks = !opener_flag(opener, "unsafe_disable_etag_checks");
+        let version_read = |version: Option<&pintail_common::file_system::ObjectVersion>| {
+            version::VersionRead::new(version, requester.pinning, etag_checks, &requester.params())
+        };
+        // the version the open saw (or the metadata cache had), for a download after it
+        let seen = std::cell::RefCell::new(None);
         let (mut info, check) = open_file_info(
             path,
             opener,
-            || file_info_through_cache(path, opener, || requester.file_info(path, false)),
-            || requester.download(path, false),
+            || {
+                let info = file_info_through_cache(path, opener, || requester.file_info(path, false))?;
+                *seen.borrow_mut() = info.as_ref().and_then(|info| info.object_version.clone());
+                Ok(info)
+            },
+            || requester.download(path, false, &version_read(seen.borrow().as_ref())),
         )?
         .expect("a missing object is an error here");
         let whole = info.body.take();
+        let version = version_read(info.object_version.as_ref());
+        let check = if version.replaces_etag_check() {
+            check.without_etag()
+        } else if version.pins() {
+            check.without_condition()
+        } else {
+            check
+        };
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
             check,
+            version,
             info,
             whole: Mutex::new(whole),
         }))
@@ -687,7 +739,7 @@ impl FileSystem for S3FileSystem {
             path,
             opener,
             || file_info_through_cache(path, opener, || requester.file_info(path, true)),
-            || requester.download(path, true),
+            || requester.download(path, true, &version::VersionRead::default()),
         )?;
         Ok(info.map(|(info, _)| FileStats {
             size: info.size,

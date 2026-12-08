@@ -938,3 +938,81 @@ fn force_download_gets_a_file_whole_with_one_request() {
     assert_eq!(b.gets.load(Ordering::SeqCst), 1);
     assert_eq!(b.body_bytes.load(Ordering::SeqCst), data.len());
 }
+
+#[test]
+fn s3_version_id_pinning_reads_the_version_a_file_was_opened_at() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/v.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_version_id_pinning = true; SET enable_http_metadata_cache = true",
+            server.port
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 's3://bucket/v.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // overwritten (the same size, the same ETag): the database's cache keeps version v1, which reads ask for by
+    // `versionId`, signed
+    server.put("bucket/v.csv", b"i\n5\n6\n".to_vec());
+    assert_eq!(text(&mut connection, query), "3");
+    // without pinning, and without the cache, the latest version
+    connection
+        .query("SET s3_version_id_pinning = false; SET enable_http_metadata_cache = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, query), "11");
+}
+
+#[test]
+fn gcs_reads_check_the_generation_they_opened() {
+    let server = TestServer::start();
+    server.put("bucket/g.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let port = server.port;
+    connection
+        .query(&format!(
+            "CREATE SECRET g (TYPE gcs, KEY_ID 'key', SECRET 'secret', ENDPOINT '127.0.0.1:{port}', USE_SSL false, \
+             URL_STYLE 'path'); SET enable_http_metadata_cache = true"
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 'gs://bucket/g.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // overwritten with the same size and ETag: the generation tells, in place of the ETag (HMAC-signed requests do
+    // not ask for it, so the answer is checked)
+    server.put("bucket/g.csv", b"i\n5\n6\n".to_vec());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: GCS generation on reading file \"gs://bucket/g.csv\" was initially 1 and now it returned 2"
+    );
+    // the error dropped the cache's entry
+    assert_eq!(text(&mut connection, query), "11");
+    // with a bearer token, reads ask for the generation, and GCS refuses another
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET g (TYPE gcs, BEARER_TOKEN 'token', ENDPOINT '127.0.0.1:{port}', \
+             USE_SSL false, URL_STYLE 'path')"
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, query), "11");
+    server.put("bucket/g.csv", b"i\n7\n8\n".to_vec());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: Object version on reading file \"gs://bucket/g.csv\" changed after it was opened: the server \
+         rejected 2"
+    );
+    let asked = server.behaviour.requests.lock().unwrap().iter().any(|(_, headers)| {
+        headers
+            .iter()
+            .any(|(name, value)| name == "x-goog-if-generation-match" && value == "2")
+    });
+    assert!(asked);
+}
