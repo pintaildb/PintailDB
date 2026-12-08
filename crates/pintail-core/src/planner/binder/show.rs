@@ -341,6 +341,12 @@ fn memory_segments(table: &TableCatalogEntry) -> Vec<SegmentInfo> {
     segments
 }
 
+/// The baseline's rows of `pintaildb_functions()` for the functions the binder knows by name rather than from
+/// `BuiltinFunctions`, as `kind<TAB>name<TAB>return type<TAB>parameters<TAB>parameter types<TAB>has side
+/// effects<TAB>stability` lines, lists split by `;` and an empty field NULL. `crates/pintail/tests/listed_functions.rs`
+/// checks that each one binds, and that the baseline's other functions don't; `tools/listed_functions.py` writes it.
+const LISTED_FUNCTIONS: &str = include_str!("listed_functions.tsv");
+
 /// `internal_optimizer_types` of cpp-baseline/src/common/enums/optimizer_type.cpp: what
 /// `pintaildb_optimizers()` lists (`ListAllOptimizers`).
 const OPTIMIZERS: [&str; 49] = [
@@ -1987,6 +1993,55 @@ impl Binder<'_> {
                         Value::boolean(false),
                         true,
                         text("CONSISTENT"),
+                    ));
+                }
+                // the functions the binder knows by name, outside the typed registry above (most scalar functions
+                // on lists, maps and JSON, the table functions and the pragmas), with the baseline's signatures
+                let registered: std::collections::HashSet<(u8, String)> =
+                    functions_ref.iter().map(|row| (row.0, row.4.clone())).collect();
+                for line in LISTED_FUNCTIONS.lines().filter(|line| !line.starts_with('#')) {
+                    let [kind, name, ret, parameters, types, side_effects, stability] =
+                        line.split('\t').collect::<Vec<_>>()[..]
+                    else {
+                        continue;
+                    };
+                    let (kind, catalog_type) = match kind {
+                        "scalar" => ("scalar", 26),
+                        "aggregate" => ("aggregate", 27),
+                        "macro" => ("macro", 30),
+                        "table" => ("table", 25),
+                        "pragma" => ("pragma", 28),
+                        _ => continue,
+                    };
+                    // a function the registry or the system macros came to have is listed once, from them
+                    let scalar_like = [26, 27, 30, 32];
+                    if registered.contains(&(catalog_type, name.to_string()))
+                        || (scalar_like.contains(&catalog_type)
+                            && scalar_like.iter().any(|t| registered.contains(&(*t, name.to_string()))))
+                    {
+                        continue;
+                    }
+                    let items = |list: &str| -> Vec<Value> {
+                        list.split(';').filter(|item| !item.is_empty()).map(text).collect()
+                    };
+                    let optional = |value: &str| if value.is_empty() { null_text() } else { text(value) };
+                    functions_ref.push((
+                        catalog_type,
+                        "system".into(),
+                        2,
+                        "main".into(),
+                        name.to_string(),
+                        kind,
+                        optional(ret),
+                        strings(items(parameters))?,
+                        strings(items(types))?,
+                        null_text(),
+                        match side_effects {
+                            "" => Value::null(boolean.clone()),
+                            flag => Value::boolean(flag == "true"),
+                        },
+                        true,
+                        optional(stability),
                     ));
                 }
                 // `MacroExtractor` and `TableMacroExtractor`
