@@ -1652,6 +1652,24 @@ fn search_path_schema(catalog: &Catalog, has: impl Fn(&SchemaCatalogEntry) -> bo
 
 /// `ErrorData::AddErrorLocation` with `QueryErrorContext::Format`: the message, and the line of `query` the error is
 /// at with a caret under it. The position is used up.
+/// Runs `run`, and makes a panic in it an internal error (`InternalException`) instead of letting it unwind into the
+/// caller: a panic is a bug in the engine, and it fails the statement that hit it rather than the program, or leaves
+/// a caller waiting for a result that never comes. The work the threads did for it panics here too, as
+/// [`std::thread::scope`] and rayon's scopes pass a panic of their tasks on to the thread that waits for them.
+pub(crate) fn catch_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| Err(panic_error(&*panic)))
+}
+
+/// The internal error that a panic with `payload` is.
+pub fn panic_error(payload: &(dyn std::any::Any + Send)) -> Error {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|message| message.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string());
+    Error::new(ErrorKind::Internal, message)
+}
+
 pub fn with_error_location(error: &Error, query: &str) -> Error {
     let mut error = error.clone();
     let Some(location) = error.position.take() else {
@@ -4437,8 +4455,9 @@ impl ClientContext {
             handle: Some(self.interrupt.clone()),
         };
         let zone = self.icu_zone();
+        // a panic outside of the statement's execution (binding a statement it runs first, say) fails it too
         let mut result = interrupt::with_state(state, || {
-            pintail_core::function::icu::with_zone(zone, || self.run_statement_inner(statement))
+            pintail_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
         if result.is_err() {
@@ -6242,8 +6261,14 @@ impl ClientContext {
         Err(self.checkpoint_failure(&database, error))
     }
 
-    /// `ClientContext::PendingStatementOrPreparedStatement` + `ExecutePendingQueryInternal`.
+    /// `ClientContext::PendingStatementOrPreparedStatement` + `ExecutePendingQueryInternal`. A panic in the engine
+    /// fails the statement with an internal error (C++'s `InternalException`), so that what a failed statement
+    /// undoes is undone, and its transaction is invalidated, as for any other error.
     fn execute_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
+        catch_panic(|| self.execute_statement_unguarded(statement))
+    }
+
+    fn execute_statement_unguarded(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
         // `SELECT * FROM enable_logging(...)` is the CALL it is short for, of the functions that configure
         if let Some(call) = configuring_select(statement) {
             return self.execute_statement(&Statement::Call(Box::new(call)));

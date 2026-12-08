@@ -269,6 +269,7 @@ except pintail.CatalogException as e:      # a ProgrammingError
 | `ConversionException`, `OutOfRangeException`, `DivideByZeroException` | `DataError` | a value that doesn't fit |
 | `TransactionException`, `IOException`, `InterruptException`, `OutOfMemoryException` | `OperationalError` | the database couldn't do it |
 | `NotImplementedException` | `NotSupportedError` | a feature PintailDB doesn't have yet |
+| `InternalException` | `InternalError` | a bug in PintailDB: the statement fails, and the connection goes on working |
 
 ## From the `pintaildb` package
 
