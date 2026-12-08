@@ -141,7 +141,7 @@ jobs:
         run: |
           python -m pip install --find-links dist pintaildb mypy
           python -m mypy.stubtest pintail --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
-          python -m mypy --strict ${{ env.PACKAGE }}/python/pintail/__init__.py ${{ env.PACKAGE }}/python/pintail/exceptions.py
+          python -m mypy --strict ${{ env.PACKAGE }}/python/pintail/__init__.py ${{ env.PACKAGE }}/python/pintail/exceptions.py ${{ env.PACKAGE }}/python/pintail/_default.py
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

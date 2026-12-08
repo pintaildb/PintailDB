@@ -52,6 +52,24 @@ con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)]
 
 `con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
 
+### The default connection
+
+The module has functions of the same names as the connection's methods: `pintail.sql`, `pintail.execute`,
+`pintail.fetchall`, `pintail.register`, `pintail.from_df`, `pintail.read_parquet`, `pintail.begin`, ... They run on the
+connection passed as `connection=`, or else on the module's default connection, a database in memory opened the first
+time it is needed:
+
+```python
+pintail.execute("CREATE TABLE t AS SELECT * FROM range(10)")
+pintail.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
+pintail.sql("SELECT 1", connection=con)                            # on `con` instead
+pintail.filter(frame, "fare > 20")                                 # a relation over a DataFrame
+pintail.default_connection()                                       # the same as pintail.connect(":default:")
+pintail.set_default_connection(con)
+```
+
+Closing the default connection (`pintail.close()`) loses what its database held; the next call opens a new one.
+
 ### Big results
 
 A result streams while its query runs. `execute` returns once the first rows are ready, and `fetchone`, `fetchmany`,
@@ -275,8 +293,9 @@ except pintail.CatalogException as e:      # a ProgrammingError
 
 Code written for `pintaildb` mostly runs with the import changed. These are the differences:
 
-- `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. There is no module-level default connection
-  (`pintaildb.sql(...)`): make a connection.
+- `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. The module-level functions take the same
+  `connection=` keyword; `sql(params=...)`, `query_df`, `write_csv`, the type functions (`list_type`, ...) and the
+  appender are not there yet.
 - Bulk inserts use `con.append(table, data)`, not an appender object. There is no `remove_function`.
 - There is no progress bar. pandas input goes through pyarrow.
 

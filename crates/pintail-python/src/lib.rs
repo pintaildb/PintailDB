@@ -760,6 +760,18 @@ impl PyConnection {
         self.run_ignoring(py, "ROLLBACK", Some(ErrorKind::Transaction))
     }
 
+    /// Drops the result the connection still holds, unread rows and all, and stops its query if it still runs
+    /// (`DbapiResult::Abort`). The connection stays open.
+    fn abort(&self, py: Python<'_>) {
+        self.stop_stream(py);
+        *lock(&self.result) = None;
+    }
+
+    /// Whether [`Self::close`] closed the connection: the module's default connection opens a new one then.
+    fn _is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
     /// Closes the connection. The database closes with its last connection. Closing twice does nothing.
     fn close(&self, py: Python<'_>) {
         self.closed.store(true, Ordering::Relaxed);
