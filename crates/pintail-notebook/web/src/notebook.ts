@@ -19,13 +19,14 @@ export function toFile(cells: NotebookCell[], database: string | null = null): N
   return {
     format: 'pintail-notebook/1',
     database,
-    cells: cells.map(({ id, kind, source, collapsed, view, name, input }) => {
+    cells: cells.map(({ id, kind, source, collapsed, view, name, input, args }) => {
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
       const shown = kind === 'sql' ? cleanView(view) : null;
-      const named = kind !== 'markdown' && name && cellName(name) === null ? { name } : {};
+      const named = (kind === 'sql' || kind === 'input') && name && cellName(name) === null ? { name } : {};
       const spec = kind === 'input' ? { input: cleanInput(input) } : {};
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec };
+      const given = kind === 'run' && args && Object.keys(args).length ? { args: { ...args } } : {};
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec, ...given };
     }),
   };
 }
@@ -79,13 +80,14 @@ export function uses(sql: string, name: string): boolean {
   return new RegExp(`(?<![\\w$])\\$${name}(?![\\w$])`).test(plain);
 }
 
-/** The SQL cells that read the input `id` as `$name`, and those that read their names in turn, in the notebook's
- * order. */
+/** The SQL cells that read the input `id` as `$name`, and those that read their names in turn, and the run cells
+ * that give it to the notebook they run, in the notebook's order. */
 export function usersOf(cells: NotebookCell[], id: string): string[] {
   const name = cells.find((c) => c.id === id)?.name;
   if (!name) return [];
   const found = new Set<string>();
   for (const c of cells) {
+    if (c.kind === 'run' && Object.values(c.args ?? {}).some((v) => v.trim() === `$${name}`)) found.add(c.id);
     if (c.kind !== 'sql' || !uses(c.source, name)) continue;
     found.add(c.id);
     if (c.name) for (const r of readersOf(cells, c.id)) found.add(r);
