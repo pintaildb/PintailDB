@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -221,7 +221,7 @@ The `http_*` settings and `force_download`, `auto_fallback_to_full_download`, `a
 one of them, as C++ autoloads the extension there. `crates/pintail/tests/httpfs.rs` reads Parquet (a selective
 query fetches under a third of the file), CSV and JSON from `pintail_httpfs::test_server`, and checks the errors,
 the retries and the disabled file system. Left for later: no metadata cache, so a query sends several HEADs for a
-file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads; `force_download` and
+file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` and
 `enable_server_cert_verification` exist but do nothing (certificates are always verified); no extra headers
 (`http_headers` secrets), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
@@ -401,7 +401,8 @@ longer sends a HEAD each time.
   - `the_metadata_cache_spares_head_requests` in `crates/pintail/tests/s3.rs` checks a glob and `read_text` of it
     with no HEAD, one HEAD a query for a file read twice, none across queries with the setting, and a write that
     drops the entry.
-- Left: the ETag check between reads (`If-Match`, `unsafe_disable_etag_checks`), and object versions.
+- Left: the ETag check between reads (`If-Match`, `unsafe_disable_etag_checks`) (done in phase 356), and object
+  versions.
 
 **Done, phase 355:** S3 answers that C++ retries are retried.
 - `HTTPFSUtil::ShouldRetry`: the client retries a 400 whose error document has the code `RequestTimeout`, as it
@@ -415,6 +416,22 @@ longer sends a HEAD each time.
   - a read that keeps timing out, with C++'s error;
   - a completion that fails twice and then succeeds;
   - a completion that keeps failing, with C++'s error and the upload aborted.
+
+**Done, phase 356:** reads check that a remote file is still the one they opened, as C++'s `HTTPReadConfig` does.
+- An HTTP or S3 handle keeps the ETag its open saw (from the HEAD, the metadata cache or a listing).
+- Each range read sends it as `If-Match` (`ApplyReadCondition`), where it is a strong ETag (`IsStrongETag`).
+- A 412 is C++'s "changed after it was opened" error (`ThrowIfReadConditionFailed`).
+- A successful answer with another ETag (quotes aside) is C++'s "was initially ... and now it returned ..." error
+  (`ValidateResponseVersion`). That catches a server that ignores `If-Match`, or a weak ETag.
+- Either error drops the file from the database's metadata cache (`EraseGlobalCacheEntry`), so the next query opens
+  the new version.
+- `unsafe_disable_etag_checks` (a setting of the extension, added to its list) turns the checks off.
+- Tests:
+  - `reads_check_the_etag_the_open_saw` in `pintail-httpfs` covers both errors, a new open, and the setting.
+  - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintail/tests/s3.rs` changes an object under
+    a stale cache entry and checks the error, the recovery, and the setting.
+- Left: object versions (`s3_version_id_pinning`, GCS generations); a full download's cached copy is not checked
+  against the ETag (`ValidateCachedFile`), as it is the handle's own.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

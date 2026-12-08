@@ -70,6 +70,10 @@ pub struct Behaviour {
     pub refuse_delete: Mutex<Option<String>>,
     /// a `Cache-Control` header for the answers to HEAD and GET of files
     pub cache_control: Mutex<Option<String>>,
+    /// the ETags of files by path (`/name`), `"v1"` where none is set
+    pub etags: Mutex<HashMap<String, String>>,
+    /// `If-Match` is not checked (the answer has the file's ETag, whatever was asked)
+    pub ignore_if_match: AtomicBool,
     /// the next this many requests get S3's 400 `RequestTimeout`
     pub time_out_next: AtomicUsize,
     /// the next this many completions of multipart uploads get a 200 with an `InternalError` document, and complete
@@ -180,7 +184,13 @@ impl TestServer {
                         self.list(bucket, query)
                     }
                     ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, &headers, body),
-                    _ => self.answer(head, &percent_decode(&path), range),
+                    _ => {
+                        let if_match = headers
+                            .iter()
+                            .find(|(name, _)| name == "if-match")
+                            .map(|(_, value)| value.clone());
+                        self.answer(head, &percent_decode(&path), range, if_match.as_deref())
+                    }
                 },
             };
             if stream.write_all(&response).is_err() {
@@ -509,7 +519,7 @@ impl TestServer {
         response
     }
 
-    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>) -> Vec<u8> {
+    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, if_match: Option<&str>) -> Vec<u8> {
         let b = &self.behaviour;
         let status_only = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
         if b.fail_next
@@ -525,8 +535,21 @@ impl TestServer {
         let Some(data) = files.get(path) else {
             return status_only("404 Not Found");
         };
+        let etag = b
+            .etags
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| "\"v1\"".to_string());
+        if let Some(wanted) = if_match
+            && wanted != etag
+            && !b.ignore_if_match.load(Ordering::SeqCst)
+        {
+            return status_only("412 Precondition Failed");
+        }
         let mut common =
-            String::from("ETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
+            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");
         }

@@ -716,6 +716,52 @@ fn the_metadata_cache_spares_head_requests() {
 }
 
 #[test]
+fn a_file_that_changed_since_it_was_opened_is_an_error() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET enable_http_metadata_cache = true",
+            server.port
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 's3://bucket/a.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // the object changes; the database's cache still has the old ETag, which the read asks for
+    server.put("bucket/a.csv", b"i\n1\n2\n3\n".to_vec());
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/bucket/a.csv".to_string(), "\"v2\"".to_string());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: ETag on reading file \"s3://bucket/a.csv\" changed after it was opened: the server rejected \"v1\""
+    );
+    // the error dropped the cache's entry: the next query opens the new version
+    assert_eq!(text(&mut connection, query), "6");
+    // with the check off, the stale entry is read as it is
+    server.put("bucket/a.csv", b"i\n1\n2\n3\n4\n".to_vec());
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/bucket/a.csv".to_string(), "\"v3\"".to_string());
+    connection.query("SET unsafe_disable_etag_checks = true").unwrap();
+    assert!(connection.query(query).is_ok());
+}
+
+#[test]
 fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-prefetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
