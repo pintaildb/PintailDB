@@ -8,7 +8,10 @@
 //!   names a file of the checkout or one the test writes itself;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
 //!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
-//!   names made with it (`<name>_tables`) are values that come from the engine.
+//!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
+//!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
+//!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
+//!   replaced.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -36,8 +39,11 @@ fn names() -> &'static HashMap<&'static str, &'static str> {
 pub enum Words {
     /// every name, the product name on its own too (SQL outside literals, error messages)
     All,
-    /// only names made with the product name (values: string literals, results)
+    /// only names made with the product name (values: results)
     Compound,
+    /// as [`Words::Compound`], and the product name as the `<name>:` prefix the text starts with
+    /// (string literals of the SQL)
+    Literal,
 }
 
 fn is_word(b: u8) -> bool {
@@ -84,7 +90,12 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
             }
             None => continue,
         };
-        if (words == Words::Compound && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
+        let value = match words {
+            Words::All => false,
+            Words::Compound => true,
+            Words::Literal => !(start == 0 && bytes.get(i) == Some(&b':')),
+        };
+        if (value && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -107,7 +118,7 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
 }
 
 /// SQL text with the baseline's names replaced: all of them outside string literals, only
-/// [`Words::Compound`] inside them.
+/// [`Words::Literal`] inside them.
 pub fn translate_sql(sql: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(sql.len());
     let mut changed = false;
@@ -117,7 +128,7 @@ pub fn translate_sql(sql: &str) -> Cow<'_, str> {
         // a literal ends at the next quote; `''` inside it is two literals back to back, the same here
         let end = rest.find('\'').map_or(rest.len(), |p| p + 1);
         let (part, tail) = rest.split_at(end);
-        changed |= translate_into(part, if quoted { Words::Compound } else { Words::All }, &mut out);
+        changed |= translate_into(part, if quoted { Words::Literal } else { Words::All }, &mut out);
         if part.ends_with('\'') {
             quoted = !quoted;
         }
@@ -160,6 +171,21 @@ mod tests {
         let text = format!("{product} version 1\t{tables}");
         assert_eq!(translate(&text, Words::Compound), format!("{product} version 1\tpintaildb_tables"));
         assert_eq!(translate(&text, Words::All), "PintailDB version 1\tpintaildb_tables");
+    }
+
+    #[test]
+    fn attach_type_prefix_names_the_engine() {
+        let product = baseline("pintaildb");
+        let sql = format!("ATTACH '{product}:__TEST_DIR__/f.parquet' AS a (TYPE '{product}')");
+        assert_eq!(
+            translate_sql(&sql),
+            format!("ATTACH 'pintaildb:__TEST_DIR__/f.parquet' AS a (TYPE '{product}')")
+        );
+        // only as the prefix: elsewhere in a literal, and in results, it stays a value
+        let kept = format!("SELECT 'x {product}:y', '{product}'");
+        assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
+        let result = format!("{product}:x");
+        assert_eq!(translate(&result, Words::Compound), result);
     }
 
     #[test]
