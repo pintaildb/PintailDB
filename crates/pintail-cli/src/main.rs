@@ -6,6 +6,7 @@ mod box_renderer;
 mod commands;
 mod highlight;
 mod renderers;
+mod shortcuts;
 mod table_metadata;
 
 use pintail::{Connection, Database, Error, QueryResult};
@@ -1025,6 +1026,7 @@ impl Interactive {
     fn new(highlighter: highlight::Highlighter) -> Option<Self> {
         let mut editor = rustyline::Editor::new().ok()?;
         editor.set_helper(Some(EditorHelper { highlighter }));
+        shortcuts::bind_shortcuts(&mut editor);
         let history = std::env::var("PINTAILDB_HISTORY")
             .ok()
             .or_else(|| std::env::var("HOME").ok().map(|home| format!("{home}/.pintaildb_history")));

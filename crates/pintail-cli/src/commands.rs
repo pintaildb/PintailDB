@@ -1242,8 +1242,25 @@ fn toggle_headers(shell: &mut Shell, args: &[String]) -> CommandResult {
 
 /// `ShowHelp` (`.help ?-all? ?PATTERN?`).
 fn show_help(shell: &mut Shell, args: &[String]) -> CommandResult {
-    // `.help agent` and `.help shortcuts` (the agent mode and linenoise's key table) are not
-    // ported: they fall through to the pattern match, which finds no command
+    // `.help agent` (the agent mode) is not ported: it falls through to the pattern match,
+    // which finds no command
+    if args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("shortcuts")) {
+        let mut text = String::new();
+        let mut current_category: Option<&str> = None;
+        for entry in crate::shortcuts::SHELL_SHORTCUTS {
+            if current_category != Some(entry.category) {
+                if current_category.is_some() {
+                    text.push('\n');
+                }
+                current_category = Some(entry.category);
+                text += &shell.highlighter.text(entry.category, HighlightElementType::Keyword);
+                text.push('\n');
+            }
+            text += &format!("  {:<24} {}\n", entry.key_name, entry.description);
+        }
+        shell.print(&text);
+        return CommandResult::Success;
+    }
     if let Some(pattern) = args.get(1) {
         if print_help(shell, Some(pattern)) == 0 {
             shell.print(&format!("Nothing matches '{pattern}'\n"));
