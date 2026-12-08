@@ -14,6 +14,7 @@ pub mod csv;
 pub mod csv_sniffer;
 pub mod csv_state_machine;
 mod cte_fanout;
+pub mod exchange;
 pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
@@ -942,6 +943,12 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
     }
 }
 
+/// What a thread of a parallel pipeline had when its sink paused it, to go on with later.
+struct Paused {
+    local: LocalSinkState,
+    states: Vec<OperatorState>,
+}
+
 /// A pipeline (`Pipeline`): chunks flow from the source through the operators into the sink.
 /// Several pipelines can feed one sink, and only the last of them finishes it.
 struct Pipeline<'a> {
@@ -1070,6 +1077,11 @@ impl Pipeline<'_> {
     /// `TaskScheduler`: threads claim morsels of the source, and each sinks on its own. Each thread
     /// pushes the rows too through the `direct` consumers of the CTE this pipeline sinks into, with
     /// states of its own; their batches follow those of pipeline `me`.
+    ///
+    /// A sink can pause its threads (an exchange that holds too many rows, [`PhysicalOperator::pause_local`]): a
+    /// thread it asks stops at the end of its morsel and hands back what it has, so that it holds up no worker, and
+    /// once every thread of the round is back and the sink can take rows again, the paused ones go on where they
+    /// stopped.
     fn run_parallel(
         &self,
         threads: usize,
@@ -1085,9 +1097,15 @@ impl Pipeline<'_> {
         let memory = temporary::current();
         let query_profiler = profiler::current();
         let interrupt = interrupt::state();
-        let worker = || -> Result<()> {
-            let mut local = self.sink.local_sink_state_input(self.input);
-            let mut states: Vec<OperatorState> = self.operators.iter().map(|op| op.operator_state()).collect();
+        let paused: Mutex<Vec<Paused>> = Mutex::new(Vec::new());
+        let worker = |resume: Option<Paused>| -> Result<()> {
+            let (mut local, mut states) = match resume {
+                Some(Paused { local, states }) => (local, states),
+                None => (
+                    self.sink.local_sink_state_input(self.input),
+                    self.operators.iter().map(|op| op.operator_state()).collect(),
+                ),
+            };
             let mut consumer_locals: Vec<LocalSinkState> =
                 direct.iter().map(|d| d.sink.local_sink_state_input(d.input)).collect();
             let mut consumer_states: Vec<Vec<OperatorState>> = direct.iter().map(|d| d.operator_states()).collect();
@@ -1118,6 +1136,12 @@ impl Pipeline<'_> {
                 for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
                     d.sink.batch_done_local(consumer_local, base + index)?;
                 }
+                // the rows of a CTE's direct consumers follow those of this thread, so only a pipeline without
+                // them pauses
+                if direct.is_empty() && self.sink.pause_local(&mut local) {
+                    paused.lock().push(Paused { local, states });
+                    return Ok(());
+                }
             }
             // what the consumers' operators hold back, as a batch after all others of this thread
             let last = base + morsels;
@@ -1132,17 +1156,37 @@ impl Pipeline<'_> {
             }
             self.sink.combine_local_input(self.input, local)
         };
-        workers::scoped(threads.min(morsels), |_| {
-            let run = || {
-                interrupt::with_state(interrupt.clone(), || {
-                    temporary::with_memory(Arc::clone(&memory), worker)
+        let mut round: Vec<Option<Paused>> = (0..threads.min(morsels)).map(|_| None).collect();
+        loop {
+            let tasks: Vec<_> = round
+                .into_iter()
+                .map(|resume| {
+                    let (worker, failed, error) = (&worker, &failed, &error);
+                    let (memory, query_profiler, interrupt) = (&memory, &query_profiler, &interrupt);
+                    move || {
+                        let run = || {
+                            interrupt::with_state(interrupt.clone(), || {
+                                temporary::with_memory(Arc::clone(memory), || worker(resume))
+                            })
+                        };
+                        if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
+                            failed.store(true, Ordering::Relaxed);
+                            error.lock().get_or_insert(failure);
+                        }
+                    }
                 })
-            };
-            if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
-                failed.store(true, Ordering::Relaxed);
-                error.lock().get_or_insert(failure);
+                .collect();
+            workers::run_all(tasks);
+            let waiting = std::mem::take(&mut *paused.lock());
+            if waiting.is_empty() || failed.load(Ordering::Relaxed) {
+                break;
             }
-        });
+            if let Err(failure) = self.sink.wait_resume() {
+                error.lock().get_or_insert(failure);
+                break;
+            }
+            round = waiting.into_iter().map(Some).collect();
+        }
         if let Some(profiler) = &query_profiler {
             profiler.set_rows_scanned(self.source);
         }
