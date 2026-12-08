@@ -1536,7 +1536,7 @@ fn enum_cast(source: &Vector, result: &mut Vector, count: usize, mode: CastMode)
 
 /// The cast between VARCHAR and a type an extension added (`MapCastInfo` of the casts it registered): the text
 /// casts of the extension's type, and whether the cast is to VARCHAR.
-fn extension_text_cast(
+pub(super) fn extension_text_cast(
     from: &LogicalType,
     to: &LogicalType,
 ) -> Option<(std::sync::Arc<dyn pintail_common::types::ExtensionTypeText>, bool)> {
@@ -1580,9 +1580,9 @@ pub fn cast_vector(source: &Vector, result: &mut Vector, count: usize, mode: Cas
     // the casts an extension registered for its type
     if let Some((text, to_varchar)) = extension_text_cast(&from, &to) {
         return if to_varchar {
-            text.to_varchar(source, result, count)
+            text.cast_to_varchar(source, result, count)
         } else {
-            text.from_varchar(source, result, count, mode == CastMode::Try)
+            text.cast_from_varchar(source, result, count, mode == CastMode::Try)
         };
     }
     // with ICU loaded, TIMESTAMPTZ meets the types without a zone in the session's time zone

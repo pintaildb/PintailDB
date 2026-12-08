@@ -384,6 +384,10 @@ fn cast_inner(value: &Value, target: &LogicalType, mode: CastMode) -> Result<Val
     if super::json::is_json_type(target) {
         return cast_scalar(value, target, mode);
     }
+    // an extension's type (INET) is cast from VARCHAR by the extension, not as the type it is of
+    if super::cast::extension_text_cast(source, target).is_some() {
+        return cast_scalar(value, target, mode);
+    }
     if target.id() == L::Varchar {
         return Ok(Value::varchar(value.try_to_string()?));
     }

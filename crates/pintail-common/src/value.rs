@@ -361,7 +361,7 @@ impl Value {
         // a type an extension added casts to VARCHAR by the extension's cast
         if let Some(text) = crate::types::extension_type_text(&self.ty) {
             let mut result = crate::vector::Vector::new(LogicalType::VARCHAR, 1);
-            text.to_varchar(&crate::vector::Vector::constant(self), &mut result, 1)?;
+            text.cast_to_varchar(&crate::vector::Vector::constant(self), &mut result, 1)?;
             let bytes = result.str_at(0).unwrap_or(b"NULL");
             return Ok(String::from_utf8_lossy(bytes).into_owned());
         }

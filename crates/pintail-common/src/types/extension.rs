@@ -26,11 +26,11 @@ use std::sync::Arc;
 pub trait ExtensionTypeText: Send + Sync {
     /// The cast to VARCHAR of the `count` rows of `source`, of the extension's type, into `result`, a VARCHAR
     /// vector.
-    fn to_varchar(&self, source: &Vector, result: &mut Vector, count: usize) -> Result<()>;
+    fn cast_to_varchar(&self, source: &Vector, result: &mut Vector, count: usize) -> Result<()>;
 
     /// The cast of the `count` rows of `source`, a VARCHAR vector, into `result`, of the extension's type. With
     /// `try_cast` (TRY_CAST) a row that does not cast is NULL; else it is the error of the cast.
-    fn from_varchar(&self, source: &Vector, result: &mut Vector, count: usize, try_cast: bool) -> Result<()>;
+    fn cast_from_varchar(&self, source: &Vector, result: &mut Vector, count: usize, try_cast: bool) -> Result<()>;
 }
 
 /// The types extensions registered, each with its text casts. Few: a list is enough.

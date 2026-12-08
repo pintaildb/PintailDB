@@ -97,7 +97,7 @@ pub(crate) struct InetText;
 
 impl ExtensionTypeText for InetText {
     /// `CastINETToVarchar`.
-    fn to_varchar(&self, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
+    fn cast_to_varchar(&self, source: &Vector, result: &mut Vector, count: usize) -> Result<()> {
         let rows = InetRows::new(source, count);
         result.prepare_flat(count.max(1));
         result.write_strs(count, |row, out| match rows.get(row) {
@@ -111,7 +111,7 @@ impl ExtensionTypeText for InetText {
     }
 
     /// `CastVarcharToINET`: with TRY_CAST, NULL where a string is no address; else the error of the first.
-    fn from_varchar(&self, source: &Vector, result: &mut Vector, count: usize, try_cast: bool) -> Result<()> {
+    fn cast_from_varchar(&self, source: &Vector, result: &mut Vector, count: usize, try_cast: bool) -> Result<()> {
         let constant = source.vector_type() == VectorType::Constant;
         let rows = if constant { 1 } else { count };
         let strings = source.to_unified(rows);

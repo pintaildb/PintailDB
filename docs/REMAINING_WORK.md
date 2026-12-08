@@ -1142,7 +1142,10 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   `pintail-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
   `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
   (`pintail_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
-  overloads of the built-in operators that a call with an INET argument binds among.
+  overloads of the built-in operators that a call with an INET argument binds among. All 12 upstream test files
+  pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
+  that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
+  writes past its array and the C++ baseline aborts.
   - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
     `test/sql/proxy` files with squid
   - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
