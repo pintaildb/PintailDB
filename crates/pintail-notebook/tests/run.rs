@@ -219,9 +219,17 @@ async fn a_keyed_cancel_stops_only_its_run() {
         .unwrap()
         .unwrap();
     assert_eq!(first.json()["kind"], "INTERRUPT");
-    // a stop of a run that is over, or never was, stops nothing
+    // a stop of a run that is over, or never was, stops no other run
     assert_eq!(stop("gone").await.status, 204);
     assert_eq!(run(address, "SELECT 9::BIGINT", 10).await.first_column(), vec![9]);
+    // a stop that comes before its run (the page's request was slower, or the run runs a statement at a time and
+    // was between two) stops it when it asks for its turn
+    assert_eq!(stop("early").await.status, 204);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(5), run_as(address, slow, "early"))
+        .await
+        .unwrap();
+    assert_eq!(early.json()["kind"], "INTERRUPT");
+    assert_eq!(run(address, "SELECT 10::BIGINT", 10).await.first_column(), vec![10]);
 }
 
 #[tokio::test]

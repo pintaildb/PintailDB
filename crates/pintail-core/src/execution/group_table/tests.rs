@@ -451,3 +451,34 @@ fn groups_in_order_are_in_stretches() {
     add(&mut table, vec![4, 4, 6]);
     assert_eq!(table.ordered_stretches(), Some(vec![(0..2, (4, 6))]));
 }
+
+/// A table that grows past many groups enters them again: a query stopped meanwhile stops there, with the interrupt
+/// error, rather than when every group is in.
+#[test]
+fn entering_the_groups_stops_with_the_query() {
+    let groups = INTERRUPT_EVERY * 2;
+    let mut table = GroupTable::new(vec![LogicalType::BIGINT]).unwrap();
+    for start in (0..groups).step_by(STANDARD_VECTOR_SIZE) {
+        let count = STANDARD_VECTOR_SIZE.min(groups - start);
+        let mut numbers = Vector::new(LogicalType::BIGINT, count);
+        numbers.prepare_flat(count);
+        numbers.data_mut::<i64>()[..count]
+            .iter_mut()
+            .enumerate()
+            .for_each(|(row, value)| *value = (start + row) as i64);
+        let chunk = DataChunk::from_columns(vec![numbers], count);
+        let hashes = GroupTable::hash(&chunk).unwrap();
+        table.find_or_create(&chunk, &hashes).unwrap();
+    }
+    let handle = crate::execution::interrupt::InterruptHandle::new();
+    handle.interrupt();
+    let state = crate::execution::interrupt::InterruptState {
+        deadline: None,
+        handle: Some(handle),
+    };
+    let stopped = crate::execution::interrupt::with_state(state, || table.reserve(groups * 4));
+    assert_eq!(stopped.unwrap_err().kind, pintail_common::ErrorKind::Interrupt);
+    // not stopped, it grows
+    table.reserve(groups * 4).unwrap();
+    assert!(table.capacity() >= groups * 8);
+}

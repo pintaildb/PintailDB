@@ -117,7 +117,7 @@ given a value runs with it, and `$name` gives it the value of this notebook's in
 runs the run cell again). Its Run button, Shift+Enter or Ctrl/⌘+Enter runs it, and **Run all** runs it in its turn.
 It then says how many cells ran and which views the cells below can read; **The cells it ran** lists each with its
 time. The first cell that fails stops the run: the cell says which cell of which notebook, and where in it, with a
-button to open that notebook; Run all stops there too. A run cell in the notebook it runs runs its notebook in turn,
+button to open that notebook; Run all stops there too. **Stop** ends the cell that runs, and the run with it. A run cell in the notebook it runs runs its notebook in turn,
 at most 8 deep. A notebook that runs itself, or the notebook running it, is refused before anything runs.
 
 The notebook runs on the database open now, whichever it was saved with. Its inputs are variables of the connection,

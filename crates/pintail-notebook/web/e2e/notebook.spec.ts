@@ -1460,6 +1460,13 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     await expect(runner.getByRole('status')).toContainText('Failed at cell 3 of e2e-prep.pnb, line 1, column 8');
     await expect(runner.getByRole('button', { name: 'Open e2e-prep.pnb' })).toBeVisible();
     await expect(page.locator('.toast')).toContainText('Run all stopped at cell 2 (cell 3 of e2e-prep.pnb)');
+
+    // Stop stops the cell of the notebook that is running, and says so
+    bad.cells[2].source = 'SELECT count(*) FROM range(20000000000)';
+    writeFileSync(prep, JSON.stringify(bad));
+    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await runner.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(runner.getByRole('status')).toContainText(/Stopped at cell \d of e2e-prep.pnb: Interrupted!/);
   } finally {
     rmSync(prep, { force: true });
     rmSync(`${dir}/e2e-runner.pnb`, { force: true });

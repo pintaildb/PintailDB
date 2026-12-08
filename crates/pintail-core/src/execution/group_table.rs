@@ -30,6 +30,8 @@ const MAX_DIRECT_BITS: u32 = 20;
 /// How many rows ahead a lookup asks for the entry it will read, so that the reads of a table larger than the
 /// caches overlap rather than wait one by one.
 const PREFETCH_DISTANCE: usize = 32;
+/// How many groups [`GroupTable::enter_all`] enters between checks of the query's interrupt.
+const INTERRUPT_EVERY: usize = 1 << 16;
 
 /// The groups of an aggregate: their values in rows, their hashes, and a table of entries that finds them.
 #[derive(Debug)]
@@ -222,7 +224,11 @@ impl GroupTable {
     pub fn store_ordered(&mut self) -> Result<()> {
         self.ordered_len = 0;
         for stretch in std::mem::take(&mut self.ordered) {
-            for chunk in stretch.values.chunks() {
+            for (n, chunk) in stretch.values.chunks().enumerate() {
+                // a stretch may hold many chunks: the query's interrupt is checked as they go in (see `enter_all`)
+                if n % 32 == 31 {
+                    crate::execution::interrupt::check()?;
+                }
                 self.store(chunk)?;
             }
         }
@@ -327,10 +333,11 @@ impl GroupTable {
 
     /// Room for `groups` groups in all, so that a table that is to get them grows once rather than doubling its
     /// way there (`GroupedAggregateHashTable::Resize` to the size of a partition).
-    pub fn reserve(&mut self, groups: usize) {
-        self.resize(groups * 2);
+    pub fn reserve(&mut self, groups: usize) -> Result<()> {
+        self.resize(groups * 2)?;
         self.rows.reserve(groups.saturating_sub(self.rows.len()));
         self.hashes.reserve(groups.saturating_sub(self.hashes.len()));
+        Ok(())
     }
 
     /// No groups, with the room it has for those to come: a table that fills and empties over and over (a
@@ -406,7 +413,7 @@ impl GroupTable {
         let count = groups.len();
         // room for every row to be new, at a load of at most a half (`ResizeThreshold`)
         if (self.rows.len() + count) * 2 > self.entries.len() {
-            self.resize((self.rows.len() + count) * 2);
+            self.resize((self.rows.len() + count) * 2)?;
         }
         let mask = self.mask();
         // room for every row to be a new group, so that pushing one never moves the hashes
@@ -652,27 +659,34 @@ impl GroupTable {
     }
 
     /// A table of at least `wanted` entries, a power of two, with every group in it again (`Resize`).
-    fn resize(&mut self, wanted: usize) {
+    fn resize(&mut self, wanted: usize) -> Result<()> {
         let capacity = wanted.next_power_of_two().max(INITIAL_CAPACITY);
         if capacity <= self.entries.len() {
-            return;
+            return Ok(());
         }
         self.entries = vec![0; capacity];
         if !self.unindexed {
-            self.enter_all();
+            self.enter_all()?;
         }
+        Ok(())
     }
 
-    /// Every group into `entries`, which have none.
-    fn enter_all(&mut self) {
+    /// Every group into `entries`, which have none. A table of hundreds of millions of groups takes a while, so
+    /// the query's interrupt is checked as it goes, every [`INTERRUPT_EVERY`] groups: a stopped query stops here,
+    /// not when the whole table is in (`InterruptCheck`). An entry left out then is never read: the query ends.
+    fn enter_all(&mut self) -> Result<()> {
         let mask = self.mask();
         for (id, &hash) in self.hashes.iter().enumerate() {
+            if id % INTERRUPT_EVERY == INTERRUPT_EVERY - 1 {
+                crate::execution::interrupt::check()?;
+            }
             let mut slot = hash as usize & mask;
             while self.entries[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
             self.entries[slot] = (Self::salt(hash) << SALT_SHIFT) | (id as u64 + 1);
         }
+        Ok(())
     }
 
     /// The groups of an unindexed table into its entries, for the lookups that follow.
@@ -687,8 +701,7 @@ impl GroupTable {
         if self.rows.len() * 2 > self.entries.len() {
             self.entries = vec![0; (self.rows.len() * 2).next_power_of_two()];
         }
-        self.enter_all();
-        Ok(())
+        self.enter_all()
     }
 
     /// The values of the groups, in the order of their ids.
