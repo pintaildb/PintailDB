@@ -224,7 +224,7 @@ the retries and the disabled file system. Left for later: no metadata cache, so 
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
 365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
 phase 370); no extra headers
-(`http_headers` secrets) (done in phase 371), proxy settings (done in phase 391) or HTTP logging; `current_setting('http_timeout')` before any of the above
+(`http_headers` secrets) (done in phase 371), proxy settings (done in phase 391) or HTTP logging (done in phase 392); `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
 
@@ -527,6 +527,26 @@ longer sends a HEAD each time.
     after it is dropped, and the parse error.
   - `s3_requests_go_through_a_secret_s_proxy` covers an S3 secret's proxy.
 - Left: no HTTPS proxy (`https://` in `http_proxy`), as C++ has none either; no `NO_PROXY`.
+
+**Done, phase 392:** HTTP logging (`HTTPUtil::LogRequest`).
+- With `CALL enable_logging('HTTP')`, every attempt of a request is logged as an `HTTP` entry at `DEBUG`, in the
+  message `HTTPLogType::ConstructLogMessage` writes, so `pintaildb_logs_parsed('HTTP')` reads it.
+  - The request part has its type, URL, headers (the client's `User-Agent` first), start time, duration in ms and µs,
+    and body length (NULL for none).
+  - The response part has the status by its enum name (`OK_200`, or the number for one without a name), the reason
+    and the headers. A request that got no answer has the status `INVALID` and the error as its reason.
+- `redact_http_logs` (on by default) redacts as C++ does:
+  - header values outside C++'s allow lists of request and response headers;
+  - the URL's user info, and its query string or fragment.
+  - `x-amz-server-side-encryption-customer-key` is redacted even when it is off, as `HTTPFSUtil::LogRequest` does.
+- How it reaches the client: `pintail-httpfs` cannot name the log manager, so `FileOpener::http_logger` gives it a
+  `pintail_common::file_system::HttpLogger`. `pintail_core::logging::HttpLog` implements it with the connection's
+  `LogTarget`, and `HttpParams.logger` carries it.
+- Tests:
+  - `crates/pintail-httpfs/src/log.rs` covers the URL redaction, the status names and the header redaction.
+  - `requests_are_logged_with_their_headers_redacted` in `crates/pintail/tests/httpfs.rs` covers SQL: timings, a
+    HEAD and the statuses, the redacted and plain values of a header, the URL, and `INVALID` once per attempt.
+- Left: a redirect is one attempt, logged with the URL first asked for, as curl follows it inside one request.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

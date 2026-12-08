@@ -509,3 +509,70 @@ fn s3_requests_go_through_a_secret_s_proxy() {
         "{heads:?}"
     );
 }
+
+#[test]
+fn requests_are_logged_with_their_headers_redacted() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CALL enable_logging('HTTP'); SET enable_http_metadata_cache = false; \
+             SET extra_http_headers = MAP {'Authorization': 'Bearer secret', 'Accept': 'text/csv'}",
+        )
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM read_csv('{url}?sig=x')")),
+        "3"
+    );
+    let rows = |connection: &mut pintail::Connection, sql: &str| text(connection, sql);
+    // every attempt is logged, a HEAD and the GETs, with their timings and the statuses' names
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT bool_and(request.duration_us // 1000 = request.duration_ms AND request.start_time IS NOT NULL) \
+             AND bool_or(request.type = 'HEAD') AND bool_or(response.status = 'OK_200') \
+             FROM pintaildb_logs_parsed('HTTP')"
+        ),
+        "true"
+    );
+    let header = "SELECT DISTINCT entry.value FROM pintaildb_logs_parsed('HTTP'), \
+                  UNNEST(map_entries(request.headers)) AS headers(entry) WHERE entry.key = ";
+    assert_eq!(rows(&mut connection, &format!("{header}'Authorization'")), "redacted");
+    assert_eq!(rows(&mut connection, &format!("{header}'Accept'")), "text/csv");
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT DISTINCT request.url FROM pintaildb_logs_parsed('HTTP')"
+        ),
+        format!("{url}?redacted")
+    );
+    // without redaction, as sent
+    connection
+        .query("SET redact_http_logs = false; CALL truncate_pintaildb_logs()")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM read_csv('{url}?sig=x')")),
+        "3"
+    );
+    assert_eq!(
+        rows(&mut connection, &format!("{header}'Authorization'")),
+        "Bearer secret"
+    );
+    // a request that gets no answer: `INVALID`, once per attempt (the CSV reader probes a file before it opens it, so
+    // a missing one is asked for twice: three attempts each)
+    connection
+        .query("CALL truncate_pintaildb_logs(); SET http_retries = 2; SET http_retry_wait_ms = 1")
+        .unwrap();
+    error(&mut connection, "FROM 'http://127.0.0.1:1/none.csv'");
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT count(*) % 3 = 0 AND count(*) > 0 AND bool_and(response.status = 'INVALID' AND response.reason \
+             IS NOT NULL) FROM pintaildb_logs_parsed('HTTP') WHERE request.type = 'HEAD'"
+        ),
+        "true"
+    );
+}

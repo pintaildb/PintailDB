@@ -354,6 +354,8 @@ struct SettingsOpener {
     metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
     /// `HTTPState`: the statement's whole-file downloads
     downloads: Arc<pintail_common::file_system::DownloadCache>,
+    /// `HTTPParams::logger`: the connection's, for the requests its statement sends
+    http_log: Arc<pintail_core::logging::HttpLog>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -399,6 +401,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
         Some(self.downloads.clone())
+    }
+
+    fn http_logger(&self) -> Option<Arc<dyn pintail_common::file_system::HttpLogger>> {
+        Some(self.http_log.clone())
     }
 }
 
@@ -2512,6 +2518,10 @@ impl ClientContext {
                 ))
             },
             downloads: Arc::default(),
+            http_log: Arc::new(pintail_core::logging::HttpLog {
+                target: self.log_target.clone(),
+                redact: self.setting_text("redact_http_logs") != "false",
+            }),
         }
     }
 

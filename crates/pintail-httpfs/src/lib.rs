@@ -25,6 +25,7 @@
 //! (`client.rs`), not curl or httplib.
 
 pub mod client;
+mod log;
 pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
@@ -223,6 +224,7 @@ impl HttpFileSystem {
             params.verify_ssl = verify != "false";
         }
         params.stats = client::Stats(opener.remote_stats());
+        params.logger = client::Logger(opener.http_logger());
         params
     }
 
@@ -279,16 +281,6 @@ impl HttpFileSystem {
                 password,
             });
         }
-        if secret.is_none() {
-            return Ok(params);
-        }
-        let key = |key: &str| {
-            secret
-                .values
-                .iter()
-                .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
-                .map(|(_, value)| value)
-        };
         if let Some(verify) = key("verify_ssl").and_then(|value| value.try_to_string().ok()) {
             params.verify_ssl = !verify.eq_ignore_ascii_case("false");
         }

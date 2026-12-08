@@ -44,6 +44,8 @@ pub struct HttpParams {
     pub proxy: Option<Proxy>,
     /// the counters of the database whose client sends the requests
     pub stats: Stats,
+    /// `HTTPParams::logger`: where each attempt is logged (`HTTPUtil::LogRequest`)
+    pub logger: Logger,
 }
 
 /// An HTTP proxy (`http_proxy`, `http_proxy_username`, `http_proxy_password`): plain HTTP requests go to it in
@@ -113,6 +115,26 @@ impl PartialEq for Stats {
     }
 }
 
+/// The logger of the statement that sends a request, if any; parameters that differ in it alone are the same.
+#[derive(Clone, Default)]
+pub struct Logger(pub Option<Arc<dyn pintail_common::file_system::HttpLogger>>);
+
+impl std::fmt::Debug for Logger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Logger(Some)"
+        } else {
+            "Logger(None)"
+        })
+    }
+}
+
+impl PartialEq for Logger {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 impl Default for HttpParams {
     /// `HTTPParams::DEFAULT_*`.
     fn default() -> Self {
@@ -127,6 +149,7 @@ impl Default for HttpParams {
             extra_headers: Vec::new(),
             proxy: None,
             stats: Stats::default(),
+            logger: Logger::default(),
         }
     }
 }
@@ -502,10 +525,7 @@ async fn attempt(
             Some(_) if !target.tls => format!("http://{}{}", target.authority, target.path_and_query),
             _ => target.path_and_query.clone(),
         })
-        .header(
-            hyper::header::USER_AGENT,
-            concat!("pintail/", env!("CARGO_PKG_VERSION")),
-        );
+        .header(hyper::header::USER_AGENT, USER_AGENT);
     // a signed request (S3) gives the Host it signed, which is the URL's
     if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host")) {
         request = request.header(hyper::header::HOST, target.authority.as_str());
@@ -556,6 +576,9 @@ async fn attempt(
     Ok((status, headers, body))
 }
 
+/// The `User-Agent` of every request.
+const USER_AGENT: &str = concat!("pintail/", env!("CARGO_PKG_VERSION"));
+
 /// `HTTPUtil::Request`: `method` of `url`, with redirects followed and retries, waited for on this thread.
 pub fn request(
     method: Method,
@@ -592,8 +615,25 @@ async fn request_with_retries(
     params: HttpParams,
 ) -> Result<Response, RequestError> {
     let mut tries = 0u64;
+    let logger = params.logger.0.clone().filter(|logger| logger.should_log());
     loop {
+        // `SendRequestOnce`: an attempt is timed and logged where requests are
+        let (start, tick) = (std::time::SystemTime::now(), std::time::Instant::now());
         let result = follow_redirects(method, &url, &headers, &body, &params).await;
+        if let Some(logger) = &logger {
+            let mut sent = vec![("User-Agent".to_string(), USER_AGENT.to_string())];
+            sent.extend(headers.iter().cloned());
+            let attempt = crate::log::Attempt {
+                method,
+                url: &url,
+                headers: &sent,
+                start,
+                duration: tick.elapsed(),
+                body_length: body.len() as u64,
+                outcome: result.as_ref(),
+            };
+            logger.log(&crate::log::message(&attempt, logger.redact()));
+        }
         let retry = method.idempotent()
             && match &result {
                 Ok(response) => is_retryable_status(response.status) || is_s3_request_timeout(response),

@@ -283,7 +283,9 @@ impl TestServer {
                             .iter()
                             .find(|(name, _)| name == "if-match")
                             .map(|(_, value)| value.clone());
-                        self.answer(head, &percent_decode(&path), range, if_match.as_deref())
+                        // a file's query string (a presigned URL's, say) is not part of its name
+                        let file = path.split_once('?').map_or(path.as_str(), |(file, _)| file);
+                        self.answer(head, &percent_decode(file), range, if_match.as_deref())
                     }
                 },
             };
