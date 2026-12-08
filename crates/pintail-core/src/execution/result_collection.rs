@@ -14,7 +14,7 @@ use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::memory_tag::MemoryTag;
 use pintail_common::types::{LogicalType, PhysicalType, StringT};
 use pintail_common::value::Value;
-use pintail_common::vector::{DataChunk, VectorType};
+use pintail_common::vector::{DataChunk, Vector, VectorType};
 use pintail_common::{Result, STANDARD_VECTOR_SIZE};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -226,7 +226,7 @@ impl ResultCollection {
         );
         let (segment, local) = self.chunk_segment(index);
         match &self.segments[segment] {
-            Segment::Memory(rows, _) => Ok(Cow::Borrowed(rows.chunk(local))),
+            Segment::Memory(rows, _) => Ok(flat_chunk(rows.chunk(local))),
             Segment::File { .. } => Ok(Cow::Owned((*self.read_chunk(index)?).clone())),
         }
     }
@@ -320,6 +320,7 @@ impl ResultCollection {
                     rows.combine(segment);
                 }
             }
+            rows.flatten();
             return Ok(rows);
         }
         super::physical::check_buffered_rows(&self.types, self.count)?;
@@ -354,7 +355,7 @@ impl<'a> Iterator for ResultChunks<'a> {
             let local = self.local;
             self.local += 1;
             return Some(match segment {
-                Segment::Memory(rows, _) => Ok(Cow::Borrowed(rows.chunk(local))),
+                Segment::Memory(rows, _) => Ok(flat_chunk(rows.chunk(local))),
                 Segment::File { file, chunks, .. } => {
                     let reader = match &mut self.reader {
                         Some(reader) => reader,
@@ -385,6 +386,9 @@ enum Piece {
 pub struct Gatherer {
     batches: Vec<(usize, Vec<Piece>)>,
     file: Option<SpillFile>,
+    /// by column, the dictionary the last chunk kept in memory selects from, if it was a dictionary vector: the
+    /// chunks a scan reads from one dictionary share it, and keep it alive once
+    dictionaries: Vec<Option<Vector>>,
 }
 
 impl Gatherer {
@@ -396,20 +400,21 @@ impl Gatherer {
         if self.batches.last().is_none_or(|(last, _)| *last != batch) {
             self.batches.push((batch, Vec::new()));
         }
-        let pieces = &mut self.batches.last_mut().expect("just pushed").1;
         // flat vectors hold the strings of their own rows, which the result keeps alive rather than copies, as a
-        // buffer-managed collection takes over the blocks a scan made; a vector that selects rows of another may
-        // hold many more, so its rows are copied
-        let shared = chunk
-            .columns()
-            .iter()
-            .all(|column| column.vector_type() == VectorType::Flat);
-        let bytes = if shared {
-            kept_bytes(chunk)
-        } else {
-            estimated_bytes(chunk)
-        };
+        // buffer-managed collection takes over the blocks a scan made, and so are dictionaries that are not much
+        // larger than the rows that select from them, or that the chunk before selected from as well; a vector
+        // that selects a few rows of a larger one is copied
+        let kept = self.kept_bytes(chunk);
+        let shared = kept.is_some();
+        let bytes = kept.unwrap_or_else(|| estimated_bytes(chunk));
+        let pieces = &mut self.batches.last_mut().expect("just pushed").1;
         if memory.try_grow(bytes) {
+            if shared {
+                self.dictionaries.resize(chunk.column_count(), None);
+                for (last, column) in self.dictionaries.iter_mut().zip(chunk.columns()) {
+                    *last = column.dictionary().map(|(_, child)| child.clone());
+                }
+            }
             if !matches!(pieces.last(), Some(Piece::Memory(..))) {
                 pieces.push(Piece::Memory(ColumnDataCollection::new(chunk.types().to_vec()), 0));
             }
@@ -440,6 +445,42 @@ impl Gatherer {
         Ok(())
     }
 
+    /// What the rows of `chunk` keep alive when the result keeps its vectors as they are, or `None` if it copies
+    /// them: their values, and the bytes of every string, short ones too, as a scan's buffer holds them all, where
+    /// [`estimated_bytes`] counts only the strings a copy puts in a heap. A dictionary is counted with the first
+    /// chunk that selects from it.
+    fn kept_bytes(&self, chunk: &DataChunk) -> Option<usize> {
+        let count = chunk.len();
+        let mut bytes = count / 8;
+        for (index, column) in chunk.columns().iter().enumerate() {
+            bytes += match column.vector_type() {
+                VectorType::Flat => column_bytes(column, count),
+                VectorType::Dictionary => {
+                    let (_, child) = column.dictionary().expect("a dictionary vector");
+                    if child.vector_type() != VectorType::Flat
+                        || matches!(
+                            child.physical_type(),
+                            PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+                        )
+                    {
+                        return None;
+                    }
+                    let selection = count * std::mem::size_of::<u32>();
+                    let last = self.dictionaries.get(index).and_then(Option::as_ref);
+                    if last.is_some_and(|last| last.same_values(child)) {
+                        selection
+                    } else if child.capacity() <= 2 * count {
+                        selection + column_bytes(child, child.capacity())
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+        }
+        Some(bytes)
+    }
+
     /// The rows of each morsel, as results.
     pub fn finish(self, types: &[LogicalType]) -> Result<Vec<(usize, ResultCollection)>> {
         let file = self.file.map(SpillFile::into_stored).transpose()?.map(Arc::new);
@@ -463,22 +504,28 @@ impl Gatherer {
     }
 }
 
-/// What the rows of `chunk`, whose vectors are flat, keep alive when the result shares their buffers: their
-/// values, and the bytes of every string, short ones too, as a scan's buffer holds them all, where
-/// [`estimated_bytes`] counts only the strings a copy puts in a heap.
-fn kept_bytes(chunk: &DataChunk) -> usize {
-    let count = chunk.len();
-    chunk
-        .columns()
-        .iter()
-        .map(|column| match column.physical_type() {
-            PhysicalType::Varchar => {
-                let strings: usize = column.data::<StringT>().iter().take(count).map(StringT::len).sum();
-                count * std::mem::size_of::<StringT>() + strings
-            }
-            PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => count * 64,
-            physical => count * physical.size().max(1),
-        })
-        .sum::<usize>()
-        + count / 8
+/// What the first `count` rows of a flat vector keep alive when the result shares its buffers.
+fn column_bytes(column: &Vector, count: usize) -> usize {
+    match column.physical_type() {
+        PhysicalType::Varchar => {
+            let strings: usize = column.data::<StringT>().iter().take(count).map(StringT::len).sum();
+            count * std::mem::size_of::<StringT>() + strings
+        }
+        PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => count * 64,
+        physical => count * physical.size().max(1),
+    }
+}
+
+/// `chunk` with its dictionary vectors made flat, for a reader of the result's chunks, which read the values of a
+/// flat vector: the strings of a flat copy point into the dictionary's buffer, which it keeps alive.
+fn flat_chunk(chunk: &DataChunk) -> Cow<'_, DataChunk> {
+    if chunk.columns().iter().all(|column| column.vector_type() != VectorType::Dictionary) {
+        return Cow::Borrowed(chunk);
+    }
+    let mut flat = chunk.clone();
+    let count = flat.len();
+    for column in flat.columns_mut() {
+        column.flatten(count);
+    }
+    Cow::Owned(flat)
 }

@@ -174,6 +174,19 @@ impl ColumnDataCollection {
         &self.chunks[index]
     }
 
+    /// Makes every vector of every chunk flat, for readers of the values of flat vectors: [`Self::append_shared`]
+    /// keeps the vectors it is given, dictionaries too.
+    pub fn flatten(&mut self) {
+        for chunk in &mut self.chunks {
+            let count = chunk.len();
+            for column in chunk.columns_mut() {
+                if column.vector_type() != crate::vector::VectorType::Flat {
+                    column.flatten(count);
+                }
+            }
+        }
+    }
+
     /// The chunks in order (`Chunks()`).
     pub fn chunks(&self) -> impl Iterator<Item = &DataChunk> {
         self.chunks.iter()
