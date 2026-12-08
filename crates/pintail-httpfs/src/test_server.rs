@@ -70,6 +70,11 @@ pub struct Behaviour {
     pub refuse_delete: Mutex<Option<String>>,
     /// a `Cache-Control` header for the answers to HEAD and GET of files
     pub cache_control: Mutex<Option<String>>,
+    /// the next this many requests get S3's 400 `RequestTimeout`
+    pub time_out_next: AtomicUsize,
+    /// the next this many completions of multipart uploads get a 200 with an `InternalError` document, and complete
+    /// nothing
+    pub fail_completions: AtomicUsize,
 }
 
 /// A running server; it stops with the process.
@@ -156,8 +161,20 @@ impl TestServer {
             } else {
                 self.behaviour.gets.fetch_add(1, Ordering::SeqCst);
             }
+            let taken = |count: &AtomicUsize| {
+                count
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            };
+            let completion = method == "POST" && path.contains("uploadId=");
             let response = match self.check_signature(&method, &path, &headers, &body) {
                 Some(refusal) => refusal,
+                None if taken(&self.behaviour.time_out_next) => {
+                    Self::s3_error("400 Bad Request", "RequestTimeout", "", "")
+                }
+                None if completion && taken(&self.behaviour.fail_completions) => {
+                    Self::s3_error("200 OK", "InternalError", "", "")
+                }
                 None => match (method.as_str(), path.split_once('?')) {
                     ("GET", Some((bucket, query))) if query.split('&').any(|p| p == "list-type=2") => {
                         self.list(bucket, query)

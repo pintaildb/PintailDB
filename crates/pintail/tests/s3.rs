@@ -595,6 +595,57 @@ fn read_text_and_read_blob_read_remote_files() {
 }
 
 #[test]
+fn retries_what_s3_says_to_retry() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET http_retry_wait_ms = 1",
+            server.port
+        ))
+        .unwrap();
+    let b = &server.behaviour;
+    // S3's 400 RequestTimeout is tried again (`HTTPFSUtil::ShouldRetry`), up to `http_retries`
+    b.time_out_next.store(3, Ordering::SeqCst);
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), "3");
+    assert_eq!(b.time_out_next.load(Ordering::SeqCst), 0);
+    b.time_out_next.store(100, Ordering::SeqCst);
+    let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
+    assert!(
+        message.contains("400") && message.contains("RequestTimeout"),
+        "{message}"
+    );
+    b.time_out_next.store(0, Ordering::SeqCst);
+    // a completion answered with a 200 that is S3's InternalError is sent again (`retry_received_response`)
+    let copy = "COPY (SELECT range AS i, 'row number ' || range AS s FROM range(400000)) TO 's3://bucket/big.csv'";
+    b.fail_completions.store(2, Ordering::SeqCst);
+    connection.query(copy).unwrap();
+    assert_eq!(b.fail_completions.load(Ordering::SeqCst), 0);
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/big.csv'"),
+        "400000"
+    );
+    // until the retries run out: C++'s error, and the upload aborted
+    b.fail_completions.store(100, Ordering::SeqCst);
+    let message = error(&mut connection, &copy.replace("big.csv", "big2.csv"));
+    assert!(
+        message.contains("S3 multipart upload completion for \"s3://bucket/big2.csv\" failed: InternalError"),
+        "{message}"
+    );
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(b.aborted_uploads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn the_metadata_cache_spares_head_requests() {
     let server = TestServer::start();
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
