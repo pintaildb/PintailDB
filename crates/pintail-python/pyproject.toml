@@ -26,8 +26,8 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/jmishra01/duckrs"
-Documentation = "https://github.com/jmishra01/duckrs/blob/main/docs/PYTHON.md"
+Repository = "https://github.com/pintaildb/PintailDB"
+Documentation = "https://github.com/pintaildb/PintailDB/blob/main/docs/PYTHON.md"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]
