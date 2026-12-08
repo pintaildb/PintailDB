@@ -2739,9 +2739,11 @@ impl ClientContext {
                 .and_then(|v| v.try_to_string().ok())
         };
         let shown = text("max_memory");
+        // the default shows as its size rounded; its bytes are what the machine has
+        let default = pintail_core::execution::temporary::format_bytes(default_memory_limit() as u64);
         let limit = match &shown {
-            Some(limit) => parse_setting_bytes(limit)?.map_or(usize::MAX, |bytes| bytes as usize),
-            None => default_memory_limit(),
+            Some(limit) if *limit != default => parse_setting_bytes(limit)?.map_or(usize::MAX, |bytes| bytes as usize),
+            _ => default_memory_limit(),
         };
         // the database's default when nobody set one; empty is none (`use_temporary_directory`)
         let directory = text("temp_directory")
