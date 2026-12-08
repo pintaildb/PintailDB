@@ -169,12 +169,16 @@
   }
 
   const label = $derived(name ? `$${name}` : 'Input');
+  // a few short values are shown as pills; more, or a value not among them, as a list
+  const pills = $derived(
+    !!choices && choices.length > 0 && choices.length <= 8 && !more && choices.every((c) => c.length <= 24) && (draft === '' || choices.includes(draft)),
+  );
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="input" onfocusin={onfocus} onkeydown={leave}>
-  <div class="chead">
-    <span class="kind">Input</span>
+  <div class="bar">
+    <svg class="icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M2.5 4.5h4M10 4.5h3.5M2.5 11.5h7M13 11.5h.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" /><circle cx="8.25" cy="4.5" r="1.75" fill="none" stroke="currentColor" stroke-width="1.3" /><circle cx="11.25" cy="11.5" r="1.75" fill="none" stroke="currentColor" stroke-width="1.3" /></svg>
     {#if naming}
       <span class="naming">
         <span class="dollar" aria-hidden="true">$</span>
@@ -202,7 +206,6 @@
           onblur={() => {
             if (!commitName() && name) naming = false;
           }} />
-        {#if nameProblem}<span class="problem" id="name-problem-{uid}" role="alert">{nameProblem}</span>{/if}
       </span>
     {:else}
       <button
@@ -213,6 +216,75 @@
         aria-label={name ? `Rename $${name}` : 'Name the input'}
         title={name ? `SQL cells read this value as $${name}. Click to rename` : 'Name the input, so SQL cells read it as $name'}>{name ? `$${name}` : '+ name'}</button>
     {/if}
+    <span class="eq" aria-hidden="true">=</span>
+    <span class="control">
+      {#if spec.type === 'choice'}
+        {#if pills}
+          <span class="pills" role="radiogroup" aria-label="Value of {label}">
+            {#each choices ?? [] as c (c)}
+              <button
+                type="button"
+                role="radio"
+                class="pill"
+                aria-checked={draft === c}
+                title={draft === c ? 'Click again to clear' : undefined}
+                onclick={() => commit(draft === c ? '' : c)}>{c}</button>
+            {/each}
+          </span>
+        {:else}
+          <select
+            bind:this={control}
+            class="value"
+            aria-label="Value of {label}"
+            value={draft}
+            disabled={!choices}
+            onchange={(e) => commit((e.currentTarget as HTMLSelectElement).value)}>
+            <option value="">{choices ? '(none)' : 'Write the query, then pick a value'}</option>
+            {#if draft && choices && !choices.includes(draft)}<option value={draft}>{draft} (not among the values)</option>{/if}
+            {#each choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
+          </select>
+          {#if choices && more}<span class="mute">the first {choices.length} values</span>{/if}
+        {/if}
+      {:else if spec.type === 'boolean'}
+        <label class="switchwrap">
+          <input
+            bind:this={control}
+            type="checkbox"
+            role="switch"
+            class="switch"
+            aria-label="Value of {label}"
+            checked={draft === 'true'}
+            onchange={(e) => commit(String((e.currentTarget as HTMLInputElement).checked))} />
+          <span class="mono">{draft === 'true' ? 'true' : 'false'}</span>
+        </label>
+      {:else}
+        <input
+          bind:this={control}
+          class="value"
+          class:num={spec.type === 'number'}
+          type={spec.type === 'number' ? 'text' : spec.type}
+          inputmode={spec.type === 'number' ? 'decimal' : undefined}
+          aria-label="Value of {label}"
+          aria-invalid={badNumber}
+          placeholder={spec.type === 'number' ? 'a number' : spec.type === 'text' ? 'a value' : undefined}
+          spellcheck="false"
+          autocomplete="off"
+          bind:value={draft}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commitDraft();
+            } else if (e.key === 'Escape') {
+              draft = value;
+            }
+          }}
+          onchange={commitDraft} />
+      {/if}
+    </span>
+    <span class="sep" aria-hidden="true"></span>
+    <span class="users" title="SQL cells that read {label}, and the cells that read theirs: they run again when it changes">
+      {#if !name}{:else if users === 0}No cell reads ${name} yet{:else}{users === 1 ? 'Runs 1 cell' : `Runs ${users} cells`} when it changes{/if}
+    </span>
     <label class="type">
       <span class="sr">Kind of {label}</span>
       <select value={spec.type} onchange={(e) => setType((e.currentTarget as HTMLSelectElement).value as InputSpec['type'])}>
@@ -223,100 +295,69 @@
         <option value="choice">Choice from a query</option>
       </select>
     </label>
-    <span class="users" title="SQL cells that read {label}, and the cells that read theirs: they run again when it changes">
-      {#if !name}{:else if users === 0}No cell reads ${name} yet{:else}{users === 1 ? 'Runs 1 cell' : `Runs ${users} cells`} when it changes{/if}
-    </span>
   </div>
-  <div class="body">
-    {#if spec.type === 'choice'}
-      <div class="from">
-        <label for="choices-{uid}">Values of</label>
-        <input
-          id="choices-{uid}"
-          class="sql"
-          bind:value={sqlDraft}
-          placeholder="SELECT DISTINCT region FROM sales ORDER BY 1"
-          spellcheck="false"
-          autocomplete="off"
-          onkeydown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              loadChoices(sqlDraft);
-            }
-          }}
-          onchange={() => loadChoices(sqlDraft)} />
-        <button type="button" class="btn" onclick={() => loadChoices(sqlDraft)} disabled={loading || !sqlDraft.trim()} title="Read the values again">{loading ? 'Reading…' : 'Read'}</button>
-      </div>
-      {#if choiceProblem}<p class="problem" role="alert">{choiceProblem}</p>{/if}
-      <select
-        bind:this={control}
-        aria-label="Value of {label}"
-        value={draft}
-        disabled={!choices}
-        onchange={(e) => commit((e.currentTarget as HTMLSelectElement).value)}>
-        <option value="">{choices ? '(none)' : 'Write the query, then pick a value'}</option>
-        {#if draft && choices && !choices.includes(draft)}<option value={draft}>{draft} (not among the values)</option>{/if}
-        {#each choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
-      </select>
-      {#if choices && more}<span class="mute">the first {choices.length} values</span>{/if}
-    {:else if spec.type === 'boolean'}
-      <label class="check">
-        <input bind:this={control} type="checkbox" checked={draft === 'true'} onchange={(e) => commit(String((e.currentTarget as HTMLInputElement).checked))} />
-        {label}
-      </label>
-    {:else}
+  {#if nameProblem}<p class="problem" id="name-problem-{uid}" role="alert">{nameProblem}</p>{/if}
+  {#if badNumber}<p class="problem" role="alert">Digits, with a - or a . if any</p>{/if}
+  {#if spec.type === 'choice'}
+    <div class="from">
+      <label for="choices-{uid}">Values of</label>
       <input
-        bind:this={control}
-        class="value"
-        class:num={spec.type === 'number'}
-        type={spec.type === 'number' ? 'text' : spec.type}
-        inputmode={spec.type === 'number' ? 'decimal' : undefined}
-        aria-label="Value of {label}"
-        aria-invalid={badNumber}
-        placeholder={spec.type === 'number' ? 'a number' : spec.type === 'text' ? 'a value' : undefined}
+        id="choices-{uid}"
+        class="sql"
+        bind:value={sqlDraft}
+        placeholder="SELECT DISTINCT region FROM sales ORDER BY 1"
         spellcheck="false"
         autocomplete="off"
-        bind:value={draft}
         onkeydown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            commitDraft();
-          } else if (e.key === 'Escape') {
-            draft = value;
+            loadChoices(sqlDraft);
           }
         }}
-        onchange={commitDraft} />
-      {#if badNumber}
-        <span class="problem" role="alert">Digits, with a - or a . if any</span>
-      {/if}
-    {/if}
-  </div>
+        onchange={() => loadChoices(sqlDraft)} />
+      <button type="button" class="btn" onclick={() => loadChoices(sqlDraft)} disabled={loading || !sqlDraft.trim()} title="Read the values again">{loading ? 'Reading…' : 'Read'}</button>
+    </div>
+    {#if choiceProblem}<p class="problem" role="alert">{choiceProblem}</p>{/if}
+  {/if}
 </div>
 
 <style>
   .input { font-size: 13px; }
-  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--mute); flex-wrap: wrap; }
-  .kind { font: 600 11.5px Inter, system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.04em; }
-  .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12px var(--mono); padding: 1px 8px; border-radius: 999px; cursor: pointer; }
+  /* the right end stays clear of the cell's toolbar, which shows over it on hover */
+  .bar { display: flex; align-items: center; gap: 8px; padding: 7px 100px 7px 10px; flex-wrap: wrap; min-height: 40px; box-sizing: border-box; }
+  .icon { flex: none; color: var(--mute); }
+  .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12.5px var(--mono); padding: 2px 10px; border-radius: 999px; cursor: pointer; }
   .name:hover { color: var(--ink); border-color: var(--mute); }
-  .name.set { border-style: solid; color: var(--ink); background: var(--panel); }
-  .name:focus-visible, .naming input:focus-visible, select:focus-visible, .value:focus-visible, .sql:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .name.set { border-style: solid; border-color: var(--line); color: var(--type); background: var(--panel); }
+  .name:focus-visible, .naming input:focus-visible, select:focus-visible, .value:focus-visible, .sql:focus-visible, .pill:focus-visible, .switch:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .naming { display: inline-flex; align-items: center; gap: 4px; }
-  .naming .dollar { font: 12px var(--mono); color: var(--ink); }
-  .naming input { font: 12px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
+  .naming .dollar { font: 12.5px var(--mono); color: var(--ink); }
+  .naming input { font: 12.5px var(--mono); width: 14ch; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg); color: var(--ink); }
   .naming input.bad { border-color: var(--err); }
-  .problem { color: var(--err); font-size: 12px; margin: 0; }
-  .type select { font: 12px Inter, system-ui, sans-serif; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); padding: 2px 4px; }
-  .users { font-size: 12px; }
-  .body { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px; }
-  .value, .body > select { font: 13.5px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); padding: 5px 8px; min-width: 16ch; max-width: 100%; }
-  .value.num { text-align: right; width: 16ch; }
+  .eq { font: 13px var(--mono); color: var(--mute); }
+  .control { display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+  .value { font: 13px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); padding: 3px 8px; min-width: 14ch; max-width: 100%; }
+  .value.num { text-align: right; width: 14ch; }
   .value[aria-invalid='true'] { border-color: var(--err); }
-  .from { display: flex; align-items: center; gap: 8px; flex: 1 1 100%; color: var(--mute); }
-  .sql { flex: 1; font: 12.5px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); padding: 4px 8px; min-width: 0; }
-  .btn { font: 500 12.5px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+  .pill { font: 12.5px var(--mono); border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 2px 11px; cursor: pointer; }
+  .pill:hover { border-color: var(--mute); }
+  .pill[aria-checked='true'] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .switchwrap { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+  .switch { appearance: none; margin: 0; width: 30px; height: 17px; border-radius: 999px; background: var(--line); position: relative; cursor: pointer; transition: background 0.12s; }
+  .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--bg); transition: transform 0.12s; }
+  .switch:checked { background: var(--kw); }
+  .switch:checked::after { transform: translateX(13px); }
+  .mono { font: 12.5px var(--mono); color: var(--ink); }
+  .sep { width: 1px; height: 16px; background: var(--line); margin: 0 4px; }
+  .users { font-size: 12px; color: var(--mute); }
+  .type select { field-sizing: content; font: 12px Inter, system-ui, sans-serif; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--mute); padding: 2px 4px; cursor: pointer; }
+  .type select:hover { border-color: var(--line); color: var(--ink); }
+  .problem { color: var(--err); font-size: 12px; margin: 0; padding: 0 12px 6px 34px; }
+  .from { display: flex; align-items: center; gap: 8px; padding: 6px 10px 8px 34px; border-top: 1px dashed var(--line); color: var(--mute); font-size: 12px; }
+  .sql { flex: 1; font: 12px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); padding: 3px 8px; min-width: 0; }
+  .btn { font: 500 12px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
   .btn:disabled { opacity: 0.5; cursor: default; }
-  .check { display: inline-flex; align-items: center; gap: 6px; font: 13px var(--mono); color: var(--ink); }
   .mute { color: var(--mute); font-size: 12px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>
