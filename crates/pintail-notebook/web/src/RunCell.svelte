@@ -105,7 +105,7 @@
     if (failed) return failed;
     const e = outcome?.error;
     if (!e) return null;
-    return e.kind === 'Interrupt' ? 'stopped' : e.cell ? `cell ${e.cell} of ${e.path}` : e.message;
+    return e.kind === 'INTERRUPT' ? 'Stopped' : e.cell ? `cell ${e.cell} of ${e.path}` : e.message;
   }
   export function hasOutput(): boolean {
     return !!outcome || !!failed;
@@ -188,7 +188,7 @@
     <div class="out" role="status">
       {#if outcome.error}
         <p class="problem">
-          {outcome.error.kind === 'Interrupt' ? 'Stopped' : 'Failed'} at {where(outcome.error)}: {outcome.error.message}
+          {outcome.error.kind === 'INTERRUPT' ? 'Stopped' : 'Failed'} at {where(outcome.error)}: {outcome.error.message}
           {#if outcome.error.cell && outcome.error.path !== current}
             <button type="button" class="link" onclick={() => onopen(outcome!.error!.path)}>Open {outcome.error.path}</button>
           {/if}

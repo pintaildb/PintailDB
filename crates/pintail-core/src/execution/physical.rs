@@ -4935,7 +4935,7 @@ impl PhysicalAggregate {
                 .as_mut()
                 .filter(|table| table.len() >= SINK_RESERVE_GROUPS && table.capacity() < room * 2)
             {
-                table.reserve(room);
+                table.reserve(room)?;
                 for states in &mut state.states {
                     states.reserve(room.saturating_sub(states.len()));
                 }
@@ -5868,7 +5868,7 @@ impl PhysicalAggregate {
             // (`GetCapacityForCount(partition.data->Count())`)
             let total: usize = parts.iter().map(|part| part.hashes.len()).sum();
             let mut table = GroupTable::new(types.clone())?;
-            table.reserve(total);
+            table.reserve(total)?;
             merged.table = Some(table);
             merged.states.iter_mut().for_each(|states| states.reserve(total));
             // the values of the groups in the order of their ids, as the parts had them: the table has them for

@@ -48,6 +48,9 @@ struct Cursor {
 /// then done at once, not after one more request for no rows.
 const END_WAIT: Duration = Duration::from_millis(10);
 
+/// The most stops kept for runs that haven't asked for their turn.
+const MAX_STOPPED: usize = 256;
+
 /// Some rows of a result.
 pub struct Page {
     /// the id to ask for the next page with; the same for every page of one run
@@ -78,7 +81,8 @@ struct Turns {
     current: Option<String>,
     /// runs waiting for their turn
     waiting: HashSet<String>,
-    /// waiting runs that were stopped before their turn came
+    /// runs stopped before their turn came: waiting, or not asked for yet (the stop came first, or came between
+    /// two statements of a run that runs several, such as a run cell's)
     stopped: HashSet<String>,
 }
 
@@ -192,7 +196,7 @@ impl Kernel {
     }
 
     /// Stops the run the page calls `run`: the query, if it is that run's (running, or still giving rows); its
-    /// turn, if it is waiting for one. Any other run goes on.
+    /// turn, if it is waiting for one, or when it asks for one, if it hasn't yet. Any other run goes on.
     pub fn cancel_run(&self, run: &str) {
         let mut turns = lock(&self.turns);
         if turns.current.as_deref() == Some(run) {
@@ -206,6 +210,13 @@ impl Kernel {
         {
             // its first page was read, and it is still making rows: closing the result ends the query
             self.interrupt.interrupt();
+        } else {
+            // not here yet, or between two of its statements: its next turn is refused. A stop that comes after
+            // its run has ended is never read; the few such are let go now and then.
+            if turns.stopped.len() >= MAX_STOPPED {
+                turns.stopped.clear();
+            }
+            turns.stopped.insert(run.to_string());
         }
     }
 

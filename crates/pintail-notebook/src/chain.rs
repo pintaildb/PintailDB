@@ -44,7 +44,7 @@ pub struct Stopped {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cell: Option<usize>,
     pub message: String,
-    /// the engine error's kind, when it is one (`Interrupt` when the run was stopped)
+    /// the engine error's kind, when it is one (`INTERRUPT` when the run was stopped)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// where in the cell, from 1
