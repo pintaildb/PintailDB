@@ -11,7 +11,9 @@
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
 //!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
 //!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
-//!   replaced.
+//!   replaced. So is a literal that is the product name alone and the value of a name that ends in
+//!   `type` (`TYPE '<name>'`, `db_type = '<name>'`, `'attached_db_type': '<name>'`): it is the
+//!   storage type of a database.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -117,6 +119,22 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
     }
 }
 
+/// Whether `literal` (the text of a string literal, up to and with its closing quote) is the
+/// product name alone, given as the value of a name ending in `type`: what precedes its opening
+/// quote, `before`, ends in that name, perhaps quoted, then perhaps `=` or `:`.
+fn is_storage_type(before: &str, literal: &str) -> bool {
+    let body = literal.strip_suffix('\'').unwrap_or(literal);
+    let to = names().get(body).or_else(|| names().get(body.to_ascii_lowercase().as_str()));
+    if !to.is_some_and(|to| to.eq_ignore_ascii_case("pintaildb")) {
+        return false;
+    }
+    let before = before.trim_end();
+    let before = before.strip_suffix(['=', ':']).unwrap_or(before).trim_end();
+    let before = before.strip_suffix('\'').unwrap_or(before);
+    let name_start = before.bytes().rposition(|b| !is_word(b)).map_or(0, |p| p + 1);
+    before[name_start..].to_ascii_lowercase().ends_with("type")
+}
+
 /// SQL text with the baseline's names replaced: all of them outside string literals, only
 /// [`Words::Literal`] inside them.
 pub fn translate_sql(sql: &str) -> Cow<'_, str> {
@@ -128,7 +146,15 @@ pub fn translate_sql(sql: &str) -> Cow<'_, str> {
         // a literal ends at the next quote; `''` inside it is two literals back to back, the same here
         let end = rest.find('\'').map_or(rest.len(), |p| p + 1);
         let (part, tail) = rest.split_at(end);
-        changed |= translate_into(part, if quoted { Words::Literal } else { Words::All }, &mut out);
+        let words = if !quoted {
+            Words::All
+        } else if is_storage_type(&out[..out.len() - 1], part) {
+            // the product name as a storage type names the engine
+            Words::All
+        } else {
+            Words::Literal
+        };
+        changed |= translate_into(part, words, &mut out);
         if part.ends_with('\'') {
             quoted = !quoted;
         }
@@ -176,16 +202,31 @@ mod tests {
     #[test]
     fn attach_type_prefix_names_the_engine() {
         let product = baseline("pintaildb");
-        let sql = format!("ATTACH '{product}:__TEST_DIR__/f.parquet' AS a (TYPE '{product}')");
-        assert_eq!(
-            translate_sql(&sql),
-            format!("ATTACH 'pintaildb:__TEST_DIR__/f.parquet' AS a (TYPE '{product}')")
-        );
+        let sql = format!("ATTACH '{product}:__TEST_DIR__/f.parquet' AS a");
+        assert_eq!(translate_sql(&sql), "ATTACH 'pintaildb:__TEST_DIR__/f.parquet' AS a");
         // only as the prefix: elsewhere in a literal, and in results, it stays a value
         let kept = format!("SELECT 'x {product}:y', '{product}'");
         assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
         let result = format!("{product}:x");
         assert_eq!(translate(&result, Words::Compound), result);
+    }
+
+    #[test]
+    fn storage_type_values_name_the_engine() {
+        let product = baseline("pintaildb");
+        let capitals = product.to_ascii_uppercase();
+        let sql = format!(
+            "SET VARIABLE db_type='{capitals}'; ATTACH ':memory:' (TYPE '{product}');\n\
+             SELECT MAP {{'attached_db_type': '{product}'}}"
+        );
+        assert_eq!(
+            translate_sql(&sql),
+            "SET VARIABLE db_type='PINTAILDB'; ATTACH ':memory:' (TYPE 'pintaildb');\n\
+             SELECT MAP {'attached_db_type': 'pintaildb'}"
+        );
+        // as data, and next to other text, it stays a value
+        let kept = format!("INSERT INTO t VALUES ('{product}'); SELECT 'type', '{product}', typeof('{product} x')");
+        assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
     }
 
     #[test]
