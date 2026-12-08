@@ -26,6 +26,7 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<String> {
             let fields: Vec<String> = result
                 .collection
                 .row(row)
+                .unwrap()
                 .iter()
                 .map(|v| {
                     if v.is_null() {

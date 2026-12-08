@@ -38,6 +38,7 @@ fn rows(connection: &mut Connection, table: &str) -> Vec<String> {
             let fields: Vec<String> = result
                 .collection
                 .row(row)
+                .unwrap()
                 .iter()
                 .map(|value| {
                     if value.is_null() {
@@ -112,8 +113,8 @@ fn not_null_comes_along() {
     let db = Database::open(fixture("compatible.db"), true).unwrap();
     let mut connection = db.connect().unwrap();
     let result = connection.query("SELECT \"null\" FROM (DESCRIBE other.t)").unwrap();
-    assert_eq!(result.collection.row(0)[0].try_to_string().unwrap(), "NO");
-    assert_eq!(result.collection.row(1)[0].try_to_string().unwrap(), "YES");
+    assert_eq!(result.collection.row(0).unwrap()[0].try_to_string().unwrap(), "NO");
+    assert_eq!(result.collection.row(1).unwrap()[0].try_to_string().unwrap(), "YES");
 }
 
 const QUERIES: &str = include_str!("fixtures/stored_queries.txt");
@@ -145,7 +146,7 @@ fn column(connection: &mut Connection, sql: &str) -> Vec<String> {
     let result = connection.query(sql).unwrap();
     (0..result.row_count())
         .map(|row| {
-            let values = result.collection.row(row);
+            let values = result.collection.row(row).unwrap();
             let fields: Vec<String> = values
                 .iter()
                 .map(|v| {

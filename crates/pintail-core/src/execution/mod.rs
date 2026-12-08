@@ -35,6 +35,7 @@ pub mod parquet_writer;
 pub mod physical;
 pub mod pivot;
 pub mod profiler;
+pub mod result_collection;
 pub mod result_stream;
 pub mod scan_read_ahead;
 pub mod temporary;
@@ -1314,7 +1315,7 @@ pub fn run_plan(plan: LogicalOperator) -> Result<ColumnDataCollection> {
     let collector = PhysicalResultCollector::new(create_plan(plan));
     // what the statement runs on its own (e.g. statistics) is not part of its profile
     profiler::with_profiler(None, || execute_plan(&collector))?;
-    Ok(collector.result.into_inner())
+    collector.take_result()?.into_memory()
 }
 
 /// [`run_plan`] for a plan that is part of the query, on as many threads as the query has.
@@ -1323,7 +1324,7 @@ pub fn run_plan_on_threads(plan: LogicalOperator) -> Result<ColumnDataCollection
     let collector = PhysicalResultCollector::new(create_plan(plan));
     let threads = temporary::current().threads();
     profiler::with_profiler(None, || execute_plan_with(&collector, threads))?;
-    Ok(collector.result.into_inner())
+    collector.take_result()?.into_memory()
 }
 
 /// `Executor::Initialize` + `Execute`: runs a plan whose root is a sink.

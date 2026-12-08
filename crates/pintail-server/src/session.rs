@@ -372,11 +372,16 @@ fn outcome(
             Outcome::Done { command, transaction }
         }
         StatementReturnType::QueryResult => {
-            let collection = &result.collection;
-            let chunks = (0..collection.chunk_count())
-                .map(|index| collection.chunk(index).clone())
-                .filter(|chunk| !chunk.is_empty())
-                .collect();
+            let chunks = match result
+                .collection
+                .chunks()
+                .filter(|chunk| chunk.as_ref().is_ok_and(|chunk| !chunk.is_empty()) || chunk.is_err())
+                .map(|chunk| chunk.map(std::borrow::Cow::into_owned))
+                .collect::<pintail::Result<Vec<_>>>()
+            {
+                Ok(chunks) => chunks,
+                Err(error) => return Outcome::Failed(error),
+            };
             Outcome::Rows {
                 names: result.names,
                 types: result.types,

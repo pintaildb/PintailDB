@@ -10,8 +10,8 @@
 //! all queries of all connections share, so `memory_limit` bounds them together. The bytes are an
 //! estimate ([`estimated_bytes`]). An operator that cannot spill (or has too few rows for it to pay) takes
 //! what it holds past its part of the limit, or fails with C++'s out-of-memory error when the pool has no room
-//! ([`OperatorMemory::grow`]). Rows that operators keep without spilling (a materialized CTE, a result) count
-//! while the pool has room for them ([`Buffered`]); in-memory tables and results once a query is done are not
+//! ([`OperatorMemory::grow`]). Rows that operators keep without spilling (a materialized CTE, a result of GEOMETRY)
+//! count while the pool has room for them ([`Buffered`]); in-memory tables and results once a query is done are not
 //! counted yet.
 //!
 //! The files go to `temp_directory`, which is made when the first one is and removed when the
@@ -31,7 +31,7 @@ use pintail_common::vector::DataChunk;
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -318,9 +318,9 @@ impl Drop for Held {
 }
 
 /// What an operator that keeps rows in memory and cannot spill them (a materialized CTE, a UNION's or ORDER BY's
-/// buffer, a result) holds of the memory limit: C++ keeps those rows in blocks of the buffer manager, which the
-/// pool counts and can write to a temporary file. Here they are an [`Offloadable`]: counted while the pool has
-/// room for them, offloaded past that, and never the reason a query fails. Taken as rows come in, given back with
+/// buffer, a result that cannot go to a file) holds of the memory limit: C++ keeps those rows in blocks of the
+/// buffer manager, which the pool counts and can write to a temporary file. Here they are an [`Offloadable`]: counted
+/// while the pool has room for them, offloaded past that, and never the reason a query fails. Taken as rows come in, given back with
 /// the operator, or when its rows are gone ([`Self::clear`]).
 #[derive(Debug)]
 pub struct Buffered {
@@ -555,6 +555,52 @@ impl SpillFile {
         self.chunks == 0
     }
 
+    /// Where the next chunk goes in the file: what [`StoredFile::read_at`] reads it at.
+    pub fn position(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Ends the writing: the chunks can be read at their positions from now on.
+    pub fn into_stored(mut self) -> Result<StoredFile> {
+        if let Some(writer) = self.writer.take() {
+            writer.into_inner().map_err(|e| self.io_error(e.into_error()))?;
+        }
+        Ok(StoredFile { file: self })
+    }
+
+    fn read_error(&self, e: std::io::Error) -> Error {
+        Error::new(
+            ErrorKind::Io,
+            format!("Failed to read the temporary file \"{}\": {e}", self.path.display()),
+        )
+    }
+
+    /// Reads the chunk that `reader` stands at: its length, then its bytes, decrypted if they were encrypted.
+    fn read_record(&self, reader: &mut impl Read) -> Result<DataChunk> {
+        let mut length = [0; 8];
+        let mut read = || -> std::io::Result<Vec<u8>> {
+            reader.read_exact(&mut length)?;
+            let mut bytes = vec![0; u64::from_le_bytes(length) as usize];
+            reader.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let bytes = read().map_err(|e| self.read_error(e))?;
+        let bytes = match self.encryption {
+            Some(encryption) => {
+                let (stored, bytes) = encryption.decrypt_log_entry(&bytes)?;
+                if stored != crate::storage::checksum::checksum(&bytes) {
+                    return Err(Error::new(
+                        ErrorKind::DataCorruption,
+                        format!("Corrupt temporary file \"{}\"", self.path.display()),
+                    ));
+                }
+                bytes
+            }
+            None => bytes,
+        };
+        deserialize_chunk(&bytes)
+    }
+
     /// Reads the chunks back. The file goes away with the reader.
     pub fn into_reader(mut self) -> Result<SpillReader> {
         if let Some(writer) = self.writer.take() {
@@ -594,37 +640,70 @@ impl SpillReader {
         if self.left == 0 {
             return Ok(None);
         }
-        let mut length = [0; 8];
-        let mut read = || -> std::io::Result<Vec<u8>> {
-            self.reader.read_exact(&mut length)?;
-            let mut bytes = vec![0; u64::from_le_bytes(length) as usize];
-            self.reader.read_exact(&mut bytes)?;
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Failed to read the temporary file \"{}\": {e}",
-                    self.file.path.display()
-                ),
-            )
-        })?;
+        let chunk = self.file.read_record(&mut self.reader)?;
         self.left -= 1;
-        let bytes = match self.file.encryption {
-            Some(encryption) => {
-                let (stored, bytes) = encryption.decrypt_log_entry(&bytes)?;
-                if stored != crate::storage::checksum::checksum(&bytes) {
-                    return Err(Error::new(
-                        ErrorKind::DataCorruption,
-                        format!("Corrupt temporary file \"{}\"", self.file.path.display()),
-                    ));
-                }
-                bytes
-            }
-            None => bytes,
+        Ok(Some(chunk))
+    }
+}
+
+/// A [`SpillFile`] that is done being written, whose chunks are read at their positions
+/// ([`SpillFile::position`]), in any order and as often as wanted. The file goes away with it.
+#[derive(Debug)]
+pub struct StoredFile {
+    file: SpillFile,
+}
+
+impl StoredFile {
+    /// A reader of the file for [`Self::read_at`].
+    pub fn reader(&self) -> Result<StoredReader> {
+        let file = File::open(&self.file.path).map_err(|e| self.file.read_error(e))?;
+        Ok(StoredReader {
+            reader: BufReader::new(file),
+            position: 0,
+        })
+    }
+
+    /// The chunk written at `position`, through `reader`, which reads on from there without a seek.
+    pub fn read_at(&self, reader: &mut StoredReader, position: u64) -> Result<DataChunk> {
+        if reader.position != position {
+            reader
+                .reader
+                .seek(SeekFrom::Start(position))
+                .map_err(|e| self.file.read_error(e))?;
+            reader.position = position;
+        }
+        let mut counted = CountingReader {
+            inner: &mut reader.reader,
+            read: 0,
         };
-        deserialize_chunk(&bytes).map(Some)
+        let chunk = self.file.read_record(&mut counted);
+        reader.position += counted.read;
+        if chunk.is_err() {
+            // where the reader stands is unknown now
+            reader.position = u64::MAX;
+        }
+        chunk
+    }
+}
+
+/// Reads a [`StoredFile`], remembering where it stands.
+#[derive(Debug)]
+pub struct StoredReader {
+    reader: BufReader<File>,
+    position: u64,
+}
+
+/// Counts the bytes read through it.
+struct CountingReader<'a, R> {
+    inner: &'a mut R,
+    read: u64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
     }
 }
 

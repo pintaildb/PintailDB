@@ -19,9 +19,6 @@ use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// The names, types and chunks of a result.
-pub type LastRows = (Vec<String>, Vec<pintail::LogicalType>, Arc<Vec<pintail::DataChunk>>);
-
 /// `RenderMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
@@ -154,9 +151,8 @@ pub struct Shell {
     pub safe_mode: bool,
     pub stdin_is_interactive: bool,
     pub stdout_is_console: bool,
-    pub last_result: Option<QueryResult>,
-    /// the last result's rows, for the `_` replacement scan (`ShellScanLastResult`)
-    pub last_rows: Arc<Mutex<Option<LastRows>>>,
+    /// the last result, which `.last` renders and the `_` replacement scan reads (`ShellScanLastResult`)
+    pub last_result: Arc<Mutex<Option<Arc<QueryResult>>>>,
     pub program_name: String,
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
@@ -196,11 +192,17 @@ fn open_command(file: &str) -> std::process::Command {
 }
 
 impl Drop for Shell {
-    /// `~ShellState`: no viewer is opened while shutting down.
+    /// `~ShellState`: no viewer is opened while shutting down. The process exits with the shell: the last
+    /// result's rows in memory are left to the exit to free, which frees them at once, rather than one chunk at a
+    /// time.
     fn drop(&mut self) {
         self.do_xdg_open = false;
         self.reset_output();
         self.clear_temp_file();
+        let last = self.last_result.lock().ok().and_then(|mut last| last.take());
+        if let Some(Ok(mut result)) = last.map(Arc::try_unwrap) {
+            result.collection.forget_memory_rows();
+        }
     }
 }
 
@@ -254,8 +256,7 @@ impl Shell {
             safe_mode: false,
             stdin_is_interactive: std::io::stdin().is_terminal(),
             stdout_is_console: std::io::stdout().is_terminal(),
-            last_result: None,
-            last_rows: Arc::new(Mutex::new(None)),
+            last_result: Arc::new(Mutex::new(None)),
             program_name,
             highlighter: {
                 let mut highlighter = highlight::Highlighter::new();
@@ -351,18 +352,30 @@ impl Shell {
         };
         let mut conn = db.connect()?;
         // `ShellScanLastResult`: `_` is the last result
-        let last_rows = self.last_rows.clone();
+        let last_result = self.last_result.clone();
         conn.add_replacement_scan(move |name| {
             if name != "_" {
                 return None;
             }
-            let rows = last_rows.lock().ok()?.clone();
-            Some(rows.ok_or_else(|| {
-                Error::new(
-                    pintail::ErrorKind::Binder,
-                    "Failed to query last result \"_\": no result available",
-                )
-            }))
+            let result = last_result.lock().ok()?.clone();
+            Some(
+                result
+                    .ok_or_else(|| {
+                        Error::new(
+                            pintail::ErrorKind::Binder,
+                            "Failed to query last result \"_\": no result available",
+                        )
+                    })
+                    .and_then(|result| {
+                        // read only now, as the rows past the memory limit are in a temporary file
+                        let chunks = result
+                            .collection
+                            .chunks()
+                            .map(|chunk| chunk.map(std::borrow::Cow::into_owned))
+                            .collect::<pintail::Result<Vec<_>>>()?;
+                        Ok((result.names.clone(), result.types.clone(), Arc::new(chunks)))
+                    }),
+            )
         });
         if self.safe_mode {
             let _ = conn.query("SET enable_external_access=false");
@@ -600,11 +613,9 @@ impl Shell {
     }
 
     fn set_last_result(&mut self, result: QueryResult) {
-        let chunks: Vec<pintail::DataChunk> = result.collection.chunks().cloned().collect();
-        if let Ok(mut rows) = self.last_rows.lock() {
-            *rows = Some((result.names.clone(), result.types.clone(), Arc::new(chunks)));
+        if let Ok(mut last) = self.last_result.lock() {
+            *last = Some(Arc::new(result));
         }
-        self.last_result = Some(result);
     }
 
     /// `ModeDescribeRenderer`: the columns DESCRIBE lists, drawn as a table's metadata.

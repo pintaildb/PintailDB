@@ -552,7 +552,11 @@ impl ClientContext {
                         break;
                     }
                 };
-                let chunks: Vec<_> = rows.collection.chunks().cloned().collect();
+                let chunks: Vec<_> = rows
+                    .collection
+                    .chunks()
+                    .map(|chunk| chunk.map(std::borrow::Cow::into_owned))
+                    .collect::<Result<_>>()?;
                 // `ClientContext::Append`, within this statement
                 let (names, types): (Vec<String>, Vec<_>) = columns.into_iter().unzip();
                 let column_list: Vec<String> = names.iter().map(|name| sql_identifier(name)).collect();
