@@ -1125,13 +1125,15 @@ test('an input cell is read as $name, and changing it runs the cells that read i
   await region.getByRole('combobox', { name: 'Kind of $region' }).selectOption('choice');
   await region.getByLabel('Values of').fill('SELECT DISTINCT region FROM inp_sales ORDER BY 1');
   await region.getByLabel('Values of').press('Enter');
-  const pick = region.getByRole('combobox', { name: 'Value of $region' });
-  await expect(pick.locator('option')).toHaveText(['(none)', 'east', 'north', 'south']);
+  // a few values are pills
+  const pick = region.getByRole('radiogroup', { name: 'Value of $region' });
+  await expect(pick.getByRole('radio')).toHaveText(['east', 'north', 'south']);
   await page.getByRole('button', { name: '+ SQL' }).last().click();
   const total = cell(page, 5);
   await runIn(total, 'SELECT sum(amount) AS total FROM inp_sales WHERE region = $region');
   await expect(total.locator('.row .td').first()).toHaveText('NULL');
-  await pick.selectOption('south');
+  await pick.getByRole('radio', { name: 'south' }).click();
+  await expect(pick.getByRole('radio', { name: 'south' })).toHaveAttribute('aria-checked', 'true');
   await expect(total.locator('.row .td').first()).toHaveText('145');
 
   // the file keeps the inputs, their kind and their value
@@ -1276,8 +1278,8 @@ test('an input changed during Run all runs its cells after it, and choices leave
   await expect(meta(big)).toContainText('rows so far');
   await k.getByLabel('Values of').fill('SELECT k FROM q_kinds ORDER BY k');
   await k.getByLabel('Values of').press('Enter');
-  const pick = k.getByRole('combobox', { name: 'Value of $k' });
-  await expect(pick.locator('option')).toHaveText(['(none)', '1', '2', '3']);
+  const pick = k.getByRole('radiogroup', { name: 'Value of $k' });
+  await expect(pick.getByRole('radio')).toHaveText(['1', '2', '3']);
   await big.getByRole('table').evaluate((grid) => (grid.scrollTop = grid.scrollHeight));
   await expect(meta(big)).not.toContainText('5,000 rows so far');
   await expect(big.locator('.err')).toHaveCount(0);
@@ -1285,7 +1287,7 @@ test('an input changed during Run all runs its cells after it, and choices leave
   // during Run all, a new value waits its turn, then its cells run with it
   await page.getByRole('button', { name: 'Run all' }).click();
   await expect(slow.getByRole('button', { name: 'Stop the query' })).toBeVisible();
-  await pick.selectOption('2');
+  await pick.getByRole('radio', { name: '2' }).click();
   await expect(reader.locator('.row .td').first()).toHaveText('200', { timeout: 30_000 });
 });
 
@@ -1438,7 +1440,7 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     await expect(region).toHaveAttribute('placeholder', 'north');
     await region.fill('south');
     await region.press('Tab');
-    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await runner.getByRole('button', { name: 'Run', exact: true }).click();
     await expect(runner.getByRole('status')).toContainText('Ran 2 cells of e2e-prep.pnb');
     await expect(runner.getByRole('status')).toContainText('the cells below can read e2e_sales.');
 
@@ -1464,7 +1466,7 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     // Stop stops the cell of the notebook that is running, and says so
     bad.cells[2].source = 'SELECT count(*) FROM range(20000000000)';
     writeFileSync(prep, JSON.stringify(bad));
-    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await runner.getByRole('button', { name: 'Run', exact: true }).click();
     await runner.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(runner.getByRole('status')).toContainText(/Stopped at cell \d of e2e-prep.pnb: Interrupted!/);
   } finally {
