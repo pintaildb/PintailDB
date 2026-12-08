@@ -12,9 +12,9 @@ use super::temporary::{OperatorMemory, SpillFile, StoredFile, StoredReader, curr
 use parking_lot::Mutex;
 use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::memory_tag::MemoryTag;
-use pintail_common::types::LogicalType;
+use pintail_common::types::{LogicalType, PhysicalType, StringT};
 use pintail_common::value::Value;
-use pintail_common::vector::DataChunk;
+use pintail_common::vector::{DataChunk, VectorType};
 use pintail_common::{Result, STANDARD_VECTOR_SIZE};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -397,7 +397,18 @@ impl Gatherer {
             self.batches.push((batch, Vec::new()));
         }
         let pieces = &mut self.batches.last_mut().expect("just pushed").1;
-        let bytes = estimated_bytes(chunk);
+        // flat vectors hold the strings of their own rows, which the result keeps alive rather than copies, as a
+        // buffer-managed collection takes over the blocks a scan made; a vector that selects rows of another may
+        // hold many more, so its rows are copied
+        let shared = chunk
+            .columns()
+            .iter()
+            .all(|column| column.vector_type() == VectorType::Flat);
+        let bytes = if shared {
+            kept_bytes(chunk)
+        } else {
+            estimated_bytes(chunk)
+        };
         if memory.try_grow(bytes) {
             if !matches!(pieces.last(), Some(Piece::Memory(..))) {
                 pieces.push(Piece::Memory(ColumnDataCollection::new(chunk.types().to_vec()), 0));
@@ -405,7 +416,11 @@ impl Gatherer {
             let Some(Piece::Memory(rows, held)) = pieces.last_mut() else {
                 unreachable!("just pushed");
             };
-            rows.append(chunk);
+            if shared {
+                rows.append_shared(chunk);
+            } else {
+                rows.append(chunk);
+            }
             *held += bytes;
             return Ok(());
         }
@@ -446,4 +461,24 @@ impl Gatherer {
             })
             .collect())
     }
+}
+
+/// What the rows of `chunk`, whose vectors are flat, keep alive when the result shares their buffers: their
+/// values, and the bytes of every string, short ones too, as a scan's buffer holds them all, where
+/// [`estimated_bytes`] counts only the strings a copy puts in a heap.
+fn kept_bytes(chunk: &DataChunk) -> usize {
+    let count = chunk.len();
+    chunk
+        .columns()
+        .iter()
+        .map(|column| match column.physical_type() {
+            PhysicalType::Varchar => {
+                let strings: usize = column.data::<StringT>().iter().take(count).map(StringT::len).sum();
+                count * std::mem::size_of::<StringT>() + strings
+            }
+            PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => count * 64,
+            physical => count * physical.size().max(1),
+        })
+        .sum::<usize>()
+        + count / 8
 }

@@ -629,6 +629,21 @@ impl Vector {
         assert!(ends.iter().all(|&end| end <= bytes.len()), "a string past its bytes");
         let len = bytes.len();
         let base = self.string_buffer().adopt(bytes);
+        self.set_strs_in(base, len, ends);
+    }
+
+    /// [`Self::set_strs_owned`] of the bytes of `owner`, which this vector's string buffer keeps alive as they are:
+    /// for bytes another library made, such as an Arrow buffer, which then are not copied at all.
+    pub fn set_strs_shared(&mut self, owner: crate::types::ByteOwner, ends: &[usize]) {
+        let len = (*owner).as_ref().len();
+        assert!(ends.iter().all(|&end| end <= len), "a string past its bytes");
+        let base = self.string_buffer().adopt_owner(owner);
+        self.set_strs_in(base, len, ends);
+    }
+
+    /// The strings that are the ranges of the `len` bytes at `base` up to each of `ends` in turn, which this
+    /// vector's string buffer keeps alive.
+    fn set_strs_in(&mut self, base: *const u8, len: usize, ends: &[usize]) {
         let mut start = 0;
         let values: Vec<StringT> = ends
             .iter()

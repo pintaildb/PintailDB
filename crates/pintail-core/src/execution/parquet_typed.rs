@@ -96,7 +96,7 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
             let (bytes, ends) = offset_strings(array.as_string::<i32>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
             if count > 0 {
-                vector.set_strs_owned(bytes, &ends);
+                vector.set_strs_shared(Box::new(bytes), &ends);
             }
             vector
         }
@@ -104,7 +104,7 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
             let (bytes, ends) = offset_strings(array.as_string::<i64>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
             if count > 0 {
-                vector.set_strs_owned(bytes, &ends);
+                vector.set_strs_shared(Box::new(bytes), &ends);
             }
             vector
         }
@@ -132,7 +132,10 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
 /// The strings of rows `0..count` as their bytes one after the other and where each ends, if those that are not
 /// NULL are UTF-8: what `Vector::set_strs_owned` takes, so that a column's strings are copied once, all together,
 /// and not one at a time into the vector's string buffer.
-fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+fn offset_strings<O: OffsetSizeTrait>(
+    strings: &GenericStringArray<O>,
+    count: usize,
+) -> Option<(arrow::buffer::Buffer, Vec<usize>)> {
     let offsets = strings.value_offsets();
     let data = strings.value_data();
     let start = offsets[0].as_usize();
@@ -154,7 +157,8 @@ fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: us
             let from = if row == 0 { 0 } else { ends[row - 1] };
             strings.is_null(row) || std::str::from_utf8(&all[from..ends[row]]).is_ok()
         });
-    valid.then(|| (all.to_vec(), ends))
+    // the array's own bytes, shared rather than copied: the vector keeps them alive
+    valid.then(|| (strings.values().slice_with_length(start, all.len()), ends))
 }
 
 #[cfg(test)]

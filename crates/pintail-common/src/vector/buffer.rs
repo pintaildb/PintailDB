@@ -118,6 +118,11 @@ impl StringBuffer {
         self.heap.adopt(bytes)
     }
 
+    /// Keeps `owner` alive with this buffer without copying its bytes ([`StringHeap::adopt_owner`]).
+    pub fn adopt_owner(&self, owner: crate::types::ByteOwner) -> *const u8 {
+        self.heap.adopt_owner(owner)
+    }
+
     /// Keeps `other` alive as long as this buffer, so strings pointing into it stay valid.
     pub(crate) fn add_reference(&self, other: &Arc<StringBuffer>) {
         // A buffer referencing itself would be a reference cycle (a leak).

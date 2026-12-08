@@ -18,7 +18,7 @@ pub use date_part::DatePart;
 pub use identifier::{set_keyword_check, sql_identifier};
 pub use interval::{Interval, IntervalParseError};
 pub use native::{ListEntry, NativeType};
-pub use string_t::{StringHeap, StringT};
+pub use string_t::{ByteOwner, StringHeap, StringT};
 pub use time::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SEC, NANOS_PER_DAY, NANOS_PER_MICRO, Time, TimeTz,
     time_error, time_ns_to_string,

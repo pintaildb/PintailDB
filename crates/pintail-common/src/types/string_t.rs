@@ -236,12 +236,17 @@ unsafe impl Send for Chunk {}
 // SAFETY: as for `Send`: shared access only reads bytes that are no longer written.
 unsafe impl Sync for Chunk {}
 
+/// What owns bytes a [`StringHeap`] keeps alive as they are ([`StringHeap::adopt_owner`]).
+pub type ByteOwner = Box<dyn AsRef<[u8]> + Send + Sync>;
+
 #[derive(Default)]
 struct Arena {
     chunks: Vec<Chunk>,
     used: usize,
     /// buffers of bytes the heap took as they are ([`StringHeap::adopt`])
     adopted: Vec<Vec<u8>>,
+    /// owners of bytes the heap keeps alive as they are, and how many bytes each holds ([`StringHeap::adopt_owner`])
+    owners: Vec<(ByteOwner, usize)>,
 }
 
 /// An append-only arena for string bytes (`StringHeap`). Bytes never move once added, so
@@ -314,10 +319,22 @@ impl StringHeap {
         ptr
     }
 
+    /// Keeps `owner` alive with the heap, without copying its bytes, and gives where they are: strings may point
+    /// into them while the heap is alive. For bytes another library made and shares, such as an Arrow buffer.
+    pub fn adopt_owner(&self, owner: ByteOwner) -> *const u8 {
+        // the bytes of an owner that is only read stay where they are when the owner moves
+        let bytes = (*owner).as_ref();
+        let (ptr, len) = (bytes.as_ptr(), bytes.len());
+        self.arena.lock().owners.push((owner, len));
+        ptr
+    }
+
     /// Bytes allocated so far, for memory accounting.
     pub fn allocated(&self) -> usize {
         let arena = self.arena.lock();
-        arena.chunks.iter().map(|c| c.len).sum::<usize>() + arena.adopted.iter().map(Vec::capacity).sum::<usize>()
+        arena.chunks.iter().map(|c| c.len).sum::<usize>()
+            + arena.adopted.iter().map(Vec::capacity).sum::<usize>()
+            + arena.owners.iter().map(|(_, len)| len).sum::<usize>()
     }
 }
 
