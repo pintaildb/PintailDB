@@ -56,7 +56,10 @@ pub(crate) fn new_error_data(kind: ErrorKind, message: &str) -> pintaildb_error_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_create_error_data(ty: pintaildb_error_type, message: *const c_char) -> pintaildb_error_data {
+pub unsafe extern "C" fn pintaildb_create_error_data(
+    ty: pintaildb_error_type,
+    message: *const c_char,
+) -> pintaildb_error_data {
     // SAFETY: C passes a NUL-terminated message.
     let message = unsafe { ffi::c_str(message) }.unwrap_or_default();
     new_error_data(error_type_from_c(ty), &String::from_utf8_lossy(message))

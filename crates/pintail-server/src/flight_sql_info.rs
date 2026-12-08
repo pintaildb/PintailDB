@@ -286,8 +286,9 @@ impl Engine {
                 .collect())
         };
         let keywords = names("SELECT DISTINCT upper(keyword_name) AS k FROM pintaildb_keywords() ORDER BY k")?;
-        let functions =
-            names("SELECT DISTINCT function_name FROM pintaildb_functions() WHERE function_type IN ('scalar', 'macro')")?;
+        let functions = names(
+            "SELECT DISTINCT function_name FROM pintaildb_functions() WHERE function_type IN ('scalar', 'macro')",
+        )?;
         let convert = conversions(&mut connection)?;
         Ok(Engine {
             keywords,

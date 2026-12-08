@@ -116,7 +116,10 @@ pub unsafe extern "C" fn pintaildb_data_chunk_get_column_count(chunk: pintaildb_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_data_chunk_get_vector(chunk: pintaildb_data_chunk, col_idx: idx_t) -> pintaildb_vector {
+pub unsafe extern "C" fn pintaildb_data_chunk_get_vector(
+    chunk: pintaildb_data_chunk,
+    col_idx: idx_t,
+) -> pintaildb_vector {
     // SAFETY: C passes a live chunk.
     let Some(chunk) = (unsafe { ffi::get_mut(chunk) }) else {
         return std::ptr::null_mut();
@@ -235,7 +238,11 @@ fn assign_string(vector: &mut Vector, index: usize, bytes: &[u8], check_utf8: bo
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_vector_assign_string_element(vector: pintaildb_vector, index: idx_t, text: *const c_char) {
+pub unsafe extern "C" fn pintaildb_vector_assign_string_element(
+    vector: pintaildb_vector,
+    index: idx_t,
+    text: *const c_char,
+) {
     // SAFETY: C passes a live vector and a NUL-terminated string.
     let (Some(vector), Some(bytes)) = (unsafe { ffi::get_mut(vector) }, unsafe { ffi::c_str(text) }) else {
         return;
@@ -309,7 +316,10 @@ pub unsafe extern "C" fn pintaildb_list_vector_set_size(vector: pintaildb_vector
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_list_vector_reserve(vector: pintaildb_vector, required_capacity: idx_t) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_list_vector_reserve(
+    vector: pintaildb_vector,
+    required_capacity: idx_t,
+) -> pintaildb_state {
     // SAFETY: C passes a live vector.
     match unsafe { ffi::get_mut(vector) } {
         Some(vector) if vector.physical_type() == PhysicalType::List => ffi::guard(PintailDBError, || {

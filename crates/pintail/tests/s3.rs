@@ -398,7 +398,8 @@ fn attaches_remote_database_files_read_only() {
     }
     let server = TestServer::start();
     server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
-    let cpp = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
+    let cpp =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
     server.put("bucket/db/cpp.db", std::fs::read(cpp).unwrap());
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
         key_id: "key".into(),
@@ -422,7 +423,9 @@ fn attaches_remote_database_files_read_only() {
     assert_eq!(text(&mut connection, "SELECT * FROM cpp.tbl"), "42");
 
     // a larger one: no mode given is read-only
-    connection.query("ATTACH 's3://bucket/db/big.pintaildb' AS big").unwrap();
+    connection
+        .query("ATTACH 's3://bucket/db/big.pintaildb' AS big")
+        .unwrap();
     assert_eq!(
         text(&mut connection, "SELECT sum(i) FROM big.t WHERE s LIKE '%7'"),
         "12500100000"
@@ -443,8 +446,11 @@ fn attaches_remote_database_files_read_only() {
 
     // read-write is the file system's refusal; a missing file is C++'s error
     assert!(
-        error(&mut connection, "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)")
-            .contains("Cannot open an HTTP file for both reading and writing")
+        error(
+            &mut connection,
+            "ATTACH 's3://bucket/db/big.pintaildb' AS rw (READ_WRITE)"
+        )
+        .contains("Cannot open an HTTP file for both reading and writing")
     );
     assert_eq!(
         error(&mut connection, "ATTACH 's3://bucket/db/none.pintaildb' AS none"),

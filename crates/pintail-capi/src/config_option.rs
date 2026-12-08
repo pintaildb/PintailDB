@@ -71,7 +71,10 @@ pub unsafe extern "C" fn pintaildb_config_option_set_type(option: pintaildb_conf
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_config_option_set_default_value(option: pintaildb_config_option, value: pintaildb_value) {
+pub unsafe extern "C" fn pintaildb_config_option_set_default_value(
+    option: pintaildb_config_option,
+    value: pintaildb_value,
+) {
     // SAFETY: C passes a live option and a live value.
     let (Some(option), Some(value)) = (unsafe { option_mut(option) }, unsafe {
         ffi::get::<_pintaildb_value>(value)

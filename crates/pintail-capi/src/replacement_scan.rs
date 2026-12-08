@@ -129,7 +129,10 @@ pub unsafe extern "C" fn pintaildb_replacement_scan_add_parameter(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_replacement_scan_set_error(info: pintaildb_replacement_scan_info, error: *const c_char) {
+pub unsafe extern "C" fn pintaildb_replacement_scan_set_error(
+    info: pintaildb_replacement_scan_info,
+    error: *const c_char,
+) {
     // SAFETY: C passes the info of the callback that runs now, or none.
     let Some(info) = (unsafe { ffi::get_mut(info) }) else {
         return;

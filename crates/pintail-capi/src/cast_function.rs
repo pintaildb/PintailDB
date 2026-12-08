@@ -103,7 +103,10 @@ pub extern "C" fn pintaildb_create_cast_function() -> pintaildb_cast_function {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_cast_function_set_source_type(cast: pintaildb_cast_function, ty: pintaildb_logical_type) {
+pub unsafe extern "C" fn pintaildb_cast_function_set_source_type(
+    cast: pintaildb_cast_function,
+    ty: pintaildb_logical_type,
+) {
     // SAFETY: C passes a live cast function and a live logical type.
     if let (Some(cast), Some(ty)) = (unsafe { cast_mut(cast) }, unsafe { logical_type(ty) }) {
         cast.source = Some(ty.clone());
@@ -111,7 +114,10 @@ pub unsafe extern "C" fn pintaildb_cast_function_set_source_type(cast: pintaildb
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_cast_function_set_target_type(cast: pintaildb_cast_function, ty: pintaildb_logical_type) {
+pub unsafe extern "C" fn pintaildb_cast_function_set_target_type(
+    cast: pintaildb_cast_function,
+    ty: pintaildb_logical_type,
+) {
     // SAFETY: C passes a live cast function and a live logical type.
     if let (Some(cast), Some(ty)) = (unsafe { cast_mut(cast) }, unsafe { logical_type(ty) }) {
         cast.target = Some(ty.clone());
@@ -194,7 +200,9 @@ pub unsafe extern "C" fn pintaildb_cast_function_set_extra_info(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_cast_function_get_extra_info(info: pintaildb_function_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_cast_function_get_extra_info(
+    info: pintaildb_function_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the cast that runs.
     unsafe { cast_info(info) }.map_or(std::ptr::null_mut(), |info| info.extra.0)
 }

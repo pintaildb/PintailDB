@@ -122,9 +122,12 @@ impl CFileHandle {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_client_context_get_file_system(context: pintaildb_client_context) -> pintaildb_file_system {
+pub unsafe extern "C" fn pintaildb_client_context_get_file_system(
+    context: pintaildb_client_context,
+) -> pintaildb_file_system {
     // SAFETY: C passes a live client context.
-    let Some(ClientContextWrapper { connection_id }) = (unsafe { ffi::get::<_pintaildb_client_context>(context) }) else {
+    let Some(ClientContextWrapper { connection_id }) = (unsafe { ffi::get::<_pintaildb_client_context>(context) })
+    else {
         return std::ptr::null_mut();
     };
     // the connection's opener, unless a query runs on it (whose callback asks): then that of its statement
@@ -254,7 +257,11 @@ pub unsafe extern "C" fn pintaildb_file_handle_error_data(file: pintaildb_file_h
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_file_handle_read(file: pintaildb_file_handle, buffer: *mut c_void, size: i64) -> i64 {
+pub unsafe extern "C" fn pintaildb_file_handle_read(
+    file: pintaildb_file_handle,
+    buffer: *mut c_void,
+    size: i64,
+) -> i64 {
     if buffer.is_null() || size < 0 {
         return -1;
     }
@@ -273,7 +280,11 @@ pub unsafe extern "C" fn pintaildb_file_handle_read(file: pintaildb_file_handle,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_file_handle_write(file: pintaildb_file_handle, buffer: *const c_void, size: i64) -> i64 {
+pub unsafe extern "C" fn pintaildb_file_handle_write(
+    file: pintaildb_file_handle,
+    buffer: *const c_void,
+    size: i64,
+) -> i64 {
     if buffer.is_null() || size < 0 {
         return -1;
     }

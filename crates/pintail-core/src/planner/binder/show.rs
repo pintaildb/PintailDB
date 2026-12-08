@@ -784,7 +784,8 @@ impl Binder<'_> {
         match name.name.as_str() {
             // `PragmaShowDatabases`
             "\"databases\"" => {
-                let select = "SELECT database_name FROM pintaildb_databases() WHERE NOT internal ORDER BY database_name";
+                let select =
+                    "SELECT database_name FROM pintaildb_databases() WHERE NOT internal ORDER BY database_name";
                 let select = parse_select(select, "Expected a single SELECT statement")?;
                 self.bind_rewritten(&select, table_ref, "__show_select")
             }
@@ -800,7 +801,10 @@ impl Binder<'_> {
             "__show_tables_expanded" => self.show_all_tables(table_ref),
             // `PragmaShowVariables`
             "\"variables\"" => {
-                let select = parse_select("SELECT * FROM pintaildb_variables()", "Expected a single SELECT statement")?;
+                let select = parse_select(
+                    "SELECT * FROM pintaildb_variables()",
+                    "Expected a single SELECT statement",
+                )?;
                 self.bind_rewritten(&select, table_ref, "__show_select")
             }
             _ => {
