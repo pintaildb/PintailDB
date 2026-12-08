@@ -440,8 +440,12 @@ What spills:
   not kept. A morsel's rows stay a segment of their own rather than joining the ones before, which would copy them.
   The files go away with the result. GEOMETRY and VARIANT don't spill, and keep the 2 GiB cap. The shell keeps the
   last result for `.last` and `_` without copying it, and leaves its rows in memory to the exit to free.
-  `SELECT * FROM 'lineitem.parquet'` of TPC-H SF10 (60 million rows) runs in about 8.5 s with the default limit, as
-  The C++ baseline 2.0.1 does in 4.5 s (both about 12 GB), and in about 9 s with `memory_limit='2GB'` (1.9 GB).
+  A flat chunk is kept as it is (`append_shared`), its strings in the buffers the scan made, as C++ takes over a
+  scan's blocks, and is counted with every string byte those buffers hold; other chunks are copied. A Parquet
+  string column keeps Arrow's buffer rather than a copy of it (`Vector::set_strs_shared`).
+  `SELECT * FROM 'lineitem.parquet'` of TPC-H SF10 (60 million rows) takes about 11.5 s of CPU with the default
+  limit, as the C++ baseline 2.0.1 takes 7.2 s (both about 12 GB); most of the rest is Parquet decoding in parquet-rs, where
+  dictionary columns are expanded row by row (the C++ baseline keeps them as dictionary vectors).
 
 `examples/out_of_core.rs` sorts and groups 10 million rows with and without `memory_limit='100MB'`: the answers are
 the same, and the time is 0.7x to 1.4x. The process takes about 1.5 GB for a sort that takes 2.2 GB without the limit,

@@ -398,3 +398,18 @@ fn short_strings_are_written_inlined_or_into_the_buffer() {
     }
     assert!(!format.is_valid(lengths.len()));
 }
+
+/// Strings in bytes another owner holds, kept alive by the vector and by what shares it, short and long ones.
+#[test]
+fn shared_string_bytes_outlive_their_first_owner() {
+    let bytes: Vec<u8> = b"shortthis string is longer than twelve bytesx".to_vec();
+    let ends = [5, 44, 44, 45];
+    let mut vector = Vector::new(LogicalType::VARCHAR, ends.len());
+    vector.set_strs_shared(Box::new(bytes), &ends);
+    let copy = vector.clone();
+    drop(vector);
+    let values: Vec<String> = (0..ends.len())
+        .map(|row| copy.get_value(row).try_to_string().unwrap())
+        .collect();
+    assert_eq!(values, ["short", "this string is longer than twelve bytes", "", "x"]);
+}
