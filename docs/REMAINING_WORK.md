@@ -1176,6 +1176,29 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
     where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
     "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
+- [x] 51b. avro (phase 379): `pintail-avro`, compiled in behind the default `avro` feature of `pintail-main`.
+  `read_avro(path or list, ...)` with the multi-file options (globs, lists of paths or of file structs, `filename`,
+  `union_by_name`, hive partitions), `read_single_avro_file`, `avro_metadata`, COPY TO avro (`CODEC` null, deflate,
+  snappy, zstandard or bzip2, `ROOT_NAME`, `FIELD_IDS`, `METADATA`, `SANITIZE_FIELD_NAMES`) and COPY FROM avro, and a
+  replacement scan for `*.avro`. The crate reads and writes the container format itself (the extension uses
+  avro-c), decodes straight into typed vectors, and writes the schema text as avro-c re-serializes it. `AvroReader` reads one file chunk by chunk from Rust (for
+  the iceberg manifests). Engine changes: a COPY without FORMAT takes a copy function an extension registered from
+  the file's extension, as `ExtractFormat` does (`planner/binder/user_functions.rs`), and `reader_hive_columns`
+  gives extensions the hive partitions of their files (`planner/binder/copy.rs`). Of the 30 upstream test files,
+  26 pass, `write_failure.test` needs Linux (`/dev/full`), and 3 fail on what is listed below. Against the C++
+  baseline 2.0.1 with the extension loaded, DESCRIBE, the rows and `count(*)` of all 50 test files are the same
+  (the two TIMESTAMPTZ files in UTC: 2.0.1 shows them in the local time zone through ICU), and so are the errors
+  of 13 failing calls. Left:
+  - [ ] `RETURN_STATS` and `PARTITION_BY` for copy functions an extension registers (`execution/user_copy.rs`):
+    `written_statistics.test`, `block_boundary.test:35`
+  - [ ] `read_avro`'s `hive_types`, `schema` and `column_statistics` are refused as not implemented
+  - [ ] a table function's error has no `LINE 1:` position under it, as the C++ baseline's has
+  - [ ] the `*.avro` replacement scan is ours: the C++ baseline's extension registers none, so there
+    `FROM 'x.avro'` fails
+  - [ ] `sanitize_field_names.test:88`: the extension expects `SANITIZE_FIELD_NAMES NULL` to reach it; the C++
+    baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
+  - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
+    `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
 
 ## After v1: the C++ scheduler
 

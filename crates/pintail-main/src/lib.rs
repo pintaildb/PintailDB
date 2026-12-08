@@ -490,7 +490,8 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
 
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
 /// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
-/// encodings, for the CSV reader), and with the `inet` feature the INET type and its functions.
+/// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, and with the `avro`
+/// feature `read_avro`.
 fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
@@ -501,15 +502,20 @@ fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     pintail_encodings::register(&functions).expect("a new database has no pintaildb_encodings yet");
     #[cfg(feature = "inet")]
     pintail_inet::register(&functions).expect("a new database has no INET yet");
+    #[cfg(feature = "avro")]
+    pintail_avro::register(&functions).expect("a new database has no read_avro yet");
     Arc::new(functions)
 }
 
-/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx";
+/// with `avro`, one ending in ".avro".
 fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
     #[allow(unused_mut)]
     let mut scans = pintail_core::planner::binder::ReplacementScans::default();
     #[cfg(feature = "excel")]
     scans.0.push(pintail_excel::replacement_scan());
+    #[cfg(feature = "avro")]
+    scans.0.push(pintail_avro::replacement_scan());
     scans
 }
 
@@ -7134,6 +7140,7 @@ impl ClientContext {
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
                     .chain(cfg!(feature = "inet").then_some(&"inet"))
+                    .chain(cfg!(feature = "avro").then_some(&"avro"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());

@@ -8,6 +8,7 @@ mod alter_fields;
 mod autocomplete;
 mod copy;
 pub(crate) use copy::can_we_cast_it;
+pub use copy::reader_hive_columns;
 mod create_index;
 mod expression;
 mod external_resources;
