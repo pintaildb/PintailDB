@@ -605,6 +605,71 @@ fn word_type(physical: PhysicalType) -> bool {
     )
 }
 
+/// Whether `contains` has the key of each of the first `count` rows of `vector`, a column of [`KeyKind::Word`]s, and
+/// the rows whose key is NULL.
+fn found_words(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) -> (Vec<bool>, Vec<u32>) {
+    let format = vector.to_unified(count);
+    let mut found = vec![false; count];
+    let mut nulls = Vec::new();
+    macro_rules! found {
+        ($t:ty) => {{
+            let data = format.data::<$t>();
+            let all_valid = format.validity.all_valid();
+            match format.sel.indices() {
+                Some(indices) if all_valid => {
+                    for (found, &index) in found.iter_mut().zip(&indices[..count]) {
+                        *found = contains(data[index as usize] as u64);
+                    }
+                }
+                None if all_valid && format.sel.is_identity() => {
+                    for (found, &value) in found.iter_mut().zip(&data[..count]) {
+                        *found = contains(value as u64);
+                    }
+                }
+                _ => {
+                    for (row, found) in found.iter_mut().enumerate() {
+                        let index = format.sel.get(row);
+                        if format.validity.is_valid(index) {
+                            *found = contains(data[index] as u64);
+                        } else {
+                            nulls.push(row as u32);
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    match vector.physical_type() {
+        PhysicalType::Bool => found!(bool),
+        PhysicalType::Int8 => found!(i8),
+        PhysicalType::Int16 => found!(i16),
+        PhysicalType::Int32 => found!(i32),
+        PhysicalType::Int64 => found!(i64),
+        PhysicalType::UInt8 => found!(u8),
+        PhysicalType::UInt16 => found!(u16),
+        PhysicalType::UInt32 => found!(u32),
+        PhysicalType::UInt64 => found!(u64),
+        other => unreachable!("{other} keys are not words"),
+    }
+    (found, nulls)
+}
+
+/// [`found_words`] of a column of [`KeyKind::String`]s, by the word of each string of up to 7 bytes
+/// ([`pack_short_string`]): a longer one is no key that `contains` has.
+fn found_strings(vector: &Vector, count: usize, contains: impl Fn(u64) -> bool) -> (Vec<bool>, Vec<u32>) {
+    let format = vector.to_unified(count);
+    let mut found = vec![false; count];
+    let mut nulls = Vec::new();
+    for (row, found) in found.iter_mut().enumerate() {
+        if format.is_valid(row) {
+            *found = pack_short_string(format.str_at(row)).is_some_and(&contains);
+        } else {
+            nulls.push(row as u32);
+        }
+    }
+    (found, nulls)
+}
+
 /// The [`JoinKey::Word`] of each row of `vector`, or `None` for a NULL.
 fn word_keys_of(vector: &Vector, count: usize) -> Vec<Option<JoinKey>> {
     words_of(vector, count)
@@ -1074,6 +1139,9 @@ struct FinishedBuild {
     mark_keys: OnceLock<(DataChunk, bool)>,
     /// of integer keys close together, the group of each key by its value, which a probe key finds without a hash
     dense: Option<DenseKeys>,
+    /// of at most [`FEW_KEYS`] keys, all [`JoinKey::Word`]s (integers or short strings), those words in order, which a
+    /// probe key is compared with rather than hashed
+    few: Option<Vec<u64>>,
     /// of each VARCHAR column of `data`, the hashes of its rows, which the rows it gives share
     hashes: Vec<Option<Arc<DictionaryHashes>>>,
 }
@@ -1085,6 +1153,24 @@ struct DenseKeys {
     min: i64,
     /// per value from `min` on, its partition (the top [`DENSE_PARTITION_BITS`]) and group plus one, or 0
     slots: Vec<u32>,
+}
+
+/// The most distinct keys of a build that [`FinishedBuild::few`] holds.
+const FEW_KEYS: usize = 16;
+
+/// The distinct keys of `partitions` in order, when there are at most [`FEW_KEYS`] and all are [`JoinKey::Word`]s.
+fn few_words(partitions: &[Partition]) -> Option<Vec<u64>> {
+    let mut words = Vec::new();
+    for partition in partitions {
+        let keys = partition.keys.words()?;
+        if words.len() + keys.len() > FEW_KEYS {
+            return None;
+        }
+        words.extend_from_slice(keys);
+    }
+    words.sort_unstable();
+    words.dedup();
+    (!words.is_empty()).then_some(words)
 }
 
 /// The most values a [`DenseKeys`] spans, whatever the keys (4 bytes each).
@@ -1179,55 +1265,6 @@ impl DenseKeys {
     fn contains(&self, word: u64) -> bool {
         let at = (word as i64).wrapping_sub(self.min) as u64;
         self.slots.get(at as usize).is_some_and(|&slot| slot != 0)
-    }
-
-    /// Whether a build row has the key of each of the first `count` rows of `vector`, a column of
-    /// [`KeyKind::Word`]s, and the rows whose key is NULL.
-    fn found(&self, vector: &Vector, count: usize) -> (Vec<bool>, Vec<u32>) {
-        let format = vector.to_unified(count);
-        let mut found = vec![false; count];
-        let mut nulls = Vec::new();
-        macro_rules! found {
-            ($t:ty) => {{
-                let data = format.data::<$t>();
-                let all_valid = format.validity.all_valid();
-                match format.sel.indices() {
-                    Some(indices) if all_valid => {
-                        for (found, &index) in found.iter_mut().zip(&indices[..count]) {
-                            *found = self.contains(data[index as usize] as u64);
-                        }
-                    }
-                    None if all_valid && format.sel.is_identity() => {
-                        for (found, &value) in found.iter_mut().zip(&data[..count]) {
-                            *found = self.contains(value as u64);
-                        }
-                    }
-                    _ => {
-                        for (row, found) in found.iter_mut().enumerate() {
-                            let index = format.sel.get(row);
-                            if format.validity.is_valid(index) {
-                                *found = self.contains(data[index] as u64);
-                            } else {
-                                nulls.push(row as u32);
-                            }
-                        }
-                    }
-                }
-            }};
-        }
-        match vector.physical_type() {
-            PhysicalType::Bool => found!(bool),
-            PhysicalType::Int8 => found!(i8),
-            PhysicalType::Int16 => found!(i16),
-            PhysicalType::Int32 => found!(i32),
-            PhysicalType::Int64 => found!(i64),
-            PhysicalType::UInt8 => found!(u8),
-            PhysicalType::UInt16 => found!(u16),
-            PhysicalType::UInt32 => found!(u32),
-            PhysicalType::UInt64 => found!(u64),
-            other => unreachable!("{other} keys are not words"),
-        }
-        (found, nulls)
     }
 
     #[inline]
@@ -1924,6 +1961,7 @@ impl PhysicalJoin {
             }
         };
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
+        let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
         let hashes = data
             .columns()
@@ -1947,6 +1985,7 @@ impl PhysicalJoin {
             range: None,
             mark_keys: OnceLock::new(),
             dense,
+            few,
         }
     }
 
@@ -2110,20 +2149,28 @@ impl PhysicalJoin {
             probe: slot,
             input: kept,
         } = state;
-        // a join that only tells which rows found a match, on one integer key whose build keys are in an array: the
-        // rows look their keys up there, with no key or group of each kept
+        // a join that only tells which rows found a match, on one integer or short string key whose build keys are in
+        // an array or are few: the rows look their keys up there, with no key or group of each kept
+        let kind = key_kind(&self.conditions);
         if slot.is_none()
             && kept.is_none()
             && matches!(self.join_type, JoinType::Mark | JoinType::Semi | JoinType::Anti)
             && self.predicate.is_none()
             && build.range.is_none()
-            && key_kind(&self.conditions) == KeyKind::Word
+            && matches!(kind, KeyKind::Word | KeyKind::String)
+            && (build.dense.is_some() || build.few.is_some())
             && !(defer && build.spilled.iter().any(|&spilled| spilled))
             && !self.refines_marks(build)
-            && let Some(dense) = &build.dense
         {
             let count = input.len();
-            let (found, null_keys) = dense.found(&execute(&self.conditions[0].left, input)?, count);
+            let keys = execute(&self.conditions[0].left, input)?;
+            let (found, null_keys) = match (&build.dense, &build.few, kind) {
+                (Some(dense), _, KeyKind::Word) => found_words(&keys, count, |word| dense.contains(word)),
+                (Some(dense), _, _) => found_strings(&keys, count, |word| dense.contains(word)),
+                (None, Some(few), KeyKind::Word) => found_words(&keys, count, |word| few.contains(&word)),
+                (None, Some(few), _) => found_strings(&keys, count, |word| few.contains(&word)),
+                (None, None, _) => unreachable!("a dense or a few keys"),
+            };
             let result = match self.join_type {
                 JoinType::Mark => {
                     let mut mark = Vector::new(LogicalType::BOOLEAN, count.max(1));
