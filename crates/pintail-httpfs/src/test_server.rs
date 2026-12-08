@@ -68,6 +68,17 @@ pub struct Behaviour {
     pub bulk_deletes: Mutex<Vec<usize>>,
     /// a bulk delete answers this key (`/bucket/key`) with an `<Error>`, and leaves it
     pub refuse_delete: Mutex<Option<String>>,
+    /// a `Cache-Control` header for the answers to HEAD and GET of files
+    pub cache_control: Mutex<Option<String>>,
+    /// the ETags of files by path (`/name`), `"v1"` where none is set
+    pub etags: Mutex<HashMap<String, String>>,
+    /// `If-Match` is not checked (the answer has the file's ETag, whatever was asked)
+    pub ignore_if_match: AtomicBool,
+    /// the next this many requests get S3's 400 `RequestTimeout`
+    pub time_out_next: AtomicUsize,
+    /// the next this many completions of multipart uploads get a 200 with an `InternalError` document, and complete
+    /// nothing
+    pub fail_completions: AtomicUsize,
 }
 
 /// A running server; it stops with the process.
@@ -154,14 +165,32 @@ impl TestServer {
             } else {
                 self.behaviour.gets.fetch_add(1, Ordering::SeqCst);
             }
+            let taken = |count: &AtomicUsize| {
+                count
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            };
+            let completion = method == "POST" && path.contains("uploadId=");
             let response = match self.check_signature(&method, &path, &headers, &body) {
                 Some(refusal) => refusal,
+                None if taken(&self.behaviour.time_out_next) => {
+                    Self::s3_error("400 Bad Request", "RequestTimeout", "", "")
+                }
+                None if completion && taken(&self.behaviour.fail_completions) => {
+                    Self::s3_error("200 OK", "InternalError", "", "")
+                }
                 None => match (method.as_str(), path.split_once('?')) {
                     ("GET", Some((bucket, query))) if query.split('&').any(|p| p == "list-type=2") => {
                         self.list(bucket, query)
                     }
                     ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, &headers, body),
-                    _ => self.answer(head, &percent_decode(&path), range),
+                    _ => {
+                        let if_match = headers
+                            .iter()
+                            .find(|(name, _)| name == "if-match")
+                            .map(|(_, value)| value.clone());
+                        self.answer(head, &percent_decode(&path), range, if_match.as_deref())
+                    }
                 },
             };
             if stream.write_all(&response).is_err() {
@@ -289,7 +318,8 @@ impl TestServer {
         );
         for (key, size) in &keys[start.min(end)..end] {
             body += &format!(
-                "<Contents><Key>{}</Key><Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>",
+                "<Contents><Key>{}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified><Size>{size}</Size>\
+                 <ETag>&quot;v1&quot;</ETag></Contents>",
                 key.replace(' ', "%20")
             );
         }
@@ -489,7 +519,7 @@ impl TestServer {
         response
     }
 
-    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>) -> Vec<u8> {
+    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, if_match: Option<&str>) -> Vec<u8> {
         let b = &self.behaviour;
         let status_only = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
         if b.fail_next
@@ -505,7 +535,24 @@ impl TestServer {
         let Some(data) = files.get(path) else {
             return status_only("404 Not Found");
         };
-        let common = "ETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n";
+        let etag = b
+            .etags
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| "\"v1\"".to_string());
+        if let Some(wanted) = if_match
+            && wanted != etag
+            && !b.ignore_if_match.load(Ordering::SeqCst)
+        {
+            return status_only("412 Precondition Failed");
+        }
+        let mut common =
+            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
+        if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
+            common += &format!("Cache-Control: {cache_control}\r\n");
+        }
         let (status, body, extra) = match range {
             Some((start, end)) if !b.ignore_ranges.load(Ordering::SeqCst) && start < data.len() => {
                 let end = end.min(data.len() - 1);

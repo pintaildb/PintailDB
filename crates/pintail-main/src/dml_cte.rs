@@ -147,7 +147,13 @@ impl ClientContext {
         for (name, cte) in ctes {
             let statement = body_statement(&cte.query);
             let result = trigger_scope::with_scope(Some(scope_with(&tables)), || self.run_statement(&statement))?;
-            tables.push(table_of(name, cte, result.names, result.types, result.collection));
+            tables.push(table_of(
+                name,
+                cte,
+                result.names,
+                result.types,
+                result.collection.into_memory()?,
+            ));
         }
         let before = std::mem::replace(&mut self.after_dml_ctes, true);
         let result = trigger_scope::with_scope(Some(scope_with(&tables)), || self.run_statement(rest));

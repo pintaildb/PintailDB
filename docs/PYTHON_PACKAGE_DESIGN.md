@@ -269,7 +269,7 @@ Each phase is its own branch, with the next free phase number.
 2. **Name on PyPI.** `pintaildb` (import `pintail`). Checked 2026-12-06: `pintaildb` is free. The import name
    `pintail` is also the module of an unrelated PyPI package (`pintail` 0.6, a Mallard documentation site
    builder), so the two can't be installed together; the user guide says so. To publish:
-   - On pypi.org, add a pending trusted publisher for `pintaildb`: repository `jmishra01/duckrs`, workflow
+   - On pypi.org, add a pending trusted publisher for `pintaildb`: repository `pintaildb/PintailDB`, workflow
      `python.yml`, environment `pypi`.
    - Make the `pypi` environment in the GitHub repository's settings, with required reviewers if a person
      should approve each upload.

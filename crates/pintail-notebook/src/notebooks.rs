@@ -48,6 +48,10 @@ pub struct Cell {
     /// an input cell's kind (text, number, date, ...), whose value is `source`: the page's to read, kept as written
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Map<String, serde_json::Value>>,
+    /// a run cell's values for the inputs of the notebook it runs, by name (a value `$name` is the value of this
+    /// notebook's input `name`); the rest keep the values saved there. Left out when it gives none
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub args: std::collections::BTreeMap<String, String>,
 }
 
 /// The parts of a cell folded away: its source, its output (a SQL cell's result).
@@ -72,6 +76,8 @@ pub enum CellKind {
     Markdown,
     /// a value SQL cells read as `$name`
     Input,
+    /// runs another notebook of the folder, whose path is its source ([`crate::chain`])
+    Run,
 }
 
 #[derive(Serialize, Debug)]
@@ -435,6 +441,7 @@ mod tests {
                 view: None,
                 name: None,
                 input: None,
+                args: Default::default(),
             }],
         }
     }

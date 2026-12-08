@@ -84,10 +84,16 @@ impl ColumnDataCollection {
             last.set_len(filled + n);
             done = n;
         }
-        // the rest is cut into chunks that share the values of `chunk` where they can
+        // the rest is cut into chunks that share the values of `chunk` where they can; a chunk that fits as it is
+        // is taken whole, as a clone that shares its vectors (writes to them copy first), without the copy of its
+        // fixed-size values a range makes
         while done < chunk.len() {
             let n = (chunk.len() - done).min(STANDARD_VECTOR_SIZE);
-            self.chunks.push(chunk.range(done, n));
+            if done == 0 && n == chunk.len() {
+                self.chunks.push(chunk.clone());
+            } else {
+                self.chunks.push(chunk.range(done, n));
+            }
             done += n;
         }
         self.count += chunk.len();
@@ -166,6 +172,19 @@ impl ColumnDataCollection {
     /// The chunk at `index` (`FetchChunk`).
     pub fn chunk(&self, index: usize) -> &DataChunk {
         &self.chunks[index]
+    }
+
+    /// Makes every vector of every chunk flat, for readers of the values of flat vectors: [`Self::append_shared`]
+    /// keeps the vectors it is given, dictionaries too.
+    pub fn flatten(&mut self) {
+        for chunk in &mut self.chunks {
+            let count = chunk.len();
+            for column in chunk.columns_mut() {
+                if column.vector_type() != crate::vector::VectorType::Flat {
+                    column.flatten(count);
+                }
+            }
+        }
     }
 
     /// The chunks in order (`Chunks()`).

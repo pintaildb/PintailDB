@@ -126,8 +126,8 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
     }
     if let K::MaterializedCte { table_index, .. } = &op.kind {
         let cte_index = *table_index;
-        // the output is what the query after the CTE gives
-        visit(&mut op.children[1], true, used);
+        // the output is what the query after the CTE gives, read as the CTE is
+        visit(&mut op.children[1], by_position, used);
         // `CTERefPruner`: the columns of the definition that a scan of it reads
         let mut read = HashSet::new();
         let mut seen = true;

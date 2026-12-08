@@ -11,6 +11,8 @@
 
 use super::constraints;
 use super::expression_executor::{execute, select};
+use super::result_collection::{Gatherer, ResultCollection};
+use super::temporary::OperatorMemory;
 use super::upsert::upsert;
 use super::zone_map::groups_to_scan;
 use crate::catalog::{
@@ -5852,7 +5854,7 @@ impl PhysicalAggregate {
             // (`GetCapacityForCount(partition.data->Count())`)
             let total: usize = parts.iter().map(|part| part.hashes.len()).sum();
             let mut table = GroupTable::new(types.clone())?;
-            table.reserve(total);
+            table.reserve(total)?;
             merged.table = Some(table);
             merged.states.iter_mut().for_each(|states| states.reserve(total));
             // the values of the groups in the order of their ids, as the parts had them: the table has them for
@@ -7033,13 +7035,17 @@ impl PhysicalOperator for PhysicalCreateTable {
 /// of the morsels, which is the order one thread would have given them.
 #[derive(Debug)]
 pub struct PhysicalResultCollector {
-    /// what its rows take of the memory limit
+    /// what its rows take of the memory limit, for rows that can't go to a temporary file
     pub buffered: Buffered,
+    /// what its rows in memory take of the query's memory; `None` for rows that can't go to a temporary file
+    /// (GEOMETRY, VARIANT), which stay in memory, up to 2 GiB
+    memory: Option<OperatorMemory>,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub result: Mutex<ColumnDataCollection>,
+    /// the rows of the serial sink
+    gathered: Mutex<Gathered>,
     /// the rows of each morsel, from threads
-    batches: Mutex<Vec<(usize, ColumnDataCollection)>>,
+    batches: Mutex<Vec<(usize, ResultCollection)>>,
     /// how many rows threads gathered
     parallel_rows: AtomicUsize,
     /// where the rows go instead of `result`, for a streaming result (`PhysicalBufferedCollector`)
@@ -7048,6 +7054,30 @@ pub struct PhysicalResultCollector {
 
 /// The rows of each morsel a thread gathered, in the order it gathered them.
 type LocalBatches = Vec<(usize, ColumnDataCollection)>;
+
+/// What a thread (or the serial sink) of a collector gathered: in memory only, or in memory and in a temporary file.
+#[derive(Debug)]
+enum Gathered {
+    Memory(LocalBatches),
+    Spilling(Gatherer),
+}
+
+impl Gathered {
+    fn new(spills: bool) -> Self {
+        if spills {
+            Gathered::Spilling(Gatherer::default())
+        } else {
+            Gathered::Memory(LocalBatches::new())
+        }
+    }
+
+    fn finish(self, types: &[LogicalType]) -> Result<Vec<(usize, ResultCollection)>> {
+        match self {
+            Gathered::Memory(batches) => Ok(batches.into_iter().map(|(batch, rows)| (batch, rows.into())).collect()),
+            Gathered::Spilling(gatherer) => gatherer.finish(types),
+        }
+    }
+}
 
 /// The reader of a streaming result, and the morsels threads finished ahead of those before them, which wait until
 /// those are sent so that the reader gets the rows in the order one thread would have given them
@@ -7087,9 +7117,11 @@ impl StreamTarget {
 impl PhysicalResultCollector {
     pub fn new(child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
+        let spills = crate::storage::log_writer::can_serialize(&types);
         Self {
             buffered: Buffered::new(MemoryTag::ColumnData),
-            result: Mutex::new(ColumnDataCollection::new(types.clone())),
+            memory: spills.then(|| OperatorMemory::new(MemoryTag::ColumnData)),
+            gathered: Mutex::new(Gathered::new(spills)),
             types,
             children: vec![child],
             batches: Mutex::default(),
@@ -7115,6 +7147,41 @@ impl PhysicalResultCollector {
     pub fn is_streaming(&self) -> bool {
         self.stream.is_some()
     }
+
+    /// The rows it gathered, once the plan ran: in memory, and in temporary files past what the memory limit let it
+    /// keep there.
+    pub fn take_result(&self) -> Result<ResultCollection> {
+        let mut result = ResultCollection::new(self.types.clone());
+        let gathered = std::mem::replace(&mut *self.gathered.lock(), Gathered::new(self.memory.is_some()));
+        for (_, rows) in gathered.finish(&self.types)? {
+            result.combine(rows);
+        }
+        let mut batches = std::mem::take(&mut *self.batches.lock());
+        batches.sort_by_key(|(batch, _)| *batch);
+        for (_, rows) in batches {
+            result.combine(rows);
+        }
+        Ok(result)
+    }
+
+    /// Adds the rows of `chunk`, of morsel `batch`, to `gathered`.
+    fn gather(&self, gathered: &mut Gathered, batch: usize, chunk: &DataChunk) -> Result<()> {
+        match gathered {
+            Gathered::Spilling(gatherer) => {
+                let memory = self.memory.as_ref().expect("a spilling collector has its memory");
+                gatherer.append(batch, chunk, memory)
+            }
+            Gathered::Memory(local) => {
+                if local.last().is_none_or(|(last, _)| *last != batch) {
+                    local.push((batch, ColumnDataCollection::new(self.types.clone())));
+                }
+                self.buffered.add_chunk(chunk);
+                local.last_mut().expect("just pushed").1.append(chunk);
+                let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+                check_buffered_rows(&self.types, rows)
+            }
+        }
+    }
 }
 
 impl PhysicalOperator for PhysicalResultCollector {
@@ -7134,10 +7201,8 @@ impl PhysicalOperator for PhysicalResultCollector {
         if let Some(stream) = &self.stream {
             return stream.send(flat_copy(chunk));
         }
-        self.buffered.add_chunk(chunk);
-        let mut result = self.result.lock();
-        result.append(chunk);
-        check_buffered(&result)
+        let mut gathered = self.gathered.lock();
+        self.gather(&mut gathered, 0, chunk)
     }
     fn parallel_sink(&self) -> bool {
         true
@@ -7146,7 +7211,7 @@ impl PhysicalOperator for PhysicalResultCollector {
         if self.stream.is_some() {
             return Box::new(Vec::<DataChunk>::new());
         }
-        Box::new(LocalBatches::new())
+        Box::new(Gathered::new(self.memory.is_some()))
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
         if self.stream.is_some() {
@@ -7157,14 +7222,8 @@ impl PhysicalOperator for PhysicalResultCollector {
             }
             return Ok(());
         }
-        let local: &mut LocalBatches = local.downcast_mut().expect("collector local state");
-        if local.last().is_none_or(|(last, _)| *last != batch) {
-            local.push((batch, ColumnDataCollection::new(self.types.clone())));
-        }
-        self.buffered.add_chunk(chunk);
-        local.last_mut().expect("just pushed").1.append(chunk);
-        let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
-        check_buffered_rows(&self.types, rows)
+        let local: &mut Gathered = local.downcast_mut().expect("collector local state");
+        self.gather(local, batch, chunk)
     }
     fn batch_done_local(&self, local: &mut LocalSinkState, batch: usize) -> Result<()> {
         let Some(stream) = &self.stream else {
@@ -7181,8 +7240,9 @@ impl PhysicalOperator for PhysicalResultCollector {
             // `batch_done_local` sent or queued every morsel the thread finished
             return Ok(());
         }
-        let local = *local.downcast::<LocalBatches>().expect("collector local state");
-        self.batches.lock().extend(local);
+        let local = *local.downcast::<Gathered>().expect("collector local state");
+        let batches = local.finish(&self.types)?;
+        self.batches.lock().extend(batches);
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
@@ -7194,12 +7254,7 @@ impl PhysicalOperator for PhysicalResultCollector {
             }
             return Ok(());
         }
-        let mut batches = std::mem::take(&mut *self.batches.lock());
-        batches.sort_by_key(|(batch, _)| *batch);
-        let mut result = self.result.lock();
-        for (_, rows) in batches {
-            result.combine(rows);
-        }
+        // the rows are taken with `take_result`, once the plan ran
         Ok(())
     }
 }

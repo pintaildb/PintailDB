@@ -431,6 +431,28 @@ What spills:
   whole build side, files included, has rows and NULL keys. The rows of spilled partitions come after the others, and
   a spilled partition is joined in memory whatever its size: a key with very many rows is not split further. This needs
   join keys that come out the same when computed again; nested loop joins do not spill.
+- **The query result** (`PhysicalResultCollector`, `execution/result_collection`): C++ gathers a materialized result
+  in a buffer-managed `ColumnDataCollection` (`ChunkFormat::BufferManaged`), whose blocks go to a temporary file when
+  the pool needs room. Here each thread gathers the rows of each morsel in memory while the collector's
+  `OperatorMemory` lets it, and writes the rest to a file of its own (`Gatherer`). The result
+  (`ResultCollection`) is the morsels in order, each a segment in memory or chunks of a file at their positions
+  (`StoredFile`); a chunk in a file is read back when it is asked for, through `chunk`, `chunks` or `get_value`, and
+  not kept. A morsel's rows stay a segment of their own rather than joining the ones before, which would copy them.
+  The files go away with the result. GEOMETRY and VARIANT don't spill, and keep the 2 GiB cap. The shell keeps the
+  last result for `.last` and `_` without copying it, and leaves its rows in memory to the exit to free.
+  A flat chunk is kept as it is (`append_shared`), its strings in the buffers the scan made, as C++ takes over a
+  scan's blocks, and is counted with every string byte those buffers hold. So is a chunk whose dictionary vectors
+  select from a dictionary no larger than twice its rows, or from the one the chunk before selected from; a
+  dictionary is counted with the first chunk that selects from it. Other chunks are copied. The result's readers
+  (`chunk`, `chunks`, `into_memory`) see the dictionaries made flat. A Parquet string column keeps Arrow's buffer
+  rather than a copy of it (`Vector::set_strs_shared`).
+- **Parquet dictionaries**: a string column whose data pages are all dictionary-encoded in every row group is read
+  as an Arrow dictionary (a schema hint, `dictionary_roots`), and its batches become dictionary vectors over one
+  vector of the chunk's dictionary and a NULL (`parquet_typed::dictionary_vector`), as C++'s `ColumnReader` reads
+  a dictionary page into a `DictionaryVector`. A column with a plain page somewhere is read as plain strings:
+  parquet-rs would hash that chunk's plain values back into a dictionary. `SELECT * FROM 'lineitem.parquet'` of
+  TPC-H SF1 written by the C++ baseline 2.0.1 takes about 0.68 s of CPU and 850 MB, as the C++ baseline takes
+  0.74 s and 1.2–1.5 GB; before, 1.03 s and 1.3 GB.
 
 `examples/out_of_core.rs` sorts and groups 10 million rows with and without `memory_limit='100MB'`: the answers are
 the same, and the time is 0.7x to 1.4x. The process takes about 1.5 GB for a sort that takes 2.2 GB without the limit,
@@ -443,8 +465,7 @@ Operators that spill no longer stop at 2 GiB, so a query that failed there now r
 `test/sql/optimizer/plan/test_filter_pushdown_large.test` builds a hash table of a 100 million row cross product that
 way, and passes in about 7 minutes, past the runner's timeout: building one large table is slow (Phase 13).
 
-Not ported: spilling windows, nested loop joins, the other blocking operators and the query result, which keep the
-2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
+Not ported: spilling windows, nested loop joins and the other blocking operators, which keep the 2 GiB cap, and the `outofcore` tests, which need TPC-H's `dbgen`.
 
 ## Phase 9
 

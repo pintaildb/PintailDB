@@ -320,7 +320,7 @@ mod tests {
                  FROM range(5) t(i)",
             )
             .unwrap();
-        let chunk = result.collection.chunk(0).clone();
+        let chunk = result.collection.chunk(0).unwrap().into_owned();
         let options = ArrowOptions::default();
         let mut schema = ArrowSchema::empty();
         let mut array = ArrowArray::empty();

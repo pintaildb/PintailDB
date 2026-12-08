@@ -595,6 +595,173 @@ fn read_text_and_read_blob_read_remote_files() {
 }
 
 #[test]
+fn retries_what_s3_says_to_retry() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET http_retry_wait_ms = 1",
+            server.port
+        ))
+        .unwrap();
+    let b = &server.behaviour;
+    // S3's 400 RequestTimeout is tried again (`HTTPFSUtil::ShouldRetry`), up to `http_retries`
+    b.time_out_next.store(3, Ordering::SeqCst);
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), "3");
+    assert_eq!(b.time_out_next.load(Ordering::SeqCst), 0);
+    b.time_out_next.store(100, Ordering::SeqCst);
+    let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
+    assert!(
+        message.contains("400") && message.contains("RequestTimeout"),
+        "{message}"
+    );
+    b.time_out_next.store(0, Ordering::SeqCst);
+    // a completion answered with a 200 that is S3's InternalError is sent again (`retry_received_response`)
+    let copy = "COPY (SELECT range AS i, 'row number ' || range AS s FROM range(400000)) TO 's3://bucket/big.csv'";
+    b.fail_completions.store(2, Ordering::SeqCst);
+    connection.query(copy).unwrap();
+    assert_eq!(b.fail_completions.load(Ordering::SeqCst), 0);
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/big.csv'"),
+        "400000"
+    );
+    // until the retries run out: C++'s error, and the upload aborted
+    b.fail_completions.store(100, Ordering::SeqCst);
+    let message = error(&mut connection, &copy.replace("big.csv", "big2.csv"));
+    assert!(
+        message.contains("S3 multipart upload completion for \"s3://bucket/big2.csv\" failed: InternalError"),
+        "{message}"
+    );
+    assert_eq!(b.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(b.aborted_uploads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_metadata_cache_spares_head_requests() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    for name in ["a", "b", "c"] {
+        server.put(&format!("bucket/csv/{name}.csv"), b"i\n1\n2\n".to_vec());
+    }
+    // unsigned requests: a server of its own
+    let http = TestServer::start();
+    http.put("plain.csv", b"i\n1\n2\n3\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let heads = || server.behaviour.heads.load(Ordering::SeqCst);
+    // the listing of a glob says what a HEAD would: no HEAD for its files, and their times are the same
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/csv/*.csv'"), "9");
+    assert_eq!(heads(), 0, "HEADs after a glob");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT string_agg(DISTINCT last_modified::VARCHAR) FROM read_text('s3://bucket/csv/*.csv')"
+        ),
+        "2015-10-21 07:28:00+00"
+    );
+    assert_eq!(heads(), 0, "HEADs after read_text of a glob");
+    // a file named outright: a query asks once, however often it opens the file; the next query asks again
+    let url = http.url("plain.csv");
+    let heads = || http.behaviour.heads.load(Ordering::SeqCst);
+    let query = format!("SELECT (SELECT sum(i) FROM '{url}') + (SELECT count(*) FROM '{url}')");
+    assert_eq!(text(&mut connection, &query), "9");
+    let once = heads();
+    assert_eq!(once, 1, "HEADs of one query");
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 2 * once);
+    // the database's cache keeps it across queries, while `enable_http_metadata_cache` is set
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 3 * once);
+    connection.query("RESET enable_http_metadata_cache").unwrap();
+    assert_eq!(text(&mut connection, &query), "9");
+    assert_eq!(heads(), 4 * once);
+    // a write drops what the cache knew of the object
+    let heads = || server.behaviour.heads.load(Ordering::SeqCst);
+    connection.query("SET enable_http_metadata_cache = true").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/csv/a.csv'"),
+        "2"
+    );
+    let before = heads();
+    connection
+        .query("COPY (SELECT range AS i FROM range(5)) TO 's3://bucket/csv/a.csv' (HEADER)")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM 's3://bucket/csv/a.csv'"),
+        "5"
+    );
+    assert!(heads() > before, "the object written is asked for again");
+}
+
+#[test]
+fn a_file_that_changed_since_it_was_opened_is_an_error() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); SET enable_http_metadata_cache = true",
+            server.port
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 's3://bucket/a.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // the object changes; the database's cache still has the old ETag, which the read asks for
+    server.put("bucket/a.csv", b"i\n1\n2\n3\n".to_vec());
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/bucket/a.csv".to_string(), "\"v2\"".to_string());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: ETag on reading file \"s3://bucket/a.csv\" changed after it was opened: the server rejected \"v1\""
+    );
+    // the error dropped the cache's entry: the next query opens the new version
+    assert_eq!(text(&mut connection, query), "6");
+    // with the check off, the stale entry is read as it is
+    server.put("bucket/a.csv", b"i\n1\n2\n3\n4\n".to_vec());
+    server
+        .behaviour
+        .etags
+        .lock()
+        .unwrap()
+        .insert("/bucket/a.csv".to_string(), "\"v3\"".to_string());
+    connection.query("SET unsafe_disable_etag_checks = true").unwrap();
+    assert!(connection.query(query).is_ok());
+}
+
+#[test]
 fn a_remote_scan_reads_adjacent_blocks_at_once() {
     let dir = std::env::temp_dir().join(format!("pintail-s3-prefetch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -615,6 +782,18 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
         let database = Database::open(local.to_str().unwrap(), true).unwrap();
         text(&mut database.connect().unwrap(), query)
     };
+    // a local file prefetched when the setting says so reads the same
+    for mode in ["ALWAYS_PREFETCH", "DEBUG_FORCE_ALWAYS"] {
+        let database = Database::open(":memory:", false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "SET storage_block_prefetch = '{mode}'; ATTACH '{}' AS big (READ_ONLY); USE big",
+                local.display()
+            ))
+            .unwrap();
+        assert_eq!(text(&mut connection, query), expected, "{mode}");
+    }
     let file = std::fs::read(&local).unwrap();
     let blocks = file.len() / (256 * 1024);
     let server = TestServer::start();
@@ -635,5 +814,33 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
         "the blocks are cached"
     );
     drop((connection, database));
+    // `storage_block_prefetch`: the GETs of attaching the file and of the scan, for each value
+    let url = server.url("big.pintaildb");
+    let measure = |mode: &str| {
+        let database = Database::open(":memory:", false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!("SET storage_block_prefetch = '{mode}'"))
+            .unwrap();
+        let before = server.behaviour.gets.load(Ordering::SeqCst);
+        connection
+            .query(&format!("ATTACH '{url}' AS big (READ_ONLY); USE big"))
+            .unwrap();
+        let attached = server.behaviour.gets.load(Ordering::SeqCst);
+        assert_eq!(text(&mut connection, query), expected, "{mode}");
+        let scanned = server.behaviour.gets.load(Ordering::SeqCst);
+        (attached - before, scanned - attached)
+    };
+    let never = measure("NEVER");
+    let remote_only = measure("remote_only");
+    let forced = measure("DEBUG_FORCE_ALWAYS");
+    eprintln!("GETs (attach, scan): NEVER {never:?}, REMOTE_ONLY {remote_only:?}, DEBUG_FORCE_ALWAYS {forced:?}");
+    assert!(
+        never.1 >= blocks,
+        "NEVER reads each block alone: {never:?} for {blocks} blocks"
+    );
+    assert!(remote_only.1 < blocks, "{remote_only:?}");
+    assert!(remote_only.0 <= never.0, "{remote_only:?} {never:?}");
+    assert!(forced.1 < blocks, "{forced:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -4,8 +4,10 @@
 
 mod box_renderer;
 mod commands;
+mod completion;
 mod highlight;
 mod renderers;
+mod shortcuts;
 mod table_metadata;
 
 use pintail::{Connection, Database, Error, QueryResult};
@@ -18,9 +20,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-/// The names, types and chunks of a result.
-pub type LastRows = (Vec<String>, Vec<pintail::LogicalType>, Arc<Vec<pintail::DataChunk>>);
 
 /// `RenderMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +132,12 @@ pub struct Shell {
     pub out: Output,
     /// `.once`: the output goes back to stdout after the next command
     pub out_count: usize,
+    /// `doXdgOpen`: when the output is reset, open `temp_file` with start/open/xdg-open
+    pub do_xdg_open: bool,
+    /// `zTempFile`: the temporary file `.excel`, `.once -x` and `.once -e` write to
+    pub temp_file: String,
+    /// `PushOutputMode`: the output mode to go back to after the temporary file is opened
+    pub prior_output_mode: Option<OutputMode>,
     pub bail: Bail,
     pub echo: bool,
     /// `SHFLG_Newlines`: `.mode insert` writes newlines as they are
@@ -148,13 +153,59 @@ pub struct Shell {
     pub safe_mode: bool,
     pub stdin_is_interactive: bool,
     pub stdout_is_console: bool,
-    pub last_result: Option<QueryResult>,
-    /// the last result's rows, for the `_` replacement scan (`ShellScanLastResult`)
-    pub last_rows: Arc<Mutex<Option<LastRows>>>,
+    /// the last result, which `.last` renders and the `_` replacement scan reads (`ShellScanLastResult`)
+    pub last_result: Arc<Mutex<Option<Arc<QueryResult>>>>,
     pub program_name: String,
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+}
+
+/// The output settings `PushOutputMode` saves: the mode, the shell flags it changes and the separators.
+pub struct OutputMode {
+    mode: RenderMode,
+    echo: bool,
+    newlines: bool,
+    col_separator: String,
+    row_separator: String,
+}
+
+/// The program that opens a file with its default application.
+const OPEN_COMMAND: &str = if cfg!(windows) {
+    "start"
+} else if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// `system("start/open/xdg-open FILE")`.
+fn open_command(file: &str) -> std::process::Command {
+    let mut command;
+    if cfg!(windows) {
+        // `start` is built into cmd; its first quoted argument is a window title
+        command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]);
+    } else {
+        command = std::process::Command::new(OPEN_COMMAND);
+    }
+    command.arg(file);
+    command
+}
+
+impl Drop for Shell {
+    /// `~ShellState`: no viewer is opened while shutting down. The process exits with the shell: the last
+    /// result's rows in memory are left to the exit to free, which frees them at once, rather than one chunk at a
+    /// time.
+    fn drop(&mut self) {
+        self.do_xdg_open = false;
+        self.reset_output();
+        self.clear_temp_file();
+        let last = self.last_result.lock().ok().and_then(|mut last| last.take());
+        if let Some(Ok(mut result)) = last.map(Arc::try_unwrap) {
+            result.collection.forget_memory_rows();
+        }
+    }
 }
 
 /// `SEP_*`.
@@ -192,6 +243,9 @@ impl Shell {
             dest_table: "\"table\"".to_string(),
             out: Output::Stdout,
             out_count: 0,
+            do_xdg_open: false,
+            temp_file: String::new(),
+            prior_output_mode: None,
             bail: Bail::Automatic,
             echo: false,
             newlines: false,
@@ -204,8 +258,7 @@ impl Shell {
             safe_mode: false,
             stdin_is_interactive: std::io::stdin().is_terminal(),
             stdout_is_console: std::io::stdout().is_terminal(),
-            last_result: None,
-            last_rows: Arc::new(Mutex::new(None)),
+            last_result: Arc::new(Mutex::new(None)),
             program_name,
             highlighter: {
                 let mut highlighter = highlight::Highlighter::new();
@@ -301,18 +354,30 @@ impl Shell {
         };
         let mut conn = db.connect()?;
         // `ShellScanLastResult`: `_` is the last result
-        let last_rows = self.last_rows.clone();
+        let last_result = self.last_result.clone();
         conn.add_replacement_scan(move |name| {
             if name != "_" {
                 return None;
             }
-            let rows = last_rows.lock().ok()?.clone();
-            Some(rows.ok_or_else(|| {
-                Error::new(
-                    pintail::ErrorKind::Binder,
-                    "Failed to query last result \"_\": no result available",
-                )
-            }))
+            let result = last_result.lock().ok()?.clone();
+            Some(
+                result
+                    .ok_or_else(|| {
+                        Error::new(
+                            pintail::ErrorKind::Binder,
+                            "Failed to query last result \"_\": no result available",
+                        )
+                    })
+                    .and_then(|result| {
+                        // read only now, as the rows past the memory limit are in a temporary file
+                        let chunks = result
+                            .collection
+                            .chunks()
+                            .map(|chunk| chunk.map(std::borrow::Cow::into_owned))
+                            .collect::<pintail::Result<Vec<_>>>()?;
+                        Ok((result.names.clone(), result.types.clone(), Arc::new(chunks)))
+                    }),
+            )
         });
         if self.safe_mode {
             let _ = conn.query("SET enable_external_access=false");
@@ -550,11 +615,9 @@ impl Shell {
     }
 
     fn set_last_result(&mut self, result: QueryResult) {
-        let chunks: Vec<pintail::DataChunk> = result.collection.chunks().cloned().collect();
-        if let Ok(mut rows) = self.last_rows.lock() {
-            *rows = Some((result.names.clone(), result.types.clone(), Arc::new(chunks)));
+        if let Ok(mut last) = self.last_result.lock() {
+            *last = Some(Arc::new(result));
         }
-        self.last_result = Some(result);
     }
 
     /// `ModeDescribeRenderer`: the columns DESCRIBE lists, drawn as a table's metadata.
@@ -654,7 +717,7 @@ impl Shell {
                 break;
             }
             self.flush();
-            let Some(line) = input.next_line(!sql.is_empty()) else {
+            let Some(line) = input.next_line_in(self, &sql) else {
                 if interactive {
                     println!();
                 }
@@ -718,9 +781,69 @@ impl Shell {
         }
     }
 
+    /// `ShellState::ResetOutput`: the output goes back to stdout. If it went to a temporary file for
+    /// `.excel` (or `-x`/`-e`), that file is opened with start/open/xdg-open first.
     pub fn reset_output(&mut self) {
         self.flush();
+        // dropping the file closes it before it is opened
         self.out = Output::Stdout;
+        if self.do_xdg_open {
+            let mut command = open_command(&self.temp_file);
+            let shown = format!("{} {}", OPEN_COMMAND, self.temp_file);
+            if command.status().is_ok_and(|status| status.success()) {
+                // give the program time to read the file before the next command may delete it
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            } else {
+                self.eprint(&format!("Failed: [{shown}]\n"));
+            }
+            self.pop_output_mode();
+            self.do_xdg_open = false;
+        }
+    }
+
+    /// `ShellState::PushOutputMode`.
+    pub fn push_output_mode(&mut self) {
+        self.prior_output_mode = Some(OutputMode {
+            mode: self.mode,
+            echo: self.echo,
+            newlines: self.newlines,
+            col_separator: self.col_separator.clone(),
+            row_separator: self.row_separator.clone(),
+        });
+    }
+
+    /// `ShellState::PopOutputMode`.
+    fn pop_output_mode(&mut self) {
+        if let Some(prior) = self.prior_output_mode.take() {
+            self.mode = prior.mode;
+            self.echo = prior.echo;
+            self.newlines = prior.newlines;
+            self.col_separator = prior.col_separator;
+            self.row_separator = prior.row_separator;
+        }
+    }
+
+    /// `ShellState::ClearTempFile`: deletes the temporary file, unless it is still to be opened.
+    pub fn clear_temp_file(&mut self) {
+        if self.temp_file.is_empty() || self.do_xdg_open {
+            return;
+        }
+        if std::fs::remove_file(&self.temp_file).is_err() {
+            return;
+        }
+        self.temp_file.clear();
+    }
+
+    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP or /tmp.
+    pub fn new_temp_file(&mut self, suffix: &str) {
+        use std::hash::{BuildHasher, Hasher};
+        self.clear_temp_file();
+        let directory = std::env::var("TEMP")
+            .or_else(|_| std::env::var("TMP"))
+            .unwrap_or_else(|_| if cfg!(windows) { "\\tmp" } else { "/tmp" }.to_string());
+        // `GenerateRandomBytes`: the standard library's random hash keys
+        let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        self.temp_file = format!("{directory}/temp{random:x}.{suffix}");
     }
 
     /// `ShellState::ProcessFile`.
@@ -840,6 +963,11 @@ fn has_anonymous_parameters(text: &str) -> bool {
 pub trait LineSource {
     /// The next line without its line ending, or `None` at the end of the input.
     fn next_line(&mut self, continuation: bool) -> Option<String>;
+    /// [`Self::next_line`] for the shell, with `pending` the statement typed so far: the
+    /// interactive input completes on the shell's connection.
+    fn next_line_in(&mut self, _shell: &mut Shell, pending: &str) -> Option<String> {
+        self.next_line(!pending.is_empty())
+    }
     fn is_interactive(&self) -> bool {
         false
     }
@@ -870,10 +998,58 @@ impl<R: BufRead> LineSource for ReaderInput<R> {
 /// The line editor's helper: the input is highlighted as it is typed (`linenoise_format`).
 struct EditorHelper {
     highlighter: highlight::Highlighter,
+    /// the shell's connection, lent for the time of one `readline` so Tab can run
+    /// `sql_auto_complete` on it
+    conn: std::cell::RefCell<Option<Connection>>,
+    /// the lines of the statement before the one being edited, each with its `\n`
+    pending: String,
+    /// what the last Tab offered, to find the inserted one again in `update`
+    offered: std::cell::RefCell<Vec<completion::Completion>>,
 }
 
 impl rustyline::completion::Completer for EditorHelper {
-    type Candidate = String;
+    type Candidate = completion::Candidate;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        // a dot command or `#` only counts at the start of the statement
+        let (text, offset) = if self.pending.is_empty() {
+            (line[..pos].to_string(), 0)
+        } else {
+            (format!("{}{}", self.pending, &line[..pos]), self.pending.len())
+        };
+        let found = completion::completions(self.conn.borrow_mut().as_mut(), &text);
+        // a completion can only change the line being edited
+        let found = found.into_iter().filter(|c| c.start >= offset).collect();
+        let (start, mut offered) = completion::offered(found, &text);
+        for completion in &mut offered {
+            completion.start -= offset;
+        }
+        *self.offered.borrow_mut() = offered.clone();
+        let start = start.saturating_sub(offset).min(pos);
+        Ok((start, offered.into_iter().map(completion::Candidate).collect()))
+    }
+
+    fn update(
+        &self,
+        line: &mut rustyline::line_buffer::LineBuffer,
+        start: usize,
+        elected: &str,
+        changes: &mut rustyline::Changeset,
+    ) {
+        let pos = line.pos();
+        let end = self
+            .offered
+            .borrow()
+            .iter()
+            .find(|c| c.text == elected)
+            .map_or(pos, |c| completion::replaced_end(line.as_str(), pos, c));
+        line.replace(start..end, elected, changes);
+    }
 }
 
 impl rustyline::hint::Hinter for EditorHelper {
@@ -902,11 +1078,22 @@ struct Interactive {
 
 impl Interactive {
     fn new(highlighter: highlight::Highlighter) -> Option<Self> {
-        let mut editor = rustyline::Editor::new().ok()?;
-        editor.set_helper(Some(EditorHelper { highlighter }));
-        let history = std::env::var("PINTAILDB_HISTORY")
-            .ok()
-            .or_else(|| std::env::var("HOME").ok().map(|home| format!("{home}/.pintaildb_history")));
+        let config = rustyline::Config::builder()
+            .completion_type(rustyline::CompletionType::List)
+            .build();
+        let mut editor = rustyline::Editor::with_config(config).ok()?;
+        editor.set_helper(Some(EditorHelper {
+            highlighter,
+            conn: std::cell::RefCell::new(None),
+            pending: String::new(),
+            offered: std::cell::RefCell::new(Vec::new()),
+        }));
+        shortcuts::bind_shortcuts(&mut editor);
+        let history = std::env::var("PINTAILDB_HISTORY").ok().or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| format!("{home}/.pintaildb_history"))
+        });
         if let Some(path) = &history {
             let _ = editor.load_history(path);
         }
@@ -921,6 +1108,22 @@ impl Interactive {
 }
 
 impl LineSource for Interactive {
+    fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
+        if let Some(helper) = self.editor.helper_mut() {
+            *helper.conn.get_mut() = shell.conn.take();
+            helper.pending = if pending.is_empty() {
+                String::new()
+            } else {
+                format!("{pending}\n")
+            };
+        }
+        let line = self.next_line(!pending.is_empty());
+        if let Some(conn) = self.editor.helper_mut().and_then(|helper| helper.conn.get_mut().take()) {
+            shell.conn = Some(conn);
+        }
+        line
+    }
+
     fn next_line(&mut self, continuation: bool) -> Option<String> {
         let prompt = if continuation { "‣ " } else { "D " };
         match self.editor.readline(prompt) {

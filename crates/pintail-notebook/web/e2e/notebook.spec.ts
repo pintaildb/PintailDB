@@ -259,7 +259,18 @@ test('a Markdown cell is edited and shown, and its HTML never runs', async ({ pa
   await expect(shown.locator('strong')).toHaveText('bold');
   await expect(shown).toContainText('<img src=x');
   expect(await page.evaluate(() => (window as unknown as { __ran?: number }).__ran)).toBeUndefined();
+  // shown, it reads as part of the page: no border, until it is the cell picked
+  await cell(page, 0).locator('.cm-content').click();
+  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await shown.click();
+  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
   await shown.press('Enter');
+  await expect(md.locator('.cm-content')).toBeFocused();
+  await expect(md).not.toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await md.locator('.cm-content').press('Escape');
+  await cell(page, 0).locator('.cm-content').click();
+  await expect(md).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+  await md.getByRole('article').press('Enter');
   await expect(md.locator('.cm-content')).toBeFocused();
 });
 
@@ -780,7 +791,7 @@ test('the filter box keeps the loaded rows that have the text, in any column or 
   await expect(first.locator('.more[role=status]')).toContainText('10 of the 100 rows have “THREE”');
   await expect(first.locator('.row').first().locator('.num')).toHaveText('4');
   // in n only: 3, 13, 23, … 93, and 30 to 39
-  await first.getByRole('combobox', { name: 'Filter in' }).selectOption({ label: 'n' });
+  await first.getByRole('combobox', { name: 'Filter in' }).selectOption({ label: 'in n' });
   await filter.fill('3');
   await expect(first.locator('.more[role=status]')).toContainText('19 of the 100 rows have “3” in n');
   // with a sort: the matches in its order
@@ -923,13 +934,13 @@ test('a range of cells copies as tab-separated text, the table as Markdown', asy
   await expect(grid.locator('.inrange')).toHaveCount(0);
 
   await first.locator('.copy:not(.columns) summary').click();
-  await first.getByRole('button', { name: 'Table as Markdown' }).click();
+  await first.getByRole('button', { name: /^Markdown table/ }).click();
   await expect(first.locator('.copied')).toContainText('Copied 3 rows as a Markdown table');
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
     '| id | txt | other |\n| --- | --- | --- |\n| 1 | a\\|b | NULL |\n| 2 | tab\there | x |\n| 3 | c | y |',
   );
   await first.locator('.copy:not(.columns) summary').click();
-  await first.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await first.getByRole('button', { name: /^Tab-separated text/ }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('id\ttxt\tother\n1\ta|b\t\n2\t"tab\there"\tx\n3\tc\ty');
 });
 
@@ -1059,7 +1070,8 @@ test('Ctrl/⌘+K lists commands by name, and Enter runs the one picked', async (
   // arrows move; Escape closes and runs nothing
   await page.keyboard.press('ControlOrMeta+k');
   await input.fill('add cell');
-  await expect(page.getByRole('option')).toHaveText([/Add a SQL cell/, /Add an input cell/, /Add a Markdown cell/]);
+  await expect(page.getByRole('option')).toHaveText([/Add a cell that runs another notebook/, /Add a SQL cell/, /Add an input cell/, /Add a Markdown cell/]);
+  await input.press('ArrowDown');
   await input.press('ArrowDown');
   await expect(page.getByRole('option', { name: /input/ })).toHaveAttribute('aria-selected', 'true');
   await input.press('Escape');
@@ -1293,11 +1305,12 @@ test('Run this and below runs from a cell on; hidden columns stay hidden and out
 
   await second.locator('.columns summary').click();
   await second.getByRole('group', { name: 'Columns shown' }).getByLabel('b').uncheck();
-  await expect(second.locator('.columns summary')).toHaveText('Columns · 1 hidden');
+  await expect(second.locator('.columns summary')).toHaveAttribute('aria-label', 'Columns, 1 hidden');
+  await expect(second.locator('.columns summary .hid')).toHaveText('1 hidden');
   await expect(second.locator('.row .td')).toHaveText(['2', '3']);
   await page.keyboard.press('Escape');
   await second.locator('.copy:not(.columns) summary').click();
-  await second.getByRole('button', { name: 'Table as tab-separated text' }).click();
+  await second.getByRole('button', { name: /^Tab-separated text/ }).click();
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('a\tc\n2\t3');
   // kept over a run again, and in the report
   await second.getByRole('button', { name: 'Run cell' }).click();
@@ -1356,4 +1369,106 @@ test('the tables panel shows keys, NOT NULL, defaults, comments and row counts, 
   await page.keyboard.press('Escape');
   await expect(panel).toHaveCount(0);
   await runIn(cell(page, 0), 'DROP TABLE dp_people');
+});
+
+test('the tabs, the filter, Columns, Copy and Export share one bar over the table', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS a, range * 2 AS b, range * 3 AS c, range * 4 AS d, range * 5 AS e, range * 6 AS f FROM range(20)');
+  const bar = first.locator('.bar');
+  const tops = async () =>
+    Promise.all(
+      [bar.getByRole('tab', { name: 'Table' }), bar.getByRole('searchbox', { name: 'Filter the rows loaded' }), bar.locator('.columns summary'), bar.locator('summary', { hasText: 'Copy' }), bar.locator('summary', { hasText: 'Export' })].map(
+        async (l) => Math.round((await l.boundingBox())!.y + (await l.boundingBox())!.height / 2),
+      ),
+    );
+  // in a wide cell, all in one row
+  await page.getByRole('button', { name: 'Show or hide the sidebar' }).click();
+  await page.getByRole('button', { name: 'Show or hide the tables' }).click();
+  await expect(page.locator('.side')).toHaveCount(0);
+  await expect(page.locator('aside.data')).toHaveCount(0);
+  await expect(first.getByRole('tab', { name: 'Table' })).toBeInViewport();
+  const centers = await tops();
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(2);
+  await expect(first.locator('.tabs')).toHaveCount(0);
+
+  // with many columns, Columns finds one by name; hidden ones are counted
+  await bar.locator('.columns summary').click();
+  const menu = first.getByRole('group', { name: 'Columns shown' });
+  await menu.getByRole('searchbox', { name: 'Find a column' }).fill('e');
+  await expect(menu.locator('.col')).toHaveText([/^\s*e/]);
+  await menu.getByLabel('e').uncheck();
+  await expect(menu.locator('.foot')).toContainText('1 of 6 hidden');
+  await menu.getByRole('button', { name: 'Show all' }).click();
+  await expect(menu.locator('.foot')).toContainText('6 columns');
+
+  // on the Chart and Plan tabs, the tabs and Export keep a row of their own
+  await bar.getByRole('tab', { name: 'Plan' }).click();
+  await expect(first.locator('.tabs').getByRole('tab', { name: 'Plan' })).toHaveAttribute('aria-selected', 'true');
+  await expect(first.locator('.tabs summary', { hasText: 'Export' })).toBeVisible();
+});
+
+test('a run cell runs another notebook here: its inputs given, its views read after, its failure placed', async ({ page }) => {
+  const dir = process.env.NOTEBOOK_DIR;
+  const prep = `${dir}/e2e-prep.pnb`;
+  writeFileSync(
+    prep,
+    JSON.stringify({
+      format: 'pintail-notebook/1',
+      cells: [
+        { id: 'i', kind: 'input', name: 'region', source: 'north', input: { type: 'text' } },
+        { id: 't', kind: 'sql', source: "CREATE OR REPLACE TABLE e2e_runs AS SELECT * FROM (VALUES ('north', 1), ('south', 2), ('south', 3)) v(r, n)" },
+        { id: 's', kind: 'sql', name: 'e2e_sales', source: 'SELECT * FROM e2e_runs WHERE r = $region' },
+      ],
+    }),
+  );
+  try {
+    await open(page);
+    await page.getByRole('button', { name: 'New', exact: true }).click();
+    await page.locator('#notebook-name').fill('e2e-runner');
+    await page.locator('#notebook-name').press('Enter');
+    await expect(page.locator('.title')).toHaveText('e2e-runner.pnb');
+    await page.getByRole('button', { name: '+ Run notebook' }).last().click();
+    const runner = cell(page, 1);
+    const pick = runner.getByRole('combobox', { name: 'Notebook to run' });
+    // the notebook itself is not offered
+    await expect(pick.locator('option', { hasText: 'e2e-runner.pnb' })).toHaveCount(0);
+    await pick.selectOption('e2e-prep.pnb');
+    const region = runner.getByRole('textbox', { name: 'Value for $region' });
+    await expect(region).toHaveAttribute('placeholder', 'north');
+    await region.fill('south');
+    await region.press('Tab');
+    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await expect(runner.getByRole('status')).toContainText('Ran 2 cells of e2e-prep.pnb');
+    await expect(runner.getByRole('status')).toContainText('the cells below can read e2e_sales.');
+
+    await page.getByRole('button', { name: '+ SQL' }).last().click();
+    const reader = cell(page, 2);
+    await runIn(reader, 'SELECT sum(n) AS total FROM e2e_sales');
+    await expect(reader.locator('.row .td').first()).toHaveText('5');
+
+    // kept in the file: the path is the source, the values its args
+    await expect
+      .poll(() => JSON.parse(readFileSync(`${dir}/e2e-runner.pnb`, 'utf8')).cells[1])
+      .toMatchObject({ kind: 'run', source: 'e2e-prep.pnb', args: { region: 'south' } });
+
+    // a failing cell stops the run and says which, and Run all stops there too
+    const bad = JSON.parse(readFileSync(prep, 'utf8'));
+    bad.cells[2].source = 'SELECT nope FROM e2e_runs';
+    writeFileSync(prep, JSON.stringify(bad));
+    await page.getByRole('button', { name: 'Run all' }).click();
+    await expect(runner.getByRole('status')).toContainText('Failed at cell 3 of e2e-prep.pnb, line 1, column 8');
+    await expect(runner.getByRole('button', { name: 'Open e2e-prep.pnb' })).toBeVisible();
+    await expect(page.locator('.toast')).toContainText('Run all stopped at cell 2 (cell 3 of e2e-prep.pnb)');
+
+    // Stop stops the cell of the notebook that is running, and says so
+    bad.cells[2].source = 'SELECT count(*) FROM range(20000000000)';
+    writeFileSync(prep, JSON.stringify(bad));
+    await runner.getByRole('button', { name: '▶ Run' }).click();
+    await runner.getByRole('button', { name: 'Stop', exact: true }).click();
+    await expect(runner.getByRole('status')).toContainText(/Stopped at cell \d of e2e-prep.pnb: Interrupted!/);
+  } finally {
+    rmSync(prep, { force: true });
+    rmSync(`${dir}/e2e-runner.pnb`, { force: true });
+  }
 });

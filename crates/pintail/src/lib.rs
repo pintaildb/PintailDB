@@ -727,25 +727,26 @@ impl ChunkedResult {
         &self.result.types
     }
 
-    /// `QueryResult::Fetch`: the next chunk, or `None` after the last.
-    pub fn fetch(&mut self) -> Option<DataChunk> {
+    /// `QueryResult::Fetch`: the next chunk, or `None` after the last, or the error of reading it from the
+    /// temporary file it went to.
+    pub fn fetch(&mut self) -> Result<Option<DataChunk>> {
         let collection = &self.result.collection;
         while self.next < collection.chunk_count() {
-            let chunk = collection.chunk(self.next);
+            let chunk = collection.chunk(self.next)?;
             self.next += 1;
             if !chunk.is_empty() {
-                return Some(chunk.clone());
+                return Ok(Some(chunk.into_owned()));
             }
         }
-        None
+        Ok(None)
     }
 }
 
 impl Iterator for ChunkedResult {
-    type Item = DataChunk;
+    type Item = Result<DataChunk>;
 
-    fn next(&mut self) -> Option<DataChunk> {
-        self.fetch()
+    fn next(&mut self) -> Option<Result<DataChunk>> {
+        self.fetch().transpose()
     }
 }
 
@@ -1053,10 +1054,12 @@ mod tests {
         let mut con = db.connect().unwrap();
         let mut result = con.stream("SELECT i FROM range(5000) t(i)").unwrap();
         assert_eq!(result.names(), ["i"]);
-        let sizes: Vec<usize> = std::iter::from_fn(|| result.fetch()).map(|chunk| chunk.len()).collect();
+        let sizes: Vec<usize> = std::iter::from_fn(|| result.fetch().unwrap())
+            .map(|chunk| chunk.len())
+            .collect();
         assert_eq!(sizes.iter().sum::<usize>(), 5000);
         assert!(sizes.iter().all(|size| *size <= pintail_common::STANDARD_VECTOR_SIZE));
-        assert!(result.fetch().is_none());
+        assert!(result.fetch().unwrap().is_none());
         assert_eq!(con.stream("SELECT 1 WHERE false").unwrap().count(), 0);
     }
 

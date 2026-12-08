@@ -85,6 +85,7 @@ pub fn load_database(
     let buffer = BufferManager::new(blocks, pool.clone());
     use crate::execution::profiler::{add_counter, time_metric};
     metadata::load_free_list(&buffer)?;
+    buffer.prefetch_metadata();
     let records = time_metric("storage.attach_replay_wal_latency", || {
         wal::read_records(path, &buffer, abort_on_wal_failure)
     })?;

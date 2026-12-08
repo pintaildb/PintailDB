@@ -11,7 +11,11 @@ fn run(connection: &mut Connection, sql: &str) {
 
 fn single(connection: &mut Connection, sql: &str) -> i64 {
     let result = connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-    result.collection.row(0)[0].try_to_string().unwrap().parse().unwrap()
+    result.collection.row(0).unwrap()[0]
+        .try_to_string()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 const ACCOUNTS: usize = 20;

@@ -59,7 +59,8 @@ an open transaction. A cell may hold several statements; the result shown is the
 | ? | list these keys |
 
 `?` in the header lists them too. While a query runs, its cell's border pulses blue and the cell shows the time;
-**Stop** (■) ends it.
+**Stop** (■) ends it. A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page; it gets
+them back while it is the cell picked or being edited.
 
 The cells of a page run one at a time, in the order you ran them. A cell that waits for another shows **Queued**;
 its Stop takes it out of the line without touching the query that runs. Run all during a run waits its turn. When
@@ -97,12 +98,30 @@ value. **Run the cells that read inputs** in Commands runs every cell that reads
 In a SQL cell, `$` offers the inputs' names, each with its kind and value, and the pointer over `$name` shows its
 value (or that no input has that name).
 
-Each run sets every input as a variable of the connection (`SET VARIABLE name = value`) and reads `$name` as
+Each run sets every input as a variable of the connection (`SET VARIABLE "name" = value`) and reads `$name` as
 `getvariable('name')`. The value goes in as a literal of its kind, checked by the server, never as SQL text you wrote.
 A named cell that reads an input makes a view that reads it too, so the cells that read the view follow the input.
 `$name` in a string, a quoted name or a comment is left as it is. A cell that reads `$name` with no input of that
 name says so, with **Add an input $name**. A plan and an export read the inputs as a run does. The notebook file
 keeps each input's name, kind and value.
+
+### Running another notebook
+
+A **run cell** (**+ Run notebook**, or **Add a cell that runs another notebook** in Commands) runs another notebook
+of the folder here: its SQL cells in order, on this notebook's connection. What they make stays for the cells below:
+the tables they create, and the views their named cells make, so a notebook that prepares data can be shared by
+several that read it. Pick the notebook in the cell; **Open** opens it in place of this one.
+
+The cell lists the inputs of the notebook it runs. An input left empty keeps the value saved in that notebook; one
+given a value runs with it, and `$name` gives it the value of this notebook's input `name` (changing that input then
+runs the run cell again). Its Run button, Shift+Enter or Ctrl/⌘+Enter runs it, and **Run all** runs it in its turn.
+It then says how many cells ran and which views the cells below can read; **The cells it ran** lists each with its
+time. The first cell that fails stops the run: the cell says which cell of which notebook, and where in it, with a
+button to open that notebook; Run all stops there too. **Stop** ends the cell that runs, and the run with it. A run cell in the notebook it runs runs its notebook in turn,
+at most 8 deep. A notebook that runs itself, or the notebook running it, is refused before anything runs.
+
+The notebook runs on the database open now, whichever it was saved with. Its inputs are variables of the connection,
+as this notebook's are: an input of the same name in both is one variable, set by whichever ran last.
 
 **Commands** (Ctrl/⌘+K, or the notebook's **⋯** menu) lists what the page does by name, with its keys: run all, save,
 find, a new or renamed notebook, add a cell, run or format the cell you are in, the sidebar, the theme, the keys.
@@ -131,8 +150,12 @@ The **Table** tab shows the rows, ten at a time to start: drag the handle under 
 focus it and use the arrow keys), double-click it to fit the rows. The cell keeps that height when it runs again.
 When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
 
-**Filter rows** above the table keeps the rows that have what you type (upper and lower case alike), in any column
-or the one picked beside it; NULL never matches. Like the sort, it looks through the rows loaded in the page: the
+On the Table tab one bar sits over the table: the tabs, then **Filter rows**, then **Columns**, **Copy** and
+**Export** on the right (on a narrow page they move to a second line, still on the right). On Chart and Plan, the tabs
+and **Export** have a row of their own.
+
+**Filter rows** keeps the rows that have what you type (upper and lower case alike), in any column or the one picked
+at the end of the box (**in any column**, **in region**); NULL never matches. Like the sort, it looks through the rows loaded in the page: the
 line under the table says how many of them match, with **Load more** while the result has more rows. Escape clears
 it.
 
@@ -148,8 +171,9 @@ double-click) opens it under the table, with JSON pretty-printed; Escape closes 
 arrows, pick a range of cells, which Ctrl/⌘+C copies as tab-separated text (it pastes into a spreadsheet as cells;
 a value with a tab, a line break or a quote is quoted, NULL is empty). **Copy** above the table copies every row shown,
 with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows). **Columns** hides
-columns you don't need to see: a hidden column isn't drawn, copied, filtered on or put in a report, and the header
-says how many are hidden. The notebook file keeps which, by name, over a run again.
+columns you don't need to see: a hidden column isn't drawn, copied, filtered on or put in a report, and a blue badge
+on the button says how many are hidden. With more than five columns, the menu has **Find a column**; **Show all**
+brings them back. The notebook file keeps which, by name, over a run again.
 
 Only the rows and columns in view are drawn, and more rows are fetched as you
 scroll, up to 200,000; past that, **Load more** fetches the next ones, so dragging the scrollbar to the end doesn't
@@ -223,7 +247,9 @@ closes it. The list is read again after each run (or with **Refresh**). Temporar
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser keeps which are folded.
 
-While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
+While you type, the editor offers table names, column names (after `t.`, the columns of `t`), the SQL keywords
+(in capitals) and every function `pintaildb_functions()` lists: scalar, aggregate and window functions, macros, table
+functions such as `read_csv` and `range`, and pragmas.
 
 ## Reports
 
@@ -280,7 +306,10 @@ is, and older files without it open unfolded. A cell's `view` is the tab and cha
 their place in the result, and `of` the column names they were picked for, and `hidden`, the names of the columns
 hidden in the table. It is left out when the cell shows its table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
 its value, its `name` the `$name` SQL reads it as, and its `input` its kind (`type`: `text`, `number`, `date`,
-`boolean` or `choice`; a choice's `sql` and the kind `of` its values).
+`boolean` or `choice`; a choice's `sql` and the kind `of` its values). A run cell (`"kind": "run"`) has the path of
+the notebook it runs, in the folder, as its `source`, and in `args` the values it gives that notebook's inputs, by
+name (`{"region": "south"}`, or `{"region": "$where"}` for this notebook's `$where`); `args` is left out when it
+gives none.
 
 If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
 header turns to **Changed on disk**, with the choices under it: **Reload it** (the file's cells), **Keep mine** (your

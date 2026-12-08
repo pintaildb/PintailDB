@@ -12,9 +12,11 @@
 //! (its settings) brought down to the file system, which knows nothing of the client.
 
 mod local;
+pub mod metadata_cache;
 mod virtual_fs;
 
 pub use local::LocalFileSystem;
+pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
 pub use virtual_fs::VirtualFileSystem;
 
 use crate::value::Value;
@@ -77,6 +79,12 @@ pub trait FileOpener {
 
     /// The counters the remote file systems add the requests of this client to: those of its database.
     fn remote_stats(&self) -> Option<std::sync::Arc<RemoteStats>> {
+        None
+    }
+
+    /// `TryGetMetadataCache`: where the remote file systems keep what they learn of files, by
+    /// `enable_http_metadata_cache` the database's (across queries) or the query's; `None` for no cache.
+    fn metadata_cache(&self) -> Option<std::sync::Arc<MetadataCache>> {
         None
     }
 }

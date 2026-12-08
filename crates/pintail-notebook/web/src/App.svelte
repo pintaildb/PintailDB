@@ -26,6 +26,7 @@
   import MarkdownCell from './MarkdownCell.svelte';
   import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
+  import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
   import FindBar from './FindBar.svelte';
   import CommandPalette, { type Command } from './CommandPalette.svelte';
@@ -764,6 +765,7 @@
     if (index < 0) return;
     const copy = addCell(index + 1, cells[index].kind, cells[index].source);
     if (copy.kind === 'input') copy.input = cleanInput(cells[index].input);
+    if (copy.kind === 'run' && cells[index].args) copy.args = { ...cells[index].args };
   }
 
   /** Opens a cell's ⋯ menu with its first item focused; arrows move in it, as the ARIA menu pattern has it. */
@@ -810,7 +812,7 @@
   /** Runs the SQL cells from `from` up to (not including) `to`, in order; stops at the first that fails. A cell
    * running already is waited for: the runs queue. */
   async function runCells(from: number, to = cells.length) {
-    await runList(cells.slice(from, to).filter((c) => c.kind === 'sql'));
+    await runList(cells.slice(from, to).filter((c) => c.kind === 'sql' || c.kind === 'run'));
   }
 
   /** Runs the cells that read cell `id`'s name, and those that read them, in order. */
@@ -839,7 +841,9 @@
           ? { kind: 'markdown', source: c.source }
           : c.kind === 'input'
             ? { kind: 'input', name: c.name ?? '', value: c.source, type: c.input?.type ?? 'text' }
-            : { kind: 'sql', source: c.source, name: c.name, shown: refs[c.id]?.report?.() ?? { kind: 'none' } },
+            : c.kind === 'run'
+              ? { kind: 'markdown', source: c.source ? `*Runs the notebook* \`${c.source}\`` : '' }
+              : { kind: 'sql', source: c.source, name: c.name, shown: refs[c.id]?.report?.() ?? { kind: 'none' } },
       );
       const title = path ? path.replace(/\.pnb$/, '').split('/').pop()! : 'Untitled';
       const options = { code: d.code, rows: d.rows };
@@ -972,6 +976,7 @@
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
+      { id: 'add-run', label: 'Add a cell that runs another notebook', group: 'Cells', run: () => addCell(after(), 'run') },
       ...(cells.some((c) => c.kind === 'input')
         ? [{ id: 'run-inputs', label: 'Run the cells that read inputs', group: 'Cells', run: runInputUsers }]
         : []),
@@ -1421,6 +1426,7 @@
           <button type="button" onclick={() => addCell(i, 'sql')}>+ SQL</button>
           <button type="button" onclick={() => addCell(i, 'markdown')}>+ Markdown</button>
           <button type="button" onclick={() => addCell(i, 'input')}>+ Input</button>
+          <button type="button" onclick={() => addCell(i, 'run')} title="A cell that runs another notebook's cells here">+ Run notebook</button>
         </div>
         <section data-cell={cell.id} class="cell" class:on={focused === cell.id} class:md={cell.kind === 'markdown'} class:running={runningCells[cell.id]} class:menu-open={cellMenu === cell.id} aria-label="Cell {i + 1}">
           {#if cell.kind === 'sql'}
@@ -1484,6 +1490,30 @@
               onfocus={() => (focused = cell.id)}
               onleave={(d) => focusNext(cell.id, d)}
             />
+          {:else if cell.kind === 'run'}
+            <RunCell
+              bind:this={refs[cell.id]}
+              path={cell.source}
+              args={cell.args ?? {}}
+              notebooks={notebooks.map((n) => n.path)}
+              current={path}
+              autofocus={autofocusId === cell.id}
+              onpath={(p) => {
+                cell.source = p;
+                changed();
+              }}
+              onargs={(a) => {
+                cell.args = a;
+                changed();
+              }}
+              onopen={(p) => open(p)}
+              onfocus={() => (focused = cell.id)}
+              onleave={(d) => focusNext(cell.id, d)}
+              onrunning={(r) => {
+                runningCells[cell.id] = r;
+                if (!r) refreshCatalog();
+              }}
+            />
           {:else}
             <MarkdownCell
               bind:this={refs[cell.id]}
@@ -1514,13 +1544,16 @@
                 title="More: change kind, duplicate, clear output, delete">⋯</button>
               {#if cellMenu === cell.id}
                 <div class="menu" role="menu" id="menu-{cell.id}" aria-label="Cell {i + 1}" tabindex="-1" onkeydown={cellMenuKeys}>
-                  {#if cell.kind !== 'input'}
+                  {#if cell.kind === 'sql' || cell.kind === 'markdown'}
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => toggleKind(cell.id))}>Change to {cell.kind === 'sql' ? 'Markdown' : 'SQL'}</button>
                   {/if}
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
                   {#if cell.kind === 'sql'}
                     <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runCells(i))}>Run this and below</button>
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => refs[cell.id]?.format?.())}>Format SQL <span class="key">Shift+Alt+F</span></button>
+                    <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
+                  {:else if cell.kind === 'run'}
+                    <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runCells(i))}>Run this and below</button>
                     <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
                   {/if}
                   <hr />
@@ -1536,6 +1569,7 @@
         <button type="button" onclick={() => addCell(cells.length, 'sql')}>+ SQL</button>
         <button type="button" onclick={() => addCell(cells.length, 'markdown')}>+ Markdown</button>
         <button type="button" onclick={() => addCell(cells.length, 'input')}>+ Input</button>
+        <button type="button" onclick={() => addCell(cells.length, 'run')} title="A cell that runs another notebook's cells here">+ Run notebook</button>
       </div>
     {/if}
   </main>
@@ -1719,6 +1753,8 @@
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
+  /* a Markdown cell shown (not being edited) reads as part of the page: no border or tint until it is the cell picked */
+  .cell.md:has(:global(.shown)):not(.on):not(.menu-open) { border-color: transparent; background: transparent; }
   /* the tint is for the SQL being edited: a result keeps the page's colour, so its table reads as on any page */
   .cell.on :global(.result) { background: var(--bg); border-radius: 0 0 9px 9px; }
   .cell > :global(*:not(.tools)) { border-radius: 10px; }

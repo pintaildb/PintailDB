@@ -25,7 +25,7 @@ fn rows(connection: &mut Connection, sql: &str) -> Vec<Vec<String>> {
     let result = connection.query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     (0..result.row_count())
         .map(|row| {
-            let values = result.collection.row(row);
+            let values = result.collection.row(row).unwrap();
             values
                 .iter()
                 .map(|value| value.try_to_string().unwrap_or_default())

@@ -7,10 +7,81 @@
 //! values at once where `parquet::array_value` would make a `Value` of each row. What is not here (nested
 //! types, the other temporal units, strings that may not be UTF-8 and need repairing) stays with `array_value`.
 
-use arrow::array::{Array, AsArray, GenericStringArray, OffsetSizeTrait};
+use arrow::array::{Array, ArrayRef, AsArray, GenericStringArray, OffsetSizeTrait};
 use arrow::datatypes::{self as adt, DataType, TimeUnit};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintail_common::vector::Vector;
+use pintail_common::vector::{SelectionVector, Vector};
+use std::sync::Arc;
+
+/// The dictionary a column's last batch was read with, as Arrow gave it and as the vector its rows select from:
+/// the batches of a column chunk share the chunk's dictionary, which is made into a vector once.
+pub(super) struct ScannedDictionary {
+    values: ArrayRef,
+    child: Vector,
+    /// the row of `child` after the values, which is NULL
+    null: u32,
+}
+
+/// The first `count` rows of a dictionary of strings, which the reader returns for a column whose pages are all
+/// dictionary-encoded, as a dictionary vector (`ColumnReader` with `dictionary_decoder`: C++ reads such a page
+/// into a `DictionaryVector` of the dictionary it read, rather than copying a string per row). The vector selects
+/// from the dictionary's values and a NULL after them, which the rows that are NULL select. `None` for a column
+/// that is not such a dictionary, or has a string that is not UTF-8.
+pub(super) fn dictionary_vector(
+    array: &dyn Array,
+    ty: &LogicalType,
+    count: usize,
+    last: &mut Option<ScannedDictionary>,
+) -> Option<Vector> {
+    if array.len() != count || ty.id() != LogicalTypeId::Varchar {
+        return None;
+    }
+    let dictionary = array.as_dictionary_opt::<adt::Int32Type>()?;
+    let values = dictionary.values();
+    let (child, null) = match last {
+        Some(scanned) if Arc::ptr_eq(&scanned.values, values) => (scanned.child.clone(), scanned.null),
+        _ => {
+            let size = values.len();
+            let (bytes, ends) = match values.data_type() {
+                DataType::Utf8 => offset_strings(values.as_string::<i32>(), size)?,
+                DataType::LargeUtf8 => offset_strings(values.as_string::<i64>(), size)?,
+                _ => return None,
+            };
+            let mut child = Vector::new(ty.clone(), size + 1);
+            if size > 0 {
+                child.set_strs_shared(Box::new(bytes), &ends);
+            }
+            let validity = child.validity_mut();
+            if let Some(nulls) = values.nulls() {
+                for row in (0..size).filter(|row| nulls.is_null(*row)) {
+                    validity.set_invalid(row);
+                }
+            }
+            validity.set_invalid(size);
+            let null = u32::try_from(size).ok()?;
+            *last = Some(ScannedDictionary {
+                values: Arc::clone(values),
+                child: child.clone(),
+                null,
+            });
+            (child, null)
+        }
+    };
+    let keys = dictionary.keys();
+    let mut sel: Vec<u32> = keys.values()[..count].iter().map(|&key| key as u32).collect();
+    if let Some(nulls) = keys.nulls().filter(|nulls| nulls.null_count() > 0) {
+        for row in (0..count).filter(|row| nulls.is_null(*row)) {
+            sel[row] = null;
+        }
+    }
+    // the reader checks that every key is within the dictionary; a negative one reads as past it
+    if sel.iter().any(|&index| index > null) {
+        return None;
+    }
+    let mut vector = child;
+    vector.slice(&SelectionVector::from_vec(sel), count);
+    Some(vector)
+}
 
 /// The first `count` rows of `array` as a flat vector of `ty`, or `None` for a column `array_value` has to read:
 /// `ty` is the type the values of the array have as they are, which is the type `array_value` gives them.
@@ -96,7 +167,7 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
             let (bytes, ends) = offset_strings(array.as_string::<i32>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
             if count > 0 {
-                vector.set_strs_owned(bytes, &ends);
+                vector.set_strs_shared(Box::new(bytes), &ends);
             }
             vector
         }
@@ -104,7 +175,7 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
             let (bytes, ends) = offset_strings(array.as_string::<i64>(), count)?;
             let mut vector = Vector::new(ty.clone(), count);
             if count > 0 {
-                vector.set_strs_owned(bytes, &ends);
+                vector.set_strs_shared(Box::new(bytes), &ends);
             }
             vector
         }
@@ -132,7 +203,10 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
 /// The strings of rows `0..count` as their bytes one after the other and where each ends, if those that are not
 /// NULL are UTF-8: what `Vector::set_strs_owned` takes, so that a column's strings are copied once, all together,
 /// and not one at a time into the vector's string buffer.
-fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+fn offset_strings<O: OffsetSizeTrait>(
+    strings: &GenericStringArray<O>,
+    count: usize,
+) -> Option<(arrow::buffer::Buffer, Vec<usize>)> {
     let offsets = strings.value_offsets();
     let data = strings.value_data();
     let start = offsets[0].as_usize();
@@ -154,7 +228,8 @@ fn offset_strings<O: OffsetSizeTrait>(strings: &GenericStringArray<O>, count: us
             let from = if row == 0 { 0 } else { ends[row - 1] };
             strings.is_null(row) || std::str::from_utf8(&all[from..ends[row]]).is_ok()
         });
-    valid.then(|| (all.to_vec(), ends))
+    // the array's own bytes, shared rather than copied: the vector keeps them alive
+    valid.then(|| (strings.values().slice_with_length(start, all.len()), ends))
 }
 
 #[cfg(test)]
@@ -266,6 +341,45 @@ mod tests {
         same_as_values(Arc::new(StringArray::from(values.clone())), LogicalType::VARCHAR);
         same_as_values(Arc::new(LargeStringArray::from(values.clone())), LogicalType::VARCHAR);
         same_as_values(Arc::new(StringViewArray::from(values)), LogicalType::VARCHAR);
+    }
+
+    #[test]
+    fn dictionaries_of_strings() {
+        use arrow::array::DictionaryArray;
+        let values: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("TAKE BACK RETURN"),
+            None,
+            Some("AIR"),
+            Some("ünïcödé"),
+        ]));
+        let keys = Int32Array::from(vec![Some(0), Some(2), None, Some(1), Some(3), Some(0)]);
+        let array: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::clone(&values)));
+        let mut last = None;
+        let vector = dictionary_vector(&array, &LogicalType::VARCHAR, 6, &mut last).expect("a dictionary");
+        assert_eq!(vector.vector_type(), pintail_common::vector::VectorType::Dictionary);
+        for row in 0..6 {
+            let expected = field_value(&array, row, &LogicalType::VARCHAR).expect("the value of a row");
+            assert_eq!(vector.get_value(row), expected, "row {row}");
+        }
+        // the next batch of the chunk shares the dictionary, which is made into a vector once
+        let keys = Int32Array::from(vec![3, 2]);
+        let next: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::clone(&values)));
+        let second = dictionary_vector(&next, &LogicalType::VARCHAR, 2, &mut last).expect("a dictionary");
+        use pintail_common::value::Value;
+        let child = |v: &Vector| v.dictionary().expect("a dictionary vector").1.clone();
+        assert!(child(&vector).same_values(&child(&second)));
+        assert_eq!(second.get_value(0), Value::varchar("ünïcödé"));
+        // a dictionary of other values is a new one
+        let other: ArrayRef = Arc::new(DictionaryArray::new(
+            Int32Array::from(vec![0]),
+            Arc::new(StringArray::from(vec!["MAIL"])) as ArrayRef,
+        ));
+        let third = dictionary_vector(&other, &LogicalType::VARCHAR, 1, &mut last).expect("a dictionary");
+        assert!(!child(&third).same_values(&child(&second)));
+        assert_eq!(third.get_value(0), Value::varchar("MAIL"));
+        // not a dictionary, or not of text
+        assert!(dictionary_vector(&values, &LogicalType::VARCHAR, 4, &mut last).is_none());
+        assert!(dictionary_vector(&array, &LogicalType::BLOB, 6, &mut last).is_none());
     }
 
     #[test]

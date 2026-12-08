@@ -73,6 +73,7 @@ fn project(
     let types = result.types[columns.clone()].to_vec();
     let mut collection = ColumnDataCollection::new(types.clone());
     for chunk in result.collection.chunks() {
+        let chunk = chunk?;
         let part =
             pintail_common::vector::DataChunk::from_columns(chunk.columns()[columns.clone()].to_vec(), chunk.len());
         collection.append(&part);
@@ -81,7 +82,7 @@ fn project(
         memory: None,
         names,
         types,
-        collection,
+        collection: collection.into(),
     })
 }
 
@@ -451,7 +452,7 @@ impl ClientContext {
                     name: alias.clone(),
                     names: rows.names.clone(),
                     types: rows.types.clone(),
-                    rows: Arc::new(parking_lot::Mutex::new(rows.collection.clone())),
+                    rows: Arc::new(parking_lot::Mutex::new(copy_rows(&rows.collection)?)),
                 });
             }
             self.run_body(trigger, Some(scope))?;
@@ -466,6 +467,7 @@ impl ClientContext {
             };
             let Some(rows) = rows else { continue };
             for chunk in rows.collection.chunks() {
+                let chunk = chunk?;
                 for row in 0..chunk.len() {
                     let values = (0..chunk.column_count()).map(|c| chunk.get_value(c, row)).collect();
                     let scope = TriggerScope {
@@ -496,7 +498,7 @@ impl ClientContext {
                 memory: None,
                 names: vec!["Count".into()],
                 types,
-                collection,
+                collection: collection.into(),
             });
         }
         Ok(result)
@@ -510,7 +512,7 @@ impl ClientContext {
         );
         let statement = pintail_parser::parse_ast_with(&sql, &self.parser_options())?.remove(0);
         let result = self.run_statement(&statement)?;
-        let chunk = result.collection.chunks().next().expect("a count");
+        let chunk = result.collection.chunks().next().expect("a count")?;
         Ok(chunk.get_value(0, 0).as_i128().unwrap_or(0) as u64)
     }
 
@@ -600,7 +602,7 @@ impl ClientContext {
                 name: name.into(),
                 names: stored.names.clone(),
                 types: stored.types.clone(),
-                rows: Arc::new(parking_lot::Mutex::new(stored.collection)),
+                rows: Arc::new(parking_lot::Mutex::new(stored.collection.into_memory()?)),
             }],
             row: None,
         };
@@ -1143,4 +1145,13 @@ impl ClientContext {
         schema.drop_trigger(&base.name, &info.name.name);
         Ok(())
     }
+}
+
+/// A copy of `rows` in memory, for a transition table.
+fn copy_rows(rows: &pintail_core::execution::result_collection::ResultCollection) -> Result<ColumnDataCollection> {
+    let mut copy = ColumnDataCollection::new(rows.types().to_vec());
+    for chunk in rows.chunks() {
+        copy.append(&*chunk?);
+    }
+    Ok(copy)
 }

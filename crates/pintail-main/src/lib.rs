@@ -34,6 +34,7 @@ use pintail_core::catalog::{DatabaseList, DatabaseListing};
 use pintail_core::execution::alter::{execute_alter, execute_create_index};
 use pintail_core::execution::expression_executor::evaluate_scalar;
 use pintail_core::execution::physical::PhysicalResultCollector;
+pub use pintail_core::execution::result_collection::ResultCollection;
 use pintail_core::execution::result_stream::{ResultSender, StreamItem, result_stream};
 use pintail_core::execution::{create_plan, execute_plan_with};
 use pintail_core::optimizer::join_order::estimate_plan;
@@ -118,6 +119,9 @@ pub struct DatabaseInstance {
     secrets: secret::SecretManager,
     /// `DatabaseInstance::GetFileSystem`: the file systems its statements read and write through
     file_system: Arc<pintail_common::file_system::VirtualFileSystem>,
+    /// `HTTPFileSystem::global_metadata_cache`: what the remote file systems learned of files, kept across queries
+    /// while `enable_http_metadata_cache` is set
+    http_metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
     /// `BufferManager::GetBufferPool`: the memory that `memory_limit` bounds, of all its connections and of
     /// the databases attached to it, which share it
     buffer_pool: Arc<storage::buffer_pool::BufferPool>,
@@ -346,6 +350,8 @@ struct SettingsOpener {
     db: std::sync::Weak<DatabaseInstance>,
     secret_settings: secret::SecretSettings,
     connection_secrets: secret::ConnectionSecrets,
+    /// `TryGetMetadataCache`: the database's, or the statement's own
+    metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -384,6 +390,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
     fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
         Some(self.db.upgrade()?.file_system.remote_stats().clone())
     }
+
+    fn metadata_cache(&self) -> Option<Arc<pintail_common::file_system::MetadataCache>> {
+        Some(self.metadata_cache.clone())
+    }
 }
 
 /// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
@@ -406,6 +416,15 @@ impl pintail_common::file_system::FileOpener for FixedOpener {
     }
 }
 
+/// `storage_block_prefetch` as the buffer pool takes it: its default, `REMOTE_ONLY`, where it is not set.
+fn block_prefetch_mode(value: Option<Value>) -> pintail_core::storage::buffer_pool::StorageBlockPrefetch {
+    value
+        .filter(|value| !value.is_null())
+        .and_then(|value| value.try_to_string().ok())
+        .and_then(|name| pintail_core::storage::buffer_pool::StorageBlockPrefetch::from_name(&name))
+        .unwrap_or_default()
+}
+
 /// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
 fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     let file_system = pintail_common::file_system::VirtualFileSystem::new();
@@ -419,6 +438,23 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
             .expect("a new file system has no S3 file system yet");
     }
     Arc::new(file_system)
+}
+
+/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`.
+fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
+    let functions = pintail_core::function::udf::UserFunctions::default();
+    #[cfg(feature = "excel")]
+    pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    Arc::new(functions)
+}
+
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
+fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
+    #[allow(unused_mut)]
+    let mut scans = pintail_core::planner::binder::ReplacementScans::default();
+    #[cfg(feature = "excel")]
+    scans.0.push(pintail_excel::replacement_scan());
+    scans
 }
 
 impl DatabaseInstance {
@@ -467,6 +503,9 @@ impl DatabaseInstance {
             log_manager: Arc::default(),
             secrets: secret::SecretManager::default(),
             file_system: new_file_system(),
+            http_metadata_cache: Arc::new(pintail_common::file_system::MetadataCache::new(
+                pintail_common::file_system::MetadataCacheMode::Global,
+            )),
             // until a query sets it from `memory_limit`, its default (`DBConfig::SetDefaultMaxMemory`)
             buffer_pool: storage::buffer_pool::BufferPool::new(
                 pintail_core::execution::temporary::default_memory_limit(),
@@ -476,8 +515,8 @@ impl DatabaseInstance {
             transaction_number: AtomicU64::new(0),
             hidden: false,
             attach_options: Vec::new(),
-            user_functions: Arc::default(),
-            replacement_scans: RwLock::default(),
+            user_functions: new_user_functions(),
+            replacement_scans: RwLock::new(new_replacement_scans()),
             table_memory: Mutex::new(None),
         }
     }
@@ -741,6 +780,10 @@ impl DatabaseInstance {
         if let Some(pool) = &options.buffer_pool {
             db.buffer_pool = pool.clone();
         }
+        // `storage_block_prefetch` decides whether the load reads the metadata blocks ahead
+        let prefetch =
+            settings::current_value("storage_block_prefetch", &db.settings.read(), &SettingValues::default());
+        db.buffer_pool.set_block_prefetch(block_prefetch_mode(prefetch));
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -1970,8 +2013,9 @@ fn error_as_json(error: &Error) -> Error {
 pub struct MaterializedQueryResult {
     pub names: Vec<String>,
     pub types: Vec<LogicalType>,
-    pub collection: ColumnDataCollection,
-    /// what the rows take of `memory_limit` (COLUMN_DATA) while the result is kept
+    /// the rows, in memory and, past what `memory_limit` let the query keep there, in temporary files
+    pub collection: ResultCollection,
+    /// what the rows in memory take of `memory_limit` (COLUMN_DATA) while the result is kept
     memory: Option<storage::buffer_pool::Offloadable>,
 }
 
@@ -1980,11 +2024,7 @@ impl MaterializedQueryResult {
     /// of the buffer manager, which it writes to a temporary file when the pool needs room
     /// ([`storage::buffer_pool::Offloadable`]).
     fn count_memory(&mut self, pool: &Arc<storage::buffer_pool::BufferPool>) {
-        let bytes: usize = self
-            .collection
-            .chunks()
-            .map(pintail_core::execution::temporary::estimated_bytes)
-            .sum();
+        let bytes = self.collection.memory_bytes();
         // less than a block goes uncounted, as clients that stream a result (the CLI) keep no more than that
         if bytes < storage::block_manager::DEFAULT_BLOCK_ALLOC_SIZE as usize {
             return;
@@ -2004,8 +2044,15 @@ impl MaterializedQueryResult {
         self.types.len()
     }
 
-    /// The value at `column`, `row` (`GetValue`).
+    /// The value at `column`, `row` (`GetValue`). A row in a temporary file that can't be read gives NULL; use
+    /// [`Self::try_value`] to see why.
     pub fn value(&self, column: usize, row: usize) -> Value {
+        self.try_value(column, row)
+            .unwrap_or_else(|_| Value::null(self.types[column].clone()))
+    }
+
+    /// The value at `column`, `row`, or the error of reading it from a temporary file.
+    pub fn try_value(&self, column: usize, row: usize) -> Result<Value> {
         self.collection.get_value(column, row)
     }
 }
@@ -2448,6 +2495,13 @@ impl ClientContext {
             db: Arc::downgrade(&self.home),
             secret_settings: self.secret_settings(),
             connection_secrets: self.connection_secrets.clone(),
+            metadata_cache: if self.setting_text("enable_http_metadata_cache") == "true" {
+                self.home.http_metadata_cache.clone()
+            } else {
+                Arc::new(pintail_common::file_system::MetadataCache::new(
+                    pintail_common::file_system::MetadataCacheMode::QueryLocal,
+                ))
+            },
         }
     }
 
@@ -2643,6 +2697,7 @@ impl ClientContext {
         if !unchanged && pool.max_memory() != limit {
             pool.set_limit(limit);
         }
+        pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
         Ok(memory)
@@ -2921,6 +2976,7 @@ impl ClientContext {
             pivot_limit: self.setting_text("pivot_limit").parse().unwrap_or(100_000),
             pivot_filter_threshold: self.setting_text("pivot_filter_threshold").parse().unwrap_or(20),
             scalar_subquery_error: self.setting_text("scalar_subquery_error_on_multiple_rows") != "false",
+            delim_join_as_cte: self.setting_text("delim_join_as_cte") != "false",
             show_behavior: match self.setting_text("show_behavior").to_uppercase().as_str() {
                 "SETTING" => ShowBehavior::Setting,
                 "TABLE" => ShowBehavior::Table,
@@ -3123,11 +3179,13 @@ impl ClientContext {
                 names: result.names,
                 types: result.types,
             })?;
-            let collection = &result.collection;
-            (0..collection.chunk_count())
-                .map(|index| collection.chunk(index))
-                .filter(|chunk| !chunk.is_empty())
-                .try_for_each(|chunk| on_item(StreamItem::Chunk(chunk.clone())))
+            result.collection.chunks().try_for_each(|chunk| {
+                let chunk = chunk?;
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                on_item(StreamItem::Chunk(chunk.into_owned()))
+            })
         })
     }
 
@@ -3304,7 +3362,7 @@ impl ClientContext {
             memory: None,
             names: Vec::new(),
             types: Vec::new(),
-            collection: ColumnDataCollection::new(Vec::new()),
+            collection: ResultCollection::new(Vec::new()),
         };
         self.current_query = sql.to_string();
         let last = statements.len().saturating_sub(1);
@@ -5760,7 +5818,7 @@ impl ClientContext {
             memory: None,
             names: vec!["explain_key".to_string(), "explain_value".to_string()],
             types,
-            collection,
+            collection: collection.into(),
         })
     }
 
@@ -6049,7 +6107,7 @@ impl ClientContext {
             memory: None,
             names,
             types,
-            collection,
+            collection: collection.into(),
         })
     }
 
@@ -6790,6 +6848,7 @@ impl ClientContext {
                     pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
                 ) && ["parquet", "json", "tpch", "tpcds"]
                     .iter()
+                    .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
@@ -7052,12 +7111,12 @@ impl ClientContext {
             .next();
             self.pending_profile = Some((phases, root));
         }
-        let collection = collector.result.into_inner();
+        let collection = collector.take_result()?;
         // the result has the statement's types, which a collector of e.g. CREATE TABLE lacks
         let collection = if collection.types() == bound.types.as_slice() {
             collection
         } else {
-            ColumnDataCollection::new(bound.types.clone())
+            ResultCollection::new(bound.types.clone())
         };
         Ok(MaterializedQueryResult {
             memory: None,
@@ -7738,7 +7797,7 @@ impl ClientContext {
             memory: None,
             names: vec!["Success".to_string()],
             types: vec![LogicalType::BOOLEAN],
-            collection: ColumnDataCollection::new(vec![LogicalType::BOOLEAN]),
+            collection: ResultCollection::new(vec![LogicalType::BOOLEAN]),
         }
     }
 }
@@ -10458,11 +10517,17 @@ mod tests {
         assert!(unfiltered.contains("LEFT"), "{unfiltered}");
         let rows = [["1", "3"], ["2", "3"], ["3", "NULL"], ["NULL", "NULL"]];
         assert_eq!(run(&mut context, sql), rows);
-        // a filter keeps the join that is deepest, and the one above the aggregate goes
+        // a filter keeps the join that is deepest, as a SEMI join with the distinct keys of the left side's CTE
+        // (`delim_join_as_cte`), and the one above the aggregate goes
         let sql = "SELECT k, (SELECT sum(w) FROM b WHERE b.k = a.k) FROM a WHERE v > 15 ORDER BY v";
         let filtered = plan(&mut context, sql);
-        assert_eq!(delim_gets(&filtered), 1, "{filtered}");
-        assert!(filtered.contains("Join Type: LEFT"), "{filtered}");
+        assert_eq!(delim_gets(&filtered), 0, "{filtered}");
+        assert!(filtered.contains("__pintaildb_delim_"), "{filtered}");
+        assert!(filtered.contains("Join Type: SEMI"), "{filtered}");
+        assert!(
+            filtered.contains("Join Type: LEFT") || filtered.contains("Join Type: RIGHT"),
+            "{filtered}"
+        );
         assert!(!filtered.contains("SINGLE"), "{filtered}");
         assert_eq!(run(&mut context, sql), [["2", "3"], ["3", "NULL"], ["NULL", "NULL"]]);
         // what an empty subquery gives has to survive: no NULL here, or NULL turned into something
@@ -10806,6 +10871,44 @@ mod tests {
         );
         // a failing expression keeps failing
         assert!(context.query("SELECT 1 FROM big WHERE (i::TINYINT) IS NULL").is_err());
+    }
+
+    #[test]
+    fn scalar_subqueries_read_a_delim_cte() {
+        let mut context = ClientContext::new(DatabaseInstance::new());
+        run(
+            &mut context,
+            "SET profiling_renderer_settings = MAP {'operator_casing': 'upper'}",
+        );
+        run(&mut context, "CREATE TABLE a (x INTEGER, k INTEGER)");
+        run(&mut context, "CREATE TABLE b (y INTEGER, k INTEGER)");
+        run(
+            &mut context,
+            "INSERT INTO a VALUES (1, 1), (2, 1), (3, 2), (4, NULL), (5, 4)",
+        );
+        run(
+            &mut context,
+            "INSERT INTO b VALUES (10, 1), (20, 1), (30, 2), (40, NULL)",
+        );
+        let query = "SELECT x, (SELECT min(y) FROM b WHERE b.k = a.k) AS m FROM a WHERE x > 1 ORDER BY x";
+        let expected = [["2", "10"], ["3", "30"], ["4", "NULL"], ["5", "NULL"]];
+        // the left side is a CTE, read once more for the distinct values of `k`
+        let explained = run(&mut context, &format!("EXPLAIN {query}"));
+        assert!(explained[0][1].contains("__pintaildb_delim_"), "{explained:?}");
+        assert!(!explained[0][1].contains("DELIM_JOIN"), "{explained:?}");
+        assert_eq!(run(&mut context, query), expected);
+        // a filter on the subquery's value rejects its NULLs: an INNER join
+        assert_eq!(
+            run(
+                &mut context,
+                "SELECT x FROM a WHERE x * 10 <= (SELECT min(y) FROM b WHERE b.k = a.k) ORDER BY x"
+            ),
+            [["1"], ["3"]]
+        );
+        run(&mut context, "SET delim_join_as_cte = false");
+        let explained = run(&mut context, &format!("EXPLAIN {query}"));
+        assert!(!explained[0][1].contains("__pintaildb_delim_"), "{explained:?}");
+        assert_eq!(run(&mut context, query), expected);
     }
 
     #[test]
