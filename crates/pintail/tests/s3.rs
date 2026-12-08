@@ -790,7 +790,7 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     };
     // a local file prefetched when the setting says so reads the same
     for mode in ["ALWAYS_PREFETCH", "DEBUG_FORCE_ALWAYS"] {
-        let database = Database::open(":memory:", false).unwrap();
+        let database = Database::open_in_memory().unwrap();
         let mut connection = database.connect().unwrap();
         connection
             .query(&format!(
@@ -823,7 +823,7 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
     // `storage_block_prefetch`: the GETs of attaching the file and of the scan, for each value
     let url = server.url("big.pintaildb");
     let measure = |mode: &str| {
-        let database = Database::open(":memory:", false).unwrap();
+        let database = Database::open_in_memory().unwrap();
         let mut connection = database.connect().unwrap();
         connection
             .query(&format!("SET storage_block_prefetch = '{mode}'"))
