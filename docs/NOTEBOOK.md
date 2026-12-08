@@ -247,7 +247,9 @@ closes it. The list is read again after each run (or with **Refresh**). Temporar
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser keeps which are folded.
 
-While you type, the editor offers table names, column names (after `t.`, the columns of `t`) and functions.
+While you type, the editor offers table names, column names (after `t.`, the columns of `t`), the SQL keywords
+(in capitals) and every function `pintaildb_functions()` lists: scalar, aggregate and window functions, macros, table
+functions such as `read_csv` and `range`, and pragmas.
 
 ## Reports
 

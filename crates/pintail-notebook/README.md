@@ -69,7 +69,9 @@ comment, and each table's row count (`pintaildb_tables().estimated_size`, no sca
 than 10 million rows is profiled from a reservoir sample of a million, kept in a temporary table of that connection
 so each aggregate sees the same rows. `ColumnProfile.svelte` draws it as it draws a result column's. The filter finds tables and columns by name. A click puts the name in the SQL cell
 being edited, and **Query** adds a cell that selects from the table. The list is read again after each run. The
-editor completes table and column names (after `t.` the columns of `t`) and function names from the same catalog.
+editor completes table and column names (after `t.` the columns of `t`) and function names from the same catalog:
+the names of `pintaildb_functions()`, which lists every function the binder knows (those it binds by name too, from
+`planner/binder/listed_functions.tsv`).
 
 A result has three tabs:
 

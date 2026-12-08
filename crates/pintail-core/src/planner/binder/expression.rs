@@ -2434,6 +2434,13 @@ impl Binder<'_> {
                     function.name.name.to_ascii_lowercase().as_str(),
                     "list_reverse_sort" | "array_reverse_sort"
                 ) {
+                    if function.args.is_empty() {
+                        return Err(binder_error(format!(
+                            "No function matches the given name and argument types '{}()'. You might need to add \
+                             explicit type casts.",
+                            function.name.name
+                        )));
+                    }
                     let mut call = function.clone();
                     call.name.name = "list_sort".to_string();
                     call.args.insert(
