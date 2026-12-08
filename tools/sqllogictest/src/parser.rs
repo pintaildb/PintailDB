@@ -790,7 +790,7 @@ pub enum Names {
 
 /// Gives the records PintailDB's names: in SQL, expected errors, expected values and loop values.
 fn to_pintail_names(records: &mut [Record]) {
-    use crate::baseline_names::{Words, translate, translate_sql};
+    use crate::baseline_names::{Words, reads_user_name, translate, translate_result, translate_sql};
     fn set(text: &mut String, rename: impl Fn(&str) -> std::borrow::Cow<'_, str>) {
         let renamed = match rename(text) {
             std::borrow::Cow::Owned(renamed) => renamed,
@@ -807,9 +807,10 @@ fn to_pintail_names(records: &mut [Record]) {
                 }
             }
             Record::Query { sql, expected, .. } => {
+                let user_name = reads_user_name(sql);
                 set(sql, translate_sql);
                 for value in expected {
-                    set(value, |v| translate(v, Words::Compound));
+                    set(value, |v| translate_result(v, user_name));
                 }
             }
             Record::Loop { kind, body, .. } => {

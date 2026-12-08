@@ -13,7 +13,9 @@
 //!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
 //!   replaced. So is a literal that is the product name alone and the value of a name that ends in
 //!   `type` (`TYPE '<name>'`, `db_type = '<name>'`, `'attached_db_type': '<name>'`): it is the
-//!   storage type of a database.
+//!   storage type of a database. And in the expected result of a query that reads the user name
+//!   (`user`, `current_user`, `session_user`, or a column such as `viewowner`), a value that is the
+//!   product name alone is that user name, which is the product name of the engine.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -117,6 +119,38 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(text)
     }
+}
+
+/// Whether `sql` reads the name of the user: `user`, `current_user` or `session_user`, or a column
+/// whose name ends in `owner` (`pg_views.viewowner`, `pg_tables.tableowner`), outside string
+/// literals.
+pub fn reads_user_name(sql: &str) -> bool {
+    sql.split('\'').step_by(2).any(|outside| {
+        outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
+            let word = word.to_ascii_lowercase();
+            matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
+        })
+    })
+}
+
+/// A line of a query's expected result with the baseline's names replaced ([`Words::Compound`]),
+/// and, when the query reads the user name, the product name in a value of its own too.
+pub fn translate_result(line: &str, user_name: bool) -> Cow<'_, str> {
+    let line = translate(line, Words::Compound);
+    if !user_name {
+        return line;
+    }
+    let user = |cell: &str| {
+        names()
+            .get(cell)
+            .copied()
+            .filter(|to| to.eq_ignore_ascii_case("pintaildb"))
+    };
+    if !line.split('\t').any(|cell| user(cell).is_some()) {
+        return line;
+    }
+    let cells: Vec<&str> = line.split('\t').map(|cell| user(cell).unwrap_or(cell)).collect();
+    Cow::Owned(cells.join("\t"))
 }
 
 /// Whether `literal` (the text of a string literal, up to and with its closing quote) is the
@@ -227,6 +261,20 @@ mod tests {
         // as data, and next to other text, it stays a value
         let kept = format!("INSERT INTO t VALUES ('{product}'); SELECT 'type', '{product}', typeof('{product} x')");
         assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn user_names_in_results() {
+        let product = baseline("pintaildb");
+        assert!(reads_user_name("SELECT CURRENT_USER"));
+        assert!(reads_user_name("SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"));
+        assert!(!reads_user_name("SELECT 'user', name FROM t"));
+        let line = format!("v1\t{product}");
+        assert_eq!(translate_result(&line, true), "v1\tpintaildb");
+        assert_eq!(translate_result(&line, false), line);
+        // only a value of its own
+        let line = format!("{product} x\t{product}s");
+        assert_eq!(translate_result(&line, true), line);
     }
 
     #[test]
