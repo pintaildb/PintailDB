@@ -284,9 +284,9 @@ impl ColumnReader {
                     *current = None;
                     *whole = None;
                 }
-                // rows of one segment, most of them read: a slice of the segment's whole dictionary, as C++ scans
-                // it, rather than a dictionary of their own
-                if count <= at.left(&self.column, first) && kept * 2 >= count {
+                // rows of one segment, most of them read or of a small dictionary: a slice of the segment's whole
+                // dictionary, decoded once for all its rows, as C++ scans it, rather than a dictionary of their own
+                if count <= at.left(&self.column, first) {
                     let local = first - at.start;
                     let reader = match current {
                         Some(reader) => reader,
@@ -299,34 +299,35 @@ impl ColumnReader {
                             )?))
                         }
                     };
-                    let dictionary = match whole {
-                        Some(dictionary) => dictionary,
-                        None => {
-                            let entries = reader.all_entries()?;
-                            let mut dictionary = Vector::new(self.ty.clone(), entries.len());
-                            let (bytes, ends) = entries.into_parts();
-                            dictionary.set_strs_owned(bytes, &ends);
-                            dictionary.set_null(0, true);
-                            whole.insert(dictionary)
-                        }
-                    };
-                    let indices = reader.indices(local..local + count)?;
-                    let mut selection: Vec<u32> = match keep {
-                        Some(keep) => keep.iter().map(|&k| indices[k as usize]).collect(),
-                        None => indices.to_vec(),
-                    };
-                    if let Some(validity) = &self.validity {
-                        for (position, slot) in selection.iter_mut().enumerate() {
-                            let row = first + keep.map_or(position, |keep| keep[position] as usize);
-                            if !validity[row] {
-                                *slot = 0;
+                    if kept * 2 >= count || reader.entry_count() <= SMALL_DICTIONARY {
+                        let dictionary = match whole {
+                            Some(dictionary) => dictionary,
+                            None => {
+                                let entries = reader.all_entries()?;
+                                let mut dictionary = Vector::new(self.ty.clone(), entries.len());
+                                let (bytes, ends) = entries.into_parts();
+                                dictionary.set_strs_owned(bytes, &ends);
+                                dictionary.set_null(0, true);
+                                whole.insert(dictionary)
+                            }
+                        };
+                        let mut selection: Vec<u32> = match keep {
+                            Some(keep) => reader.kept_indices(local..local + count, keep)?,
+                            None => reader.indices(local..local + count)?.to_vec(),
+                        };
+                        if let Some(validity) = &self.validity {
+                            for (position, slot) in selection.iter_mut().enumerate() {
+                                let row = first + keep.map_or(position, |keep| keep[position] as usize);
+                                if !validity[row] {
+                                    *slot = 0;
+                                }
                             }
                         }
+                        let mut vector = dictionary.clone();
+                        vector.slice(&SelectionVector::from_vec(selection), kept);
+                        self.next += count;
+                        return Ok(vector);
                     }
-                    let mut vector = dictionary.clone();
-                    vector.slice(&SelectionVector::from_vec(selection), kept);
-                    self.next += count;
-                    return Ok(vector);
                 }
                 let mut entries = StringRows::with_capacity(kept + 1);
                 // entry 0 is the NULL
@@ -406,6 +407,11 @@ impl ColumnReader {
         Ok(vector)
     }
 }
+
+/// The entries of a DICT_FSST dictionary up to which a scan reads its rows as a slice of the whole dictionary however
+/// few of them it keeps: decoding a dictionary of few strings once for the segment costs less than mapping each row
+/// onto entries of its own.
+const SMALL_DICTIONARY: usize = 1024;
 
 impl ColumnReader {
     /// Of numbers, rows `rows` (ascending; row `row` is the group's row `row + delta`, wrapping), most of the rows
