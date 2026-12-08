@@ -8,6 +8,7 @@ use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableOrView, missing_
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintail_common::value::Value;
 use pintail_common::{Error, ErrorKind, Result};
 use pintail_parser::ast::{
     CreateInfo, CreateKind, Expr, ExprKind, OnCreateConflict, sql_identifier, sql_quoted_identifier,
@@ -40,6 +41,107 @@ const SESSION_FUNCTIONS: [&str; 19] = [
     "current_catalog",
     "current_query",
 ];
+
+/// Whether an expression reads the session's `TimeZone` or `Calendar` (with ICU loaded), as C++ finds with
+/// `RequiresRebind`: a function the ICU extension registers as `CONSISTENT_WITHIN_QUERY`, also in a lambda, or a cast
+/// that converts a value into or out of a type with a time zone. Another session would bind the key again under its
+/// own settings.
+fn reads_time_zone(expr: &BoundExpr) -> bool {
+    let here = match &expr.kind {
+        BoundExprKind::Function { function, children, .. } => {
+            let arguments: Vec<LogicalType> = children.iter().map(|c| c.return_type.clone()).collect();
+            match function.name.as_str() {
+                // the epoch is read from the instant; any other part, or one that is not constant, from the calendar
+                "date_part" | "datepart" if children.len() == 2 => !epoch_parts(&children[0]),
+                // `strptime` reads the settings only for a format with a time zone, which makes it TIMESTAMPTZ
+                "strptime" | "try_strptime" => zoned_leaf(&expr.return_type),
+                name => crate::planner::expression::is_consistent_within_query(name, &arguments, true),
+            }
+        }
+        BoundExprKind::Cast { child, .. } => cast_reads_time_zone(&child.return_type, &expr.return_type),
+        BoundExprKind::ListLambda { body, .. } => reads_time_zone(body),
+        _ => false,
+    };
+    here || expr.children().into_iter().any(reads_time_zone)
+}
+
+/// Whether a `date_part` specifier is the epoch, or a constant list of only epochs (`PartCodeStability`).
+fn epoch_parts(specifier: &BoundExpr) -> bool {
+    let BoundExprKind::Constant(value) = &specifier.kind else {
+        return false;
+    };
+    let is_epoch = |v: &Value| {
+        v.try_to_string()
+            .ok()
+            .and_then(|p| pintail_common::types::DatePart::parse(&p))
+            == Some(pintail_common::types::DatePart::Epoch)
+    };
+    match value.data() {
+        pintail_common::value::ValueData::List(items) => !items.is_empty() && items.iter().all(is_epoch),
+        _ => !value.is_null() && is_epoch(value),
+    }
+}
+
+fn zoned_leaf(ty: &LogicalType) -> bool {
+    matches!(ty.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs)
+}
+
+fn zoned(ty: &LogicalType) -> bool {
+    ty.contains_id(LogicalTypeId::TimestampTz) || ty.contains_id(LogicalTypeId::TimestampTzNs)
+}
+
+/// Whether a cast from `source` to `target` converts some value with ICU's casts, which read the time zone: of
+/// nested types, those of the elements, members and fields; of a union, only the member the cast selects.
+fn cast_reads_time_zone(source: &LogicalType, target: &LogicalType) -> bool {
+    use LogicalTypeId as T;
+    if source == target || (!zoned(source) && !zoned(target)) {
+        return false;
+    }
+    match (source.id(), target.id()) {
+        // a MAP is a LIST of STRUCT(key, value)
+        (T::List | T::Array | T::Map, T::List | T::Array | T::Map) => match (source.child_type(), target.child_type()) {
+            (Some(from), Some(to)) => cast_reads_time_zone(from, to),
+            _ => true,
+        },
+        (T::Struct, T::Struct) => {
+            let (from, to) = (source.struct_children(), target.struct_children());
+            from.len() != to.len()
+                || from
+                    .iter()
+                    .zip(to.iter())
+                    .any(|((_, a), (_, b))| cast_reads_time_zone(a, b))
+        }
+        // the members of a UNION follow its tag
+        (from, T::Union) if from != T::Union => {
+            let members = &target.struct_children()[1..];
+            !members.iter().any(|(_, member)| member == source)
+                && members.iter().any(|(_, member)| cast_reads_time_zone(source, member))
+        }
+        // a timestamp with a time zone in another unit is the same instant
+        _ if zoned_leaf(source) && zoned_leaf(target) => false,
+        _ => true,
+    }
+}
+
+/// Whether an unbound key casts a literal to a type with a time zone, which reads the session's `TimeZone` while
+/// binding and leaves a constant behind.
+fn casts_literal_to_time_zone(expression: &Expr) -> bool {
+    let mut found = false;
+    visit_expr_mut(&mut expression.clone(), &mut |e: &mut Expr| {
+        if let ExprKind::Cast { child, target, .. } = &e.kind
+            && matches!(child.kind, ExprKind::Constant(_))
+        {
+            let name = target.to_string().to_ascii_lowercase();
+            if name.starts_with("timestamptz")
+                || name.starts_with("timestamp with time zone")
+                || name.starts_with("timestamp_tz")
+            {
+                found = true;
+            }
+        }
+    });
+    found
+}
 
 /// A type as C++ prints it, which quotes the members of a UNION that are keywords.
 fn type_name(ty: &LogicalType) -> String {
@@ -175,24 +277,35 @@ impl Binder<'_> {
         binder.session = self.session.clone();
         binder.aggregate_error = "aggregate functions are not allowed in index expressions";
         let table_index = binder.generate_table_index();
-        binder.bind_context.add_binding(Binding {
-            alias: table.name.clone(),
-            schema: None,
-            catalog: None,
-            table_index,
-            names: table.columns.iter().map(|c| c.name.clone()).collect(),
-            types: table.types(),
-            row_id: None,
-            virtual_columns: Vec::new(),
-            generated: Vec::new(),
-        });
+        if table.generated.is_empty() {
+            binder.bind_context.add_binding(Binding {
+                alias: table.name.clone(),
+                schema: None,
+                catalog: None,
+                table_index,
+                names: table.columns.iter().map(|c| c.name.clone()).collect(),
+                types: table.types(),
+                row_id: None,
+                virtual_columns: Vec::new(),
+                generated: Vec::new(),
+            });
+        } else {
+            // a generated column is its expression over the stored columns (`ExpandGeneratedColumn`)
+            let names = table.logical_columns().iter().map(|c| c.name.to_string()).collect();
+            let mut binding = super::generated::table_binding(table, table.name.clone(), table_index, names);
+            binding.row_id = None;
+            binder.bind_context.add_binding(binding);
+        }
         let mut bound = binder.bind_expression(expression)?;
         let display = bound.to_string();
         let bindings: Vec<ColumnBinding> = (0..table.columns.len())
             .map(|column| ColumnBinding::new(table_index, column))
             .collect();
         resolve_expression(&mut bound, &bindings)?;
-        if bound.is_volatile() {
+        if bound.is_volatile()
+            || (crate::function::icu::current().is_some()
+                && (reads_time_zone(&bound) || casts_literal_to_time_zone(expression)))
+        {
             return Err(binder_error(SIDE_EFFECTS));
         }
         if matches!(
