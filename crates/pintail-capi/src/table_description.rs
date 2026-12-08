@@ -120,7 +120,9 @@ pub unsafe extern "C" fn pintaildb_table_description_destroy(table_description: 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_table_description_error(table_description: pintaildb_table_description) -> *const c_char {
+pub unsafe extern "C" fn pintaildb_table_description_error(
+    table_description: pintaildb_table_description,
+) -> *const c_char {
     // SAFETY: C passes a live description, or none.
     let Some(wrapper) = (unsafe { ffi::get(table_description) }) else {
         return std::ptr::null();

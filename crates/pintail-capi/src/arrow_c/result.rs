@@ -11,7 +11,8 @@ use super::export;
 use super::options::ArrowOptions;
 use super::raw::ArrowSchema;
 use super::{
-    _pintaildb_arrow, ArrowArray, pintaildb_arrow, pintaildb_arrow_array, pintaildb_arrow_schema, write_array, write_schema,
+    _pintaildb_arrow, ArrowArray, pintaildb_arrow, pintaildb_arrow_array, pintaildb_arrow_schema, write_array,
+    write_schema,
 };
 use crate::error::c_string;
 use crate::ffi::{self, Handle};
@@ -126,7 +127,11 @@ impl ArrowResult {
 ///
 /// `out_result` is null or valid for a write of a handle.
 pub(crate) unsafe fn write_result(result: ArrowResult, out_result: *mut pintaildb_arrow) -> pintaildb_state {
-    let state = if result.succeeded() { PintailDBSuccess } else { PintailDBError };
+    let state = if result.succeeded() {
+        PintailDBSuccess
+    } else {
+        PintailDBError
+    };
     // SAFETY: by the contract of this function.
     if unsafe { ffi::write(out_result, ffi::into_handle(result)) } {
         state

@@ -164,7 +164,10 @@ fn main() -> ExitCode {
     let root = match args.baseline_root.canonicalize() {
         Ok(root) => root,
         Err(e) => {
-            eprintln!("error: PintailDB checkout {} not found: {e}", args.baseline_root.display());
+            eprintln!(
+                "error: PintailDB checkout {} not found: {e}",
+                args.baseline_root.display()
+            );
             return ExitCode::from(2);
         }
     };

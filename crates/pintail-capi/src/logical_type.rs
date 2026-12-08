@@ -42,8 +42,13 @@ unsafe fn struct_like<'a>(ty: pintaildb_logical_type) -> Option<&'a LogicalType>
 pub extern "C" fn pintaildb_create_logical_type(ty: pintaildb_type) -> pintaildb_logical_type {
     let id = match ty {
         // types with parameters have constructors of their own
-        PINTAILDB_TYPE_DECIMAL | PINTAILDB_TYPE_ENUM | PINTAILDB_TYPE_LIST | PINTAILDB_TYPE_STRUCT | PINTAILDB_TYPE_MAP
-        | PINTAILDB_TYPE_ARRAY | PINTAILDB_TYPE_UNION => LogicalTypeId::Invalid,
+        PINTAILDB_TYPE_DECIMAL
+        | PINTAILDB_TYPE_ENUM
+        | PINTAILDB_TYPE_LIST
+        | PINTAILDB_TYPE_STRUCT
+        | PINTAILDB_TYPE_MAP
+        | PINTAILDB_TYPE_ARRAY
+        | PINTAILDB_TYPE_UNION => LogicalTypeId::Invalid,
         _ => type_id_from_c(ty).unwrap_or(LogicalTypeId::Invalid),
     };
     new_type(LogicalType::new(id))
@@ -59,7 +64,10 @@ pub unsafe extern "C" fn pintaildb_create_list_type(ty: pintaildb_logical_type) 
 const MAX_ARRAY_SIZE: idx_t = 100_000;
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_create_array_type(ty: pintaildb_logical_type, array_size: idx_t) -> pintaildb_logical_type {
+pub unsafe extern "C" fn pintaildb_create_array_type(
+    ty: pintaildb_logical_type,
+    array_size: idx_t,
+) -> pintaildb_logical_type {
     // SAFETY: C passes a live logical type.
     let Some(child) = (unsafe { ffi::get(ty) }) else {
         return std::ptr::null_mut();
@@ -297,7 +305,10 @@ pub unsafe extern "C" fn pintaildb_struct_type_child_name(ty: pintaildb_logical_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_struct_type_child_type(ty: pintaildb_logical_type, index: idx_t) -> pintaildb_logical_type {
+pub unsafe extern "C" fn pintaildb_struct_type_child_type(
+    ty: pintaildb_logical_type,
+    index: idx_t,
+) -> pintaildb_logical_type {
     // SAFETY: C passes a live logical type.
     match unsafe { struct_like(ty) }.and_then(|ty| ty.struct_children().get(index as usize)) {
         Some((_, child)) => new_type(child.clone()),
@@ -323,7 +334,10 @@ pub unsafe extern "C" fn pintaildb_union_type_member_name(ty: pintaildb_logical_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_union_type_member_type(ty: pintaildb_logical_type, index: idx_t) -> pintaildb_logical_type {
+pub unsafe extern "C" fn pintaildb_union_type_member_type(
+    ty: pintaildb_logical_type,
+    index: idx_t,
+) -> pintaildb_logical_type {
     // SAFETY: C passes a live logical type.
     match unsafe { type_with_id(ty, LogicalTypeId::Union) }.and_then(|ty| ty.struct_children().get(index as usize + 1))
     {

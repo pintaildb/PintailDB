@@ -89,7 +89,9 @@ fn help_shortcuts_lists_the_keys_by_category() {
         "{shortcuts}"
     );
     assert!(
-        shortcuts.contains("  Ctrl+Z                   Suspend shell\n\nEditing\n"),
+        shortcuts.contains(
+            "  Ctrl+Z                   Suspend shell\n  Tab                      Auto-complete\n\nEditing\n"
+        ),
         "{shortcuts}"
     );
     assert!(

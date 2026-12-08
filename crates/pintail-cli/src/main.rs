@@ -4,6 +4,7 @@
 
 mod box_renderer;
 mod commands;
+mod completion;
 mod highlight;
 mod renderers;
 mod shortcuts;
@@ -716,7 +717,7 @@ impl Shell {
                 break;
             }
             self.flush();
-            let Some(line) = input.next_line(!sql.is_empty()) else {
+            let Some(line) = input.next_line_in(self, &sql) else {
                 if interactive {
                     println!();
                 }
@@ -962,6 +963,11 @@ fn has_anonymous_parameters(text: &str) -> bool {
 pub trait LineSource {
     /// The next line without its line ending, or `None` at the end of the input.
     fn next_line(&mut self, continuation: bool) -> Option<String>;
+    /// [`Self::next_line`] for the shell, with `pending` the statement typed so far: the
+    /// interactive input completes on the shell's connection.
+    fn next_line_in(&mut self, _shell: &mut Shell, pending: &str) -> Option<String> {
+        self.next_line(!pending.is_empty())
+    }
     fn is_interactive(&self) -> bool {
         false
     }
@@ -992,10 +998,58 @@ impl<R: BufRead> LineSource for ReaderInput<R> {
 /// The line editor's helper: the input is highlighted as it is typed (`linenoise_format`).
 struct EditorHelper {
     highlighter: highlight::Highlighter,
+    /// the shell's connection, lent for the time of one `readline` so Tab can run
+    /// `sql_auto_complete` on it
+    conn: std::cell::RefCell<Option<Connection>>,
+    /// the lines of the statement before the one being edited, each with its `\n`
+    pending: String,
+    /// what the last Tab offered, to find the inserted one again in `update`
+    offered: std::cell::RefCell<Vec<completion::Completion>>,
 }
 
 impl rustyline::completion::Completer for EditorHelper {
-    type Candidate = String;
+    type Candidate = completion::Candidate;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Self::Candidate>)> {
+        // a dot command or `#` only counts at the start of the statement
+        let (text, offset) = if self.pending.is_empty() {
+            (line[..pos].to_string(), 0)
+        } else {
+            (format!("{}{}", self.pending, &line[..pos]), self.pending.len())
+        };
+        let found = completion::completions(self.conn.borrow_mut().as_mut(), &text);
+        // a completion can only change the line being edited
+        let found = found.into_iter().filter(|c| c.start >= offset).collect();
+        let (start, mut offered) = completion::offered(found, &text);
+        for completion in &mut offered {
+            completion.start -= offset;
+        }
+        *self.offered.borrow_mut() = offered.clone();
+        let start = start.saturating_sub(offset).min(pos);
+        Ok((start, offered.into_iter().map(completion::Candidate).collect()))
+    }
+
+    fn update(
+        &self,
+        line: &mut rustyline::line_buffer::LineBuffer,
+        start: usize,
+        elected: &str,
+        changes: &mut rustyline::Changeset,
+    ) {
+        let pos = line.pos();
+        let end = self
+            .offered
+            .borrow()
+            .iter()
+            .find(|c| c.text == elected)
+            .map_or(pos, |c| completion::replaced_end(line.as_str(), pos, c));
+        line.replace(start..end, elected, changes);
+    }
 }
 
 impl rustyline::hint::Hinter for EditorHelper {
@@ -1024,12 +1078,22 @@ struct Interactive {
 
 impl Interactive {
     fn new(highlighter: highlight::Highlighter) -> Option<Self> {
-        let mut editor = rustyline::Editor::new().ok()?;
-        editor.set_helper(Some(EditorHelper { highlighter }));
+        let config = rustyline::Config::builder()
+            .completion_type(rustyline::CompletionType::List)
+            .build();
+        let mut editor = rustyline::Editor::with_config(config).ok()?;
+        editor.set_helper(Some(EditorHelper {
+            highlighter,
+            conn: std::cell::RefCell::new(None),
+            pending: String::new(),
+            offered: std::cell::RefCell::new(Vec::new()),
+        }));
         shortcuts::bind_shortcuts(&mut editor);
-        let history = std::env::var("PINTAILDB_HISTORY")
-            .ok()
-            .or_else(|| std::env::var("HOME").ok().map(|home| format!("{home}/.pintaildb_history")));
+        let history = std::env::var("PINTAILDB_HISTORY").ok().or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| format!("{home}/.pintaildb_history"))
+        });
         if let Some(path) = &history {
             let _ = editor.load_history(path);
         }
@@ -1044,6 +1108,22 @@ impl Interactive {
 }
 
 impl LineSource for Interactive {
+    fn next_line_in(&mut self, shell: &mut Shell, pending: &str) -> Option<String> {
+        if let Some(helper) = self.editor.helper_mut() {
+            *helper.conn.get_mut() = shell.conn.take();
+            helper.pending = if pending.is_empty() {
+                String::new()
+            } else {
+                format!("{pending}\n")
+            };
+        }
+        let line = self.next_line(!pending.is_empty());
+        if let Some(conn) = self.editor.helper_mut().and_then(|helper| helper.conn.get_mut().take()) {
+            shell.conn = Some(conn);
+        }
+        line
+    }
+
     fn next_line(&mut self, continuation: bool) -> Option<String> {
         let prompt = if continuation { "‣ " } else { "D " };
         match self.editor.readline(prompt) {

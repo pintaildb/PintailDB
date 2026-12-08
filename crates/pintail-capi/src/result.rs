@@ -77,7 +77,11 @@ pub(crate) fn translate(
     out: Option<&mut pintaildb_result>,
     streaming: bool,
 ) -> pintaildb_state {
-    let state = if result.is_ok() { PintailDBSuccess } else { PintailDBError };
+    let state = if result.is_ok() {
+        PintailDBSuccess
+    } else {
+        PintailDBError
+    };
     let Some(out) = out else {
         return state;
     };
@@ -370,7 +374,12 @@ fn destroy_column(column: &pintaildb_column, rows: usize) {
             strings.unwrap_or_default().iter().for_each(|s| ffi::free(*s));
         } else if column.deprecated_type == PINTAILDB_TYPE_BLOB {
             // SAFETY: a BLOB column's data is the array of `rows` blobs `translate_column` allocated.
-            let blobs = unsafe { ffi::slice(column.deprecated_data.cast::<pintaildb_blob>().cast_const(), rows as idx_t) };
+            let blobs = unsafe {
+                ffi::slice(
+                    column.deprecated_data.cast::<pintaildb_blob>().cast_const(),
+                    rows as idx_t,
+                )
+            };
             blobs.unwrap_or_default().iter().for_each(|b| ffi::free(b.data));
         }
         ffi::free(column.deprecated_data);
@@ -418,7 +427,10 @@ pub unsafe extern "C" fn pintaildb_column_type(result: *mut pintaildb_result, co
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_column_logical_type(result: *mut pintaildb_result, col: idx_t) -> pintaildb_logical_type {
+pub unsafe extern "C" fn pintaildb_column_logical_type(
+    result: *mut pintaildb_result,
+    col: idx_t,
+) -> pintaildb_logical_type {
     // SAFETY: C passes a result a query wrote.
     match unsafe { result_and_data(result) } {
         Some((_, data)) if (col as usize) < data.column_count() => ffi::into_handle(data.types()[col as usize].clone()),
@@ -549,7 +561,10 @@ fn chunk_handle(data: &ResultData, index: usize) -> pintaildb_data_chunk {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_result_get_chunk(result: pintaildb_result, chunk_index: idx_t) -> pintaildb_data_chunk {
+pub unsafe extern "C" fn pintaildb_result_get_chunk(
+    result: pintaildb_result,
+    chunk_index: idx_t,
+) -> pintaildb_data_chunk {
     // SAFETY: C passes a result a query wrote.
     let Some(data) = (unsafe { data_at(result.internal_data) }) else {
         return std::ptr::null_mut();
@@ -733,7 +748,11 @@ value_accessor!(pintaildb_value_float, f32, LogicalType::FLOAT, Float);
 value_accessor!(pintaildb_value_double, f64, LogicalType::DOUBLE, Double);
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_value_hugeint(result: *mut pintaildb_result, col: idx_t, row: idx_t) -> pintaildb_hugeint {
+pub unsafe extern "C" fn pintaildb_value_hugeint(
+    result: *mut pintaildb_result,
+    col: idx_t,
+    row: idx_t,
+) -> pintaildb_hugeint {
     // SAFETY: C passes a result a query wrote.
     match unsafe { fetch_cast(result, col, row, &LogicalType::HUGEINT) } {
         Some(ValueData::Int128(v)) => pintaildb_hugeint::from_i128(v),
@@ -742,7 +761,11 @@ pub unsafe extern "C" fn pintaildb_value_hugeint(result: *mut pintaildb_result, 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_value_uhugeint(result: *mut pintaildb_result, col: idx_t, row: idx_t) -> pintaildb_uhugeint {
+pub unsafe extern "C" fn pintaildb_value_uhugeint(
+    result: *mut pintaildb_result,
+    col: idx_t,
+    row: idx_t,
+) -> pintaildb_uhugeint {
     // SAFETY: C passes a result a query wrote.
     match unsafe { fetch_cast(result, col, row, &LogicalType::UHUGEINT) } {
         Some(ValueData::UInt128(v)) => pintaildb_uhugeint::from_u128(v),
@@ -751,7 +774,11 @@ pub unsafe extern "C" fn pintaildb_value_uhugeint(result: *mut pintaildb_result,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_value_decimal(result: *mut pintaildb_result, col: idx_t, row: idx_t) -> pintaildb_decimal {
+pub unsafe extern "C" fn pintaildb_value_decimal(
+    result: *mut pintaildb_result,
+    col: idx_t,
+    row: idx_t,
+) -> pintaildb_decimal {
     // SAFETY: C passes a result a query wrote.
     let Some((value, PINTAILDB_TYPE_DECIMAL)) = (unsafe { fetch_value(result, col, row) }) else {
         return pintaildb_decimal::default();
@@ -796,7 +823,11 @@ pub unsafe extern "C" fn pintaildb_value_timestamp(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_value_interval(result: *mut pintaildb_result, col: idx_t, row: idx_t) -> pintaildb_interval {
+pub unsafe extern "C" fn pintaildb_value_interval(
+    result: *mut pintaildb_result,
+    col: idx_t,
+    row: idx_t,
+) -> pintaildb_interval {
     // SAFETY: C passes a result a query wrote.
     match unsafe { fetch_cast(result, col, row, &LogicalType::INTERVAL) } {
         Some(ValueData::Interval(v)) => pintaildb_interval {
@@ -816,7 +847,11 @@ fn no_string() -> pintaildb_string {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_value_string(result: *mut pintaildb_result, col: idx_t, row: idx_t) -> pintaildb_string {
+pub unsafe extern "C" fn pintaildb_value_string(
+    result: *mut pintaildb_result,
+    col: idx_t,
+    row: idx_t,
+) -> pintaildb_string {
     // SAFETY: C passes a result a query wrote.
     let Some((value, source)) = (unsafe { fetch_value(result, col, row) }) else {
         return no_string();

@@ -714,7 +714,9 @@ impl Binder<'_> {
                 add_constraint(&mut alter, constraint)?;
             }
             AlterKind::SetPartitionedBy(_) => {
-                return Err(not_implemented("SET PARTITIONED BY is not supported for PintailDB tables"));
+                return Err(not_implemented(
+                    "SET PARTITIONED BY is not supported for PintailDB tables",
+                ));
             }
             AlterKind::SetSortedBy(_) => {
                 return Err(not_implemented("SET SORTED BY is not supported for PintailDB tables"));
@@ -723,7 +725,9 @@ impl Binder<'_> {
                 return Err(not_implemented("SET (<options>) is not supported for PintailDB tables"));
             }
             AlterKind::ResetTableOptions(_) => {
-                return Err(not_implemented("RESET (<options>) is not supported for PintailDB tables"));
+                return Err(not_implemented(
+                    "RESET (<options>) is not supported for PintailDB tables",
+                ));
             }
             AlterKind::AddField {
                 parent,

@@ -54,7 +54,10 @@ impl Files {
         unsafe {
             let options = pintaildb_create_file_open_options();
             for &flag in flags {
-                assert_eq!(pintaildb_file_open_options_set_flag(options, flag, true), PintailDBSuccess);
+                assert_eq!(
+                    pintaildb_file_open_options_set_flag(options, flag, true),
+                    PintailDBSuccess
+                );
             }
             let state = pintaildb_file_system_open(self.fs, path.as_ptr(), options, &mut file);
             let mut options = options;
@@ -204,7 +207,10 @@ fn s3_files_open_with_the_connections_secret() {
 
     assert_eq!(
         files
-            .open_file("s3://bucket/c/f.txt", &[PINTAILDB_FILE_FLAG_READ, PINTAILDB_FILE_FLAG_WRITE])
+            .open_file(
+                "s3://bucket/c/f.txt",
+                &[PINTAILDB_FILE_FLAG_READ, PINTAILDB_FILE_FLAG_WRITE]
+            )
             .unwrap_err(),
         "Cannot open an HTTP file for both reading and writing"
     );

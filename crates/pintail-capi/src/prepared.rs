@@ -295,7 +295,9 @@ pub unsafe extern "C" fn pintaildb_prepared_statement_column_type(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_prepared_statement_type(statement: pintaildb_prepared_statement) -> pintaildb_statement_type {
+pub unsafe extern "C" fn pintaildb_prepared_statement_type(
+    statement: pintaildb_prepared_statement,
+) -> pintaildb_statement_type {
     // SAFETY: C passes a live prepared statement.
     match unsafe { ffi::get(statement) }.and_then(PreparedWrapper::prepared) {
         Some(statement) => statement_type_to_c(statement.properties().statement_type),
@@ -385,24 +387,28 @@ bind_scalar!(pintaildb_bind_uint32, u32, Value::uinteger);
 bind_scalar!(pintaildb_bind_uint64, u64, Value::ubigint);
 bind_scalar!(pintaildb_bind_float, f32, Value::float);
 bind_scalar!(pintaildb_bind_double, f64, Value::double);
-bind_scalar!(pintaildb_bind_hugeint, pintaildb_hugeint, |v: pintaildb_hugeint| Value::hugeint(
-    v.to_i128()
-));
+bind_scalar!(pintaildb_bind_hugeint, pintaildb_hugeint, |v: pintaildb_hugeint| {
+    Value::hugeint(v.to_i128())
+});
 bind_scalar!(pintaildb_bind_uhugeint, pintaildb_uhugeint, |v: pintaildb_uhugeint| {
     Value::uhugeint(v.to_u128())
 });
-bind_scalar!(pintaildb_bind_date, pintaildb_date, |v: pintaildb_date| Value::date(Date(
-    v.days
-)));
-bind_scalar!(pintaildb_bind_time, pintaildb_time, |v: pintaildb_time| Value::time(Time(
-    v.micros
-)));
-bind_scalar!(pintaildb_bind_timestamp, pintaildb_timestamp, |v: pintaildb_timestamp| {
-    Value::timestamp(Timestamp(v.micros))
-});
-bind_scalar!(pintaildb_bind_timestamp_tz, pintaildb_timestamp, |v: pintaildb_timestamp| {
-    Value::timestamp_tz(Timestamp(v.micros))
-});
+bind_scalar!(pintaildb_bind_date, pintaildb_date, |v: pintaildb_date| Value::date(
+    Date(v.days)
+));
+bind_scalar!(pintaildb_bind_time, pintaildb_time, |v: pintaildb_time| Value::time(
+    Time(v.micros)
+));
+bind_scalar!(
+    pintaildb_bind_timestamp,
+    pintaildb_timestamp,
+    |v: pintaildb_timestamp| { Value::timestamp(Timestamp(v.micros)) }
+);
+bind_scalar!(
+    pintaildb_bind_timestamp_tz,
+    pintaildb_timestamp,
+    |v: pintaildb_timestamp| { Value::timestamp_tz(Timestamp(v.micros)) }
+);
 bind_scalar!(pintaildb_bind_interval, pintaildb_interval, |v: pintaildb_interval| {
     Value::interval(Interval {
         months: v.months,

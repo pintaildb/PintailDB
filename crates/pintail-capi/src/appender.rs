@@ -516,7 +516,10 @@ pub unsafe extern "C" fn pintaildb_appender_create_query(
 /// # Safety
 ///
 /// `appender` is null or a live appender that nothing else uses now.
-unsafe fn run(appender: pintaildb_appender, function: impl FnOnce(&mut Appender) -> pintail::Result<()>) -> pintaildb_state {
+unsafe fn run(
+    appender: pintaildb_appender,
+    function: impl FnOnce(&mut Appender) -> pintail::Result<()>,
+) -> pintaildb_state {
     // SAFETY: by the contract of this function.
     let Some(wrapper) = (unsafe { ffi::get_mut(appender) }) else {
         return PintailDBError;
@@ -578,7 +581,10 @@ pub unsafe extern "C" fn pintaildb_appender_destroy(appender: *mut pintaildb_app
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_appender_add_column(appender: pintaildb_appender, name: *const c_char) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_appender_add_column(
+    appender: pintaildb_appender,
+    name: *const c_char,
+) -> pintaildb_state {
     // SAFETY: C passes a NUL-terminated name.
     let name = unsafe { ffi::c_str(name) }
         .map(|n| String::from_utf8_lossy(n).into_owned())
@@ -667,7 +673,10 @@ append_native!(pintaildb_append_float, f32, Float, Value::float);
 append_native!(pintaildb_append_double, f64, Double, Value::double);
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_hugeint(appender: pintaildb_appender, value: pintaildb_hugeint) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_hugeint(
+    appender: pintaildb_appender,
+    value: pintaildb_hugeint,
+) -> pintaildb_state {
     let value = value.to_i128();
     // SAFETY: C passes a live appender.
     unsafe {
@@ -678,7 +687,10 @@ pub unsafe extern "C" fn pintaildb_append_hugeint(appender: pintaildb_appender, 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_uhugeint(appender: pintaildb_appender, value: pintaildb_uhugeint) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_uhugeint(
+    appender: pintaildb_appender,
+    value: pintaildb_uhugeint,
+) -> pintaildb_state {
     let value = value.to_u128();
     // SAFETY: C passes a live appender.
     unsafe {
@@ -711,7 +723,10 @@ pub unsafe extern "C" fn pintaildb_append_time(appender: pintaildb_appender, val
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_timestamp(appender: pintaildb_appender, value: pintaildb_timestamp) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_timestamp(
+    appender: pintaildb_appender,
+    value: pintaildb_timestamp,
+) -> pintaildb_state {
     let timestamp = Timestamp(value.micros);
     // SAFETY: C passes a live appender.
     unsafe {
@@ -722,7 +737,10 @@ pub unsafe extern "C" fn pintaildb_append_timestamp(appender: pintaildb_appender
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_interval(appender: pintaildb_appender, value: pintaildb_interval) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_interval(
+    appender: pintaildb_appender,
+    value: pintaildb_interval,
+) -> pintaildb_state {
     let interval = Interval {
         months: value.months,
         days: value.days,
@@ -757,7 +775,10 @@ unsafe fn append_text(appender: pintaildb_appender, bytes: Option<&[u8]>) -> pin
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_varchar(appender: pintaildb_appender, value: *const c_char) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_varchar(
+    appender: pintaildb_appender,
+    value: *const c_char,
+) -> pintaildb_state {
     // SAFETY: C passes a live appender and a NUL-terminated string.
     unsafe { append_text(appender, ffi::c_str(value)) }
 }
@@ -788,7 +809,10 @@ pub unsafe extern "C" fn pintaildb_append_blob(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_value(appender: pintaildb_appender, value: pintaildb_value) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_value(
+    appender: pintaildb_appender,
+    value: pintaildb_value,
+) -> pintaildb_state {
     // SAFETY: C passes a live value.
     let Some(value) = (unsafe { ffi::get(value) }).cloned() else {
         return PintailDBError;
@@ -829,7 +853,10 @@ pub unsafe extern "C" fn pintaildb_appender_column_count(appender: pintaildb_app
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_appender_column_type(appender: pintaildb_appender, col_idx: idx_t) -> pintaildb_logical_type {
+pub unsafe extern "C" fn pintaildb_appender_column_type(
+    appender: pintaildb_appender,
+    col_idx: idx_t,
+) -> pintaildb_logical_type {
     // SAFETY: C passes a live appender.
     let Some(appender) = (unsafe { ffi::get(appender) }).and_then(|wrapper| wrapper.appender.as_ref()) else {
         return std::ptr::null_mut();
@@ -841,7 +868,10 @@ pub unsafe extern "C" fn pintaildb_appender_column_type(appender: pintaildb_appe
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_append_data_chunk(appender: pintaildb_appender, chunk: pintaildb_data_chunk) -> pintaildb_state {
+pub unsafe extern "C" fn pintaildb_append_data_chunk(
+    appender: pintaildb_appender,
+    chunk: pintaildb_data_chunk,
+) -> pintaildb_state {
     // SAFETY: C passes a live chunk.
     let Some(chunk) = (unsafe { ffi::get(chunk) }) else {
         return PintailDBError;
