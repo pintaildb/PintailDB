@@ -67,16 +67,9 @@ impl ColumnDataCollection {
     pub fn append_shared(&mut self, chunk: &DataChunk) {
         assert_eq!(chunk.types(), self.types, "appended chunk has the wrong types");
         let mut done = 0;
-        // a partial last chunk is topped up by copying, into flat vectors
-        if let Some(last) = self.chunks.last_mut()
-            && last.len() < STANDARD_VECTOR_SIZE
-        {
+        // a partial last chunk is topped up by copying
+        if let Some(last) = self.partial_last() {
             let filled = last.len();
-            for column in last.columns_mut() {
-                if column.vector_type() != crate::vector::VectorType::Flat {
-                    column.flatten(filled);
-                }
-            }
             let n = chunk.len().min(STANDARD_VECTOR_SIZE - filled);
             for (column, source) in last.columns_mut().iter_mut().zip(chunk.columns()) {
                 column.copy_range_from(source, 0, n, filled, StringCopy::Reference);
@@ -99,11 +92,34 @@ impl ColumnDataCollection {
         self.count += chunk.len();
     }
 
+    /// The last chunk, if it is partial, made one that rows can be copied into: [`Self::append_shared`] keeps a chunk
+    /// as it came, with the capacity it had, which may be its rows only, and with vectors that need not be flat. Its
+    /// rows then go into a chunk of a full vector's capacity, their strings still where they are, and its vectors are
+    /// made flat.
+    fn partial_last(&mut self) -> Option<&mut DataChunk> {
+        let last = self.chunks.last_mut().filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
+        let filled = last.len();
+        if last.capacity() < STANDARD_VECTOR_SIZE {
+            let mut full = DataChunk::new(&self.types);
+            for (column, source) in full.columns_mut().iter_mut().zip(last.columns()) {
+                column.copy_range_from(source, 0, filled, 0, StringCopy::Reference);
+            }
+            full.set_len(filled);
+            *last = full;
+        }
+        for column in last.columns_mut() {
+            if column.vector_type() != crate::vector::VectorType::Flat {
+                column.flatten(filled);
+            }
+        }
+        Some(last)
+    }
+
     fn append_with(&mut self, chunk: &DataChunk, strings: StringCopy) {
         assert_eq!(chunk.types(), self.types, "appended chunk has the wrong types");
         let mut done = 0;
         while done < chunk.len() {
-            if self.chunks.last().is_none_or(|c| c.len() == STANDARD_VECTOR_SIZE) {
+            if self.partial_last().is_none() {
                 self.chunks.push(DataChunk::new(&self.types));
             }
             let target = self.chunks.last_mut().expect("just ensured");
@@ -295,6 +311,28 @@ mod tests {
             chunk.append_row(&[Value::integer(v), text]).unwrap();
         }
         chunk
+    }
+
+    #[test]
+    fn appends_top_up_a_chunk_kept_with_a_small_capacity() {
+        let types = vec![LogicalType::INTEGER, LogicalType::VARCHAR];
+        let mut cdc = ColumnDataCollection::new(types.clone());
+        // kept whole, with its capacity of 3; then topped up past it, by a flat chunk and a dictionary
+        cdc.append_shared(&chunk_of(0, 3));
+        cdc.append_shared(&chunk_of(3, 6));
+        let mut sliced = chunk_of(9, 4);
+        sliced.slice(&SelectionVector::from_vec(vec![0, 1, 2, 3]), 4);
+        cdc.append_shared(&sliced);
+        // and by a copy, into a chunk kept whole
+        cdc.append_shared(&chunk_of(13, 2));
+        cdc.append(&chunk_of(15, 5));
+        cdc.append_shared(&chunk_of(20, 2 * STANDARD_VECTOR_SIZE));
+        assert_eq!(cdc.len(), 20 + 2 * STANDARD_VECTOR_SIZE);
+        let expected = chunk_of(0, cdc.len());
+        for row in 0..cdc.len() {
+            assert_eq!(cdc.get_value(0, row), expected.get_value(0, row), "row {row}");
+            assert_eq!(cdc.get_value(1, row), expected.get_value(1, row), "row {row}");
+        }
     }
 
     #[test]
