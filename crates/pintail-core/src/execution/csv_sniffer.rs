@@ -1350,7 +1350,10 @@ pub fn sniff(
         // `CSVError::InvalidUTF8` of the first row, which the scanner that detects types meets before the header is
         // known, unless the options say it is data (which the scan then reports with its line)
         if sample.invalid_first && options.header != Some(false) && !options.ignore_errors {
-            let message = "Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.";
+            let message = format!(
+                "Invalid unicode (byte sequence mismatch) detected. This file is not {} encoded.",
+                options.encoding.as_deref().unwrap_or("utf-8")
+            );
             // (one the options name is the header; one detection meets is a row, by its line)
             let message = if options.header == Some(true) {
                 format!("{message}\nFile: {path}\n", path = sniffer.path)

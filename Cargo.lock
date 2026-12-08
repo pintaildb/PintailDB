@@ -2137,6 +2137,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-encodings"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "zstd",
+]
+
+[[package]]
 name = "pintail-excel"
 version = "1.0.0"
 dependencies = [
@@ -2176,6 +2185,7 @@ dependencies = [
  "pintail-azure",
  "pintail-common",
  "pintail-core",
+ "pintail-encodings",
  "pintail-excel",
  "pintail-httpfs",
  "pintail-parser",
