@@ -80,3 +80,29 @@ fn help_without_a_pattern_lists_every_command_once() {
         "{help}"
     );
 }
+
+#[test]
+fn help_shortcuts_lists_the_keys_by_category() {
+    let shortcuts = run(".help shortcuts\n", true);
+    assert!(
+        shortcuts.starts_with("Control\n  Enter / Ctrl+J           Submit input\n"),
+        "{shortcuts}"
+    );
+    assert!(
+        shortcuts.contains("  Ctrl+Z                   Suspend shell\n\nEditing\n"),
+        "{shortcuts}"
+    );
+    assert!(
+        shortcuts.ends_with(
+            "\n\nHistory\n  Ctrl+P / Up              Previous history entry\n  \
+             Ctrl+N / Down            Next history entry\n  \
+             Ctrl+R                   Reverse search history\n  \
+             Ctrl+S                   Forward search history\n  \
+             Ctrl+Up                  Jump to first history entry\n  \
+             Ctrl+Down                Jump to last history entry\n"
+        ),
+        "{shortcuts}"
+    );
+    // the category is a keyword (green)
+    assert!(run(".help SHORTCUTS\n", false).starts_with("\x1b[32mControl\x1b[00m\n"));
+}
