@@ -615,6 +615,18 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
         let database = Database::open(local.to_str().unwrap(), true).unwrap();
         text(&mut database.connect().unwrap(), query)
     };
+    // a local file prefetched when the setting says so reads the same
+    for mode in ["ALWAYS_PREFETCH", "DEBUG_FORCE_ALWAYS"] {
+        let database = Database::open(":memory:", false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "SET storage_block_prefetch = '{mode}'; ATTACH '{}' AS big (READ_ONLY); USE big",
+                local.display()
+            ))
+            .unwrap();
+        assert_eq!(text(&mut connection, query), expected, "{mode}");
+    }
     let file = std::fs::read(&local).unwrap();
     let blocks = file.len() / (256 * 1024);
     let server = TestServer::start();
@@ -635,5 +647,33 @@ fn a_remote_scan_reads_adjacent_blocks_at_once() {
         "the blocks are cached"
     );
     drop((connection, database));
+    // `storage_block_prefetch`: the GETs of attaching the file and of the scan, for each value
+    let url = server.url("big.pintaildb");
+    let measure = |mode: &str| {
+        let database = Database::open(":memory:", false).unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!("SET storage_block_prefetch = '{mode}'"))
+            .unwrap();
+        let before = server.behaviour.gets.load(Ordering::SeqCst);
+        connection
+            .query(&format!("ATTACH '{url}' AS big (READ_ONLY); USE big"))
+            .unwrap();
+        let attached = server.behaviour.gets.load(Ordering::SeqCst);
+        assert_eq!(text(&mut connection, query), expected, "{mode}");
+        let scanned = server.behaviour.gets.load(Ordering::SeqCst);
+        (attached - before, scanned - attached)
+    };
+    let never = measure("NEVER");
+    let remote_only = measure("remote_only");
+    let forced = measure("DEBUG_FORCE_ALWAYS");
+    eprintln!("GETs (attach, scan): NEVER {never:?}, REMOTE_ONLY {remote_only:?}, DEBUG_FORCE_ALWAYS {forced:?}");
+    assert!(
+        never.1 >= blocks,
+        "NEVER reads each block alone: {never:?} for {blocks} blocks"
+    );
+    assert!(remote_only.1 < blocks, "{remote_only:?}");
+    assert!(remote_only.0 <= never.0, "{remote_only:?} {never:?}");
+    assert!(forced.1 < blocks, "{forced:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

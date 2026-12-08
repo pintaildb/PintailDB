@@ -6,7 +6,7 @@
 //! "failed to pin block" error.
 
 use super::block_manager::SingleFileBlockManager;
-use super::buffer_pool::BufferPool;
+use super::buffer_pool::{BufferPool, StorageBlockPrefetch};
 use parking_lot::Mutex;
 use pintail_common::Result;
 use pintail_common::memory_tag::MemoryTag;
@@ -26,6 +26,30 @@ pub struct BufferManager {
 
 /// Where the ids of blocks start that have none of the file yet.
 pub const PROVISIONAL_BLOCK: u64 = 1 << 62;
+
+/// `RegisterPrefetch`: the sorted ids of `blocks` of `size` bytes in runs of adjacent ids, as (first, count). Each run
+/// is one read of at most 32 MiB (`MAX_PREFETCH_RUN_SIZE`), except that a lone block at the end of adjacent ids joins
+/// the run before it rather than being a run of its own, when that run is not over 32 MiB already.
+fn prefetch_runs(blocks: &[u64], size: usize) -> Vec<(u64, usize)> {
+    const MAX_PREFETCH_RUN_SIZE: usize = 32 * 1024 * 1024;
+    let mut runs: Vec<(u64, usize)> = Vec::new();
+    for (index, &id) in blocks.iter().enumerate() {
+        let new_run = match runs.last() {
+            Some(&(first, count)) if first + count as u64 == id => {
+                let run_size = count * size;
+                let last_of_region = blocks.get(index + 1).is_none_or(|&next| next != id + 1);
+                run_size + size > MAX_PREFETCH_RUN_SIZE && !(last_of_region && run_size <= MAX_PREFETCH_RUN_SIZE)
+            }
+            _ => true,
+        };
+        if new_run {
+            runs.push((id, 1));
+        } else if let Some(run) = runs.last_mut() {
+            run.1 += 1;
+        }
+    }
+    runs
+}
 
 #[derive(Debug, Clone)]
 pub enum Provisional {
@@ -137,15 +161,37 @@ impl BufferManager {
         self.pin_tagged(block_id, MemoryTag::Metadata)
     }
 
-    /// `Prefetch` of the blocks a scan is about to pin, for a remote file (`StorageBlockPrefetch::REMOTE_ONLY`):
-    /// those not in memory, in runs of adjacent blocks of up to 32 MiB (`RegisterPrefetch`), each run read with one
-    /// request and its blocks put in the cache (`BatchRead`). A run of one block is left to its pin, which is one
-    /// request anyway. Best effort: a run the pool has no room for, or whose read fails, is left for the scan to pin
-    /// on demand, which reports the error.
+    /// `SingleFileBlockManager::Prefetch`: whether reads of this file are prefetched, by `storage_block_prefetch`:
+    /// a remote file's by default (`REMOTE_ONLY`), every file's (`ALWAYS_PREFETCH`, `DEBUG_FORCE_ALWAYS`), or none.
+    pub fn prefetch_enabled(&self) -> bool {
+        match self.pool.block_prefetch() {
+            StorageBlockPrefetch::Never => false,
+            StorageBlockPrefetch::AlwaysPrefetch | StorageBlockPrefetch::DebugForceAlways => true,
+            StorageBlockPrefetch::RemoteOnly => self.blocks.is_remote(),
+        }
+    }
+
+    /// `Prefetch` of the blocks a scan is about to pin, where [`Self::prefetch_enabled`]: those not in memory, in
+    /// runs of adjacent blocks of up to 32 MiB (`RegisterPrefetch`), each run read with one request and its blocks put
+    /// in the cache (`BatchRead`). A run of one block is left to its pin, which is one request anyway, unless
+    /// `DEBUG_FORCE_ALWAYS`. Best effort: a run the pool has no room for, or whose read fails, is left for the scan
+    /// to pin on demand, which reports the error.
     pub fn prefetch(&self, blocks: &mut Vec<u64>) {
-        /// `MAX_PREFETCH_RUN_SIZE`
-        const MAX_RUN_BYTES: usize = 32 * 1024 * 1024;
-        if !self.blocks.is_remote() {
+        self.prefetch_tagged(blocks, MemoryTag::BaseTable);
+    }
+
+    /// [`Self::prefetch`] of metadata blocks, which the pool counts as that: `SingleFileCheckpointReader::
+    /// LoadFromStorage` reads them all before the catalog.
+    pub fn prefetch_metadata(&self) {
+        if !self.prefetch_enabled() {
+            return;
+        }
+        let mut blocks: Vec<u64> = self.blocks.metadata_blocks().into_keys().collect();
+        self.prefetch_tagged(&mut blocks, MemoryTag::Metadata);
+    }
+
+    fn prefetch_tagged(&self, blocks: &mut Vec<u64>, tag: MemoryTag) {
+        if !self.prefetch_enabled() {
             return;
         }
         blocks.sort_unstable();
@@ -155,24 +201,16 @@ impl BufferManager {
             blocks.retain(|id| *id < PROVISIONAL_BLOCK && !state.cached.contains_key(id));
         }
         let size = self.blocks.block_alloc_size();
-        let max_run = (MAX_RUN_BYTES / size).max(1);
-        let mut runs: Vec<(u64, usize)> = Vec::new();
-        for &id in blocks.iter() {
-            match runs.last_mut() {
-                Some((first, count)) if *first + *count as u64 == id && *count < max_run => *count += 1,
-                _ => runs.push((id, 1)),
-            }
-        }
-        for (first, count) in runs.into_iter().filter(|&(_, count)| count > 1) {
-            if self.batch_read(first, count, size).is_err() {
+        let single = self.pool.block_prefetch() == StorageBlockPrefetch::DebugForceAlways;
+        for (first, count) in prefetch_runs(blocks, size) {
+            if (count > 1 || single) && self.batch_read(first, count, size, tag).is_err() {
                 return;
             }
         }
     }
 
     /// `BatchRead`: blocks `first..first + count` read at once and cached, each with its room in the pool.
-    fn batch_read(&self, first: u64, count: usize, size: usize) -> Result<()> {
-        let tag = MemoryTag::BaseTable;
+    fn batch_read(&self, first: u64, count: usize, size: usize, tag: MemoryTag) -> Result<()> {
         // room for all of them first, as C++ reserves before it reads; none, and the run is the scan's to pin
         self.pool.reserve(tag, size * count, || {
             format!(
@@ -348,5 +386,24 @@ mod tests {
         drop(buffer);
         assert_eq!(pool.used_memory(), 0);
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn prefetch_runs_are_adjacent_blocks_of_up_to_32_mib() {
+        let mib = 1024 * 1024;
+        // gaps start new runs
+        assert_eq!(prefetch_runs(&[1, 2, 3, 7, 9, 10], mib), vec![(1, 3), (7, 1), (9, 2)]);
+        // 40 adjacent blocks of 1 MiB: 32 and 8
+        let blocks: Vec<u64> = (0..40).collect();
+        assert_eq!(prefetch_runs(&blocks, mib), vec![(0, 32), (32, 8)]);
+        // 33: the lone last block joins the full run rather than being read alone
+        let blocks: Vec<u64> = (0..33).collect();
+        assert_eq!(prefetch_runs(&blocks, mib), vec![(0, 33)]);
+        // blocks of 3 MiB: 10 make 30 MiB; an 11th that is last joins them, one that is not starts the next run
+        let blocks: Vec<u64> = (0..11).collect();
+        assert_eq!(prefetch_runs(&blocks, 3 * mib), vec![(0, 11)]);
+        let blocks: Vec<u64> = (0..12).collect();
+        assert_eq!(prefetch_runs(&blocks, 3 * mib), vec![(0, 10), (10, 2)]);
+        assert_eq!(prefetch_runs(&[], mib), vec![]);
     }
 }

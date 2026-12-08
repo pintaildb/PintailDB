@@ -407,6 +407,15 @@ impl pintail_common::file_system::FileOpener for FixedOpener {
     }
 }
 
+/// `storage_block_prefetch` as the buffer pool takes it: its default, `REMOTE_ONLY`, where it is not set.
+fn block_prefetch_mode(value: Option<Value>) -> pintail_core::storage::buffer_pool::StorageBlockPrefetch {
+    value
+        .filter(|value| !value.is_null())
+        .and_then(|value| value.try_to_string().ok())
+        .and_then(|name| pintail_core::storage::buffer_pool::StorageBlockPrefetch::from_name(&name))
+        .unwrap_or_default()
+}
+
 /// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
 fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     let file_system = pintail_common::file_system::VirtualFileSystem::new();
@@ -759,6 +768,10 @@ impl DatabaseInstance {
         if let Some(pool) = &options.buffer_pool {
             db.buffer_pool = pool.clone();
         }
+        // `storage_block_prefetch` decides whether the load reads the metadata blocks ahead
+        let prefetch =
+            settings::current_value("storage_block_prefetch", &db.settings.read(), &SettingValues::default());
+        db.buffer_pool.set_block_prefetch(block_prefetch_mode(prefetch));
         let buffer = storage::load_database(
             path,
             &db.catalog,
@@ -2665,6 +2678,7 @@ impl ClientContext {
         if !unchanged && pool.max_memory() != limit {
             pool.set_limit(limit);
         }
+        pool.set_block_prefetch(block_prefetch_mode(self.setting("storage_block_prefetch")));
         let memory = QueryMemory::new(self.home.buffer_pool.clone(), directory, max_temp_size);
         memory.set_encrypt_files(text("temp_file_encryption").is_some_and(|value| value == "true"));
         Ok(memory)
