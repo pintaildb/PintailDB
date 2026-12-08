@@ -127,3 +127,29 @@ fn interrupt_stops_joins_inside_their_loops() {
         assert!(elapsed < Duration::from_millis(100), "{sql} took {elapsed:?} to stop");
     }
 }
+
+/// A window operator does its work after its input is in, in one step no pipeline check reaches: a sort, then each
+/// row's frame. It checks the query's interrupt as it goes, so the deadline (or Stop) ends it there. A frame that
+/// slides is summed again at every row: on 200,000 rows, far longer than the deadline.
+#[test]
+fn a_window_stops_while_it_works_out_its_frames() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("CREATE TABLE t AS SELECT range AS i FROM range(200000)")
+        .unwrap();
+    connection.query("SET max_execution_time = 1000").unwrap();
+    let started = std::time::Instant::now();
+    let error = connection
+        .query(
+            "SELECT max(s) FROM (SELECT sum(i) OVER (ORDER BY i ROWS BETWEEN 100000 PRECEDING AND 100000 FOLLOWING) s \
+             FROM t)",
+        )
+        .expect_err("the deadline stops the window");
+    assert_eq!(error.kind, ErrorKind::Interrupt, "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stopped after {:?}",
+        started.elapsed()
+    );
+}

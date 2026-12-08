@@ -221,6 +221,7 @@ impl PhysicalOperator for PhysicalWindow {
                     sorted
                 }
             };
+            crate::execution::interrupt::check()?;
             let by_position = Evaluation::new(window, &sorted, &chunks, count)?.run()?;
             let mut by_row = vec![Value::sql_null(); count];
             for (position, value) in by_position.into_iter().enumerate() {
@@ -234,6 +235,7 @@ impl PhysicalOperator for PhysicalWindow {
         let first_order = first_order.expect("a window operator has windows");
         let mut output = self.output.lock();
         for rows in first_order.rows.chunks(STANDARD_VECTOR_SIZE) {
+            crate::execution::interrupt::check()?;
             let mut chunk = DataChunk::new(&self.types);
             for row in rows {
                 let source = chunks[row / STANDARD_VECTOR_SIZE];
@@ -259,6 +261,35 @@ impl PhysicalOperator for PhysicalWindow {
     }
 }
 
+/// The rows a loop has worked on since it last checked the query's interrupt: for loops whose work per step varies
+/// (each step a frame, of one row or of all of them), checked every [`CHECK_EVERY`] rows of work.
+#[derive(Default)]
+struct Work(usize);
+
+impl Work {
+    fn add(&mut self, rows: usize) -> Result<()> {
+        self.0 += rows + 1;
+        if self.0 >= CHECK_EVERY {
+            self.0 = 0;
+            crate::execution::interrupt::check()?;
+        }
+        Ok(())
+    }
+}
+
+/// How many rows a loop over them goes between checks of the query's interrupt.
+const CHECK_EVERY: usize = 4096;
+
+/// The query's interrupt (Stop, a deadline), checked at every [`CHECK_EVERY`]th row of a loop over the rows: the
+/// operator's work happens in `finalize`, which no pipeline check reaches, and on many rows it takes a while
+/// (`InterruptCheck` in the C++ window tasks).
+fn check_at(row: usize) -> Result<()> {
+    if row.is_multiple_of(CHECK_EVERY) {
+        crate::execution::interrupt::check()?;
+    }
+    Ok(())
+}
+
 fn invalid_input(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
 }
@@ -271,6 +302,7 @@ fn out_of_range(message: &str) -> Error {
 fn evaluate(expr: &BoundExpr, chunks: &[&DataChunk]) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for chunk in chunks {
+        crate::execution::interrupt::check()?;
         let column = execute(expr, chunk)?;
         values.extend((0..chunk.len()).map(|row| column.get_value(row)));
     }
@@ -284,6 +316,7 @@ fn order_keys(orders: &[(&BoundExpr, OrderModifiers)], chunks: &[&DataChunk], co
     }
     let mut keys = Vec::with_capacity(count);
     for chunk in chunks {
+        crate::execution::interrupt::check()?;
         let columns = orders
             .iter()
             .map(|(expr, _)| execute(expr, chunk))
@@ -318,11 +351,23 @@ impl Sorted {
         let orders: Vec<(&BoundExpr, OrderModifiers)> = window.orders.iter().map(|(e, m)| (e, *m)).collect();
         let keys = order_keys(&orders, chunks, count)?;
         let mut rows: Vec<usize> = (0..count).collect();
+        // a sort can't be left half way: once the query is stopped, every pair compares equal, which ends it soon
+        let compared = std::cell::Cell::new(0usize);
+        let stopped = std::cell::Cell::new(false);
         rows.sort_by(|a, b| {
+            if stopped.get() {
+                return std::cmp::Ordering::Equal;
+            }
+            compared.set(compared.get() + 1);
+            if check_at(compared.get()).is_err() {
+                stopped.set(true);
+                return std::cmp::Ordering::Equal;
+            }
             partition_keys[*a]
                 .cmp(&partition_keys[*b])
                 .then_with(|| keys[*a].cmp(&keys[*b]))
         });
+        crate::execution::interrupt::check()?;
         let mut partitions = Vec::new();
         let mut peers = vec![(0, 0); count];
         let mut partition_start = 0;
@@ -475,6 +520,7 @@ impl<'a> Evaluation<'a> {
         let count = self.sorted.rows.len();
         let mut result = Vec::with_capacity(count);
         for &(begin, end) in &self.sorted.partitions {
+            check_at(begin)?;
             let groups = self.peer_groups(begin, end);
             let frames = self.frames(begin, end, &groups)?;
             self.run_partition(begin, end, &groups, &frames, &mut result)?;
@@ -508,6 +554,7 @@ impl<'a> Evaluation<'a> {
         let mut frames = Vec::with_capacity(end - begin);
         let mut group = 0;
         for position in begin..end {
+            check_at(position)?;
             let peers = self.sorted.peers[position];
             if peers.0 >= groups[group].1 {
                 group += 1;
@@ -674,8 +721,10 @@ impl<'a> Evaluation<'a> {
             Aggregate => self.run_aggregate(begin, frames, result),
             Fill => self.run_fill(begin, end, result),
             RowNumber | Rank | DenseRank | PercentRank | CumeDist | Ntile if self.arg_keys.is_some() => {
+                let mut work = Work::default();
                 for position in begin..end {
                     let rows = self.frame_rows(frames[position - begin], position, false);
+                    work.add(rows.len())?;
                     result.push(self.ranking_in_frame(position, &rows)?);
                 }
                 Ok(())
@@ -686,6 +735,7 @@ impl<'a> Evaluation<'a> {
             }
             Ntile => {
                 for position in begin..end {
+                    check_at(position)?;
                     result.push(ntile(&self.children[0][position], end - begin, position - begin)?);
                 }
                 Ok(())
@@ -694,6 +744,7 @@ impl<'a> Evaluation<'a> {
                 let count = (end - begin) as i64;
                 let mut group = 0;
                 for position in begin..end {
+                    check_at(position)?;
                     let peers = self.sorted.peers[position];
                     if peers.0 >= groups[group].1 {
                         group += 1;
@@ -711,13 +762,16 @@ impl<'a> Evaluation<'a> {
             }
             Lag | Lead => {
                 for position in begin..end {
+                    check_at(position)?;
                     result.push(self.lead_lag(position, begin, end, frames[position - begin])?);
                 }
                 Ok(())
             }
             FirstValue | LastValue | NthValue => {
+                let mut work = Work::default();
                 for position in begin..end {
                     let rows = self.frame_rows(frames[position - begin], position, window.ignore_nulls);
+                    work.add(rows.len())?;
                     let row = match window.function {
                         FirstValue => rows.first(),
                         LastValue => rows.last(),
@@ -825,6 +879,7 @@ impl<'a> Evaluation<'a> {
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();
         let mut states = [function.kind.initial_state()];
         let mut previous: Option<(usize, usize)> = None;
+        let mut work = Work::default();
         for (index, frame) in frames.iter().enumerate() {
             let position = begin + index;
             let mut rows: Vec<(usize, usize)>;
@@ -855,6 +910,8 @@ impl<'a> Evaluation<'a> {
                     rows.retain(|(p, _)| !is_null(*p) && seen.insert(&keys[*p]));
                 }
             }
+            // the check goes by the rows summed, not by the frames: a frame that slides is summed again at each row
+            work.add(rows.len())?;
             if !rows.is_empty() {
                 function.update_keyed(input, count, &rows, &mut states, keys)?;
             }
