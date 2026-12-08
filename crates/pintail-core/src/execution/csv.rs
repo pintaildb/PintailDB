@@ -1376,6 +1376,7 @@ pub fn scan_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option
         path,
         state.file,
         &mut state.virtual_rows,
+        None,
     )?;
     Ok(Some(project(scan, chunk)))
 }
