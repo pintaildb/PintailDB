@@ -27,7 +27,8 @@ pub use time::{
 };
 pub use timestamp::{
     Timestamp, TimestampCastError, ZonedTimestamp, timestamp_error, timestamp_ms_to_string, timestamp_ns_to_string,
-    timestamp_sec_to_string, timestamp_to_string, try_convert_timestamp_tz,
+    timestamp_sec_to_string, timestamp_to_string, try_convert_timestamp_tz, try_timestamp_ms_to_string,
+    try_timestamp_sec_to_string,
 };
 pub use uuid::{uuid_from_str, uuid_to_string};
 

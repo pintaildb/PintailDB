@@ -2026,12 +2026,42 @@ name = "pintail"
 version = "1.0.0"
 dependencies = [
  "arrow",
+ "bytes",
  "criterion",
  "libc",
+ "pintail-aws",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
  "pintail-httpfs",
  "pintail-main",
+]
+
+[[package]]
+name = "pintail-aws"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "pintail-httpfs",
+ "ring",
+ "serde_json",
+ "sha1",
+]
+
+[[package]]
+name = "pintail-azure"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "httpdate",
+ "parking_lot 0.13.0",
+ "pintail-common",
+ "pintail-httpfs",
+ "quick-xml",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]
@@ -2062,6 +2092,7 @@ dependencies = [
 name = "pintail-common"
 version = "1.0.0"
 dependencies = [
+ "bytes",
  "criterion",
  "hashbrown",
  "libc",
@@ -2102,6 +2133,15 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "pintail-encodings"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
  "zstd",
 ]
 
@@ -2149,8 +2189,11 @@ name = "pintail-main"
 version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
+ "pintail-aws",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
+ "pintail-encodings",
  "pintail-excel",
  "pintail-httpfs",
  "pintail-inet",

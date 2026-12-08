@@ -11,6 +11,8 @@ pub struct PyTypes<'py> {
     pub utc: Bound<'py, PyAny>,
     pub decimal: Bound<'py, PyAny>,
     pub uuid: Bound<'py, PyAny>,
+    /// the zone TIMESTAMP WITH TIME ZONE values are given in (`zoneinfo.ZoneInfo`); UTC without one
+    pub zone: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> PyTypes<'py> {
@@ -25,6 +27,40 @@ impl<'py> PyTypes<'py> {
             utc: datetime.getattr("timezone")?.getattr("utc")?,
             decimal: py.import("decimal")?.getattr("Decimal")?,
             uuid: py.import("uuid")?.getattr("UUID")?,
+            zone: None,
+        })
+    }
+
+    /// These types, with TIMESTAMP WITH TIME ZONE values given in the zone `name` (the session's `TimeZone`), as the
+    /// C++ baseline gives them; in UTC without a name.
+    pub fn in_zone(&self, name: Option<&str>) -> PyResult<Self> {
+        let zone = match name {
+            None => None,
+            Some(name) => match self.py.import("zoneinfo")?.getattr("ZoneInfo")?.call1((name,)) {
+                Ok(zone) => Some(zone),
+                Err(e) if e.is_instance_of::<pyo3::exceptions::PyKeyError>(self.py) => {
+                    return Err(crate::error::raise(
+                        self.py,
+                        "InvalidInputException",
+                        format!(
+                            "Time zone '{name}' is not available to Python's zoneinfo. Install the 'tzdata' package, \
+                             or SET TimeZone to a name the IANA database has."
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        Ok(Self {
+            py: self.py,
+            date: self.date.clone(),
+            time: self.time.clone(),
+            datetime: self.datetime.clone(),
+            timedelta: self.timedelta.clone(),
+            utc: self.utc.clone(),
+            decimal: self.decimal.clone(),
+            uuid: self.uuid.clone(),
+            zone,
         })
     }
 }

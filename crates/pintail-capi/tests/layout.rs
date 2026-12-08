@@ -1,21 +1,22 @@
 //! The sizes and field offsets of the structs of `pintail_capi::types`, against those a C compiler gives the structs
-//! of `pintaildb.h`. The header is that of the C++ baseline checkout (`CPP_BASELINE_SOURCE`, or a `pintaildb` directory next to the
-//! repository or above it); without one, or without a C compiler, the test says so and passes.
+//! of `pintaildb.h`. The header is made from that of the C++ baseline checkout (`CPP_BASELINE_SOURCE`, or a
+//! `cpp-baseline` directory next to the repository or above it) by `third_party/cpp-baseline/make_header.py`;
+//! without a checkout, Python or a C compiler, the test says so and passes.
 
 use pintail_capi::*;
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn pintaildb_header() -> Option<PathBuf> {
+fn baseline_checkout() -> Option<PathBuf> {
     if let Ok(source) = std::env::var("CPP_BASELINE_SOURCE") {
-        return Some(Path::new(&source).join("src/include/duckdb.h"));
+        return Some(PathBuf::from(source));
     }
     let mut dir = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
     loop {
-        let header = dir.join("cpp-baseline/src/include/duckdb.h");
-        if header.is_file() {
-            return Some(header);
+        let checkout = dir.join("cpp-baseline");
+        if checkout.join("src/include").is_dir() {
+            return Some(checkout);
         }
         if !dir.pop() {
             return None;
@@ -107,13 +108,23 @@ fn layout() -> Vec<(String, usize)> {
 
 #[test]
 fn structs_match_pintaildb_h() {
-    let Some(header) = pintaildb_header().filter(|h| h.is_file()) else {
-        eprintln!("no pintaildb.h found (set CPP_BASELINE_SOURCE): layout not checked");
+    let Some(checkout) = baseline_checkout() else {
+        eprintln!("no C++ baseline checkout found (set CPP_BASELINE_SOURCE): layout not checked");
         return;
     };
     let checks = layout();
     let dir = std::env::temp_dir().join(format!("pintail_capi_layout_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/cpp-baseline/make_header.py");
+    let made = Command::new("python3")
+        .arg(&script)
+        .arg(&checkout)
+        .arg(dir.join("pintaildb.h"))
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("could not make pintaildb.h from {}: layout not checked", checkout.display());
+        return;
+    }
     let mut program =
         String::from("#include <stdio.h>\n#include <stddef.h>\n#include \"pintaildb.h\"\nint main(void) {\n");
     for (expression, _) in &checks {
@@ -126,7 +137,7 @@ fn structs_match_pintaildb_h() {
     let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let compiled = Command::new(&compiler)
         .arg("-I")
-        .arg(header.parent().unwrap())
+        .arg(&dir)
         .arg(&source)
         .arg("-o")
         .arg(&binary)

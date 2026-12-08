@@ -11,10 +11,12 @@
 //! read by their callers (`execution/file_system.rs`). The [`FileOpener`] is what C++'s is: the client's state
 //! (its settings) brought down to the file system, which knows nothing of the client.
 
+pub mod download_cache;
 mod local;
 pub mod metadata_cache;
 mod virtual_fs;
 
+pub use download_cache::{Download, DownloadCache};
 pub use local::LocalFileSystem;
 pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
 pub use virtual_fs::VirtualFileSystem;
@@ -77,6 +79,12 @@ pub trait FileOpener {
         Ok(None)
     }
 
+    /// What refreshes the client's secrets (httpfs's `TryRefreshS3SecretForPath`), for as long as the requests of a
+    /// file need it, which can be after the statement that opened it; `None` if its secrets cannot be refreshed.
+    fn secret_refresher(&self) -> Option<SecretRefresher> {
+        None
+    }
+
     /// The counters the remote file systems add the requests of this client to: those of its database.
     fn remote_stats(&self) -> Option<std::sync::Arc<RemoteStats>> {
         None
@@ -85,6 +93,11 @@ pub trait FileOpener {
     /// `TryGetMetadataCache`: where the remote file systems keep what they learn of files, by
     /// `enable_http_metadata_cache` the database's (across queries) or the query's; `None` for no cache.
     fn metadata_cache(&self) -> Option<std::sync::Arc<MetadataCache>> {
+        None
+    }
+
+    /// `HTTPState::TryGetState`: the query's whole-file downloads, shared by the handles it opens; `None` for none.
+    fn download_cache(&self) -> Option<std::sync::Arc<DownloadCache>> {
         None
     }
 }
@@ -124,9 +137,16 @@ impl RemoteStats {
 pub struct SecretValues {
     pub name: String,
     pub secret_type: String,
+    /// `GetProvider`
+    pub provider: String,
     /// by key, lower case
     pub values: Vec<(String, Value)>,
 }
+
+/// Refreshes the best secrets of `types` for `path` that can be (a `credential_chain` secret with `refresh_info`) and
+/// gives the best secret for the path then, of the first of `types` that has one; `None` if none was refreshed.
+pub type SecretRefresher =
+    std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
 
 /// An opener with no client: every setting at its default.
 #[derive(Debug, Clone, Copy, Default)]

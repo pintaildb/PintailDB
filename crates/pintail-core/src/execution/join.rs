@@ -54,7 +54,7 @@ use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintail_parser::ast::ComparisonOp;
 use pintail_parser::ast::JoinType;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// A chunk without rows, for when an operator has nothing to output this time.
@@ -949,11 +949,59 @@ impl Partition {
             partition.keys.shrink();
             partition.hashes.shrink_to_fit();
         }
-        // the rows of each key together, in the order they came in
+        partition.arrange(&sizes, group_of, rows_in_order);
+        partition
+    }
+
+    /// The partition `index` of keys of a [`DenseKeys::range`] from `min` on, whose groups go in `slots` as they are
+    /// found (C++'s perfect hash join): a key's slot in the array is where to look for it, so there is no hash table.
+    /// Each key is in one partition, so the threads that build the partitions write different slots.
+    fn new_dense((keys, segments): PartitionKeys, index: usize, min: i64, slots: &[AtomicU32]) -> Self {
+        let group_bits = 32 - DENSE_PARTITION_BITS;
+        let count = keys.len() + segments.iter().map(|segment| segment.keys.len()).sum::<usize>();
+        let mut partition = Self {
+            keys: KeyList::Words(Vec::with_capacity(count)),
+            ..Self::default()
+        };
+        let mut group_of = Vec::with_capacity(count);
+        let mut sizes: Vec<u32> = Vec::new();
+        let mut rows_in_order = Vec::with_capacity(count);
+        let lists = std::iter::once((keys, 0)).chain(segments.into_iter().map(|segment| (segment.keys, segment.first)));
+        for (list, first) in lists {
+            // a list without keys may be of any form; [`DenseKeys::range`] saw that the others are of words
+            let words = list.keys.words().unwrap_or_default();
+            for (&word, &row) in words.iter().zip(&list.rows) {
+                let slot = &slots[(word as i64).wrapping_sub(min) as usize];
+                let group = match slot.load(Ordering::Relaxed) {
+                    0 => {
+                        let group = sizes.len() as u32;
+                        slot.store(((index as u32) << group_bits) | (group + 1), Ordering::Relaxed);
+                        partition.keys.push(JoinKey::Word(word));
+                        sizes.push(0);
+                        group
+                    }
+                    slot => (slot & ((1 << group_bits) - 1)) - 1,
+                };
+                sizes[group as usize] += 1;
+                group_of.push(group);
+                rows_in_order.push(row + first);
+            }
+        }
+        if sizes.len() * 2 < count {
+            partition.keys.shrink();
+        }
+        partition.arrange(&sizes, group_of, rows_in_order);
+        partition
+    }
+
+    /// Puts the rows of each group together, in the order they came in: `group_of` and `rows_in_order` give the group
+    /// and the row of each key in turn, and `sizes` the number of rows of each group.
+    #[inline(always)]
+    fn arrange(&mut self, sizes: &[u32], group_of: Vec<u32>, rows_in_order: Vec<u32>) {
         let mut offsets = Vec::with_capacity(sizes.len() + 1);
         let mut total = 0u32;
         offsets.push(0);
-        for size in &sizes {
+        for size in sizes {
             total += size;
             offsets.push(total);
         }
@@ -963,9 +1011,8 @@ impl Partition {
             rows[next[group as usize] as usize] = row;
             next[group as usize] += 1;
         }
-        partition.offsets = offsets;
-        partition.rows = rows;
-        partition
+        self.offsets = offsets;
+        self.rows = rows;
     }
 
     /// The group of `key`, whose hash is `hash`.
@@ -1056,6 +1103,42 @@ const DENSE_MIN_SPAN: u64 = 1 << 16;
 const DENSE_PARTITION_BITS: u32 = PARTITIONS.trailing_zeros();
 
 impl DenseKeys {
+    /// The first value and the span of the keys of a build, before its partitions are made, when they can be looked
+    /// up in an array ([`Partition::new_dense`]): all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`]
+    /// values per row (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`], with fewer rows in each
+    /// partition than its groups can number.
+    fn range(lists: &[PartitionKeys]) -> Option<(i64, usize)> {
+        let group_bits = 32 - DENSE_PARTITION_BITS;
+        let mut count = 0u64;
+        let (mut min, mut max) = (i64::MAX, i64::MIN);
+        for (keys, segments) in lists {
+            let mut rows = 0u64;
+            for list in std::iter::once(&keys.keys).chain(segments.iter().map(|segment| &segment.keys.keys)) {
+                if list.is_empty() {
+                    continue;
+                }
+                let words = list.words()?;
+                for &word in words {
+                    min = min.min(word as i64);
+                    max = max.max(word as i64);
+                }
+                rows += words.len() as u64;
+            }
+            if rows >= (1u64 << group_bits) - 1 {
+                return None;
+            }
+            count += rows;
+        }
+        if count == 0 {
+            return None;
+        }
+        let span = (i128::from(max) - i128::from(min) + 1) as u128;
+        if span > u128::from((count * DENSE_SPAN_PER_KEY).clamp(DENSE_MIN_SPAN, DENSE_MAX_SPAN)) {
+            return None;
+        }
+        Some((min, span as usize))
+    }
+
     /// Of the keys of `partitions`, all [`JoinKey::Word`]s, spanning at most [`DENSE_SPAN_PER_KEY`] values per key
     /// (and at least [`DENSE_MIN_SPAN`]) and at most [`DENSE_MAX_SPAN`].
     fn new(partitions: &[Partition]) -> Option<Self> {
@@ -1824,9 +1907,23 @@ impl PhysicalJoin {
         let count = build.count;
         let keys = std::mem::take(&mut build.keys);
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
-        let partitions = Self::partitions(keys.into_iter().zip(segments).collect(), threads);
+        let lists: Vec<PartitionKeys> = keys.into_iter().zip(segments).collect();
+        let (partitions, dense) = match DenseKeys::range(&lists) {
+            Some((min, span)) => {
+                let slots: Vec<AtomicU32> = (0..span).map(|_| AtomicU32::new(0)).collect();
+                let partitions = Self::partitions(lists, threads, |index, keys| {
+                    Partition::new_dense(keys, index, min, &slots)
+                });
+                let slots = slots.into_iter().map(AtomicU32::into_inner).collect();
+                (partitions, Some(DenseKeys { min, slots }))
+            }
+            None => {
+                let partitions = Self::partitions(lists, threads, |_, keys| Partition::new(keys));
+                let dense = DenseKeys::new(&partitions);
+                (partitions, dense)
+            }
+        };
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
-        let dense = DenseKeys::new(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
         let hashes = data
             .columns()
@@ -2272,10 +2369,17 @@ impl PhysicalJoin {
     }
 
     /// Looks up the keys of each partition, on up to `threads` threads.
-    fn partitions(keys: Vec<PartitionKeys>, threads: usize) -> Vec<Partition> {
-        let settled = Partition::new;
+    fn partitions(
+        keys: Vec<PartitionKeys>,
+        threads: usize,
+        settled: impl Fn(usize, PartitionKeys) -> Partition + Sync,
+    ) -> Vec<Partition> {
         if threads < 2 {
-            return keys.into_iter().map(settled).collect();
+            return keys
+                .into_iter()
+                .enumerate()
+                .map(|(index, keys)| settled(index, keys))
+                .collect();
         }
         let keys: Vec<Mutex<PartitionKeys>> = keys.into_iter().map(Mutex::new).collect();
         let partitions: Vec<Mutex<Partition>> = (0..keys.len()).map(|_| Mutex::default()).collect();
@@ -2286,7 +2390,7 @@ impl PhysicalJoin {
                 let Some(keys) = keys.get(index) else {
                     break;
                 };
-                *partitions[index].lock() = settled(std::mem::take(&mut *keys.lock()));
+                *partitions[index].lock() = settled(index, std::mem::take(&mut *keys.lock()));
             }
         });
         partitions.into_iter().map(Mutex::into_inner).collect()
@@ -2943,5 +3047,59 @@ mod tests {
                 .group(key_hash(&JoinKey::Word(8)), &JoinKey::Word(8))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_dense_build_finds_its_keys_in_an_array() {
+        let keys = |words: &[(i64, u32)]| {
+            let mut keys = KeyRows::default();
+            for &(word, row) in words {
+                keys.push(JoinKey::Word(word as u64), row);
+            }
+            keys
+        };
+        let lists = || -> Vec<PartitionKeys> {
+            vec![
+                (
+                    keys(&[(-3, 0), (4, 1)]),
+                    vec![KeySegment {
+                        keys: keys(&[(-3, 0)]),
+                        first: 2,
+                    }],
+                ),
+                (keys(&[(10, 3)]), Vec::new()),
+            ]
+        };
+        let (min, span) = DenseKeys::range(&lists()).expect("14 values apart");
+        assert_eq!((min, span), (-3, 14));
+        let slots: Vec<AtomicU32> = (0..span).map(|_| AtomicU32::new(0)).collect();
+        let partitions: Vec<Partition> = lists()
+            .into_iter()
+            .enumerate()
+            .map(|(index, keys)| Partition::new_dense(keys, index, min, &slots))
+            .collect();
+        let dense = DenseKeys {
+            min,
+            slots: slots.into_iter().map(AtomicU32::into_inner).collect(),
+        };
+        let rows = |word: i64| {
+            dense
+                .find(word as u64)
+                .map(|(partition, group)| partitions[partition].rows(group).to_vec())
+        };
+        assert_eq!(rows(-3), Some(vec![0, 2]));
+        assert_eq!(rows(4), Some(vec![1]));
+        assert_eq!(rows(10), Some(vec![3]));
+        assert_eq!(rows(5), None);
+        assert_eq!(rows(11), None);
+        // the hash tables, which [`DenseKeys::new`] builds the slots from, give the same groups
+        let hashed: Vec<Partition> = lists().into_iter().map(Partition::new).collect();
+        assert_eq!(DenseKeys::new(&hashed).expect("dense").slots, dense.slots);
+
+        // a long string is not a word, and keys far apart span too many values
+        let mut row = KeyRows::default();
+        row.push(JoinKey::Row(RowKey::from_bytes(b"a string longer than seven bytes")), 0);
+        assert!(DenseKeys::range(&[(row, Vec::new())]).is_none());
+        assert!(DenseKeys::range(&[(keys(&[(0, 0), (1 << 40, 1)]), Vec::new())]).is_none());
     }
 }

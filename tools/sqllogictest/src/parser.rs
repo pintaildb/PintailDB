@@ -780,8 +780,59 @@ impl FileParser {
     }
 }
 
+/// Whose names a test's text is read with: the C++ baseline's own, or PintailDB's (see
+/// [`crate::baseline_names`]), for the engine that runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Names {
+    Baseline,
+    Pintail,
+}
+
+/// Gives the records PintailDB's names: in SQL, expected errors, expected values and loop values.
+fn to_pintail_names(records: &mut [Record]) {
+    use crate::baseline_names::{Words, reads_user_name, translate, translate_result, translate_sql};
+    fn set(text: &mut String, rename: impl Fn(&str) -> std::borrow::Cow<'_, str>) {
+        let renamed = match rename(text) {
+            std::borrow::Cow::Owned(renamed) => renamed,
+            std::borrow::Cow::Borrowed(_) => return,
+        };
+        *text = renamed;
+    }
+    for record in records {
+        match record {
+            Record::Statement { sql, expected, .. } => {
+                set(sql, translate_sql);
+                if let ExpectedResult::Error(message) | ExpectedResult::Maybe(message) = expected {
+                    set(message, |m| translate(m, Words::All));
+                }
+            }
+            Record::Query { sql, expected, .. } => {
+                let user_name = reads_user_name(sql);
+                set(sql, translate_sql);
+                for value in expected {
+                    set(value, |v| translate_result(v, user_name));
+                }
+            }
+            Record::Loop { kind, body, .. } => {
+                if let LoopKind::Foreach(values) = kind {
+                    for value in values {
+                        set(value, |v| translate(v, Words::Compound));
+                    }
+                }
+                to_pintail_names(body);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Parses `text` as the test file `name` (a path relative to `root`, the C++ baseline checkout).
 pub fn parse_str(name: &str, text: &str, root: &Path) -> Result<TestFile, ParseError> {
+    parse_str_as(name, text, root, Names::Baseline)
+}
+
+/// [`parse_str`], reading the text with `names`.
+pub fn parse_str_as(name: &str, text: &str, root: &Path, names: Names) -> Result<TestFile, ParseError> {
     let mut tags = Vec::new();
     if name.ends_with(".test_slow") {
         tags.push("slow".to_string());
@@ -804,6 +855,9 @@ pub fn parse_str(name: &str, text: &str, root: &Path) -> Result<TestFile, ParseE
     if !parser.loops.is_empty() {
         return lines.fail("Missing endloop!");
     }
+    if names == Names::Pintail {
+        to_pintail_names(&mut parser.records);
+    }
     Ok(TestFile {
         path: PathBuf::from(name),
         records: parser.records,
@@ -814,6 +868,11 @@ pub fn parse_str(name: &str, text: &str, root: &Path) -> Result<TestFile, ParseE
 
 /// Parses the test file at `root/name`.
 pub fn parse_file(name: &str, root: &Path) -> Result<TestFile, ParseError> {
+    parse_file_as(name, root, Names::Baseline)
+}
+
+/// [`parse_file`], reading the text with `names`.
+pub fn parse_file_as(name: &str, root: &Path, names: Names) -> Result<TestFile, ParseError> {
     let text = std::fs::read(root.join(name)).map_err(|e| ParseError {
         location: Location {
             file: Arc::from(name),
@@ -821,7 +880,7 @@ pub fn parse_file(name: &str, root: &Path) -> Result<TestFile, ParseError> {
         },
         message: format!("could not read file: {e}"),
     })?;
-    parse_str(name, &String::from_utf8_lossy(&text), root)
+    parse_str_as(name, &String::from_utf8_lossy(&text), root, names)
 }
 
 /// Mirrors the C++ runner: original SQLite tests convert floats to integers and allow

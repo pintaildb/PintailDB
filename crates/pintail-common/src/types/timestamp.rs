@@ -408,20 +408,33 @@ fn zoned_to_string(micros: i64, extra_nanos: i64) -> String {
     s
 }
 
-/// TIMESTAMP_MS: converted to microseconds, then formatted.
-pub fn timestamp_ms_to_string(millis: i64) -> String {
-    match infinity_string(millis) {
-        Some(s) => s,
-        None => timestamp_to_string(millis * 1000, false),
+/// TIMESTAMP_MS: converted to microseconds, then formatted; `None` if it is beyond what microseconds count
+/// (`CastFromTimestampMS`, whose `CastTimestampPrecisionOperation` throws "Could not convert Timestamp to higher
+/// precision.").
+pub fn try_timestamp_ms_to_string(millis: i64) -> Option<String> {
+    scaled_timestamp_to_string(millis, 1000)
+}
+
+/// TIMESTAMP_S: as [`try_timestamp_ms_to_string`].
+pub fn try_timestamp_sec_to_string(seconds: i64) -> Option<String> {
+    scaled_timestamp_to_string(seconds, MICROS_PER_SEC)
+}
+
+fn scaled_timestamp_to_string(ticks: i64, micros_per_tick: i64) -> Option<String> {
+    match infinity_string(ticks) {
+        Some(s) => Some(s),
+        None => Some(timestamp_to_string(ticks.checked_mul(micros_per_tick)?, false)),
     }
 }
 
-/// TIMESTAMP_S: converted to microseconds, then formatted.
+/// [`try_timestamp_ms_to_string`], where a value beyond microseconds shows as its count of milliseconds.
+pub fn timestamp_ms_to_string(millis: i64) -> String {
+    try_timestamp_ms_to_string(millis).unwrap_or_else(|| format!("{millis} ms"))
+}
+
+/// [`try_timestamp_sec_to_string`], where a value beyond microseconds shows as its count of seconds.
 pub fn timestamp_sec_to_string(seconds: i64) -> String {
-    match infinity_string(seconds) {
-        Some(s) => s,
-        None => timestamp_to_string(seconds * MICROS_PER_SEC, false),
-    }
+    try_timestamp_sec_to_string(seconds).unwrap_or_else(|| format!("{seconds} s"))
 }
 
 #[cfg(test)]
@@ -445,6 +458,11 @@ mod tests {
         );
         assert_eq!(timestamp_ms_to_string(1_577_836_800_123), "2020-01-01 00:00:00.123");
         assert_eq!(timestamp_sec_to_string(1_577_873_472), "2020-01-01 10:11:12");
+        // beyond what microseconds count
+        assert_eq!(try_timestamp_sec_to_string(1 << 62), None);
+        assert_eq!(try_timestamp_ms_to_string(1 << 62), None);
+        assert_eq!(timestamp_sec_to_string(1 << 62), "4611686018427387904 s");
+        assert_eq!(try_timestamp_sec_to_string(i64::MAX).as_deref(), Some("infinity"));
         assert_eq!(
             timestamp_to_string(1_577_873_472_500_000, true),
             "2020-01-01 10:11:12.5+00"

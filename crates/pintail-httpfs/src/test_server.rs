@@ -11,12 +11,52 @@
 //! part, `POST ?uploadId` to complete, `DELETE ?uploadId` to abort), with S3's 5 MiB minimum for every part but the
 //! last, and bulk deletes (`POST /bucket/?delete`, whose `Content-MD5` must be its body's). A signed request's
 //! `x-amz-content-sha256` must be its body's.
+//!
+//! [`TestServer::start_tls`] serves the same over TLS, with a certificate for `127.0.0.1` and `localhost` issued by
+//! [`TEST_CA_PEM`], which no client trusts unless told to.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The CA that issued the certificate of [`TestServer::start_tls`]: trust it with `ca_cert_file` (a test key, of no
+/// use outside tests).
+pub const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBfzCCASSgAwIBAgIUK8D7hP7CEtVgZZRCV3zWYebVm/AwCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRUGludGFpbERCIHRlc3QgQ0EwIBcNMjYxMjA4MDkzMTA3WhgP
+MjEyNjExMTQwOTMxMDdaMBwxGjAYBgNVBAMMEVBpbnRhaWxEQiB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEP/+RI6b5tErvbqtnZIyVvAq+cVMyNc8K
+qH9CE93HK1LfIk9zEFxSxSAMOiJ/yVuB6TZTBuTdHrvSk3AIiq/77KNCMEAwHQYD
+VR0OBBYEFCz0m/p/WvWl8igIDhRQ1emR/G6ZMA8GA1UdEwEB/wQFMAMBAf8wDgYD
+VR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0kAMEYCIQC7VD/pWq0oRgBiEFYTk1CB
+6uQ1lZhk5cNLxb2Fa4qQJwIhAOQxX3uD8T0wXSWmuhfT+OJeuHQU+t4IHrpr6igA
+kLs6
+-----END CERTIFICATE-----
+";
+
+/// The certificate of [`TestServer::start_tls`], for `127.0.0.1` and `localhost`.
+const TEST_SERVER_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBhTCCASugAwIBAgIUTsZgeVuC36CbPCp/3TPXrVmSBW0wCgYIKoZIzj0EAwIw
+HDEaMBgGA1UEAwwRUGludGFpbERCIHRlc3QgQ0EwIBcNMjYxMjA4MDkzMTA3WhgP
+MjEyNjExMTQwOTMxMDdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABLaqTc3dIwCkkYkjMBpc2vpTOCFF1/hWOaHxcKgr+A+u
+CblUtcbxUXPaj44t1vx3dPoRcPUTkr790rXqv37+amujUTBPMBoGA1UdEQQTMBGC
+CWxvY2FsaG9zdIcEfwAAATAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAT
+BgNVHSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNIADBFAiArzPzj/Wrhip+u
+tzwJqKC2DNUI3ZzzOkjPiHwX0mph/QIhAM8kwR+MGwgX54mi9WXVoG5ic26kDflB
+IklkDlZ3RggI
+-----END CERTIFICATE-----
+";
+
+/// Its key (PKCS #8).
+const TEST_SERVER_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgx6RVGRLIOtungHwl
+zsKmB2yr0mC1Db2Zs74+MUVXq1uhRANCAAS2qk3N3SMApJGJIzAaXNr6UzghRdf4
+Vjmh8XCoK/gPrgm5VLXG8VFz2o+OLdb8d3T6EXD1E5K+/dK16r9+/mpr
+-----END PRIVATE KEY-----
+";
 
 /// The keys a request must be signed with, and the bucket's region.
 #[derive(Debug, Clone, Default)]
@@ -79,22 +119,52 @@ pub struct Behaviour {
     /// the next this many completions of multipart uploads get a 200 with an `InternalError` document, and complete
     /// nothing
     pub fail_completions: AtomicUsize,
+    /// each request's method and headers (names in lower case), in the order they came
+    pub requests: Mutex<Vec<Request>>,
 }
+
+/// A request's method and its headers.
+pub type Request = (String, Vec<(String, String)>);
 
 /// A running server; it stops with the process.
 #[derive(Debug, Clone)]
 pub struct TestServer {
     pub port: u16,
+    /// served over TLS ([`TestServer::start_tls`])
+    pub tls: bool,
     pub files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub behaviour: Arc<Behaviour>,
 }
 
 impl TestServer {
     pub fn start() -> Self {
+        Self::start_with(None)
+    }
+
+    /// A server that speaks TLS, with a certificate [`TEST_CA_PEM`] issued.
+    pub fn start_tls() -> Self {
+        use rustls_pki_types::pem::PemObject;
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls;
+        let certificates = CertificateDer::pem_slice_iter(TEST_SERVER_CERT_PEM.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("the test certificate");
+        let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY_PEM.as_bytes()).expect("the test key");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .expect("the test certificate and key");
+        Self::start_with(Some(Arc::new(config)))
+    }
+
+    fn start_with(tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let port = listener.local_addr().unwrap().port();
         let server = Self {
             port,
+            tls: tls.is_some(),
             files: Arc::default(),
             behaviour: Arc::default(),
         };
@@ -102,7 +172,16 @@ impl TestServer {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let shared = shared.clone();
-                std::thread::spawn(move || shared.serve(stream));
+                let tls = tls.clone();
+                std::thread::spawn(move || match tls {
+                    // a client that refuses the certificate ends the handshake, and the connection
+                    Some(config) => {
+                        if let Ok(connection) = tokio_rustls::rustls::ServerConnection::new(config) {
+                            shared.serve(tokio_rustls::rustls::StreamOwned::new(connection, stream));
+                        }
+                    }
+                    None => shared.serve(stream),
+                });
             }
         });
         server
@@ -110,16 +189,16 @@ impl TestServer {
 
     /// The URL of `name` (`/name`).
     pub fn url(&self, name: &str) -> String {
-        format!("http://127.0.0.1:{}/{name}", self.port)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}/{name}", self.port)
     }
 
     pub fn put(&self, name: &str, data: Vec<u8>) {
         self.files.lock().unwrap().insert(format!("/{name}"), data);
     }
 
-    fn serve(&self, stream: TcpStream) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut stream = stream;
+    fn serve(&self, stream: impl std::io::Read + Write) {
+        let mut reader = BufReader::new(stream);
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -159,6 +238,11 @@ impl TestServer {
             if std::io::Read::read_exact(&mut reader, &mut body).is_err() {
                 return;
             }
+            self.behaviour
+                .requests
+                .lock()
+                .unwrap()
+                .push((method.clone(), headers.clone()));
             let head = method == "HEAD";
             if head {
                 self.behaviour.heads.fetch_add(1, Ordering::SeqCst);
@@ -193,7 +277,8 @@ impl TestServer {
                     }
                 },
             };
-            if stream.write_all(&response).is_err() {
+            let stream = reader.get_mut();
+            if stream.write_all(&response).and_then(|()| stream.flush()).is_err() {
                 return;
             }
         }
@@ -259,8 +344,13 @@ impl TestServer {
         let mut query: Vec<&str> = query.split('&').filter(|p| !p.is_empty()).collect();
         query.sort_unstable();
         let mut canonical = format!("{method}\n{path}\n{}", query.join("&"));
+        // S3 signs a value with its runs of blanks made one space
         for name in signed.split(';') {
-            canonical += &format!("\n{name}:{}", header(name));
+            let value = header(name)
+                .split([' ', '\t'])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>();
+            canonical += &format!("\n{name}:{}", value.join(" "));
         }
         canonical += &format!("\n\n{signed}\n{}", header("x-amz-content-sha256"));
         let hmac = |key: &[u8], data: &str| {

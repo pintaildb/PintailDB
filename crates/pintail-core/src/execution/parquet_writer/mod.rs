@@ -12,6 +12,7 @@
 
 pub(crate) mod encoding;
 pub(crate) mod geoparquet;
+mod snappy;
 mod written_stats;
 
 pub use encoding::BloomFilter;
@@ -125,9 +126,12 @@ impl Codec {
         let failed = |e: std::io::Error| Error::new(ErrorKind::Io, format!("Could not compress a Parquet page: {e}"));
         Ok(match self {
             Codec::Uncompressed => data,
-            Codec::Snappy => snap::raw::Encoder::new()
-                .compress_vec(&data)
-                .map_err(|e| Error::new(ErrorKind::Io, format!("Could not compress a Parquet page: {e}")))?,
+            Codec::Snappy => snappy::compress(&data).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Io,
+                    "Could not compress a Parquet page: it is 4 GiB or larger",
+                )
+            })?,
             Codec::Gzip => {
                 let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                 encoder.write_all(&data).map_err(failed)?;

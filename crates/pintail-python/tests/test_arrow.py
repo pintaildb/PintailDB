@@ -219,3 +219,20 @@ def test_unreadable_type(con):
     with pytest.raises(pintail.Error):
         con.execute("SELECT * FROM bad")
     del bad
+
+
+def test_newer_arrow_names(con):
+    pa = pytest.importorskip("pyarrow")
+    table = con.execute("SELECT * FROM range(5) t(i)").to_arrow_table()
+    assert isinstance(table, pa.Table) and table.num_rows == 5
+    reader = con.execute("SELECT * FROM range(5) t(i)").to_arrow_reader(2)
+    assert [batch.num_rows for batch in reader] == [2, 2, 1]
+    rel = con.sql("SELECT * FROM range(3) t(i)")
+    assert rel.to_arrow_table().num_rows == 3
+    assert [batch.num_rows for batch in rel.to_arrow_reader(batch_size=2)] == [2, 1]
+
+
+def test_sql_alias(con):
+    rel = con.sql("SELECT 1 AS x", alias="one")
+    assert rel.alias == "one"
+    assert con.query("SELECT 2 AS x", alias="two").alias == "two"

@@ -13,7 +13,7 @@ env:
   FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
   # the notebook's web app must be in the binary: build.rs fails without it rather than serve the fallback page
   PINTAIL_NOTEBOOK_REQUIRE_WEB: "1"
-  # The C++ baseline commit whose pintaildb.h the C library implements (as in ci.yml).
+  # The C++ baseline commit whose C API header the C library implements (as in ci.yml).
   CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
 
 permissions:
@@ -33,12 +33,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check out pintaildb.h at the baseline
+      - name: Check out the C++ baseline C API header
         uses: actions/checkout@v4
         with:
           repository: jmishra01/duckdb
           ref: ${{ env.CPP_BASELINE }}
-          path: pintaildb
+          path: cpp-baseline
           sparse-checkout: src/include/duckdb.h
           sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
@@ -65,8 +65,9 @@ jobs:
           mkdir -p "$name/bin" "$name/lib" "$name/include"
           cp target/release/pintail "$name/bin/"
           cp "target/release/${{ matrix.lib }}" target/release/libpintail_capi.a "$name/lib/"
-          cp cpp-baseline/src/include/duckdb.h "$name/include/"
+          python3 third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
           cp README.md CHANGELOG.md LICENSE "$name/"
+          mkdir -p "$name/third_party/cpp-baseline" && cp third_party/cpp-baseline/LICENSE "$name/third_party/cpp-baseline/"
           mkdir -p "$name/licenses"
           cp crates/pintail-tpch/LICENSE "$name/licenses/TPC-H-EULA"
           cp crates/pintail-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
