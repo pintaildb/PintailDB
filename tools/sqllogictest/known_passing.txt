@@ -1294,8 +1294,10 @@ test/sql/attach/attach_wal_alter.test
 test/sql/attach/attach_wal_alter_sequence.test
 test/sql/attach/detach_keyword.test
 test/sql/attach/detach_manager_default_database.test
+test/sql/attach/external_resource_attach_failure.test
 test/sql/attach/external_resource_discovery.test
 test/sql/attach/external_resource_null_handle.test
+test/sql/attach/external_resource_option_collision.test
 test/sql/attach/external_resource_show_subquery.test
 test/sql/attach/external_resource_show_with_type.test
 test/sql/attach/external_resource_statements.test
@@ -1887,6 +1889,7 @@ test/sql/copy/csv/test_decimal.test
 test/sql/copy/csv/test_double_sniffer.test
 test/sql/copy/csv/test_empty_header.test
 test/sql/copy/csv/test_empty_quote.test
+test/sql/copy/csv/test_encoding_straddle_compressed.test
 test/sql/copy/csv/test_enum_csv.test
 test/sql/copy/csv/test_escape_long_value.test
 test/sql/copy/csv/test_export_force_quotes.test
@@ -1959,6 +1962,7 @@ test/sql/copy/csv/timestamp_with_tz.test
 test/sql/copy/csv/tsv_copy.test
 test/sql/copy/csv/unicode_filename.test
 test/sql/copy/csv/unquoted_escape/basic.test
+test/sql/copy/csv/unquoted_escape/human_eval.test
 test/sql/copy/csv/unquoted_escape/identical.test
 test/sql/copy/csv/unquoted_escape/mixed.test
 test/sql/copy/csv/write_header_default.test
@@ -2113,6 +2117,7 @@ test/sql/copy/parquet/parquet_no_stats.test
 test/sql/copy/parquet/parquet_nullbyte.test
 test/sql/copy/parquet/parquet_pandas_date.test
 test/sql/copy/parquet/parquet_prefetch_cost_model.test
+test/sql/copy/parquet/parquet_prefetch_cost_model_remote.test
 test/sql/copy/parquet/parquet_prefetch_first_group_cost.test
 test/sql/copy/parquet/parquet_prefetch_footer_once.test
 test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test
@@ -3635,6 +3640,7 @@ test/sql/optimizer/secure_view_join_order.test
 test/sql/optimizer/secure_view_pushdown.test
 test/sql/optimizer/secure_view_pushdown_compression.test
 test/sql/optimizer/secure_view_statistics.test
+test/sql/optimizer/self_join_aggregate.test
 test/sql/optimizer/sign_row_group_pruning.test
 test/sql/optimizer/statistics/list_length_stats_propagation.test
 test/sql/optimizer/string_row_group_pruning.test
@@ -4181,6 +4187,7 @@ test/sql/settings/settings_icu.test
 test/sql/settings/test_disabled_file_systems.test
 test/sql/settings/test_disabled_file_systems_whitespace.test
 test/sql/settings/test_disabled_local_filesystem_metadata.test
+test/sql/settings/test_disabled_local_filesystem_secrets.test
 test/sql/settings/test_external_access_metadata.test
 test/sql/settings/test_external_access_secrets.test
 test/sql/settings/test_lock_configuration.test
@@ -4273,6 +4280,7 @@ test/sql/sql_export/source_results.test
 test/sql/sql_export/sql_export_aggregate_order_by_null.test
 test/sql/sql_export/sql_export_join_scopes.test
 test/sql/sql_export/sql_export_quantiles.test
+test/sql/sql_export/statement_verification.test
 test/sql/sql_export/structural_expressions.test
 test/sql/sql_export/table_row_number_sql_export.test
 test/sql/sql_export/tuple_type_constants.test
@@ -4408,6 +4416,7 @@ test/sql/storage/compression/bitpacking/bitpacking_mode.test
 test/sql/storage/compression/bitpacking/bitpacking_nulls.test
 test/sql/storage/compression/bitpacking/bitpacking_simple.test
 test/sql/storage/compression/bitpacking/bitpacking_simple_hugeint.test
+test/sql/storage/compression/bitpacking/bitpacking_size_calculation.test
 test/sql/storage/compression/bitpacking/bitpacking_storage_info.test
 test/sql/storage/compression/bitpacking/bitpacking_table_copy.test
 test/sql/storage/compression/bitpacking/bitpacking_uhugeint.test
@@ -4598,6 +4607,7 @@ test/sql/storage/extensions/extension_views.test
 test/sql/storage/external_file_cache/external_file_cache_block_size.test
 test/sql/storage/external_file_cache/external_file_cache_metadata_memory.test
 test/sql/storage/external_file_cache/external_file_cache_validate.test
+test/sql/storage/external_file_cache/internal_issue_10700.test
 test/sql/storage/external_file_cache/local_file_rewrite_same_second.test
 test/sql/storage/fetch_consecutive_rows.test
 test/sql/storage/filter_pushdown_struct.test
