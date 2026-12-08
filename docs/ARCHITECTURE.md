@@ -441,11 +441,18 @@ What spills:
   The files go away with the result. GEOMETRY and VARIANT don't spill, and keep the 2 GiB cap. The shell keeps the
   last result for `.last` and `_` without copying it, and leaves its rows in memory to the exit to free.
   A flat chunk is kept as it is (`append_shared`), its strings in the buffers the scan made, as C++ takes over a
-  scan's blocks, and is counted with every string byte those buffers hold; other chunks are copied. A Parquet
-  string column keeps Arrow's buffer rather than a copy of it (`Vector::set_strs_shared`).
-  `SELECT * FROM 'lineitem.parquet'` of TPC-H SF10 (60 million rows) takes about 11.5 s of CPU with the default
-  limit, as the C++ baseline 2.0.1 takes 7.2 s (both about 12 GB); most of the rest is Parquet decoding in parquet-rs, where
-  dictionary columns are expanded row by row (the C++ baseline keeps them as dictionary vectors).
+  scan's blocks, and is counted with every string byte those buffers hold. So is a chunk whose dictionary vectors
+  select from a dictionary no larger than twice its rows, or from the one the chunk before selected from; a
+  dictionary is counted with the first chunk that selects from it. Other chunks are copied. The result's readers
+  (`chunk`, `chunks`, `into_memory`) see the dictionaries made flat. A Parquet string column keeps Arrow's buffer
+  rather than a copy of it (`Vector::set_strs_shared`).
+- **Parquet dictionaries**: a string column whose data pages are all dictionary-encoded in every row group is read
+  as an Arrow dictionary (a schema hint, `dictionary_roots`), and its batches become dictionary vectors over one
+  vector of the chunk's dictionary and a NULL (`parquet_typed::dictionary_vector`), as C++'s `ColumnReader` reads
+  a dictionary page into a `DictionaryVector`. A column with a plain page somewhere is read as plain strings:
+  parquet-rs would hash that chunk's plain values back into a dictionary. `SELECT * FROM 'lineitem.parquet'` of
+  TPC-H SF1 written by the C++ baseline 2.0.1 takes about 0.68 s of CPU and 850 MB, as the C++ baseline takes
+  0.74 s and 1.2–1.5 GB; before, 1.03 s and 1.3 GB.
 
 `examples/out_of_core.rs` sorts and groups 10 million rows with and without `memory_limit='100MB'`: the answers are
 the same, and the time is 0.7x to 1.4x. The process takes about 1.5 GB for a sort that takes 2.2 GB without the limit,

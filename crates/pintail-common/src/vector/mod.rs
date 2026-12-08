@@ -252,6 +252,15 @@ impl Vector {
         self.flat_ref().capacity
     }
 
+    /// Whether this vector and `other` are flat or constant vectors that hold their values in one buffer: clones of
+    /// one vector, as the dictionaries of the chunks a scan reads from one dictionary are.
+    pub fn same_values(&self, other: &Vector) -> bool {
+        match (&self.repr, &other.repr) {
+            (Repr::Flat(a), Repr::Flat(b)) | (Repr::Constant(a), Repr::Constant(b)) => Arc::ptr_eq(&a.data, &b.data),
+            _ => false,
+        }
+    }
+
     /// Grows a flat vector to hold at least `capacity` rows.
     pub fn resize(&mut self, capacity: usize) {
         let ty = self.ty.clone();

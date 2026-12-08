@@ -631,6 +631,7 @@ fn with_schema_hints(
     fn hint_field(field: &Field) -> Option<Field> {
         hint(field.data_type()).map(|ty| field.clone().with_data_type(ty))
     }
+    let dictionary_roots = dictionary_roots(builder.metadata());
     let schema = builder.schema();
     let mut changed = false;
     let fields: Vec<Field> = schema
@@ -647,6 +648,16 @@ fn with_schema_hints(
             }
             if special.get(index) == Some(&Special::Variant) {
                 return field.as_ref().clone();
+            }
+            if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
+                && dictionary_roots.get(index).copied().unwrap_or(false)
+            {
+                changed = true;
+                let value = field.data_type().clone();
+                return field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(DataType::Dictionary(Box::new(DataType::Int32), Box::new(value)));
             }
             match hint_field(field) {
                 Some(hinted) => {
@@ -668,6 +679,43 @@ fn with_schema_hints(
         input.clone(),
         metadata,
     ))
+}
+
+/// By column of the file, whether it is a column of its own (not a part of a group) whose data pages are all
+/// dictionary-encoded, in every row group: the strings of such a column are read as a dictionary, which the scan
+/// keeps as a dictionary vector. A column with a page that is not falls back to plain values for the rest of its
+/// chunk, which the reader would hash back into a dictionary, so it is read as plain strings.
+// BIT_PACKED, deprecated, is what older writers list for the levels of a chunk that is dictionary-encoded
+#[allow(deprecated)]
+fn dictionary_roots(metadata: &ParquetMetaData) -> Vec<bool> {
+    use parquet::basic::{Encoding, PageType};
+    let descriptor = metadata.file_metadata().schema_descr();
+    let mut roots = vec![false; descriptor.root_schema().get_fields().len()];
+    if metadata.num_row_groups() == 0 {
+        return roots;
+    }
+    let dictionary = |encoding: Encoding| matches!(encoding, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY);
+    for leaf in 0..descriptor.num_columns() {
+        let root = descriptor.get_column_root_idx(leaf);
+        if descriptor.column(leaf).path().parts().len() != 1 {
+            continue;
+        }
+        roots[root] = metadata.row_groups().iter().all(|group| {
+            let chunk = group.column(leaf);
+            chunk.dictionary_page_offset().is_some()
+                && match chunk.page_encoding_stats() {
+                    Some(stats) => stats
+                        .iter()
+                        .filter(|stat| stat.page_type != PageType::DICTIONARY_PAGE)
+                        .all(|stat| dictionary(stat.encoding)),
+                    // without page statistics, a chunk that lists PLAIN may have plain data pages
+                    None => chunk.encodings().all(|encoding| {
+                        dictionary(encoding) || matches!(encoding, Encoding::RLE | Encoding::BIT_PACKED)
+                    }),
+                }
+        });
+    }
+    roots
 }
 
 /// `VariantColumnReader`: a VARIANT group starts with its `metadata` and `value`.
@@ -1374,6 +1422,8 @@ pub struct ParquetScanState {
     batch: usize,
     /// the columns of the file read as INT96, which are read from their raw values
     int96: Option<int96::Int96Columns>,
+    /// by column of the scan, the dictionary its last batch was read with
+    dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
 }
 
 /// `ParquetPrefetchMetrics` and `PrefetchCostModelState` of a scan: what the row groups filtered so far say of
@@ -2636,6 +2686,17 @@ fn constant_column(ty: &LogicalType, value: &Value) -> Result<Vector> {
     Ok(column)
 }
 
+/// Where the dictionary of column `index` of a scan is kept between batches.
+fn dictionary_slot(
+    dictionaries: &mut Vec<Option<super::parquet_typed::ScannedDictionary>>,
+    index: usize,
+) -> &mut Option<super::parquet_typed::ScannedDictionary> {
+    if dictionaries.len() <= index {
+        dictionaries.resize_with(index + 1, || None);
+    }
+    &mut dictionaries[index]
+}
+
 fn batch_chunk(
     scan: &ParquetScanData,
     state: &mut ParquetScanState,
@@ -2659,7 +2720,18 @@ fn batch_chunk(
             continue;
         };
         let file_type = &state.file_types[index];
-        let array = batch.column(column);
+        let mut array = batch.column(column);
+        // a dictionary read a row at a time is made plain first: `array_value` would cast it for every row
+        let plain;
+        if let DataType::Dictionary(_, value) = array.data_type()
+            && state.transforms[index]
+                .as_ref()
+                .is_some_and(|transform| !matches!(transform, crate::execution::parquet_schema::Transform::Direct))
+        {
+            plain = arrow::compute::cast(array, value)
+                .map_err(|e| invalid(format!("Could not read a dictionary in a Parquet file: {e}")))?;
+            array = &plain;
+        }
         if let Some(transform) = &state.transforms[index]
             && !matches!(transform, crate::execution::parquet_schema::Transform::Direct)
         {
@@ -2683,13 +2755,25 @@ fn batch_chunk(
                 columns.vector(index, &rows, scan.int96_as, file_type)?
             }
             Some(wkb) if file_type.id() == LogicalTypeId::Geometry => geometry_vector(wkb, file_type, count)?,
-            // a column of values that are the same in Arrow comes over at once
-            _ => match super::parquet_typed::typed_vector(array, file_type, count) {
+            // a column of values that are the same in Arrow comes over at once, a dictionary as a dictionary
+            _ => match super::parquet_typed::dictionary_vector(
+                array,
+                file_type,
+                count,
+                dictionary_slot(&mut state.dictionaries, index),
+            )
+            .or_else(|| super::parquet_typed::typed_vector(array, file_type, count))
+            {
                 Some(vector) => vector,
                 None => {
+                    let plain = match array.data_type() {
+                        DataType::Dictionary(_, value) => arrow::compute::cast(array, value)
+                            .map_err(|e| invalid(format!("Could not read a dictionary in a Parquet file: {e}")))?,
+                        _ => Arc::clone(array),
+                    };
                     let mut vector = Vector::new(file_type.clone(), count);
                     for row in 0..count {
-                        vector.set_value(row, &array_value(array, row, file_type)?)?;
+                        vector.set_value(row, &array_value(&plain, row, file_type)?)?;
                     }
                     vector
                 }
