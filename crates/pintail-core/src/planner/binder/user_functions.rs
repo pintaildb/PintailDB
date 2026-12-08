@@ -137,6 +137,24 @@ impl Binder<'_> {
                 shown.join(", ")
             )));
         }
+        self.bind_user_scalar_call(set, children, function.is_operator)
+    }
+
+    /// Whether `ty` is a type a client or an extension registered (`pintaildb_register_logical_type`,
+    /// `ExtensionLoader::RegisterType`).
+    pub(super) fn is_user_type(&self, ty: &LogicalType) -> bool {
+        ty.alias().is_some_and(|name| self.user_type(name).as_ref() == Some(ty))
+    }
+
+    /// `FunctionBinder::BindScalarFunction` of a call of a user-defined scalar function whose arguments are bound:
+    /// the overload they match, then the function's own bind.
+    pub(super) fn bind_user_scalar_call(
+        &mut self,
+        set: &ScalarUdfSet,
+        children: Vec<BoundExpr>,
+        is_operator: bool,
+    ) -> Result<BoundExpr> {
+        let arguments: Vec<LogicalType> = children.iter().map(expression_return_type).collect();
         // each overload with as many parameters as there are arguments, its varargs repeated
         fn unbound(_: &DataChunk, _: &mut Vector) -> Result<()> {
             Err(Error::new(
@@ -192,7 +210,7 @@ impl Binder<'_> {
             BoundExprKind::Function {
                 function: Arc::new(scalar),
                 children,
-                is_operator: false,
+                is_operator,
             },
             return_type,
         ))

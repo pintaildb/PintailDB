@@ -489,8 +489,8 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
 }
 
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
-/// the `aws` feature `load_aws_credentials`, and with the `encodings` feature `pintaildb_encodings()` (and the
-/// encodings, for the CSV reader).
+/// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
+/// encodings, for the CSV reader), and with the `inet` feature the INET type and its functions.
 fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
@@ -499,6 +499,8 @@ fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     pintail_aws::functions::register(&functions).expect("a new database has no load_aws_credentials yet");
     #[cfg(feature = "encodings")]
     pintail_encodings::register(&functions).expect("a new database has no pintaildb_encodings yet");
+    #[cfg(feature = "inet")]
+    pintail_inet::register(&functions).expect("a new database has no INET yet");
     Arc::new(functions)
 }
 
@@ -7131,6 +7133,7 @@ impl ClientContext {
                     .iter()
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
+                    .chain(cfg!(feature = "inet").then_some(&"inet"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());

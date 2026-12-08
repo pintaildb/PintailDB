@@ -1141,9 +1141,17 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
 - [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
   COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), aws (the `credential_chain` secret
   provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`
-  (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), and azure (`az://`,
+  (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), azure (`az://`,
   `azure://`, `abfss://`, the `azure` secret and its settings) as `pintail-azure` (phase 376; what differs from the
-  C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6).
+  C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6), and inet (the INET type, its casts,
+  `host`, `family`, `netmask`, `network`, `broadcast`, `+`/`-`, `<<=`/`>>=`, `html_escape`/`html_unescape`) as
+  `pintail-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
+  `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
+  (`pintail_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
+  overloads of the built-in operators that a call with an INET argument binds among. All 12 upstream test files
+  pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
+  that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
+  writes past its array and the C++ baseline aborts.
   - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
     `test/sql/proxy` files with squid
   - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging

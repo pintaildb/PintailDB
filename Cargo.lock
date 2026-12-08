@@ -2178,6 +2178,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-inet"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+]
+
+[[package]]
 name = "pintail-main"
 version = "1.0.0"
 dependencies = [
@@ -2189,6 +2197,7 @@ dependencies = [
  "pintail-encodings",
  "pintail-excel",
  "pintail-httpfs",
+ "pintail-inet",
  "pintail-parser",
  "pintail-tpcds",
  "pintail-tpch",
