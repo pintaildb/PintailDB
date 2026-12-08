@@ -1681,6 +1681,7 @@ test/sql/constraints/unique/test_unique_multi_constraint.test
 test/sql/constraints/unique/test_unique_string.test
 test/sql/constraints/unique/test_unique_temp.test
 test/sql/copy/async_file_character_device.test
+test/sql/copy/copy_blob.test
 test/sql/copy/copy_blob_options.test
 test/sql/copy/copy_cte.test
 test/sql/copy/copy_legacy_options.test

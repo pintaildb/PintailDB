@@ -18,6 +18,7 @@ pub mod expression_executor;
 pub mod external_sort;
 pub mod file_system;
 pub mod group_table;
+pub mod gzip_writer;
 pub mod interrupt;
 pub mod join;
 pub mod join_filter;
