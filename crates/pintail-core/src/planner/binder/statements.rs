@@ -3252,7 +3252,8 @@ impl Binder<'_> {
                         .as_ref()
                         .map(|session| session.replacement_scans.clone())
                         .unwrap_or_default();
-                    for scan in scans {
+                    // the scope of the query being bound, if a replacement scan gave it, comes first
+                    for scan in self.replacement_scope.iter().cloned().chain(scans) {
                         match scan(&name.name).transpose()? {
                             None => {}
                             Some(super::Replacement::Rows((names, types, chunks))) => {
@@ -3263,6 +3264,9 @@ impl Binder<'_> {
                                 parameters,
                             }) => {
                                 return self.bind_replacement_function(table_ref, &name.name, &function, &parameters);
+                            }
+                            Some(super::Replacement::Query { sql, scope }) => {
+                                return self.bind_replacement_query(table_ref, &name.name, &sql, scope);
                             }
                         }
                     }
@@ -3621,6 +3625,31 @@ impl Binder<'_> {
     /// The view branch of `Binder::Bind(BaseTableRef)`: a view is a subquery with the view's
     /// query, bound on its own, so that it sees nothing of this query, and looking in the view's
     /// schema first.
+    /// The query a replacement scan gave for `name` ([`super::Replacement::Query`]), bound as a subquery of that
+    /// name, with names in it looked up in its `scope` first.
+    fn bind_replacement_query(
+        &mut self,
+        table_ref: &TableRef,
+        name: &str,
+        sql: &str,
+        scope: Option<super::ReplacementScan>,
+    ) -> Result<LogicalOperator> {
+        // a query whose names lead back to itself would bind until the stack ran out
+        const MAX_DEPTH: usize = 32;
+        if self.replacement_depth >= MAX_DEPTH {
+            return Err(binder_error(format!(
+                "Replacement scan of \"{name}\": more than {MAX_DEPTH} queries read in one another"
+            )));
+        }
+        let select = super::table_functions::parse_select(sql, "Expected exactly one SELECT statement")?;
+        let outer = std::mem::replace(&mut self.replacement_scope, scope);
+        self.replacement_depth += 1;
+        let bound = self.bind_rewritten(&select, table_ref, name);
+        self.replacement_depth -= 1;
+        self.replacement_scope = outer;
+        bound
+    }
+
     fn bind_view(&mut self, table_ref: &TableRef, view: Arc<ViewCatalogEntry>) -> Result<LogicalOperator> {
         self.note_read(&view.schema, &view.name);
         if self.bound_views.iter().any(|bound| Arc::ptr_eq(bound, &view)) {

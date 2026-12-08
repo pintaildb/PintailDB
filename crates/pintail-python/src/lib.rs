@@ -261,7 +261,7 @@ impl Parameters {
 
 impl PyConnection {
     fn new(database: Arc<Database>, mut connection: pintail::Connection) -> Self {
-        let scans = Arc::new(ScanState::default());
+        let scans = Arc::new(ScanState::new(database.clone()));
         let scan = scans.clone();
         connection.add_replacement(move |name| scan.scan(name));
         let interrupt = connection.interrupt_handle();

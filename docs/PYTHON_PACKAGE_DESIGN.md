@@ -189,6 +189,14 @@ pandas ≥ 2.2 frames), an older pandas frame through `pyarrow.Table.from_pandas
 LazyFrame after `collect()`, and turns its batches into chunks with `arrow_chunks`. Other objects
 of that name are ignored, so the query fails as it would without them.
 
+A `pintail.Relation` of that name is not read through its Arrow stream: that would run it on its connection, which
+may be the one binding, and so wait for itself (it hung until phase 369). As the C++ baseline's `PythonRelationRef`
+does, the scan gives `Replacement::Query { sql, scope }`: the relation's SQL, which the binder binds as a subquery of
+the name. `scope` is a replacement scan of the objects the relation read when it was made; the binder tries it first,
+for the names inside that subquery only (child binders inherit it, `Binder::replacement_scope`), so a name reused for
+a relation over the old one keeps its meaning. A relation of another database or of a closed connection is refused
+with the baseline's message. Queries nested this way stop at 32 levels with an error, before the stack does.
+
 Up to phase 6 the scan gave `Replacement::Rows`: every row converted to chunks while the query bound, so a
 dataframe was in memory twice. Since phase 6 (phase 299 of the work) it gives `Replacement::TableFunction`, a call
 of the table function `__pintail_python_scan` (`src/scan.rs`) with a number that stands for the object in a

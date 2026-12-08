@@ -137,6 +137,12 @@ fn expressions(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 }
 
 impl PyRelation {
+    /// What a query that names this relation reads in its place ([`crate::arrow_io::ScanState`]): the connection it
+    /// was made on, its query, and the Python objects the query reads.
+    pub(crate) fn source(&self) -> (&Py<PyConnection>, &str, &HashMap<String, Py<PyAny>>) {
+        (&self.connection, self.relation.sql(), &self.objects)
+    }
+
     /// A relation over this one's rows, with the same connection and objects.
     fn derive(&self, py: Python<'_>, relation: Relation, objects: Option<&PyRelation>) -> PyResult<PyRelation> {
         let mut all: HashMap<String, Py<PyAny>> =

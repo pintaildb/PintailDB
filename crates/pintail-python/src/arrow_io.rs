@@ -5,7 +5,7 @@ use pintail::arrow::compute::concat_batches;
 use pintail::arrow::datatypes::SchemaRef;
 use pintail::arrow::error::ArrowError;
 use pintail::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use pintail::{DataChunk, LogicalType, Replacement};
+use pintail::{DataChunk, Database, Error, ErrorKind, LogicalType, Replacement, ReplacementScan};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_arrow::input::AnyRecordBatch;
@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::lock;
+use crate::relation::PyRelation;
 
 /// `batches`, of `schema`, joined into batches of `rows` rows (the last may have fewer). A result is kept in
 /// batches of a chunk each; Arrow consumers do better with fewer, larger ones.
@@ -48,8 +49,9 @@ pub fn reader(schema: SchemaRef, batches: Vec<RecordBatch>) -> Box<dyn RecordBat
 
 /// What a connection's replacement scan looks names up in: the objects `register` named, and the Python frame that
 /// called `execute`, for the statement it runs.
-#[derive(Default)]
 pub struct ScanState {
+    /// the database of the connection, which a relation read by name must be of
+    database: Arc<Database>,
     /// what `register` named, by lowercase name
     pub registered: Mutex<HashMap<String, Py<PyAny>>>,
     /// the objects a relation read when it was made, by lowercase name, while it runs
@@ -65,12 +67,73 @@ pub struct ScanState {
 pub type Rows = (Vec<String>, Vec<LogicalType>, Arc<Vec<DataChunk>>);
 
 impl ScanState {
+    pub fn new(database: Arc<Database>) -> Self {
+        Self {
+            database,
+            registered: Mutex::default(),
+            scoped: Mutex::default(),
+            frame: Mutex::default(),
+            captured: Mutex::default(),
+            issued: Mutex::default(),
+        }
+    }
+
     /// The replacement scan for `name`: a scan of the Arrow-compatible Python object of that name, if there is one,
-    /// which reads it when the query runs ([`crate::scan`]). It runs while the binder runs, which is without the GIL,
-    /// so it takes the GIL to look.
-    pub fn scan(&self, name: &str) -> Option<pintail::Result<Replacement>> {
-        let object = Python::attach(|py| self.lookup(py, name).map(Bound::unbind))?;
-        Some(Ok(crate::scan::replacement(name, object, &self.issued)))
+    /// which reads it when the query runs ([`crate::scan`]), or the query of a relation of that name. It runs while
+    /// the binder runs, which is without the GIL, so it takes the GIL to look.
+    pub fn scan(self: &Arc<Self>, name: &str) -> Option<pintail::Result<Replacement>> {
+        Python::attach(|py| {
+            let object = self.lookup(py, name)?;
+            Some(self.replace(py, name, object))
+        })
+    }
+
+    /// What reads `object` in place of the table `name`.
+    fn replace(self: &Arc<Self>, py: Python<'_>, name: &str, object: Bound<'_, PyAny>) -> pintail::Result<Replacement> {
+        if let Ok(relation) = object.cast::<PyRelation>() {
+            return self.relation(py, name, relation.get());
+        }
+        Ok(crate::scan::replacement(name, object.unbind(), &self.issued))
+    }
+
+    /// A relation read by name, as the C++ baseline reads one (`PythonRelationRef`): its query, bound in place of the
+    /// name, where the names of the objects it read when it was made stand for those objects. Not through its rows,
+    /// which would run it on its connection, which may be the one binding now, and so wait for itself. Only on a
+    /// connection to the relation's database: its names mean nothing in another one.
+    fn relation(self: &Arc<Self>, py: Python<'_>, name: &str, relation: &PyRelation) -> pintail::Result<Replacement> {
+        let (connection, sql, objects) = relation.source();
+        let connection = connection.get();
+        let unsuitable = |why: String| {
+            Error::new(
+                ErrorKind::InvalidInput,
+                format!("Python Object \"{name}\" of type \"Relation\" not suitable for replacement scan.\n{why}"),
+            )
+        };
+        if connection.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(unsuitable(
+                "The connection the relation was built on is closed, so it cannot be read.".to_string(),
+            ));
+        }
+        if !connection.database.same_database(&self.database) {
+            let subject = match connection.database.path() {
+                Some(path) => format!("the database \"{}\"", path.display()),
+                None => "an in-memory database".to_string(),
+            };
+            return Err(unsuitable(format!(
+                "The relation reads {subject} and cannot be read on a connection to another database."
+            )));
+        }
+        // the relation's objects are seen only inside its query: a name there may mean something else outside
+        let objects: HashMap<String, Py<PyAny>> = objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect();
+        let state = self.clone();
+        let scope: ReplacementScan = Arc::new(move |name: &str| {
+            let object = objects.get(&name.to_lowercase())?;
+            Some(Python::attach(|py| state.replace(py, name, object.bind(py).clone())))
+        });
+        Ok(Replacement::Query {
+            sql: sql.to_string(),
+            scope: Some(scope),
+        })
     }
 
     /// The Python object `name` stands for: one `register` named (in any case), else one the running relation
