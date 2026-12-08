@@ -5377,7 +5377,7 @@ impl ClientContext {
                 key,
                 cipher: encryption_cipher,
                 version,
-                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true",
+                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true" || self.httpfs_crypto()?,
             });
         }
         let in_memory = path.is_empty() || path == ":memory:";
@@ -5583,6 +5583,33 @@ impl ClientContext {
     }
 
     /// Whether an encrypted database is attached that takes writes.
+    /// `DatabaseInstance::GetEncryptionUtil`: without `force_mbedtls_unsafe`, encrypted files are written with the
+    /// crypto of httpfs, there once httpfs is loaded or autoloading may load it. Without it they are only read.
+    fn httpfs_crypto(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            if self.lookup_setting("http_timeout").is_some() {
+                return Ok(true);
+            }
+            if self.setting_text("autoload_known_extensions") == "true" {
+                return self.autoload_httpfs();
+            }
+        }
+        Ok(false)
+    }
+
+    /// `ExtensionHelper::TryAutoLoadExtension` of httpfs: it is compiled in, so loading it succeeds, unless this
+    /// build leaves it out.
+    fn autoload_httpfs(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            self.load_httpfs()?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "httpfs"))]
+        Ok(false)
+    }
+
     fn writable_encrypted_database(&self) -> bool {
         let mut databases = vec![self.home.clone()];
         databases.extend(self.home.attached.read().values().cloned());
@@ -6411,6 +6438,7 @@ impl ClientContext {
                     && !value.is_null()
                     && value.try_to_string()? == "false"
                     && self.writable_encrypted_database()
+                    && !self.autoload_httpfs()?
                 {
                     return Err(Error::new(
                         ErrorKind::InvalidConfiguration,

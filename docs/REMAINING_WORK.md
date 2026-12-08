@@ -327,7 +327,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `RECOVERY_MODE` (`NO_WAL_WRITES` keeps commits out of the log until a checkpoint)
   - [x] `ENCRYPTION_KEY`, `COMPRESS`, `IO_MODE` and the other ATTACH options: `DEFAULT_TABLE`, `HIDDEN`, `COMPRESS`,
     `IO_MODE` and `MMAP_RESERVE_SIZE` (part 74); encrypted files, GCM and CTR, readable and writable both ways with
-    The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75)
+    The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
+    autoloading on (httpfs is compiled in), or `force_mbedtls_unsafe`, as in C++'s `GetEncryptionUtil` (phase 375)
 - [x] 11. Files that C++ baseline v69 can read and write (`sql/storage_version`: all pass)
 - [ ] 12. `VACUUM` (`sql/vacuum`: 1 failing)
 - [ ] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify
