@@ -165,7 +165,9 @@ fn json_str(json: &Json) -> Option<&str> {
 
 /// An `*-id` attribute; one that does not fit an INT32 is none.
 fn id_attribute(object: &[(String, Json)], key: &str) -> Option<i32> {
-    object_get(object, key).and_then(json_int).and_then(|i| i32::try_from(i).ok())
+    object_get(object, key)
+        .and_then(json_int)
+        .and_then(|i| i32::try_from(i).ok())
 }
 
 impl Parser {
@@ -271,7 +273,10 @@ impl Parser {
                     });
                 }
                 self.defining.pop();
-                let schema = Schema::Record { name: short.clone(), fields };
+                let schema = Schema::Record {
+                    name: short.clone(),
+                    fields,
+                };
                 self.define(&full, &short, &schema);
                 Ok(schema)
             }
@@ -282,9 +287,16 @@ impl Parser {
                 };
                 let symbols = symbols
                     .iter()
-                    .map(|s| json_str(s).map(str::to_string).ok_or_else(|| invalid("Enum symbol is not a string")))
+                    .map(|s| {
+                        json_str(s)
+                            .map(str::to_string)
+                            .ok_or_else(|| invalid("Enum symbol is not a string"))
+                    })
                     .collect::<Result<Vec<_>>>()?;
-                let schema = Schema::Enum { name: short.clone(), symbols };
+                let schema = Schema::Enum {
+                    name: short.clone(),
+                    symbols,
+                };
                 self.define(&full, &short, &schema);
                 Ok(schema)
             }
@@ -354,7 +366,9 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let Schema::Record { name, fields } = schema else { panic!() };
+        let Schema::Record { name, fields } = schema else {
+            panic!()
+        };
         assert_eq!(name, "r");
         assert_eq!(fields[0].field_id, Some(3));
         assert_eq!(fields[1].schema, fields[2].schema);
@@ -368,7 +382,9 @@ mod tests {
                 {"name":"next","type":["null","LongList"]}]}"#,
         )
         .unwrap();
-        let Schema::Record { fields, .. } = schema else { panic!() };
+        let Schema::Record { fields, .. } = schema else {
+            panic!()
+        };
         assert_eq!(
             fields[1].schema,
             Schema::Union(vec![Schema::Null, Schema::Recursive("LongList".into())])

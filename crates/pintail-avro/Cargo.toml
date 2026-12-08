@@ -1,6 +1,6 @@
 [package]
 name = "pintail-avro"
-description = "read_avro and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension (duckdb/duckdb-avro)"
+description = "read_avro and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 pintail-common.workspace = true
 pintail-core.workspace = true
+bytes.workspace = true
 flate2.workspace = true
 snap.workspace = true
 zstd.workspace = true

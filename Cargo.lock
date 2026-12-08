@@ -2056,6 +2056,7 @@ dependencies = [
 name = "pintail-avro"
 version = "1.0.0"
 dependencies = [
+ "bytes",
  "bzip2",
  "crc32fast",
  "flate2",

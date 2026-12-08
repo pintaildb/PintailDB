@@ -150,13 +150,34 @@ pub struct AvroFile {
 }
 
 impl AvroFile {
-    /// Reads the file at `path` through the database's file system (local, HTTP, S3, ...).
+    /// Reads the file at `path` through the database's file system (local, HTTP, S3, ...), and through the external
+    /// file cache of the database where it caches the file (`CachingFileSystem`).
     pub fn open(path: &str) -> Result<AvroFile> {
-        let data = pintail_core::execution::file_system::read_file(
-            path,
-            pintail_core::execution::file_system::Compression::Uncompressed,
-        )?;
-        Self::from_bytes(path, data)
+        use pintail_core::storage::external_file_cache;
+        let read = || {
+            pintail_core::execution::file_system::read_file(
+                path,
+                pintail_core::execution::file_system::Compression::Uncompressed,
+            )
+        };
+        if let Some(cache) = external_file_cache::current()
+            && let Some((file, size)) = cache.open(path, external_file_cache::file_version(path))
+        {
+            let mut whole: Option<bytes::Bytes> = None;
+            let data = cache.read(&file, 0, size, &[], &mut |position, length| {
+                let all = match &whole {
+                    Some(all) => all.clone(),
+                    None => whole.insert(bytes::Bytes::from(read()?)).clone(),
+                };
+                let start = usize::try_from(position).unwrap_or(usize::MAX).min(all.len());
+                let end = usize::try_from(position.saturating_add(length))
+                    .unwrap_or(usize::MAX)
+                    .min(all.len());
+                Ok(all.slice(start..end))
+            })?;
+            return Self::from_bytes(path, data.to_vec());
+        }
+        Self::from_bytes(path, read()?)
     }
 
     /// The file whose bytes are `data`; `path` is only its name.
@@ -230,7 +251,13 @@ impl AvroFile {
             return Ok(None);
         };
         let data = self.codec.decompress(self.block_bytes(&info))?;
-        Ok(Some((Block { count: info.count, data }, info.next)))
+        Ok(Some((
+            Block {
+                count: info.count,
+                data,
+            },
+            info.next,
+        )))
     }
 
     /// The row count of every block, without decompressing them (`avro_file_reader_get_block_count`).
@@ -350,9 +377,19 @@ mod tests {
     #[test]
     fn codecs_round_trip() {
         let data: Vec<u8> = (0..5000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
-        for codec in [Codec::Null, Codec::Deflate, Codec::Snappy, Codec::Zstandard, Codec::Bzip2] {
+        for codec in [
+            Codec::Null,
+            Codec::Deflate,
+            Codec::Snappy,
+            Codec::Zstandard,
+            Codec::Bzip2,
+        ] {
             let compressed = codec.compress(&data).unwrap();
-            assert_eq!(codec.decompress(&compressed).unwrap().as_ref(), data.as_slice(), "{codec:?}");
+            assert_eq!(
+                codec.decompress(&compressed).unwrap().as_ref(),
+                data.as_slice(),
+                "{codec:?}"
+            );
         }
     }
 

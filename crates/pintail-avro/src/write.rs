@@ -1,4 +1,4 @@
-// Ported from duckdb-avro @ 4d95356 src/avro_copy.cpp and src/field_ids.cpp, with the schema text as avro-c
+// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_copy.cpp and src/field_ids.cpp, with the schema text as avro-c
 // (third_party/avro-c @ aad036b, lang/c/src/schema.c `avro_schema_to_json`) writes it into the file.
 
 //! COPY ... TO with FORMAT avro: an object container of the rows, one block per chunk.
@@ -27,9 +27,9 @@ fn internal(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Internal, message)
 }
 
-const FIELD_ID: &str = "__duckdb_field_id";
-const NULLABLE_ID: &str = "__duckdb_nullable";
-const EMPTY_STRUCT_MARKER: &str = "__duckdb_empty_struct_marker";
+const FIELD_ID: &str = "__pintaildb_field_id";
+const NULLABLE_ID: &str = "__pintaildb_nullable";
+const EMPTY_STRUCT_MARKER: &str = "__pintaildb_empty_struct_marker";
 
 //===--------------------------------------------------------------------===//
 // Options
@@ -136,13 +136,18 @@ fn child_types(ty: &LogicalType) -> Result<Vec<(String, LogicalType)>> {
         LogicalTypeId::List => vec![("list".to_string(), ty.child_type().expect("LIST child").clone())],
         LogicalTypeId::Map => {
             let kv = ty.child_type().expect("MAP child").struct_children();
-            vec![("key".to_string(), kv[0].1.clone()), ("value".to_string(), kv[1].1.clone())]
+            vec![
+                ("key".to_string(), kv[0].1.clone()),
+                ("value".to_string(), kv[1].1.clone()),
+            ]
         }
         LogicalTypeId::Struct => {
             let mut result = Vec::new();
             for (name, child) in ty.struct_children() {
                 if name == FIELD_ID {
-                    return Err(binder(format!("Cannot have column named \"{FIELD_ID}\" with FIELD_IDS")));
+                    return Err(binder(format!(
+                        "Cannot have column named \"{FIELD_ID}\" with FIELD_IDS"
+                    )));
                 }
                 result.push((name.to_lowercase(), child.clone()));
             }
@@ -225,7 +230,10 @@ fn get_field_ids(
         }
         let entry = result.0.entry(col_name.clone()).or_insert(field_id);
         if has_children {
-            if !matches!(col_type.id(), LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct) {
+            if !matches!(
+                col_type.id(),
+                LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Struct
+            ) {
                 return Err(binder(format!(
                     "Column \"{col_name}\" with type \"{col_type}\" cannot have a nested FIELD_IDS specification"
                 )));
@@ -242,7 +250,9 @@ fn parse_field_ids(value: &Value, names: &[String], types: &[LogicalType]) -> Re
     let mut columns = Vec::with_capacity(names.len());
     for (name, ty) in names.iter().zip(types) {
         if name == FIELD_ID {
-            return Err(binder(format!("Cannot have a column named \"{FIELD_ID}\" when writing FIELD_IDS")));
+            return Err(binder(format!(
+                "Cannot have a column named \"{FIELD_ID}\" when writing FIELD_IDS"
+            )));
         }
         columns.push((name.to_lowercase(), ty.clone()));
     }
@@ -513,7 +523,12 @@ impl SchemaGenerator<'_> {
     }
 
     /// `CreateJSONType`.
-    fn create_type(&mut self, ty: &LogicalType, field_id: Option<&FieldId>, preset_name: Option<&str>) -> Result<WSchema> {
+    fn create_type(
+        &mut self,
+        ty: &LogicalType,
+        field_id: Option<&FieldId>,
+        preset_name: Option<&str>,
+    ) -> Result<WSchema> {
         use LogicalTypeId as T;
         let type_name = avro_type_name(ty)?;
         let schema = match ty.id() {
@@ -858,9 +873,13 @@ impl Encoder {
             T::SqlNull => Kind::Null,
             T::Boolean => Kind::Boolean,
             T::Integer | T::Date => Kind::Int,
-            T::BigInt | T::Time | T::Timestamp | T::TimestampMs | T::TimestampNs | T::TimestampTz | T::TimestampTzNs => {
-                Kind::Long
-            }
+            T::BigInt
+            | T::Time
+            | T::Timestamp
+            | T::TimestampMs
+            | T::TimestampNs
+            | T::TimestampTz
+            | T::TimestampTzNs => Kind::Long,
             T::Float => Kind::Float,
             T::Double => Kind::Double,
             T::Varchar | T::Blob => Kind::Str,
@@ -887,7 +906,11 @@ impl Encoder {
                 };
                 Kind::List(Box::new(Encoder::new(items, ty.child_type().expect("child"))?))
             }
-            _ => return Err(Error::not_implemented(format!("PopulateValue not implemented for type {ty}"))),
+            _ => {
+                return Err(Error::not_implemented(format!(
+                    "PopulateValue not implemented for type {ty}"
+                )));
+            }
         };
         Ok(Encoder {
             kind,
@@ -1078,7 +1101,9 @@ mod tests {
             vec![("sanitize_field_names".into(), vec![])],
         )
         .unwrap();
-        assert!(sanitized.contains("\"a_x20b\"") && sanitized.contains("\"_1col\"") && sanitized.contains("\"_xC3_xA9\""));
+        assert!(
+            sanitized.contains("\"a_x20b\"") && sanitized.contains("\"_1col\"") && sanitized.contains("\"_xC3_xA9\"")
+        );
     }
 
     #[test]

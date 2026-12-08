@@ -1,4 +1,4 @@
-// Ported from duckdb-avro @ 4d95356 src/avro_type.cpp (`TransformSchema`, `TransformAvroType`).
+// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_type.cpp (`TransformSchema`, `TransformAvroType`).
 
 //! The SQL columns an Avro schema is read as, and how each value of it is decoded.
 
@@ -140,7 +140,11 @@ fn logical_node(physical: &Schema, logical: &Logical) -> Result<Option<Node>> {
                 Node::LongMillis(T::Timestamp)
             } else {
                 let id = if utc { T::TimestampTz } else { T::Timestamp };
-                if is("timestamp-millis") { Node::LongMillis(id) } else { Node::Long(id) }
+                if is("timestamp-millis") {
+                    Node::LongMillis(id)
+                } else {
+                    Node::Long(id)
+                }
             })
         }
         "uuid" => match physical {
@@ -272,7 +276,9 @@ pub fn transform_column(name: &str, node: &Node, field_id: Option<i32>) -> Resul
                 return Ok(column(LogicalType::list(element.ty.clone()), vec![element]));
             }
             if element.ty.id() != LogicalTypeId::Struct || element.children.len() != 2 {
-                return Err(invalid("Avro array with logical type 'map' must contain key/value records"));
+                return Err(invalid(
+                    "Avro array with logical type 'map' must contain key/value records",
+                ));
             }
             map_column(column, element.children)
         }

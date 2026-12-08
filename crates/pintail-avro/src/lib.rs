@@ -1,5 +1,5 @@
 //! `read_avro` and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension
-//! ([duckdb/duckdb-avro](third_party/cpp-baseline/LINKS.md) @ 4d95356: `src/avro_reader.cpp`, `avro_type.cpp`,
+//! ([its repository](third_party/cpp-baseline/LINKS.md) @ 4d95356: `src/avro_reader.cpp`, `avro_type.cpp`,
 //! `avro_multi_file_info.cpp`, `avro_copy.cpp`, `field_ids.cpp`, `avro_metadata.cpp`).
 //!
 //! The extension reads and writes the container format with avro-c; this crate does both itself: [`container`]
@@ -28,7 +28,12 @@ pub use container::{AvroFile, Codec};
 pub use read::{AvroReader, FileColumns};
 pub use write::WriteAvroBound;
 
-fn overload(name: &str, arguments: Vec<LogicalType>, named: Vec<(String, LogicalType)>, function: Arc<dyn pintail_core::function::udf::TableUdf>) -> Arc<TableUdfOverload> {
+fn overload(
+    name: &str,
+    arguments: Vec<LogicalType>,
+    named: Vec<(String, LogicalType)>,
+    function: Arc<dyn pintail_core::function::udf::TableUdf>,
+) -> Arc<TableUdfOverload> {
     Arc::new(TableUdfOverload {
         name: name.to_string(),
         arguments,

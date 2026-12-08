@@ -3270,7 +3270,11 @@ fn sorted_parts(path: &str) -> std::collections::BTreeMap<String, Option<String>
 
 /// [`hive_partition_columns`] for a reader outside of the binder (a table function of an extension): `wanted` is
 /// `hive_partitioning` when the call gives it, and `autocast` is `hive_types_autocast`.
-pub fn reader_hive_columns(files: &[String], wanted: Option<bool>, autocast: bool) -> Result<Vec<(String, LogicalType)>> {
+pub fn reader_hive_columns(
+    files: &[String],
+    wanted: Option<bool>,
+    autocast: bool,
+) -> Result<Vec<(String, LogicalType)>> {
     hive_partition_columns(
         files,
         &HiveOptions {

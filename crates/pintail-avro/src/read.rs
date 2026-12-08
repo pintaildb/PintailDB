@@ -1,4 +1,4 @@
-// Ported from duckdb-avro @ 4d95356 src/avro_reader.cpp (`AvroFile`, `AvroScanState`, `read_single_avro_file`) and
+// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_reader.cpp (`AvroFile`, `AvroScanState`, `read_single_avro_file`) and
 // src/avro_metadata.cpp, with `read_avro` as the C++ baseline's `MultiFileFunction` makes it of the single-file
 // function (cpp-baseline/src/common/multi_file: globbing, `filename`, `union_by_name`, hive partitions, and
 // `MultiFileColumnMapper` by name).
@@ -303,25 +303,23 @@ fn file_from_struct(value: &Value) -> Result<FileEntry> {
     for ((name, _), child) in value.logical_type().struct_children().iter().zip(children) {
         match name.to_lowercase().as_str() {
             "filename" => path = Some(varchar_of(child)?),
-            "validate_external_file_cache" => {
+            "validate_external_file_cache"
                 if !child.is_null()
-                    && pintail_core::function::cast::cast_value(child, &LogicalType::BOOLEAN).is_err()
-                {
-                    return Err(invalid(format!(
-                        "Invalid value for file option \"{name}\" - expected a BOOLEAN, but \"{}\" was provided",
-                        child.try_to_string()?
-                    )));
-                }
+                    && pintail_core::function::cast::cast_value(child, &LogicalType::BOOLEAN).is_err() =>
+            {
+                return Err(invalid(format!(
+                    "Invalid value for file option \"{name}\" - expected a BOOLEAN, but \"{}\" was provided",
+                    child.try_to_string()?
+                )));
             }
-            "file_size" | "last_modified" | "etag" => {
-                if !child.is_null() && pintail_core::function::cast::cast_value(child, &LogicalType::UBIGINT).is_err()
-                    && name != "etag"
-                {
-                    return Err(invalid(format!(
-                        "Invalid value for file option \"{name}\" - expected a UBIGINT, but \"{}\" was provided",
-                        child.try_to_string()?
-                    )));
-                }
+            "file_size" | "last_modified"
+                if !child.is_null()
+                    && pintail_core::function::cast::cast_value(child, &LogicalType::UBIGINT).is_err() =>
+            {
+                return Err(invalid(format!(
+                    "Invalid value for file option \"{name}\" - expected a UBIGINT, but \"{}\" was provided",
+                    child.try_to_string()?
+                )));
             }
             _ => {}
         }
@@ -439,7 +437,10 @@ fn union_columns(files: &[FileEntry], first: &AvroFile) -> Result<Vec<(String, L
     let mut columns: Vec<(String, LogicalType)> = Vec::new();
     let mut add = |file_columns: &FileColumns| {
         for column in &file_columns.columns {
-            match columns.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(&column.name)) {
+            match columns
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+            {
                 Some((_, ty)) => {
                     *ty = pintail_core::function::combine_types::force_max_logical_type(ty, &column.ty);
                 }
@@ -479,10 +480,8 @@ impl TableUdf for ReadAvro {
                     }
                     hive_autocast = is_true(value);
                 }
-                "file_row_number" => {
-                    if is_true(value) {
-                        return Err(binder("The file_row_number option is not supported by this reader"));
-                    }
+                "file_row_number" if is_true(value) => {
+                    return Err(binder("The file_row_number option is not supported by this reader"));
                 }
                 "allow_empty" => {}
                 "hive_types" | "schema" | "column_statistics" => {
@@ -612,11 +611,9 @@ impl AvroScanRun {
             };
             let output = match &column.source {
                 Source::Filename => Output::Constant(Value::varchar(entry.path.clone())),
-                Source::Hive(key) => Output::Constant(pintail_core::execution::csv::hive_value(
-                    &entry.path,
-                    key,
-                    &column.ty,
-                )?),
+                Source::Hive(key) => {
+                    Output::Constant(pintail_core::execution::csv::hive_value(&entry.path, key, &column.ty)?)
+                }
                 Source::Data => {
                     let local = file_columns
                         .columns
@@ -633,8 +630,7 @@ impl AvroScanRun {
                         }
                         None if self.union_by_name => Output::Constant(Value::null(column.ty.clone())),
                         None => {
-                            let candidates: Vec<&str> =
-                                file_columns.columns.iter().map(|c| c.name.as_str()).collect();
+                            let candidates: Vec<&str> = file_columns.columns.iter().map(|c| c.name.as_str()).collect();
                             return Err(invalid(format!(
                                 "Failed to read file \"{path}\": schema mismatch in glob: column \"{name}\" was read \
                                  from the original file \"{first}\", but could not be found in file \"{path}\".\n\
@@ -684,14 +680,10 @@ impl TableUdfRun for AvroScanRun {
             let mut read = scan.reader.finish_vectors()?;
             for (i, out) in scan.outputs.iter().enumerate() {
                 let vector = match out {
-                    Output::Read { index, cast: None } => std::mem::replace(
-                        &mut read[*index],
-                        Vector::new(LogicalType::SQLNULL, 0),
-                    ),
-                    Output::Read {
-                        index,
-                        cast: Some(ty),
-                    } => {
+                    Output::Read { index, cast: None } => {
+                        std::mem::replace(&mut read[*index], Vector::new(LogicalType::SQLNULL, 0))
+                    }
+                    Output::Read { index, cast: Some(ty) } => {
                         let mut result = Vector::new(ty.clone(), rows);
                         pintail_core::function::cast::cast_vector(
                             &read[*index],
@@ -770,15 +762,12 @@ struct AvroMetadataRun {
 impl TableUdf for AvroMetadata {
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
         let path = varchar_of(&input.parameters[0])?;
-        let file = AvroFile::open(&path)
-            .map_err(|e| invalid(format!("Failed to read Avro file: {}", e.message)))?;
+        let file = AvroFile::open(&path).map_err(|e| invalid(format!("Failed to read Avro file: {}", e.message)))?;
         Ok(TableUdfBinding {
             names: vec!["key".to_string(), "value".to_string()],
             types: vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
             cardinality: Some((file.metadata.len() as u64, true)),
-            scan: Arc::new(AvroMetadataScan {
-                entries: file.metadata,
-            }),
+            scan: Arc::new(AvroMetadataScan { entries: file.metadata }),
         })
     }
 }
@@ -799,7 +788,10 @@ impl TableUdfRun for AvroMetadataRun {
         let rows = &self.entries[self.offset..self.offset + count];
         for (i, &id) in self.column_ids.iter().enumerate() {
             let mut vector = Vector::new(LogicalType::VARCHAR, count);
-            vector.set_strs(rows.iter().map(|(key, value)| if id == 0 { key.as_bytes() } else { value.as_slice() }));
+            vector.set_strs(
+                rows.iter()
+                    .map(|(key, value)| if id == 0 { key.as_bytes() } else { value.as_slice() }),
+            );
             *output.column_mut(i) = vector;
         }
         self.offset += count;

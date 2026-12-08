@@ -1,4 +1,4 @@
-// Ported from duckdb-avro @ 4d95356 src/avro_reader.cpp (the `ValueReader`s and `CreateReader`).
+// Ported from the C++ baseline's avro extension @ 4d95356, src/avro_reader.cpp (the `ValueReader`s and `CreateReader`).
 
 //! Decoding Avro values into typed vectors. The extension has avro-c decode a row into a generic value, then copies
 //! each field into its vector; here each column's decoder reads its values straight from the bytes of the block into
@@ -34,7 +34,11 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).filter(|&end| end <= self.data.len()).ok_or_else(truncated)?;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(truncated)?;
         let bytes = &self.data[self.pos..end];
         self.pos = end;
         Ok(bytes)
@@ -754,10 +758,7 @@ pub fn create_decoder(node: &Node, ty: &LogicalType) -> Result<DecoderBox> {
                 }));
             }
             if ty.id() != LogicalTypeId::Union {
-                return Err(Error::new(
-                    ErrorKind::Internal,
-                    format!("Avro union read as {ty}"),
-                ));
+                return Err(Error::new(ErrorKind::Internal, format!("Avro union read as {ty}")));
             }
             let types = ty.struct_children();
             let mut decoders = Vec::with_capacity(non_null);
