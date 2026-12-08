@@ -294,7 +294,8 @@ Each phase is its own branch, with the next free phase number.
   unchanged against `pintail` as a parity check and tracked like the SQL corpus: `third_party/cpp-baseline/python_tests`
   (phase 360). Its README has the counts and the failures by cause. The first run (2026-12-08) passed 1,961 of
   7,266 tests; after phases 369 (a relation named in its own connection's query) and 383 (ICU loaded, so `TimeZone`;
-  `to_arrow_table` / `to_arrow_reader`), 4,009 of 8,179. The biggest gaps left are Python objects the scan can't
-  read, the module-level default connection, more relation and connection methods, and file writers on relations.
+  `to_arrow_table` / `to_arrow_reader`), 4,009 of 8,179; after phase 394 (the module-level default connection), 4,112
+  of 8,329. The biggest gaps left are Python objects the scan can't read, more relation and connection methods, file
+  writers on relations, and the expression API.
 - `cargo clippy --workspace --all-targets -- -D warnings` covers the Rust side; `ruff` and `mypy`
   (against the stubs) cover the Python layer.
