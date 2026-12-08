@@ -369,6 +369,20 @@ impl Value {
             let texts = items.iter().map(Value::try_to_string).collect::<Result<Vec<_>>>()?;
             return Ok(format!("[{}]", texts.join(", ")));
         }
+        // `CastTimestampPrecisionOperation`: a coarse timestamp is made one of microseconds first
+        if let (ValueData::Int64(v), LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs) = (&self.data, ty) {
+            let text = if ty == LogicalTypeId::TimestampSec {
+                crate::types::try_timestamp_sec_to_string(*v)
+            } else {
+                crate::types::try_timestamp_ms_to_string(*v)
+            };
+            return text.ok_or_else(|| {
+                Error::new(
+                    crate::ErrorKind::Conversion,
+                    "Could not convert Timestamp to higher precision.",
+                )
+            });
+        }
         Ok(match (&self.data, ty) {
             (_, LogicalTypeId::Enum) => {
                 let position = match self.data {

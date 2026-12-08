@@ -178,7 +178,8 @@ pub fn start(connection: Arc<Mutex<Option<pintail::Connection>>>, run: Run) -> A
                 sender.send(Message::Batch(pintail::chunk_batch(&mut chunk, schema, types)?))
             }
         };
-        let outcome = {
+        // a panic here, outside of the engine's statements, still ends the stream, or its reader would wait forever
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut guard = lock(&connection);
             match guard.as_mut() {
                 None => Err(Error::new(ErrorKind::Connection, "Connection already closed")),
@@ -189,7 +190,8 @@ pub fn start(connection: Arc<Mutex<Option<pintail::Connection>>>, run: Run) -> A
                         .and_then(|statement| connection.execute_stream(&statement, values, on_item)),
                 },
             }
-        };
+        }))
+        .unwrap_or_else(|panic| Err(pintail::panic_error(&*panic)));
         // a closed channel's error is the reader's doing, not the query's
         if let Err(error) = outcome {
             let _ = sender.send(Message::Error(error));
