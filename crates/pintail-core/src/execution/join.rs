@@ -49,13 +49,13 @@ use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
+use pintail_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorType};
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintail_parser::ast::ComparisonOp;
 use pintail_parser::ast::JoinType;
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A chunk without rows, for when an operator has nothing to output this time.
 fn empty_chunk() -> DataChunk {
@@ -1027,6 +1027,8 @@ struct FinishedBuild {
     mark_keys: OnceLock<(DataChunk, bool)>,
     /// of integer keys close together, the group of each key by its value, which a probe key finds without a hash
     dense: Option<DenseKeys>,
+    /// of each VARCHAR column of `data`, the hashes of its rows, which the rows it gives share
+    hashes: Vec<Option<Arc<DictionaryHashes>>>,
 }
 
 /// The groups of a build side's [`JoinKey::Word`] keys by their value, from the least on (as C++'s perfect hash
@@ -1163,6 +1165,17 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
+    /// Rows `rows` of the build side, its VARCHAR columns as dictionaries that share the hashes of their rows.
+    fn build_rows(&self, rows: Vec<u32>) -> DataChunk {
+        let mut chunk = PhysicalJoin::rows_of(&self.data, rows);
+        for (column, hashes) in chunk.columns_mut().iter_mut().zip(&self.hashes) {
+            if let Some(hashes) = hashes {
+                column.set_dictionary_hashes(hashes.clone());
+            }
+        }
+        chunk
+    }
+
     fn find_hashed(&self, hash: u64, key: &JoinKey) -> Option<(usize, usize)> {
         // the hash picks the partition and the slot in its table both
         let partition = if self.partitioned { partition_of_hash(hash) } else { 0 };
@@ -1814,8 +1827,18 @@ impl PhysicalJoin {
         let partitions = Self::partitions(keys.into_iter().zip(segments).collect(), threads);
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
         let dense = DenseKeys::new(&partitions);
+        let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
+        let hashes = data
+            .columns()
+            .iter()
+            .map(|column| {
+                (column.physical_type() == PhysicalType::Varchar && column.vector_type() == VectorType::Flat)
+                    .then(|| DictionaryHashes::new(count))
+            })
+            .collect();
         FinishedBuild {
-            data: DataChunk::from_columns(std::mem::take(&mut build.columns), count),
+            data,
+            hashes,
             count,
             partitions,
             cached: keys <= CACHED_KEYS,
@@ -1866,7 +1889,7 @@ impl PhysicalJoin {
             return None;
         }
         let count = rows.len();
-        let right = Self::rows_of(&build.data, rows);
+        let right = build.build_rows(rows);
         if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
             return Some(right);
         }
@@ -2140,7 +2163,7 @@ impl PhysicalJoin {
             // the pairs' rows, which a join that only marks its rows needs for a predicate only
             let pairs_of = || {
                 let mut columns = Self::rows_of(input, left.clone()).columns().to_vec();
-                columns.extend_from_slice(Self::rows_of(data, right.clone()).columns());
+                columns.extend_from_slice(build.build_rows(right.clone()).columns());
                 DataChunk::from_columns(columns, count)
             };
             let mut pairs = (emit_pairs || self.predicate.is_some()).then(pairs_of);
