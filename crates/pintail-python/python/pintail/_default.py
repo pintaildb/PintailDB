@@ -341,6 +341,12 @@ def distinct(df: Any, *, connection: Optional[Connection] = None) -> Relation:
     return from_df(df, connection=connection).distinct()
 
 
+@_frame_first
+def write_csv(df: Any, filename: str, *, connection: Optional[Connection] = None, **options: Any) -> None:
+    """Writes the rows of `df` to the CSV file `filename`, with `Relation.write_csv`'s options."""
+    from_df(df, connection=connection).write_csv(filename, **options)
+
+
 __all__ = [
     "connect",
     "default_connection",
@@ -389,4 +395,5 @@ __all__ = [
     "limit",
     "order",
     "distinct",
+    "write_csv",
 ]

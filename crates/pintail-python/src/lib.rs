@@ -11,6 +11,7 @@ mod relation;
 mod scan;
 mod stream;
 mod udf;
+mod writers;
 
 use arrow_io::ScanState;
 use pintail::arrow::datatypes::SchemaRef;
@@ -306,7 +307,7 @@ impl PyConnection {
         }
         match outcome {
             Some(outcome) => Ok((outcome, captured)),
-            None => Err(error::programming(py, "Connection already closed")),
+            None => Err(error::closed(py)),
         }
     }
 
@@ -373,7 +374,7 @@ impl PyConnection {
     /// large to buffer raises from a later fetch.
     fn run_streaming(&self, py: Python<'_>, sql: &str, run: stream::Run) -> PyResult<()> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(error::programming(py, "Connection already closed"));
+            return Err(error::closed(py));
         }
         self.stop_stream(py);
         *lock(&self.result) = None;
@@ -573,7 +574,7 @@ impl PyConnection {
     /// streaming result waits without the GIL, and then goes back, unless a statement run meanwhile has its own.
     fn with_result<T>(&self, py: Python<'_>, work: impl FnOnce(&mut ResultSet) -> PyResult<T>) -> PyResult<T> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(error::programming(py, "Connection already closed"));
+            return Err(error::closed(py));
         }
         let mut result = lock(&self.result)
             .take()
@@ -739,7 +740,7 @@ impl PyConnection {
     /// A new connection to the same database, with its own transaction and result.
     fn cursor(&self, py: Python<'_>) -> PyResult<PyConnection> {
         if self.closed.load(Ordering::Relaxed) {
-            return Err(error::programming(py, "Connection already closed"));
+            return Err(error::closed(py));
         }
         let connection = self.database.connect().map_err(|e| error::engine(py, &e, None))?;
         Ok(PyConnection::new(self.database.clone(), connection))
