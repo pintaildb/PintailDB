@@ -124,6 +124,15 @@ pub fn is_retryable_status(status: u16) -> bool {
     }
 }
 
+/// `S3RequestUtil::IsRequestTimeout`, which `HTTPFSUtil::ShouldRetry` adds to core's statuses: S3 says a request
+/// timed out with a 400 whose error document has the code `RequestTimeout`.
+pub fn is_s3_request_timeout(response: &Response) -> bool {
+    response.status == 400
+        && !response.body.is_empty()
+        && crate::s3::xml::parse_error(&String::from_utf8_lossy(&response.body))
+            .is_some_and(|error| error.code == "RequestTimeout")
+}
+
 /// The redirects a request follows (curl's and httplib's default is to follow them).
 const MAX_REDIRECTS: usize = 10;
 
@@ -367,7 +376,7 @@ async fn request_with_retries(
         let result = follow_redirects(method, &url, &headers, &body, &params).await;
         let retry = method.idempotent()
             && match &result {
-                Ok(response) => is_retryable_status(response.status),
+                Ok(response) => is_retryable_status(response.status) || is_s3_request_timeout(response),
                 Err(_) => true,
             };
         if !retry || tries >= params.retries {
@@ -434,6 +443,25 @@ async fn follow_redirects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_s_request_timeout_is_retried() {
+        let response = |status: u16, body: &str| Response {
+            status,
+            headers: Vec::new(),
+            body: Bytes::from(body.to_string()),
+            url: String::new(),
+        };
+        let timeout = "<Error><Code>RequestTimeout</Code><Message>m</Message></Error>";
+        assert!(is_s3_request_timeout(&response(400, timeout)));
+        assert!(!is_s3_request_timeout(&response(403, timeout)));
+        assert!(!is_s3_request_timeout(&response(
+            400,
+            "<Error><Code>InvalidPart</Code></Error>"
+        )));
+        assert!(!is_s3_request_timeout(&response(400, "")));
+        assert!(!is_s3_request_timeout(&response(400, "not xml")));
+    }
 
     #[test]
     fn retryable_statuses_are_core_s() {

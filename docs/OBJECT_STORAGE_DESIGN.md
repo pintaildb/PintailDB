@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -249,7 +249,8 @@ later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url
 `s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
-not kept across opens; S3's retryable error codes in 4xx answers are not retried (5xx and 429 are, by the client).
+not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
+in 4xx answers are not retried (5xx and 429 are, by the client) (done in phase 355).
 Not yet run against MinIO or AWS (§7, question 3). `test/sql/secrets/secret_autoloading_errors.test` left
 `known_passing.txt`: it expects `CREATE SECRET (TYPE S3)` to fail for want of httpfs, which is built in here, as in a
 C++ build that links httpfs statically. `crates/pintail/tests/system_catalog_views.rs` fails on main before this phase
@@ -401,6 +402,19 @@ longer sends a HEAD each time.
     with no HEAD, one HEAD a query for a file read twice, none across queries with the setting, and a write that
     drops the entry.
 - Left: the ETag check between reads (`If-Match`, `unsafe_disable_etag_checks`), and object versions.
+
+**Done, phase 355:** S3 answers that C++ retries are retried.
+- `HTTPFSUtil::ShouldRetry`: the client retries a 400 whose error document has the code `RequestTimeout`, as it
+  retries core's statuses. That covers the requests C++ marks `retry_timeout`: every idempotent one.
+- `retry_received_response`: completing a multipart upload is sent again when S3 answers a 429, a 5xx, or an error
+  document (even with a 200) with the code `InternalError`, `OperationAborted`, `SlowDown`, `ServiceUnavailable`,
+  `TooManyRequests` or `RequestTimeout` (`IsRetryableReceivedResponse`). It is retried up to `http_retries` times,
+  waiting as the client does. A completion with no answer is still not retried, as it is ambiguous.
+- `retries_what_s3_says_to_retry` in `crates/pintail/tests/s3.rs` covers:
+  - a read that times out three times;
+  - a read that keeps timing out, with C++'s error;
+  - a completion that fails twice and then succeeds;
+  - a completion that keeps failing, with C++'s error and the upload aborted.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

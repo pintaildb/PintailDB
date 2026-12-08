@@ -69,6 +69,11 @@ impl Operation {
         }
     }
 
+    /// `S3RequestOperationInfo::retry_received_response`.
+    fn retries_received_response(self) -> bool {
+        self == Self::CompleteMultipart
+    }
+
     /// `S3RequestOperationInfo::description`.
     fn description(self) -> &'static str {
         match self {
@@ -139,6 +144,25 @@ struct Requester {
     http: HttpParams,
 }
 
+/// `S3RequestUtil::IsRetryableReceivedResponse`: a 429 or 5xx, or an error document (even with a 200) whose code says
+/// S3 may do it on another try.
+fn is_retryable_received_response(response: &Response) -> bool {
+    if response.status == 429 || (500..600).contains(&response.status) {
+        return true;
+    }
+    xml::parse_error(&String::from_utf8_lossy(&response.body)).is_some_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "InternalError"
+                | "OperationAborted"
+                | "SlowDown"
+                | "ServiceUnavailable"
+                | "TooManyRequests"
+                | "RequestTimeout"
+        )
+    })
+}
+
 impl Requester {
     fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
         Ok(Self {
@@ -172,7 +196,38 @@ impl Requester {
 
     /// [`Requester::send`] with a body (PUT and POST, sent as `application/octet-stream`), and a request that got no
     /// answer kept apart, for uploads to tell what became of it.
+    ///
+    /// An operation that C++ retries on what S3 answered (`retry_received_response`: completing a multipart upload)
+    /// is sent again while the answer is one to retry (`IsRetryableReceivedResponse`), up to `http_retries` times,
+    /// waiting as the client does between tries. Other requests are retried by the client.
     fn try_send(
+        &self,
+        url: &str,
+        operation: Operation,
+        query: &[(&str, &str)],
+        extra: &[(String, String)],
+        body: Bytes,
+    ) -> Result<std::result::Result<Response, RequestError>> {
+        let mut tries = 0u64;
+        loop {
+            let result = self.try_send_once(url, operation, query, extra, body.clone())?;
+            let retry = operation.retries_received_response()
+                && matches!(&result, Ok(response) if is_retryable_received_response(response));
+            if !retry || tries >= self.http.retries {
+                return Ok(result);
+            }
+            let wait =
+                self.http.retry_wait_ms as f64 * self.http.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
+            tries += 1;
+            if let Some(stats) = &self.http.stats.0 {
+                stats.retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait.min(60_000.0) as u64));
+        }
+    }
+
+    /// [`Requester::try_send`], one try (with the region S3 names, once).
+    fn try_send_once(
         &self,
         url: &str,
         operation: Operation,
