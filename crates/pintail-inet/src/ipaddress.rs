@@ -238,7 +238,7 @@ impl IpAddress {
     }
 
     /// `IPAddress::ToString`.
-    pub fn to_text(&self, out: &mut Vec<u8>) {
+    pub fn write_text(&self, out: &mut Vec<u8>) {
         use std::io::Write;
         match self.ip_type {
             IP_ADDRESS_V4 => ipv4_text(self.address, self.mask, out),
@@ -367,7 +367,7 @@ mod tests {
 
     fn round_trip(text: &str) -> String {
         let mut out = Vec::new();
-        IpAddress::parse(text.as_bytes()).unwrap().to_text(&mut out);
+        IpAddress::parse(text.as_bytes()).unwrap().write_text(&mut out);
         String::from_utf8(out).unwrap()
     }
 
@@ -415,7 +415,7 @@ mod tests {
         let inet = IpAddress::parse(b"192.168.1.5/24").unwrap();
         let text = |a: IpAddress| {
             let mut out = Vec::new();
-            a.to_text(&mut out);
+            a.write_text(&mut out);
             String::from_utf8(out).unwrap()
         };
         assert_eq!(text(inet.netmask()), "255.255.255.0/24");

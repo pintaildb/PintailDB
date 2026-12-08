@@ -102,7 +102,7 @@ impl ExtensionTypeText for InetText {
         result.prepare_flat(count.max(1));
         result.write_strs(count, |row, out| match rows.get(row) {
             Some(inet) => {
-                inet.to_text(out);
+                inet.write_text(out);
                 true
             }
             None => false,
@@ -144,7 +144,7 @@ pub(crate) fn host(arguments: &DataChunk, result: &mut Vector) -> Result<()> {
             } else {
                 IPV6_DEFAULT_MASK
             };
-            IpAddress { mask, ..inet }.to_text(out);
+            IpAddress { mask, ..inet }.write_text(out);
             true
         }
         None => false,
@@ -224,7 +224,7 @@ fn add(inet: IpAddress, value: i128) -> Result<IpAddress> {
     };
     if inet.ip_type == IP_ADDRESS_V4 && address >= 0xffff_ffff {
         let mut text = Vec::new();
-        inet.to_text(&mut text);
+        inet.write_text(&mut text);
         return Err(out_of_range(format!(
             "Cannot add {value} to {}.",
             String::from_utf8_lossy(&text)
