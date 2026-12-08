@@ -2289,6 +2289,40 @@ impl DictFsstSegment {
         Ok(self.position[index])
     }
 
+    /// The entries of the dictionary, the NULL's (0) included.
+    pub fn entry_count(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The entries of the dictionary of rows `keep` (ascending offsets) of rows `rows` (`GetSelVec`): of few rows of
+    /// many, each one's index read where it is, rather than unpacking them all.
+    pub fn kept_indices(&mut self, rows: std::ops::Range<usize>, keep: &[u32]) -> Result<Vec<u32>> {
+        if keep.last().is_some_and(|&last| last as usize >= rows.len()) || rows.end > self.count {
+            return Err(corrupt("a row past the rows of a column"));
+        }
+        let indices: Vec<u32> = match &self.packed_indices {
+            Some((packed, width)) if keep.len() * SPARSE_KEEP_RATIO < rows.len() => {
+                let width = *width;
+                let data = &self.block[packed.clone()];
+                bytes(data, 0, packed_size(rows.end, width), "a DICT_FSST segment")?;
+                let mask = if width == 0 { 0 } else { u64::MAX >> (64 - width) };
+                keep.iter()
+                    .map(|&i| load_bits(data, (rows.start + i as usize) * width, mask) as u32)
+                    .collect()
+            }
+            _ => {
+                self.unpack_indices(rows)?;
+                return Ok(keep.iter().map(|&i| self.indices[i as usize]).collect());
+            }
+        };
+        if indices.iter().any(|&index| index as usize >= self.ends.len()) {
+            return Err(corrupted(
+                "Corrupted DICT_FSST segment: dictionary index is out of range",
+            ));
+        }
+        Ok(indices)
+    }
+
     /// The entries of the dictionary of rows `rows` (`BitpackingPrimitives::UnPackBuffer` of the selection buffer).
     pub fn indices(&mut self, rows: std::ops::Range<usize>) -> Result<&[u32]> {
         self.unpack_indices(rows)?;
