@@ -887,6 +887,8 @@ pub struct BindOptions {
     pub pivot_filter_threshold: u64,
     /// `scalar_subquery_error_on_multiple_rows`
     pub scalar_subquery_error: bool,
+    /// `delim_join_as_cte`
+    pub delim_join_as_cte: bool,
     /// `show_behavior`
     pub show_behavior: ShowBehavior,
     /// The optimizer passes for the plans of subqueries.
@@ -921,6 +923,7 @@ impl Default for BindOptions {
             pivot_limit: 100_000,
             pivot_filter_threshold: 20,
             scalar_subquery_error: true,
+            delim_join_as_cte: true,
             show_behavior: ShowBehavior::Auto,
             optimizer: OptimizerOptions::default(),
             file_access: None,
@@ -1396,6 +1399,9 @@ impl<'a> Binder<'a> {
     pub fn bind(&mut self, statement: &Statement) -> Result<BoundStatement> {
         let mut bound = self.bind_statement(statement)?;
         crate::planner::subquery::flatten_subqueries(&mut bound.plan, &mut self.next_table_index);
+        if self.options.delim_join_as_cte {
+            crate::planner::delim_join_cte::rewrite_delim_joins(&mut bound.plan, &mut self.next_table_index);
+        }
         Ok(bound)
     }
 
