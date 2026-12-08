@@ -1116,8 +1116,8 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
 (`pintail-ext-host`). Extensions PintailDB ships stay compiled in.
 
 - [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
-  - [ ] agree on `unsafe` in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only, and add it to
-    CLAUDE.md
+  - [x] `unsafe` is allowed in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only (agreed
+    2026-12-08; CLAUDE.md §3)
   - [ ] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
     (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
     `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a

@@ -23,9 +23,8 @@ const fn entry(key_name: &'static str, description: &'static str, category: &'st
     }
 }
 
-/// `GetShellShortcuts`. Two linenoise keys are left out because the shell has nothing behind
-/// them yet: Tab (auto-complete; the editor has no completer) and Ctrl+Q then click (move the
-/// cursor to a mouse click; rustyline reads no mouse events).
+/// `GetShellShortcuts`. Ctrl+Q then click (move the cursor to a mouse click) is left out:
+/// rustyline reads no mouse events.
 pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     // Control
     entry("Enter / Ctrl+J", "Submit input", "Control"),
@@ -34,6 +33,7 @@ pub const SHELL_SHORTCUTS: &[ShortcutEntry] = &[
     entry("Ctrl+G", "Submit input (in multiline mode)", "Control"),
     entry("Ctrl+L", "Clear screen", "Control"),
     entry("Ctrl+Z", "Suspend shell", "Control"),
+    entry("Tab", "Auto-complete", "Control"),
     // Editing
     entry(
         "Ctrl+D / Delete",

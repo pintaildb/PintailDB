@@ -106,7 +106,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
             use sqllogictest::engine::ReferenceEngine;
             Ok((
                 Box::new(ReferenceEngine),
-                format!("C++ PintailDB {}", ReferenceEngine::version()),
+                format!("C++ baseline {}", ReferenceEngine::version()),
             ))
         }
         #[cfg(not(feature = "reference"))]
@@ -164,7 +164,10 @@ fn main() -> ExitCode {
     let root = match args.baseline_root.canonicalize() {
         Ok(root) => root,
         Err(e) => {
-            eprintln!("error: PintailDB checkout {} not found: {e}", args.baseline_root.display());
+            eprintln!(
+                "error: PintailDB checkout {} not found: {e}",
+                args.baseline_root.display()
+            );
             return ExitCode::from(2);
         }
     };

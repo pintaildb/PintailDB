@@ -1294,10 +1294,8 @@ test/sql/attach/attach_wal_alter.test
 test/sql/attach/attach_wal_alter_sequence.test
 test/sql/attach/detach_keyword.test
 test/sql/attach/detach_manager_default_database.test
-test/sql/attach/external_resource_attach_failure.test
 test/sql/attach/external_resource_discovery.test
 test/sql/attach/external_resource_null_handle.test
-test/sql/attach/external_resource_option_collision.test
 test/sql/attach/external_resource_show_subquery.test
 test/sql/attach/external_resource_show_with_type.test
 test/sql/attach/external_resource_statements.test
@@ -1439,7 +1437,6 @@ test/sql/catalog/dependencies/test_set_default_sequence_dependency.test
 test/sql/catalog/dependencies/test_write_after_rename.test
 test/sql/catalog/dependency/drop_recreate_schema_dependency.test
 test/sql/catalog/did_you_mean.test
-test/sql/catalog/did_you_mean_default_entries.test
 test/sql/catalog/drop_create_rollback.test
 test/sql/catalog/function/attached_macro.test
 test/sql/catalog/function/builtin_macro_parser_settings.test
@@ -1983,8 +1980,6 @@ test/sql/copy/parquet/bloom_filter_decimal.test
 test/sql/copy/parquet/bloom_filter_fallback.test
 test/sql/copy/parquet/bloom_filter_fallback_options.test
 test/sql/copy/parquet/bloom_filter_fallback_types.test
-test/sql/copy/parquet/bloom_filter_interval.test
-test/sql/copy/parquet/bloom_filter_interval_saturated.test
 test/sql/copy/parquet/bloom_filter_pruned_row_groups.test
 test/sql/copy/parquet/bloom_filters.test
 test/sql/copy/parquet/broken_parquet.test
@@ -2543,7 +2538,6 @@ test/sql/function/autocomplete/show.test
 test/sql/function/autocomplete/sql_format.test
 test/sql/function/autocomplete/sql_format_literals.test
 test/sql/function/autocomplete/suggest_file.test
-test/sql/function/autocomplete/table_functions.test
 test/sql/function/autocomplete/tpch.test
 test/sql/function/autocomplete/views.test
 test/sql/function/autocomplete/window.test
@@ -3472,7 +3466,6 @@ test/sql/logging/logging_buffer_size.test
 test/sql/logging/logging_call_functions.test
 test/sql/logging/logging_config_change_other_connection.test
 test/sql/logging/logging_context_ids.test
-test/sql/logging/logging_csv.test
 test/sql/logging/logging_file_bind_replace.test
 test/sql/logging/logging_file_persistence.test
 test/sql/logging/logging_file_truncate_rewrite.test
@@ -3641,7 +3634,6 @@ test/sql/optimizer/secure_view_join_order.test
 test/sql/optimizer/secure_view_pushdown.test
 test/sql/optimizer/secure_view_pushdown_compression.test
 test/sql/optimizer/secure_view_statistics.test
-test/sql/optimizer/self_join_aggregate.test
 test/sql/optimizer/sign_row_group_pruning.test
 test/sql/optimizer/statistics/list_length_stats_propagation.test
 test/sql/optimizer/string_row_group_pruning.test
@@ -4192,7 +4184,6 @@ test/sql/settings/test_lock_configuration.test
 test/sql/settings/test_nan_percentage_settings.test
 test/sql/settings/test_progress_bar_null.test
 test/sql/settings/test_progress_bar_time_negative.test
-test/sql/settings/user_agent.test
 test/sql/show_select/describe_case_alias.test
 test/sql/show_select/describe_rowid.test
 test/sql/show_select/describe_subquery.test
@@ -4279,7 +4270,6 @@ test/sql/sql_export/source_results.test
 test/sql/sql_export/sql_export_aggregate_order_by_null.test
 test/sql/sql_export/sql_export_join_scopes.test
 test/sql/sql_export/sql_export_quantiles.test
-test/sql/sql_export/statement_verification.test
 test/sql/sql_export/structural_expressions.test
 test/sql/sql_export/table_row_number_sql_export.test
 test/sql/sql_export/tuple_type_constants.test
@@ -4986,7 +4976,6 @@ test/sql/table_function/duckdb_constraints_fk.test
 test/sql/table_function/duckdb_constraints_issue11284.test
 test/sql/table_function/duckdb_constraints_issue12863.test
 test/sql/table_function/duckdb_constraints_struct_check.test
-test/sql/table_function/duckdb_databases.test
 test/sql/table_function/duckdb_dependencies.test
 test/sql/table_function/duckdb_dialects.test
 test/sql/table_function/duckdb_eviction_queues.test

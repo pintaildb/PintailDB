@@ -262,7 +262,16 @@ fn timestamp(t: &PyTypes<'_>, micros: i64, utc: bool) -> PyResult<Py<PyAny>> {
     if utc {
         let kwargs = PyDict::new(t.py);
         kwargs.set_item("tzinfo", &t.utc)?;
-        Ok(t.datetime.call(args, Some(&kwargs))?.unbind())
+        let instant = t.datetime.call(args, Some(&kwargs))?;
+        let Some(zone) = &t.zone else {
+            return Ok(instant.unbind());
+        };
+        // in the session's zone, as the C++ baseline gives it; a wall time past the years `datetime` holds stays UTC
+        match instant.call_method1("astimezone", (zone,)) {
+            Ok(local) => Ok(local.unbind()),
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(t.py) => Ok(instant.unbind()),
+            Err(e) => Err(e),
+        }
     } else {
         Ok(t.datetime.call1(args)?.unbind())
     }

@@ -146,7 +146,9 @@ pub unsafe extern "C" fn pintaildb_catalog_get_entry(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_catalog_entry_get_type(entry: pintaildb_catalog_entry) -> pintaildb_catalog_entry_type {
+pub unsafe extern "C" fn pintaildb_catalog_entry_get_type(
+    entry: pintaildb_catalog_entry,
+) -> pintaildb_catalog_entry_type {
     // SAFETY: C passes a live catalog entry.
     unsafe { ffi::get(entry) }.map_or(PINTAILDB_CATALOG_ENTRY_TYPE_INVALID, |entry| kind_to_c(entry.kind))
 }

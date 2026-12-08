@@ -62,8 +62,59 @@ enum Aux {
 enum Repr {
     Flat(Flat),
     Constant(Flat),
-    Dictionary { sel: SelectionVector, child: Box<Vector> },
-    Sequence { start: i64, increment: i64 },
+    /// `hashes`, when set, caches the hash of every row of `child`, which the dictionary never changes
+    Dictionary {
+        sel: SelectionVector,
+        child: Box<Vector>,
+        hashes: Option<Arc<DictionaryHashes>>,
+    },
+    Sequence {
+        start: i64,
+        increment: i64,
+    },
+}
+
+/// The hashes of the rows of a dictionary's child, computed the first time they are asked for and shared by
+/// every slice of the dictionary (`DictionaryVector::GetCachedHashes`).
+#[derive(Debug)]
+pub struct DictionaryHashes {
+    rows: usize,
+    /// the rows hashed without the cache so far
+    asked: std::sync::atomic::AtomicUsize,
+    hashes: std::sync::OnceLock<Vec<u64>>,
+}
+
+impl DictionaryHashes {
+    /// A cache for a child of `rows` rows.
+    pub fn new(rows: usize) -> Arc<Self> {
+        Arc::new(DictionaryHashes {
+            rows,
+            asked: std::sync::atomic::AtomicUsize::new(0),
+            hashes: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The number of rows of the child.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Whether hashing `count` more rows should fill the cache: once the rows asked for reach half of the child's,
+    /// so that a large child of which only a few rows are hashed is not hashed whole.
+    pub fn worth_filling(&self, count: usize) -> bool {
+        let asked = self.asked.fetch_add(count, std::sync::atomic::Ordering::Relaxed) + count;
+        asked >= self.rows / 2
+    }
+
+    /// The hashes, if computed.
+    pub fn get(&self) -> Option<&[u64]> {
+        self.hashes.get().map(Vec::as_slice)
+    }
+
+    /// The hashes, computed by `compute` the first time.
+    pub fn get_or_init(&self, compute: impl FnOnce() -> Vec<u64>) -> &[u64] {
+        self.hashes.get_or_init(compute)
+    }
 }
 
 /// A column of values (`Vector`). Cloning is cheap and shares buffers; mutating a shared buffer
@@ -252,6 +303,15 @@ impl Vector {
         self.flat_ref().capacity
     }
 
+    /// Whether this vector and `other` are flat or constant vectors that hold their values in one buffer: clones of
+    /// one vector, as the dictionaries of the chunks a scan reads from one dictionary are.
+    pub fn same_values(&self, other: &Vector) -> bool {
+        match (&self.repr, &other.repr) {
+            (Repr::Flat(a), Repr::Flat(b)) | (Repr::Constant(a), Repr::Constant(b)) => Arc::ptr_eq(&a.data, &b.data),
+            _ => false,
+        }
+    }
+
     /// Grows a flat vector to hold at least `capacity` rows.
     pub fn resize(&mut self, capacity: usize) {
         let ty = self.ty.clone();
@@ -340,7 +400,7 @@ impl Vector {
         match &self.repr {
             Repr::Flat(f) => f.validity.is_valid(i),
             Repr::Constant(f) => f.validity.is_valid(0),
-            Repr::Dictionary { sel, child } => child.is_valid(sel.get(i)),
+            Repr::Dictionary { sel, child, .. } => child.is_valid(sel.get(i)),
             Repr::Sequence { .. } => true,
         }
     }
@@ -409,6 +469,7 @@ impl Vector {
                 self.repr = Repr::Dictionary {
                     sel: sel.clone(),
                     child: Box::new(child),
+                    hashes: None,
                 };
             }
         }
@@ -432,12 +493,13 @@ impl Vector {
                 shredded: false,
                 auxiliary: None,
             },
-            Repr::Dictionary { sel, child } => Vector {
+            Repr::Dictionary { sel, child, hashes } => Vector {
                 ty: self.ty.clone(),
                 repr: Repr::Dictionary {
                     // the rows of its selection from `start` on, without a copy of their indices
                     sel: sel.window(start, count),
                     child: child.clone(),
+                    hashes: hashes.clone(),
                 },
                 shredded: false,
                 auxiliary: self.auxiliary.clone(),
@@ -485,7 +547,30 @@ impl Vector {
     /// The selection and the child of a dictionary vector (`DictionaryVector::SelVector` / `Child`).
     pub fn dictionary(&self) -> Option<(&SelectionVector, &Vector)> {
         match &self.repr {
-            Repr::Dictionary { sel, child } => Some((sel, child)),
+            Repr::Dictionary { sel, child, .. } => Some((sel, child)),
+            _ => None,
+        }
+    }
+
+    /// Attaches `hashes` to a dictionary vector over a flat child of `hashes.rows()` rows, so hashing it
+    /// gathers the child's hashes, computed once, instead of hashing each row (`DictionaryVector::GetCachedHashes`).
+    /// Other vectors are left as they are.
+    pub fn set_dictionary_hashes(&mut self, cache: Arc<DictionaryHashes>) {
+        if let Repr::Dictionary { child, hashes, .. } = &mut self.repr
+            && matches!(child.repr, Repr::Flat(_))
+        {
+            *hashes = Some(cache);
+        }
+    }
+
+    /// The hash cache of a dictionary vector, with its child ([`Self::set_dictionary_hashes`]).
+    pub fn dictionary_hashes(&self) -> Option<(&SelectionVector, &Vector, &DictionaryHashes)> {
+        match &self.repr {
+            Repr::Dictionary {
+                sel,
+                child,
+                hashes: Some(hashes),
+            } => Some((sel, child, hashes)),
             _ => None,
         }
     }
@@ -506,7 +591,7 @@ impl Vector {
         match &self.repr {
             Repr::Flat(f) => UnifiedFormat::from_flat(f, self.physical_type(), SelectionVector::Identity),
             Repr::Constant(f) => UnifiedFormat::from_flat(f, self.physical_type(), SelectionVector::Zero),
-            Repr::Dictionary { sel, child } => {
+            Repr::Dictionary { sel, child, .. } => {
                 // a flat or constant child is the same whatever its count: the pass for it is spared, once per
                 // aggregate of each chunk of a filtered scan
                 let child_count = match child.repr {
@@ -539,7 +624,7 @@ impl Vector {
                 // vector keeps alive (directly or via keep_alive), and `&self` borrows it.
                 Some(unsafe { s.as_bytes() })
             }
-            Repr::Dictionary { sel, child } => child.str_at(sel.get(i)),
+            Repr::Dictionary { sel, child, .. } => child.str_at(sel.get(i)),
             Repr::Sequence { .. } => panic!("sequence vectors hold integers"),
         }
     }
@@ -744,7 +829,7 @@ impl Vector {
         let (flat, row) = match &self.repr {
             Repr::Flat(f) => (f, i),
             Repr::Constant(f) => (f, 0),
-            Repr::Dictionary { sel, child } => return child.get_value(sel.get(i)),
+            Repr::Dictionary { sel, child, .. } => return child.get_value(sel.get(i)),
             Repr::Sequence { start, increment } => {
                 let v = start + increment * i as i64;
                 let data = match self.physical_type() {
@@ -988,7 +1073,7 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
 /// Follows dictionary vectors down to the vector that holds the values, composing selections.
 fn resolve<'a>(v: &'a Vector, sel: &SelectionVector, count: usize) -> (&'a Vector, SelectionVector) {
     match &v.repr {
-        Repr::Dictionary { sel: inner, child } => resolve(child, &inner.compose(sel, count), count),
+        Repr::Dictionary { sel: inner, child, .. } => resolve(child, &inner.compose(sel, count), count),
         _ => (v, sel.clone()),
     }
 }

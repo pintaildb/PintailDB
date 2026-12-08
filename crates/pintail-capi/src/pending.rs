@@ -43,7 +43,11 @@ unsafe fn pending(
         return PintailDBError;
     };
     let error = result.as_ref().err().map(|error| c_string(&error.to_string()));
-    let state = if error.is_none() { PintailDBSuccess } else { PintailDBError };
+    let state = if error.is_none() {
+        PintailDBSuccess
+    } else {
+        PintailDBError
+    };
     let pending = PendingWrapper {
         allow_streaming: allow_streaming && streams_by_default(&properties),
         result: Some((result, properties)),
@@ -101,7 +105,9 @@ unsafe fn state(pending_result: pintaildb_pending_result) -> pintaildb_pending_s
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_pending_execute_task(pending_result: pintaildb_pending_result) -> pintaildb_pending_state {
+pub unsafe extern "C" fn pintaildb_pending_execute_task(
+    pending_result: pintaildb_pending_result,
+) -> pintaildb_pending_state {
     // SAFETY: C passes a live pending result.
     unsafe { state(pending_result) }
 }

@@ -91,12 +91,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the PintailDB test corpus at the baseline
+      - name: Check out the C++ baseline test corpus
         uses: actions/checkout@v4
         with:
           repository: jmishra01/duckdb
           ref: ${{ env.CPP_BASELINE }}
-          path: pintaildb
+          path: cpp-baseline
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p sqllogictest
@@ -112,7 +112,7 @@ jobs:
           ( while sleep 60; do echo "[monitor] $(free -m | awk '/^Mem:/ {print "mem used " $3 " MiB of " $2 ", available " $7}'); $(df -h . | awk 'NR==2 {print "disk used " $3 " of " $2}')"; done ) &
           sudo systemd-run --scope --quiet -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue \
             --uid="$(id -u)" --gid="$(id -g)" --same-dir --setenv=HOME="$HOME" \
-            "$PWD/target/release/sqllogictest" -j 2 --baseline-root pintaildb --allow-failures --isolate --timeout 60 \
+            "$PWD/target/release/sqllogictest" -j 2 --baseline-root cpp-baseline --allow-failures --isolate --timeout 60 \
             --known-passing tools/sqllogictest/known_passing.txt \
             --status-out STATUS.md
       - name: Memory and disk after a failure
@@ -122,7 +122,7 @@ jobs:
           df -h
           sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true
       - name: Parse and transform the corpus (parse rate >= 99.9%, every transformed SELECT round trips)
-        run: cargo run --release -q -p pintail-parser --example corpus -- pintaildb --min-parse 99.9 --min-transform 99.99 --min-reject 88
+        run: cargo run --release -q -p pintail-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
       - uses: actions/upload-artifact@v4
         with:
           name: sqllogictest-status

@@ -27,8 +27,13 @@ impl Handle for _pintaildb_log_storage {
 
 /// `CallbackLogStorage`.
 struct CLogStorage {
-    write_log_entry:
-        unsafe extern "C" fn(*mut std::ffi::c_void, *mut pintaildb_timestamp, *const c_char, *const c_char, *const c_char),
+    write_log_entry: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *mut pintaildb_timestamp,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ),
     /// freed when the database lets go of the storage (`~CallbackLogStorage`)
     extra_data: Option<OwnedData>,
 }

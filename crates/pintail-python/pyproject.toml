@@ -7,7 +7,7 @@ name = "pintaildb"
 description = "PintailDB: an in-process analytical SQL database"
 requires-python = ">=3.9"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-CPP-BASELINE"]
 readme = "README.md"
 keywords = ["database", "sql", "olap", "analytics", "arrow"]
 dynamic = ["version"]

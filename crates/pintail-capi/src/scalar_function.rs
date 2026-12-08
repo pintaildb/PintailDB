@@ -213,7 +213,10 @@ pub unsafe extern "C" fn pintaildb_scalar_function_set_name(function: pintaildb_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_set_varargs(function: pintaildb_scalar_function, ty: pintaildb_logical_type) {
+pub unsafe extern "C" fn pintaildb_scalar_function_set_varargs(
+    function: pintaildb_scalar_function,
+    ty: pintaildb_logical_type,
+) {
     // SAFETY: C passes a live function and a live logical type.
     let (Some(function), Some(ty)) = (unsafe { function_mut(function) }, unsafe { logical_type(ty) }) else {
         return;
@@ -351,19 +354,25 @@ unsafe fn function_info<'a>(info: pintaildb_function_info) -> Option<&'a mut Sca
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_get_extra_info(info: pintaildb_function_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_scalar_function_get_extra_info(
+    info: pintaildb_function_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the function that runs.
     unsafe { function_info(info) }.map_or(std::ptr::null_mut(), |info| info.extra.0)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_bind_get_extra_info(info: pintaildb_bind_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_scalar_function_bind_get_extra_info(
+    info: pintaildb_bind_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the bind that runs.
     unsafe { bind_info(info) }.map_or(std::ptr::null_mut(), |info| info.extra.0)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_get_bind_data(info: pintaildb_function_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_scalar_function_get_bind_data(
+    info: pintaildb_function_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the function that runs.
     unsafe { function_info(info) }.map_or(std::ptr::null_mut(), |info| info.bind_data.0)
 }
@@ -486,13 +495,17 @@ pub unsafe extern "C" fn pintaildb_scalar_function_init_get_client_context(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_init_get_bind_data(info: pintaildb_init_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_scalar_function_init_get_bind_data(
+    info: pintaildb_init_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the init that runs.
     unsafe { init_info(info) }.map_or(std::ptr::null_mut(), |info| info.bind_data.0)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_scalar_function_init_get_extra_info(info: pintaildb_init_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_scalar_function_init_get_extra_info(
+    info: pintaildb_init_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the init that runs.
     unsafe { init_info(info) }.map_or(std::ptr::null_mut(), |info| info.extra.0)
 }
@@ -567,7 +580,11 @@ fn overload(name: &str, function: &ScalarFunctionHandle) -> Option<ScalarUdfOver
 /// # Safety
 ///
 /// `connection` is null or a live connection.
-unsafe fn register(connection: pintaildb_connection, name: &str, functions: &[ScalarFunctionHandle]) -> pintaildb_state {
+unsafe fn register(
+    connection: pintaildb_connection,
+    name: &str,
+    functions: &[ScalarFunctionHandle],
+) -> pintaildb_state {
     // SAFETY: by the contract of this function.
     let Some(connection) = (unsafe { ffi::get::<_pintaildb_connection>(connection) }) else {
         return PintailDBError;

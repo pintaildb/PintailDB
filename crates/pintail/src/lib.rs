@@ -16,7 +16,7 @@ pub use pintail_common::{Error, ErrorKind, Result};
 pub use pintail_core::execution::file_system::StatementFiles;
 pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamItem, reader_stopped};
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
-pub use pintail_core::planner::binder::Replacement;
+pub use pintail_core::planner::binder::{Replacement, ReplacementScan};
 pub use pintail_main::MaterializedQueryResult as QueryResult;
 pub use pintail_main::with_error_location;
 
@@ -182,6 +182,11 @@ impl Database {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Whether `self` and `other` are the same database: one opened, or opened again while it was open.
+    pub fn same_database(&self, other: &Database) -> bool {
+        Arc::ptr_eq(&self.instance, &other.instance)
     }
 
     pub fn connect(&self) -> Result<Connection> {

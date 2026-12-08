@@ -291,6 +291,21 @@ fn nested_hashes(input: &Vector, count: usize, existing: Option<&[u64]>) -> Resu
 
 /// The hash of each of the first `rows` rows of a non-nested vector.
 fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
+    if let Some((sel, child, cache)) = input.dictionary_hashes()
+        && (cache.get().is_some() || cache.worth_filling(rows))
+    {
+        let hashes = match cache.get() {
+            Some(hashes) => hashes,
+            None => {
+                let computed = row_hashes(child, cache.rows())?;
+                cache.get_or_init(|| computed)
+            }
+        };
+        return Ok(match sel.indices() {
+            Some(indices) => indices[..rows].iter().map(|&index| hashes[index as usize]).collect(),
+            None => (0..rows).map(|i| hashes[sel.get(i)]).collect(),
+        });
+    }
     let u = input.to_unified(rows);
     let mut out = Vec::with_capacity(rows);
     macro_rules! hash_rows {
@@ -463,6 +478,48 @@ mod tests {
         let mut flat = hash_vector(&v, 3).unwrap();
         combine_hash(&mut flat, &Vector::constant(&Value::varchar("hello")), 3).unwrap();
         assert_eq!(flat.data::<u64>()[0], 17_001_236_256_828_606_196);
+    }
+
+    #[test]
+    fn cached_dictionary_hashes_match() {
+        let words = [
+            "a string longer than twelve bytes",
+            "short",
+            "",
+            "another long string, not inlined",
+        ];
+        let mut child = Vector::new(LogicalType::VARCHAR, 5);
+        for (i, word) in words.iter().enumerate() {
+            child.set_value(i, &Value::varchar(*word)).unwrap();
+        }
+        child.set_null(4, true);
+        let sel = crate::vector::SelectionVector::from_vec(vec![3, 0, 4, 0, 2, 1]);
+        let mut plain = child.clone();
+        plain.slice(&sel, 6);
+        let expected = hash_vector(&plain, 6).unwrap().data::<u64>()[..6].to_vec();
+        let cache = crate::vector::DictionaryHashes::new(5);
+        let mut cached = plain.clone();
+        cached.set_dictionary_hashes(cache.clone());
+        // the first rows asked for are fewer than half the child's: hashed without the cache
+        let first = hash_vector(&cached.range(0, 1), 1).unwrap();
+        assert_eq!(first.data::<u64>()[0], expected[0]);
+        assert!(cache.get().is_none());
+        for _ in 0..2 {
+            assert_eq!(hash_vector(&cached, 6).unwrap().data::<u64>()[..6], expected[..]);
+            assert!(cache.get().is_some());
+        }
+        // a slice keeps the cache
+        let mut sliced = cached.clone();
+        sliced.slice(&crate::vector::SelectionVector::from_vec(vec![2, 5]), 2);
+        assert!(sliced.dictionary_hashes().is_some());
+        let mut hashes = hash_vector(&Vector::constant(&Value::integer(7)), 2).unwrap();
+        combine_hash(&mut hashes, &sliced, 2).unwrap();
+        let mut plain_hashes = hash_vector(&Vector::constant(&Value::integer(7)), 2).unwrap();
+        let mut plain_sliced = plain.clone();
+        plain_sliced.flatten(6);
+        plain_sliced.slice(&crate::vector::SelectionVector::from_vec(vec![2, 5]), 2);
+        combine_hash(&mut plain_hashes, &plain_sliced, 2).unwrap();
+        assert_eq!(hashes.data::<u64>()[..2], plain_hashes.data::<u64>()[..2]);
     }
 
     #[test]

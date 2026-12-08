@@ -85,13 +85,18 @@ two results at once, use a cursor for each: `con.cursor()`.
 | DATE | `datetime.date` (`infinity` is `date.max`, `-infinity` is `date.min`) |
 | TIME | `datetime.time` |
 | TIMESTAMP (and `_S`, `_MS`, `_NS`) | `datetime.datetime`, naive; nanoseconds are cut to microseconds |
-| TIMESTAMP WITH TIME ZONE | `datetime.datetime` in UTC |
+| TIMESTAMP WITH TIME ZONE | `datetime.datetime` in the session's `TimeZone` (`zoneinfo.ZoneInfo`) |
 | INTERVAL | `datetime.timedelta` (a month is 30 days) |
 | UUID | `uuid.UUID` |
 | LIST, ARRAY | `list` |
 | STRUCT, MAP | `dict` |
 | UNION | the value of its member |
 | NULL | `None` |
+
+Every connection has ICU loaded, as in the C++ baseline's Python package: `SET TimeZone = 'Asia/Kolkata'` sets the zone a
+connection reads and shows times in (the machine's own zone by default; each cursor has its own setting), and
+`Calendar` the calendar. A TIMESTAMP WITH TIME ZONE value comes to Python in the zone the statement ran in. Arrow,
+pandas and Polars results still label those columns `UTC`: the instants are the same, shown in UTC.
 
 Parameters go the other way. `int` becomes BIGINT, or HUGEINT or UHUGEINT if it is too large. `list`/`tuple` become a
 LIST, and `dict` becomes a STRUCT. An aware `datetime` becomes TIMESTAMP WITH TIME ZONE.
@@ -106,6 +111,9 @@ con.execute("SELECT * FROM trips").df()             # pandas.DataFrame
 con.execute("SELECT * FROM trips").pl()             # polars.DataFrame
 reader = con.execute("SELECT * FROM trips").fetch_record_batch(100_000)   # pyarrow.RecordBatchReader
 ```
+
+`to_arrow_table(batch_size)` and `to_arrow_reader(batch_size)`, the newer names of the C++ baseline's package, are the same as
+`arrow()` and `fetch_record_batch()`.
 
 A connection or relation also has `__arrow_c_stream__`, the Arrow PyCapsule interface. Libraries that take Arrow
 streams read it directly, for example `pyarrow.table(con.execute(...))` or `polars.DataFrame(rel)`.
@@ -155,7 +163,7 @@ rel.explain()                 # its plan
 | Start from | |
 |---|---|
 | `con.table(name)`, `con.view(name)` | a table or view |
-| `con.sql(query)` | a query (`None` for a statement without rows, which it runs) |
+| `con.sql(query, alias="name")` | a query (`None` for a statement without rows, which it runs); `alias` names it |
 | `con.from_arrow(obj)`, `con.from_df(df)` | a Python object |
 | `con.read_csv(path, **options)`, `con.read_parquet(...)`, `con.read_json(...)` | files; options as in the SQL functions, for example `header=True` |
 
@@ -164,6 +172,12 @@ The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`
 `cross`, `union`, `except_`, `intersect` and `set_alias`. `rel.column_name` is a relation of that column.
 
 A relation can be saved with `rel.create("table")`, `rel.insert_into("table")`, or `rel.create_view("name")`.
+
+A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. The
+relation's query is read in its place, with the Python objects it read when it was made, so a name reused later
+(`rel = con.sql("SELECT ... FROM rel")`) still means what it meant then. The relation must be of the same database: one
+made on `con` or on one of its cursors. A relation of another database, or of a closed connection, raises
+`InvalidInputException`.
 
 ## Loading data
 

@@ -109,8 +109,21 @@ impl Connection for DiffConnection {
 
 /// Text that makes two runs of a statement differ for reasons other than a bug.
 const UNCOMPARABLE: &[&str] = &[
-    "random(", "uuid", "now(", "current_", "today(", "nextval", "currval", "setseed", "sample", "version(", "explain",
-    "pragma", "pintaildb_", "pg_", "getenv",
+    "random(",
+    "uuid",
+    "now(",
+    "current_",
+    "today(",
+    "nextval",
+    "currval",
+    "setseed",
+    "sample",
+    "version(",
+    "explain",
+    "pragma",
+    "pintaildb_",
+    "pg_",
+    "getenv",
 ];
 
 /// The difference between two outcomes of `sql`, if there is one.

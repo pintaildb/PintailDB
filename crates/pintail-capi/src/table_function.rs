@@ -194,7 +194,10 @@ pub unsafe extern "C" fn pintaildb_table_function_set_name(function: pintaildb_t
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_table_function_add_parameter(function: pintaildb_table_function, ty: pintaildb_logical_type) {
+pub unsafe extern "C" fn pintaildb_table_function_add_parameter(
+    function: pintaildb_table_function,
+    ty: pintaildb_logical_type,
+) {
     // SAFETY: C passes a live function and a live logical type.
     let (Some(function), Some(ty)) = (unsafe { function_mut(function) }, unsafe { logical_type(ty) }) else {
         return;
@@ -484,7 +487,10 @@ pub unsafe extern "C" fn pintaildb_bind_get_parameter(info: pintaildb_bind_info,
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_bind_get_named_parameter(info: pintaildb_bind_info, name: *const c_char) -> pintaildb_value {
+pub unsafe extern "C" fn pintaildb_bind_get_named_parameter(
+    info: pintaildb_bind_info,
+    name: *const c_char,
+) -> pintaildb_value {
     // SAFETY: C passes the info of the bind that runs and a NUL-terminated name.
     let (Some(info), Some(name)) = (unsafe { bind_info(info) }, unsafe { ffi::c_str(name) }) else {
         return std::ptr::null_mut();
@@ -638,7 +644,9 @@ pub unsafe extern "C" fn pintaildb_function_get_init_data(info: pintaildb_functi
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pintaildb_function_get_local_init_data(info: pintaildb_function_info) -> *mut std::ffi::c_void {
+pub unsafe extern "C" fn pintaildb_function_get_local_init_data(
+    info: pintaildb_function_info,
+) -> *mut std::ffi::c_void {
     // SAFETY: C passes the info of the function that runs.
     unsafe { function_info(info) }.map_or(std::ptr::null_mut(), |info| info.local_data.0)
 }

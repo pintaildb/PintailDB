@@ -135,7 +135,8 @@ fn chunks_and_vectors() {
             chunks += 1;
             let size = pintaildb_data_chunk_get_size(chunk) as usize;
             let ints = pintaildb_vector_get_data(pintaildb_data_chunk_get_vector(chunk, 0)).cast::<i64>();
-            let strings = pintaildb_vector_get_data(pintaildb_data_chunk_get_vector(chunk, 1)).cast::<pintaildb_string_t>();
+            let strings =
+                pintaildb_vector_get_data(pintaildb_data_chunk_get_vector(chunk, 1)).cast::<pintaildb_string_t>();
             let list = pintaildb_data_chunk_get_vector(chunk, 2);
             let entries = pintaildb_vector_get_data(list).cast::<pintaildb_list_entry>();
             let child = pintaildb_vector_get_data(pintaildb_list_vector_get_child(list)).cast::<i64>();
@@ -275,7 +276,10 @@ fn values_types_and_dates() {
         let s = pintaildb_get_varchar(value);
         assert_eq!(text(s), "-42");
         pintaildb_free(s.cast());
-        assert_eq!(pintaildb_get_type_id(pintaildb_get_value_type(value)), PINTAILDB_TYPE_BIGINT);
+        assert_eq!(
+            pintaildb_get_type_id(pintaildb_get_value_type(value)),
+            PINTAILDB_TYPE_BIGINT
+        );
         pintaildb_destroy_value(&mut value);
 
         let mut child = pintaildb_create_logical_type(PINTAILDB_TYPE_VARCHAR);
@@ -284,7 +288,10 @@ fn values_types_and_dates() {
         let mut list_child = pintaildb_list_type_child_type(list);
         assert_eq!(pintaildb_get_type_id(list_child), PINTAILDB_TYPE_VARCHAR);
         let mut decimal = pintaildb_create_decimal_type(18, 3);
-        assert_eq!((pintaildb_decimal_width(decimal), pintaildb_decimal_scale(decimal)), (18, 3));
+        assert_eq!(
+            (pintaildb_decimal_width(decimal), pintaildb_decimal_scale(decimal)),
+            (18, 3)
+        );
         assert_eq!(pintaildb_decimal_internal_type(decimal), PINTAILDB_TYPE_BIGINT);
         assert!(pintaildb_create_decimal_type(40, 3).is_null());
         for ty in [&mut child, &mut list, &mut list_child, &mut decimal] {
