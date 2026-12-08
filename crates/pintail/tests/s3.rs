@@ -1016,3 +1016,87 @@ fn gcs_reads_check_the_generation_they_opened() {
     });
     assert!(asked);
 }
+
+#[test]
+fn url_parameters_override_secrets_and_choose_versions() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/p.csv", b"i\n1\n2\n".to_vec());
+    server.put("bucket/p.csv", b"i\n5\n6\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // the secret's key is wrong: only the URL's signs
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'wrong', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let read = |query: &str| format!("SELECT sum(i) FROM read_csv('s3://bucket/{query}')");
+    // off by default: the query is part of the key, and the error says how to turn them on
+    let message = error(&mut connection, &read("p.csv?s3_secret_access_key=secret"));
+    assert!(
+        message.contains("'s3://bucket/p.csv?s3_secret_access_key=secret'")
+            && message.contains("S3 URL parameters are disabled by default"),
+        "{message}"
+    );
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = true")
+        .unwrap();
+    assert_eq!(text(&mut connection, &read("p.csv?s3_secret_access_key=secret")), "11");
+    // a version chosen in the URL: its HEAD and its GETs ask for it
+    assert_eq!(
+        text(
+            &mut connection,
+            &read("p.csv?s3_secret_access_key=secret&s3_version_id=v1")
+        ),
+        "3"
+    );
+    // a glob passes the parameters on to what it finds
+    assert_eq!(text(&mut connection, &read("p*.csv?s3_secret_access_key=secret")), "11");
+    let message = error(&mut connection, &read("p*.csv?s3_version_id=v1"));
+    assert!(
+        message.contains("The s3_version_id parameter cannot be used with glob patterns"),
+        "{message}"
+    );
+    let message = error(
+        &mut connection,
+        "COPY (SELECT 1 AS i) TO 's3://bucket/w.csv?s3_secret_access_key=secret&s3_version_id=v1'",
+    );
+    assert!(
+        message.contains("s3_version_id is only supported for reading"),
+        "{message}"
+    );
+    let message = error(&mut connection, &read("p.csv?s3_bogus=1"));
+    assert!(message.contains("Invalid query parameters found"), "{message}");
+    // errors show the URL without its parameters
+    let message = error(&mut connection, &read("none.csv?s3_secret_access_key=secret"));
+    assert!(message.contains("'s3://bucket/none.csv'"), "{message}");
+    // false is for good: neither true nor RESET undo it, false again is fine
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = false")
+        .unwrap();
+    for sql in [
+        "SET s3_enable_deprecated_url_parameters = true",
+        "RESET s3_enable_deprecated_url_parameters",
+    ] {
+        assert_eq!(
+            error(&mut connection, sql),
+            "Invalid Input Error: s3_enable_deprecated_url_parameters cannot be changed after being explicitly \
+             disabled"
+        );
+    }
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = false")
+        .unwrap();
+    let message = error(&mut connection, &read("p.csv?s3_secret_access_key=secret"));
+    assert!(
+        message.contains("S3 URL parameters are disabled by default"),
+        "{message}"
+    );
+}

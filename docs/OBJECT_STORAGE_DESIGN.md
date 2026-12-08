@@ -246,7 +246,7 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 `secret`, which looks the path up in the connection's secret manager. `crates/pintail/tests/s3.rs` reads Parquet and
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
-later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
+later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
 `s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (`REFRESH` is refused), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
@@ -578,8 +578,30 @@ longer sends a HEAD each time.
   - `s3_version_id_pinning_reads_the_version_a_file_was_opened_at` and `gcs_reads_check_the_generation_they_opened`
     in `crates/pintail/tests/s3.rs` cover SQL.
 - Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
-  (`s3_enable_deprecated_url_parameters`), not taken here. A cached copy of a whole file is not checked against the
-  version (`ValidateCachedFile`).
+  (`s3_enable_deprecated_url_parameters`), not taken here (done in phase 399). A cached copy of a whole file is not
+  checked against the version (`ValidateCachedFile`).
+
+**Done, phase 399:** S3 URL parameters, C++'s deprecated behaviour, off by default as there.
+- `s3_enable_deprecated_url_parameters` (BOOLEAN, NULL by default, set for the database) turns them on. Once set
+  to false it stays false: SET to anything else, or RESET, is refused, as `S3URLParametersOption::Set` refuses it.
+- With it on, and `s3_url_compatibility_mode` off, what follows a URL's `?` is not part of the key
+  (`S3Url::ReadQueryParams`, `ParseQueryParameters`):
+  - `s3_region`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_endpoint`, `s3_url_style`,
+    `s3_use_ssl` and `s3_requester_pays` override the secret and the settings; for GCS so does `gcs_user_project`.
+  - `s3_version_id`, or `gcs_generation` for GCS, chooses the version that the HEAD and every GET ask for
+    (`versionId`, `generation`). A chosen GCS generation is checked in place of the ETag. Writing to a version, or
+    globbing with one, is refused with C++'s errors.
+  - Unknown, duplicate and malformed parameters get C++'s errors.
+  - `s3_sse_c_key` is recognised but refused, as SSE-C is not ported.
+- A glob matches what precedes the query, and passes the query on to the files it finds.
+- Errors show the URL without its parameters. While they are off, an error of a URL with a `?` adds C++'s hint
+  (`LegacyURLBehaviorHint`).
+- Tests:
+  - `auth.rs` and `url.rs` cover parsing, overrides and errors.
+  - `url_parameters_override_secrets_and_choose_versions` in `crates/pintail/tests/s3.rs` covers SQL: the hint,
+    a URL's key over a wrong secret, a chosen version, globs, the write and glob refusals, and the lock.
+- Left: SSE-C (`s3_sse_c_key`); `endpoint_from_url` does not exempt the request from `allowed_paths` checks, as
+  remote paths are not checked against them here.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

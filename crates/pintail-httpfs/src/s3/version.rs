@@ -12,13 +12,64 @@
 //!   place of the ETag. With a bearer token they also ask for it (`x-goog-if-generation-match`); GCS refuses that
 //!   header on HMAC-signed requests, so those check the answer only.
 //!
-//! Selecting a version in the URL (`?s3_version_id=`, `?gcs_generation=`) is one of C++'s URL parameters
-//! (`s3_enable_deprecated_url_parameters`), which this file system does not take.
+//! - With `s3_enable_deprecated_url_parameters`, the URL can choose a version (`?s3_version_id=`, or
+//!   `?gcs_generation=` for GCS): its HEAD and reads ask for that one (`versionId`, `generation`), and it can only be
+//!   read.
 
 use super::auth::{AuthParams, Provider};
 use crate::client::Response;
 use pintail_common::file_system::ObjectVersion;
 use pintail_common::{Error, ErrorKind, Result};
+use std::collections::HashMap;
+
+/// `GetVersionParameterName`: the URL parameter that chooses a version of this kind.
+pub(crate) fn parameter_name(version: &ObjectVersion) -> &'static str {
+    match version {
+        ObjectVersion::S3VersionId(_) => "s3_version_id",
+        ObjectVersion::GcsGeneration(_) => "gcs_generation",
+    }
+}
+
+/// `GetVersionQueryParameter`: the query parameter of a request for that version, and its value.
+pub(crate) fn query_parameter(version: &ObjectVersion) -> (&'static str, &str) {
+    match version {
+        ObjectVersion::S3VersionId(id) => ("versionId", id),
+        ObjectVersion::GcsGeneration(generation) => ("generation", generation),
+    }
+}
+
+/// `S3Provider::ParseObjectVersion`: the version the URL parameters `parameters` choose, taken out of them.
+pub(crate) fn parse_object_version(
+    provider: Provider,
+    parameters: &mut HashMap<String, String>,
+) -> Result<Option<ObjectVersion>> {
+    let invalid = |message: String| Error::new(ErrorKind::InvalidInput, message);
+    let mut result: Option<ObjectVersion> = None;
+    for name in ["s3_version_id", "gcs_generation"] {
+        let Some(value) = parameters.get(name) else {
+            continue;
+        };
+        if name == "gcs_generation" && provider != Provider::Gcs {
+            return Err(invalid(format!("{name} is only supported for GCS URLs")));
+        }
+        if let Some(previous) = &result {
+            return Err(invalid(format!(
+                "{name} and {} cannot be combined",
+                parameter_name(previous)
+            )));
+        }
+        result = Some(if name == "s3_version_id" {
+            if value.is_empty() {
+                return Err(invalid(format!("{name} cannot be empty")));
+            }
+            ObjectVersion::S3VersionId(value.clone())
+        } else {
+            ObjectVersion::GcsGeneration(parse_generation(value)?)
+        });
+        parameters.remove(name);
+    }
+    Ok(result)
+}
 
 /// `ParseVersionValue` of a GCS generation: a positive 64-bit decimal, as written without leading zeros.
 fn parse_generation(value: &str) -> Result<String> {
@@ -89,12 +140,37 @@ pub(crate) struct VersionRead {
     generation: Option<String>,
     /// whether reads ask for that generation (`x-goog-if-generation-match`)
     generation_header: bool,
+    /// a GCS generation the URL chose: reads ask for it by `generation`
+    generation_query: bool,
 }
 
 impl VersionRead {
-    /// `S3FileHandle::BuildReadConfig` of a handle whose open saw `version`; `etag_checks` is the read check C++
-    /// calls `validate_etag` (off with `unsafe_disable_etag_checks`).
-    pub(crate) fn new(version: Option<&ObjectVersion>, pinning: bool, etag_checks: bool, params: &AuthParams) -> Self {
+    /// `S3FileHandle::BuildReadConfig` of a handle whose URL chose `requested`, or whose open saw `version`;
+    /// `etag_checks` is the read check C++ calls `validate_etag` (off with `unsafe_disable_etag_checks`).
+    pub(crate) fn new(
+        requested: Option<&ObjectVersion>,
+        version: Option<&ObjectVersion>,
+        pinning: bool,
+        etag_checks: bool,
+        params: &AuthParams,
+    ) -> Self {
+        match requested {
+            Some(ObjectVersion::S3VersionId(id)) => {
+                return Self {
+                    version_id: Some(id.clone()),
+                    ..Self::default()
+                };
+            }
+            // the generation chosen is checked in place of the ETag, whatever `unsafe_disable_etag_checks` says
+            Some(ObjectVersion::GcsGeneration(generation)) => {
+                return Self {
+                    generation: Some(generation.clone()),
+                    generation_query: true,
+                    ..Self::default()
+                };
+            }
+            None => {}
+        }
         match version {
             Some(ObjectVersion::GcsGeneration(generation)) if etag_checks => Self {
                 generation: Some(generation.clone()),
@@ -116,12 +192,16 @@ impl VersionRead {
 
     /// Whether reads name their version, which then asks for no ETag (`condition = {}`).
     pub(crate) fn pins(&self) -> bool {
-        self.version_id.is_some()
+        self.version_id.is_some() || self.generation_query
     }
 
     /// `GetVersionQueryParameter`: the query of a read.
     pub(crate) fn query(&self) -> Vec<(&'static str, &str)> {
-        self.version_id.iter().map(|id| ("versionId", id.as_str())).collect()
+        match (&self.version_id, &self.generation) {
+            (Some(id), _) => vec![("versionId", id.as_str())],
+            (None, Some(generation)) if self.generation_query => vec![("generation", generation.as_str())],
+            _ => Vec::new(),
+        }
     }
 
     /// `ApplyReadCondition`: the headers of a read.

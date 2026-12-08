@@ -152,6 +152,13 @@ pub const SETTINGS: &[Setting] = &[
         Some("false"),
         "Pin S3 reads to a specific object version for consistency",
     ),
+    setting(
+        "s3_enable_deprecated_url_parameters",
+        "BOOLEAN",
+        None,
+        "Enable deprecated S3 URL parameters. NULL disables them by default; false permanently disables them for this \
+         database instance.",
+    ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
     setting("s3_secret_access_key", "VARCHAR", None, "S3 Access Key"),

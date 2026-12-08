@@ -2615,8 +2615,12 @@ impl ClientContext {
                 description: setting.description.to_string(),
                 ty,
                 default_value,
-                // `extra_http_headers` is set for the database unless a scope is given (`SetScope::GLOBAL`)
-                default_scope: if setting.name == "extra_http_headers" {
+                // `extra_http_headers` and the URL parameters are set for the database unless a scope is given
+                // (`SetScope::GLOBAL`)
+                default_scope: if matches!(
+                    setting.name,
+                    "extra_http_headers" | "s3_enable_deprecated_url_parameters"
+                ) {
                     pintail_parser::ast::SetScope::Global
                 } else {
                     pintail_parser::ast::SetScope::Session

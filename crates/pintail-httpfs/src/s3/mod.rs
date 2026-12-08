@@ -14,9 +14,10 @@
 //!
 //! Object versions are kept as [`version`] says: S3's with `s3_version_id_pinning`, GCS generations always.
 //!
-//! Differences from C++, for now: no URL parameters (`s3_enable_deprecated_url_parameters`; off by default in C++
-//! too), so no version chosen in the URL (`?s3_version_id=`); no `s3_url_scheme_aliases`, SSE-C keys or credential
-//! refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
+//! With `s3_enable_deprecated_url_parameters` (off by default, as in C++), a URL's query holds parameters that
+//! override the secret and settings (`?s3_region=...`) or choose a version, and a glob passes it on to what it finds.
+//!
+//! Differences from C++, for now: no `s3_url_scheme_aliases`, SSE-C keys or credential refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
 //! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
@@ -109,6 +110,10 @@ fn status_error(params: &AuthParams, response: &Response, operation: Operation, 
     if response.status == 401 || response.status == 403 {
         extra += &params.auth_error();
     }
+    if !params.url_parameters && !params.compatibility_mode && display_url.contains('?') {
+        extra += auth::legacy_url_hint();
+    }
+    let display_url = url::display_url(display_url, params);
     Error::new(
         ErrorKind::Http,
         format!(
@@ -257,6 +262,21 @@ impl Requester {
         loop {
             let params = self.params();
             let parsed = ParsedUrl::parse(url, &params)?;
+            // the version the URL chose: its HEAD and GETs ask for it, and nothing else may be done to it
+            let chosen;
+            let query = match &parsed.object_version {
+                Some(version) if matches!(operation, Operation::Head | Operation::Get) => {
+                    chosen = [version::query_parameter(version)];
+                    &chosen[..]
+                }
+                Some(version) => {
+                    return Err(Error::new(
+                        ErrorKind::NotImplemented,
+                        format!("{} is only supported for reading", version::parameter_name(version)),
+                    ));
+                }
+                None => query,
+            };
             let query = url::query(query);
             let (http_url, path) = match operation {
                 Operation::List | Operation::DeleteObjects => (parsed.bucket_url(&query), &parsed.encoded_bucket_path),
@@ -635,8 +655,13 @@ impl FileSystem for S3FileSystem {
                 cache.erase(path);
             }
             let config = upload_config(opener, &requester.params())?;
-            // the URL must name an object
-            ParsedUrl::parse(path, &requester.params())?;
+            // the URL must name an object, and no version of it: S3 makes those
+            if let Some(version) = ParsedUrl::parse(path, &requester.params())?.object_version {
+                return Err(Error::new(
+                    ErrorKind::NotImplemented,
+                    format!("{} is only supported for reading", version::parameter_name(&version)),
+                ));
+            }
             return Ok(Box::new(S3WriteFile {
                 url: path.to_string(),
                 requester,
@@ -644,8 +669,16 @@ impl FileSystem for S3FileSystem {
             }));
         }
         let etag_checks = !opener_flag(opener, "unsafe_disable_etag_checks");
+        // `requested_version`: what the URL chose
+        let requested = ParsedUrl::parse(path, &requester.params())?.object_version;
         let version_read = |version: Option<&pintail_common::file_system::ObjectVersion>| {
-            version::VersionRead::new(version, requester.pinning, etag_checks, &requester.params())
+            version::VersionRead::new(
+                requested.as_ref(),
+                version,
+                requester.pinning,
+                etag_checks,
+                &requester.params(),
+            )
         };
         // the version the open saw (or the metadata cache had), for a download after it
         let seen = std::cell::RefCell::new(None);
@@ -688,10 +721,21 @@ impl FileSystem for S3FileSystem {
             return Ok(vec![pattern.to_string()]);
         }
         let parsed = ParsedUrl::parse(pattern, &params)?;
-        let Some(first_wildcard) = pattern.find(['*', '[', '\\']) else {
+        // the wildcards are those before the URL parameters
+        let display = url::display_url(pattern, &params);
+        let Some(first_wildcard) = display.find(['*', '[', '\\']) else {
             return Ok(vec![pattern.to_string()]);
         };
-        let shared_path = &pattern[..first_wildcard];
+        if let Some(version) = &parsed.object_version {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                format!(
+                    "The {} parameter cannot be used with glob patterns",
+                    version::parameter_name(version)
+                ),
+            ));
+        }
+        let shared_path = &display[..first_wildcard];
         let prefix = ParsedUrl::parse(shared_path, &params)?.key;
         let pattern_segments: Vec<&str> = parsed.key.split('/').collect();
         let mut result = Vec::new();
@@ -710,7 +754,12 @@ impl FileSystem for S3FileSystem {
                 }
                 let segments: Vec<&str> = key.split('/').collect();
                 if segments_match(&segments, &pattern_segments) {
-                    let path = format!("{}{}/{key}", parsed.prefix, parsed.bucket);
+                    let mut path = format!("{}{}/{key}", parsed.prefix, parsed.bucket);
+                    // what it finds keeps the pattern's URL parameters
+                    if !parsed.query_string.is_empty() {
+                        path += "?";
+                        path += &parsed.query_string;
+                    }
                     remember_listed(opener, &path, object);
                     result.push(path);
                 }
