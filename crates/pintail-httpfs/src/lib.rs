@@ -115,6 +115,12 @@ pub const SETTINGS: &[Setting] = &[
         Some("false"),
         "Disable checks on ETag consistency",
     ),
+    setting(
+        "httpfs_enable_credential_refresh",
+        "BOOLEAN",
+        Some("true"),
+        "Enable credential refresh for HTTPFS S3 secrets",
+    ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
     setting("s3_secret_access_key", "VARCHAR", None, "S3 Access Key"),

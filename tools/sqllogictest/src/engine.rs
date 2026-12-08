@@ -170,6 +170,9 @@ impl Connection for PintailConnection {
         match name {
             "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" => true,
             "icu" => self.query("LOAD icu").is_ok(),
+            // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
+            "httpfs" => self.query("LOAD httpfs").is_ok(),
+            "aws" => self.query("LOAD aws").is_ok(),
             _ => false,
         }
     }

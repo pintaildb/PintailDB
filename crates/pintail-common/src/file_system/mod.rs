@@ -77,6 +77,12 @@ pub trait FileOpener {
         Ok(None)
     }
 
+    /// What refreshes the client's secrets (httpfs's `TryRefreshS3SecretForPath`), for as long as the requests of a
+    /// file need it, which can be after the statement that opened it; `None` if its secrets cannot be refreshed.
+    fn secret_refresher(&self) -> Option<SecretRefresher> {
+        None
+    }
+
     /// The counters the remote file systems add the requests of this client to: those of its database.
     fn remote_stats(&self) -> Option<std::sync::Arc<RemoteStats>> {
         None
@@ -127,6 +133,11 @@ pub struct SecretValues {
     /// by key, lower case
     pub values: Vec<(String, Value)>,
 }
+
+/// Refreshes the best secrets of `types` for `path` that can be (a `credential_chain` secret with `refresh_info`) and
+/// gives the best secret for the path then, of the first of `types` that has one; `None` if none was refreshed.
+pub type SecretRefresher =
+    std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
 
 /// An opener with no client: every setting at its default.
 #[derive(Debug, Clone, Copy, Default)]

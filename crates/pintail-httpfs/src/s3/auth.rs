@@ -209,6 +209,11 @@ fn endpoint_is_r2(endpoint: &Endpoint) -> bool {
 impl AuthParams {
     /// `S3AuthResolver::Resolve` of a path: the best secret of [`SECRET_TYPES`] for it, the settings, the environment.
     pub fn resolve(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        Self::resolve_with_secret(path, None, opener)
+    }
+
+    /// [`AuthParams::resolve`] with `secret` in place of the opener's, if given (the secret a refresh made).
+    pub fn resolve_with_secret(path: &str, secret: Option<SecretValues>, opener: &dyn FileOpener) -> Result<Self> {
         let route = match_scheme(path).ok_or_else(|| {
             let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
             Error::new(
@@ -219,10 +224,11 @@ impl AuthParams {
                 ),
             )
         })?;
-        let reader = Reader {
-            secret: opener.secret(path, &SECRET_TYPES)?,
-            opener,
+        let secret = match secret {
+            Some(secret) => Some(secret),
+            None => opener.secret(path, &SECRET_TYPES)?,
         };
+        let reader = Reader { secret, opener };
         Self::finish(Self::read_config(route, &reader))
     }
 

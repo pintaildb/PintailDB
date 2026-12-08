@@ -2028,10 +2028,23 @@ dependencies = [
  "arrow",
  "criterion",
  "libc",
+ "pintail-aws",
  "pintail-common",
  "pintail-core",
  "pintail-httpfs",
  "pintail-main",
+]
+
+[[package]]
+name = "pintail-aws"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "pintail-httpfs",
+ "ring",
+ "serde_json",
+ "sha1",
 ]
 
 [[package]]
@@ -2141,6 +2154,7 @@ name = "pintail-main"
 version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
+ "pintail-aws",
  "pintail-common",
  "pintail-core",
  "pintail-excel",
