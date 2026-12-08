@@ -24,7 +24,7 @@ pub mod url;
 pub mod xml;
 
 use crate::client::{self, HttpParams, Method, RequestError, Response};
-use crate::{FileInfo, HttpFileSystem, file_info_through_cache, status_message};
+use crate::{FileInfo, HttpFileSystem, ReadCheck, file_info_through_cache, status_message};
 use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -323,6 +323,7 @@ struct S3File {
     url: String,
     requester: Requester,
     info: FileInfo,
+    check: ReadCheck,
     /// the whole object, once S3 sent it all
     whole: Mutex<Option<Bytes>>,
 }
@@ -351,8 +352,10 @@ impl FileHandle for S3File {
             return Ok(copy(whole, &mut buf[..len], offset));
         }
         let end = offset + len as u64 - 1;
-        let range = [("Range".to_string(), format!("bytes={offset}-{end}"))];
-        let response = self.requester.send(&self.url, Operation::Get, &[], &range)?;
+        let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
+        headers.extend(self.check.headers());
+        let response = self.requester.send(&self.url, Operation::Get, &[], &headers)?;
+        self.check.check(&self.url, &response)?;
         match response.status {
             206 | 202 => Ok(copy(&response.body, &mut buf[..len], 0)),
             200 => {
@@ -589,6 +592,7 @@ impl FileSystem for S3FileSystem {
         Ok(Box::new(S3File {
             url: path.to_string(),
             requester,
+            check: ReadCheck::new(&info.etag, opener),
             info,
             whole: Mutex::new(whole),
         }))

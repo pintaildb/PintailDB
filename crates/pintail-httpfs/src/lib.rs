@@ -14,7 +14,7 @@
 //! `enable_http_metadata_cache`), and an open that finds it there sends no HEAD.
 //!
 //! Differences from C++, for now: no full download up
-//! front (`force_download`), no ETag check between reads (`unsafe_disable_etag_checks`), no `extra_http_headers`,
+//! front (`force_download`), no object versions, no `extra_http_headers`,
 //! `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
@@ -108,6 +108,12 @@ pub const SETTINGS: &[Setting] = &[
         "VARCHAR",
         Some(""),
         "Path to a custom certificate file for self-signed certificates.",
+    ),
+    setting(
+        "unsafe_disable_etag_checks",
+        "BOOLEAN",
+        Some("false"),
+        "Disable checks on ETag consistency",
     ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
@@ -456,12 +462,114 @@ fn file_info(url: &str, params: &HttpParams) -> Result<Option<FileInfo>> {
     }
 }
 
+/// `StripETagQuotes`.
+fn strip_etag_quotes(etag: &str) -> &str {
+    if etag.len() >= 2 && etag.starts_with('"') && etag.ends_with('"') {
+        &etag[1..etag.len() - 1]
+    } else {
+        etag
+    }
+}
+
+/// `IsStrongETag`: a quoted ETag that is not weak (`W/`), of visible characters.
+fn is_strong_etag(etag: &str) -> bool {
+    let etag = etag.trim();
+    etag.len() >= 2
+        && etag.starts_with('"')
+        && etag.ends_with('"')
+        && etag[1..etag.len() - 1]
+            .bytes()
+            .all(|byte| byte > 0x20 && byte != 0x22 && byte != 0x7F)
+}
+
+/// `HTTPReadConfig` of a handle: how its reads check that the file is still the one it opened, unless
+/// `unsafe_disable_etag_checks`. A read asks for the ETag the open saw (`If-Match`, where it is strong); the server's
+/// 412 (`ThrowIfReadConditionFailed`), or an answer with another ETag (`ValidateResponseVersion`), is an error, and
+/// the database's metadata cache forgets the file (`EraseGlobalCacheEntry`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadCheck {
+    /// the ETag reads must have; empty for no check
+    etag: String,
+    /// `If-Match`
+    condition: Option<String>,
+    /// the database's metadata cache, where the opener used it
+    global_cache: Option<std::sync::Arc<pintail_common::file_system::MetadataCache>>,
+}
+
+impl ReadCheck {
+    /// `BuildReadConfig` of a file whose open saw `etag`.
+    pub(crate) fn new(etag: &str, opener: &dyn FileOpener) -> Self {
+        let disabled = opener
+            .setting("unsafe_disable_etag_checks")
+            .and_then(|value| value.try_to_string().ok())
+            .is_some_and(|value| value == "true");
+        if disabled {
+            return Self::default();
+        }
+        Self {
+            etag: etag.to_string(),
+            condition: is_strong_etag(etag).then(|| etag.trim().to_string()),
+            global_cache: opener
+                .metadata_cache()
+                .filter(|cache| cache.overrides_response_cache_policy()),
+        }
+    }
+
+    /// `ApplyReadCondition`: the headers a read sends besides its range.
+    pub(crate) fn headers(&self) -> Vec<(String, String)> {
+        self.condition
+            .iter()
+            .map(|etag| ("If-Match".to_string(), etag.clone()))
+            .collect()
+    }
+
+    /// The error of a read of `url` answered with `response`, where it says the file changed.
+    pub(crate) fn check(&self, url: &str, response: &Response) -> Result<()> {
+        if response.status == 412
+            && let Some(condition) = &self.condition
+        {
+            self.forget(url);
+            return Err(Error::new(
+                ErrorKind::Http,
+                format!("ETag on reading file \"{url}\" changed after it was opened: the server rejected {condition}"),
+            ));
+        }
+        if !(200..300).contains(&response.status) || self.etag.is_empty() {
+            return Ok(());
+        }
+        let Some(returned) = response.header("etag").filter(|etag| !etag.is_empty()) else {
+            return Ok(());
+        };
+        if strip_etag_quotes(returned) == strip_etag_quotes(&self.etag) {
+            return Ok(());
+        }
+        self.forget(url);
+        Err(Error::new(
+            ErrorKind::Http,
+            format!(
+                "ETag on reading file \"{url}\" was initially {} and now it returned {returned}, this likely means the \
+                 remote file has changed.\nFor parquet or similar single table sources, consider retrying the query, \
+                 for persistent FileHandles such as databases consider `DETACH` and re-`ATTACH` \nYou can disable \
+                 checking etags via `SET unsafe_disable_etag_checks = true;`",
+                self.etag
+            ),
+        ))
+    }
+
+    fn forget(&self, url: &str) {
+        if let Some(cache) = &self.global_cache {
+            cache.erase(url);
+        }
+    }
+}
+
 /// `HTTPFileHandle`: an open `http(s)://` file.
 #[derive(Debug)]
 struct HttpFile {
     url: String,
     info: FileInfo,
     params: HttpParams,
+    check: ReadCheck,
     /// the whole file, once a server sent it all (`CachedFileHandle` of a full download)
     whole: Mutex<Option<Bytes>>,
 }
@@ -497,9 +605,11 @@ impl FileHandle for HttpFile {
                 format!("HTTP read range overflow for file \"{}\"", self.url),
             )
         })?;
-        let range = [("Range".to_string(), format!("bytes={offset}-{end}"))];
-        let response = client::request(Method::Get, &self.url, &range, &self.params)
+        let mut headers = vec![("Range".to_string(), format!("bytes={offset}-{end}"))];
+        headers.extend(self.check.headers());
+        let response = client::request(Method::Get, &self.url, &headers, &self.params)
             .map_err(|e| request_error(e, Method::Get, &self.url))?;
+        self.check.check(&self.url, &response)?;
         match response.status {
             206 | 202 => Ok(Self::copy(&response.body, &mut buf[..len], 0)),
             // the server ignored the range: what it sent is the whole file (`FullDownload`)
@@ -578,6 +688,7 @@ impl FileSystem for HttpFileSystem {
         let whole = info.body.take();
         Ok(Box::new(HttpFile {
             url: path.to_string(),
+            check: ReadCheck::new(&info.etag, opener),
             info,
             params,
             whole: Mutex::new(whole),
@@ -729,6 +840,73 @@ mod tests {
         assert_eq!(at(&expires, date, date), Some(date + 60 * SEC));
         assert_eq!(at(&expires, date, date + 20 * SEC), Some(date + 60 * SEC));
         assert_eq!(at(&expires, date, date + 60 * SEC), Some(i64::MIN));
+    }
+
+    #[test]
+    fn reads_check_the_etag_the_open_saw() {
+        let server = TestServer::start();
+        server.put("f.bin", data());
+        let url = server.url("f.bin");
+        let fs = HttpFileSystem;
+        let mut buf = vec![0u8; 10];
+        let file = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap();
+        assert_eq!(file.read_at(&mut buf, 0).unwrap(), 10);
+        // the file changes: the server refuses the read's If-Match
+        server
+            .behaviour
+            .etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v2\"".to_string());
+        let error = file.read_at(&mut buf, 0).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            format!(
+                "HTTP Error: ETag on reading file \"{url}\" changed after it was opened: the server rejected \"v1\""
+            )
+        );
+        // a server that ignores If-Match: the answer's ETag tells
+        server.behaviour.ignore_if_match.store(true, Ordering::SeqCst);
+        let error = file.read_at(&mut buf, 0).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!(
+                "HTTP Error: ETag on reading file \"{url}\" was initially \"v1\" and now it returned \"v2\", this \
+                 likely means the remote file has changed."
+            )),
+            "{error}"
+        );
+        assert!(error.ends_with("You can disable checking etags via `SET unsafe_disable_etag_checks = true;`"));
+        // a new open reads the new version
+        let file = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap();
+        assert_eq!(file.read_at(&mut buf, 0).unwrap(), 10);
+        // with the check off, the old handle reads whatever is there
+        server.behaviour.ignore_if_match.store(false, Ordering::SeqCst);
+        let unchecked = Settings(vec![("unsafe_disable_etag_checks", "true")]);
+        let file = fs.open(&url, OpenFlags::READ, &unchecked).unwrap();
+        server
+            .behaviour
+            .etags
+            .lock()
+            .unwrap()
+            .insert("/f.bin".to_string(), "\"v3\"".to_string());
+        assert_eq!(file.read_at(&mut buf, 0).unwrap(), 10);
+    }
+
+    #[test]
+    fn only_strong_etags_are_sent_as_if_match() {
+        assert!(is_strong_etag("\"abc\""));
+        assert!(is_strong_etag(" \"abc-1\" "));
+        assert!(!is_strong_etag("W/\"abc\""));
+        assert!(!is_strong_etag("abc"));
+        assert!(!is_strong_etag("\"a b\""));
+        assert!(!is_strong_etag("\""));
+        assert_eq!(strip_etag_quotes("\"abc\""), "abc");
+        assert_eq!(strip_etag_quotes("abc"), "abc");
+        // a weak ETag is not asked for, but still compared
+        let check = ReadCheck::new("W/\"abc\"", &NoOpener);
+        assert!(check.headers().is_empty());
+        let check = ReadCheck::new("\"abc\"", &NoOpener);
+        assert_eq!(check.headers(), vec![("If-Match".to_string(), "\"abc\"".to_string())]);
     }
 
     #[test]
