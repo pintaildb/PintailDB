@@ -156,11 +156,15 @@ pub fn schema(database: &Database) -> pintail::Result<Schema> {
             }
         }
     }
-    let functions = connection.query("SELECT DISTINCT function_name FROM pintaildb_functions() ORDER BY 1")?;
+    // a pragma is run with PRAGMA, not called in an expression
+    let functions = connection
+        .query("SELECT DISTINCT function_name FROM pintaildb_functions() WHERE function_type <> 'pragma' ORDER BY 1")?;
     let functions = (0..functions.row_count())
         .map(|r| text(&functions, 0, r))
-        // operators (+, ~~) and the hidden helpers (__internal) are no names to complete
-        .filter(|f| !f.starts_with("__") && f.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_'))
+        // operators (+, ~~, IS DISTINCT FROM) and the hidden helpers (__internal) are no names to complete
+        .filter(|f| {
+            !f.starts_with("__") && !f.contains(' ') && f.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        })
         .collect();
     let keywords = connection.query("SELECT keyword_name, keyword_category FROM pintaildb_keywords() ORDER BY 1")?;
     let mut words = Keywords::default();
