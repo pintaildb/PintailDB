@@ -3810,6 +3810,7 @@ test/sql/parser/test_long_error.test
 test/sql/parser/test_many_or.test
 test/sql/parser/test_nested_subquery_depth.test
 test/sql/parser/test_operator_precedence.test
+test/sql/parser/test_value_functions.test
 test/sql/parser/trailing_commas.test
 test/sql/parser/unicode_whitespace_error_position.test
 test/sql/parser/unquoted_underscore_digit_identifiers.test
@@ -3916,6 +3917,7 @@ test/sql/pg_catalog/pg_tablespace.test
 test/sql/pg_catalog/pg_type.test
 test/sql/pg_catalog/pg_views.test
 test/sql/pg_catalog/sqlalchemy.test
+test/sql/pg_catalog/system_functions.test
 test/sql/pivot/optional_pivots.test
 test/sql/pivot/pivot_15141.test
 test/sql/pivot/pivot_6390.test
