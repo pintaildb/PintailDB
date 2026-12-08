@@ -120,8 +120,11 @@ pub struct Behaviour {
     /// nothing
     pub fail_completions: AtomicUsize,
     /// each request's method and headers (names in lower case), in the order they came
-    pub requests: Mutex<Vec<(String, Vec<(String, String)>)>>,
+    pub requests: Mutex<Vec<Request>>,
 }
+
+/// A request's method and its headers.
+pub type Request = (String, Vec<(String, String)>);
 
 /// A running server; it stops with the process.
 #[derive(Debug, Clone)]

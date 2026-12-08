@@ -588,13 +588,13 @@ pub fn check_configured_headers(headers: &[(String, String)], provider: Provider
     });
     for (index, name) in names.iter().enumerate() {
         if index > 0 && names[index - 1].eq_ignore_ascii_case(name) {
-            return Err(invalid(&format!(
+            return Err(invalid(format!(
                 "Configured S3 headers \"{}\" and \"{name}\" differ only by case",
                 names[index - 1]
             )));
         }
         if let Some(owned) = owned_header(name, provider) {
-            return Err(invalid(&format!(
+            return Err(invalid(format!(
                 "Configured S3 header \"{name}\" conflicts with HTTPFS-owned header \"{owned}\""
             )));
         }

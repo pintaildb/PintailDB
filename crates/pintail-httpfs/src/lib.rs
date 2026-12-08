@@ -1211,7 +1211,7 @@ mod tests {
         let url = server.url("f.bin");
         let fs = HttpFileSystem;
         // the Mozilla roots do not trust the test CA
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap_err().to_string();
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         assert!(error.contains("UnknownIssuer"), "{error}");
         // `ca_cert_file` trusts it, and only it
@@ -1230,11 +1230,12 @@ mod tests {
         assert_eq!(buf, data()[5..15]);
         let error = fs
             .open(&url, OpenFlags::READ, &Settings(vec![("ca_cert_file", not_a_bundle)]))
-            .unwrap_err()
+            .err()
+            .expect("the open fails")
             .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // a connection made with one trust is not used for a request of another
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).unwrap_err().to_string();
+        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // verification off: any certificate
         let off = Settings(vec![("enable_curl_server_cert_verification", "false")]);
