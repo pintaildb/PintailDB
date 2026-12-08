@@ -1635,8 +1635,9 @@ impl Binder<'_> {
     /// `CatalogException::MissingEntry`: the `Did you mean` line of a function that is not in the catalog, naming
     /// the most similar function of the system and the most similar macro of each schema. A lookup `qualified` by
     /// a database qualifies them as `FindMinimalQualification` does: `main.` for the system's, the database for a
-    /// macro of its main schema, the schema for another's.
-    fn similar_functions_hint(&self, missing: &str, qualified: bool) -> String {
+    /// macro of its main schema, the schema for another's. The macros of `home`, the schema the lookup named, are
+    /// not qualified.
+    fn similar_functions_hint(&self, missing: &str, qualified: bool, home: Option<&str>) -> String {
         let functions = BuiltinFunctions::get();
         let names = functions
             .scalar_sets()
@@ -1677,6 +1678,7 @@ impl Binder<'_> {
             let Some((score, name)) = schema_best else { continue };
             let name = match qualified {
                 false => name,
+                true if home.is_some_and(|home| schema.name.eq_ignore_ascii_case(home)) => name,
                 true if schema.name.eq_ignore_ascii_case(crate::catalog::DEFAULT_SCHEMA) => {
                     format!("{}.{name}", schema.catalog)
                 }
@@ -2336,7 +2338,7 @@ impl Binder<'_> {
                 )
             }
             ExprKind::Function(function)
-                if builtin_qualification(&function.name.qualification)
+                if builtin_qualification(&function.name.qualification, &function.name.name)
                     && (BuiltinFunctions::get().aggregate(&function.name.name).is_some()
                         || (BuiltinFunctions::get().scalar(&function.name.name).is_none()
                             && self.user_aggregate(&function.name.name).is_some())) =>
@@ -2350,16 +2352,11 @@ impl Binder<'_> {
                 }
             }
             ExprKind::Function(function) => {
-                if !builtin_qualification(&function.name.qualification) {
+                if !builtin_qualification(&function.name.qualification, &function.name.name) {
                     // `ColumnQualifier::QualifyFunction`, after `BindSchemaOrCatalog`: a lone qualifier that
                     // names a database and no schema is that database, which has none of the system's functions
-                    if let [qualifier] = function
-                        .name
-                        .qualification
-                        .iter()
-                        .filter(|q| !q.is_empty())
-                        .collect::<Vec<_>>()
-                        .as_slice()
+                    let parts: Vec<&String> = function.name.qualification.iter().filter(|q| !q.is_empty()).collect();
+                    if let [qualifier] = parts.as_slice()
                         && self.names_database(qualifier)
                     {
                         return Err(Error::new(
@@ -2367,16 +2364,34 @@ impl Binder<'_> {
                             format!(
                                 "Scalar Function with name {} does not exist!{}",
                                 function.name.name,
-                                self.similar_functions_hint(&function.name.name, true)
+                                self.similar_functions_hint(&function.name.name, true, None)
                             ),
                         ));
                     }
                     // a system function with a qualification that names no schema of it is a call on a
                     // column, "x.lower()" being "lower(x)"
                     if !is_system_function(&function.name.name) {
+                        // `db.schema.f`, `db` being this database: the lookup was in that schema
+                        let home = match parts.as_slice() {
+                            [catalog, schema]
+                                if (catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
+                                    || self
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| catalog.eq_ignore_ascii_case(&s.database)))
+                                    && self.catalog.get_schema(schema).is_some() =>
+                            {
+                                Some(schema.as_str())
+                            }
+                            _ => None,
+                        };
                         return Err(Error::new(
                             ErrorKind::Catalog,
-                            format!("Scalar Function with name {} does not exist!", function.name.name),
+                            format!(
+                                "Scalar Function with name {} does not exist!{}",
+                                function.name.name,
+                                self.similar_functions_hint(&function.name.name, true, home)
+                            ),
                         ));
                     }
                     let column: Vec<String> = function
@@ -2585,7 +2600,7 @@ impl Binder<'_> {
                 // Ported from cpp-baseline/extension/core_functions/scalar/generic/type_functions.cpp @ rust-port-baseline
                 // `get_type(x)`: the type of `x`, as a TYPE
                 if function.name.name.eq_ignore_ascii_case("get_type")
-                    && builtin_qualification(&function.name.qualification)
+                    && builtin_qualification(&function.name.qualification, &function.name.name)
                     && function.args.len() == 1
                 {
                     let child = self.bind_expression(&function.args[0].expr)?;
@@ -2926,7 +2941,7 @@ impl Binder<'_> {
                             "Compressed materialization functions are for internal use only!".to_string(),
                         ));
                     }
-                    let hint = self.similar_functions_hint(&function.name.name, false);
+                    let hint = self.similar_functions_hint(&function.name.name, false, None);
                     return Err(Error::new(
                         ErrorKind::Catalog,
                         format!("Scalar Function with name {} does not exist!{hint}", function.name.name),
@@ -3171,8 +3186,6 @@ impl Binder<'_> {
     }
 }
 
-/// Whether a function's qualification can name a built-in function, which live in the `main`
-/// schema of the system catalog.
 /// Whether `name` is a function of the system catalog: one of the built-ins, however pintail binds
 /// it, or a system macro.
 pub(super) fn is_system_function(name: &str) -> bool {
@@ -3221,8 +3234,8 @@ pub(super) fn qualified_aggregate(
     let parts: Vec<&String> = name.qualification.iter().filter(|q| !q.is_empty()).collect();
     let catalog = |part: &String| part.eq_ignore_ascii_case("system") || part.eq_ignore_ascii_case(DEFAULT_CATALOG);
     let builtin = match parts.as_slice() {
-        [only] => catalog(only) || builtin_qualification(&name.qualification),
-        _ => builtin_qualification(&name.qualification),
+        [only] => catalog(only) || builtin_qualification(&name.qualification, &name.name),
+        _ => builtin_qualification(&name.qualification, &name.name),
     };
     if !builtin {
         return None;
@@ -3230,18 +3243,29 @@ pub(super) fn qualified_aggregate(
     BuiltinFunctions::get().aggregate(&name.name)
 }
 
-fn builtin_qualification(qualification: &[String]) -> bool {
+/// The macros of `pg_catalog` that call the function of the same name in `system.main`.
+pub(super) const PG_CATALOG_WRAPPERS: &[&str] =
+    &["current_database", "current_query", "current_schema", "current_schemas"];
+
+/// Whether a function's qualification can name the built-in function `name`: the built-ins live in the `main`
+/// schema of the system catalog, and some system macros in its `pg_catalog`.
+fn builtin_qualification(qualification: &[String], name: &str) -> bool {
     // an operator's qualification has an empty entry for what it does not name
     let parts: Vec<&String> = qualification.iter().filter(|q| !q.is_empty()).collect();
-    let builtin_schema =
-        |schema: &String| schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("pg_catalog");
+    // `pg_catalog` holds only its own macros, and `main` none of them
+    let in_pg_catalog = crate::catalog::defaults::default_macro(Some("pg_catalog"), name, false).is_some();
+    let only_in_pg_catalog = in_pg_catalog
+        && crate::catalog::defaults::default_macro(Some("main"), name, false).is_none()
+        && BuiltinFunctions::get().scalar(name).is_none()
+        && !PG_CATALOG_WRAPPERS.iter().any(|w| w.eq_ignore_ascii_case(name));
+    let builtin_schema = |schema: &String| {
+        (schema.eq_ignore_ascii_case("main") && !only_in_pg_catalog)
+            || (schema.eq_ignore_ascii_case("pg_catalog") && in_pg_catalog)
+    };
     match parts.as_slice() {
         [] => true,
         [schema] => builtin_schema(schema),
-        [catalog, schema] => {
-            (catalog.eq_ignore_ascii_case("system") || catalog.eq_ignore_ascii_case(DEFAULT_CATALOG))
-                && builtin_schema(schema)
-        }
+        [catalog, schema] => catalog.eq_ignore_ascii_case("system") && builtin_schema(schema),
         _ => false,
     }
 }
@@ -3707,6 +3731,29 @@ impl Binder<'_> {
     /// The functions that are constants of the session.
     fn bind_session_function(&mut self, function: &FunctionExpr) -> Result<Option<BoundExpr>> {
         let name = function.name.name.to_lowercase();
+        // the functions of `system.main` that `pg_catalog` wraps in a macro of no parameters take no arguments;
+        // theirs bind first
+        if matches!(name.as_str(), "current_database" | "current_query" | "current_schema")
+            && !function.args.is_empty()
+            && !function
+                .name
+                .qualification
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case("pg_catalog"))
+        {
+            let arguments = function
+                .args
+                .iter()
+                .map(|a| {
+                    Ok(crate::function::binder::expression_return_type(&self.bind_expression(&a.expr)?).to_string())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Err(binder_error(format!(
+                "No function matches the given name and argument types '{name}({})'. You might need to add explicit \
+                 type casts.",
+                arguments.join(", ")
+            )));
+        }
         // `CurrentDatabaseFunction`: the database the connection uses
         if name == "current_database" && function.args.is_empty() {
             let database = self
