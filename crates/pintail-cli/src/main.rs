@@ -133,6 +133,12 @@ pub struct Shell {
     pub out: Output,
     /// `.once`: the output goes back to stdout after the next command
     pub out_count: usize,
+    /// `doXdgOpen`: when the output is reset, open `temp_file` with start/open/xdg-open
+    pub do_xdg_open: bool,
+    /// `zTempFile`: the temporary file `.excel`, `.once -x` and `.once -e` write to
+    pub temp_file: String,
+    /// `PushOutputMode`: the output mode to go back to after the temporary file is opened
+    pub prior_output_mode: Option<OutputMode>,
     pub bail: Bail,
     pub echo: bool,
     /// `SHFLG_Newlines`: `.mode insert` writes newlines as they are
@@ -155,6 +161,47 @@ pub struct Shell {
     /// `ShellHighlight`'s settings
     pub highlighter: highlight::Highlighter,
     pub stderr_is_console: bool,
+}
+
+/// The output settings `PushOutputMode` saves: the mode, the shell flags it changes and the separators.
+pub struct OutputMode {
+    mode: RenderMode,
+    echo: bool,
+    newlines: bool,
+    col_separator: String,
+    row_separator: String,
+}
+
+/// The program that opens a file with its default application.
+const OPEN_COMMAND: &str = if cfg!(windows) {
+    "start"
+} else if cfg!(target_os = "macos") {
+    "open"
+} else {
+    "xdg-open"
+};
+
+/// `system("start/open/xdg-open FILE")`.
+fn open_command(file: &str) -> std::process::Command {
+    let mut command;
+    if cfg!(windows) {
+        // `start` is built into cmd; its first quoted argument is a window title
+        command = std::process::Command::new("cmd");
+        command.args(["/C", "start", ""]);
+    } else {
+        command = std::process::Command::new(OPEN_COMMAND);
+    }
+    command.arg(file);
+    command
+}
+
+impl Drop for Shell {
+    /// `~ShellState`: no viewer is opened while shutting down.
+    fn drop(&mut self) {
+        self.do_xdg_open = false;
+        self.reset_output();
+        self.clear_temp_file();
+    }
 }
 
 /// `SEP_*`.
@@ -192,6 +239,9 @@ impl Shell {
             dest_table: "\"table\"".to_string(),
             out: Output::Stdout,
             out_count: 0,
+            do_xdg_open: false,
+            temp_file: String::new(),
+            prior_output_mode: None,
             bail: Bail::Automatic,
             echo: false,
             newlines: false,
@@ -718,9 +768,69 @@ impl Shell {
         }
     }
 
+    /// `ShellState::ResetOutput`: the output goes back to stdout. If it went to a temporary file for
+    /// `.excel` (or `-x`/`-e`), that file is opened with start/open/xdg-open first.
     pub fn reset_output(&mut self) {
         self.flush();
+        // dropping the file closes it before it is opened
         self.out = Output::Stdout;
+        if self.do_xdg_open {
+            let mut command = open_command(&self.temp_file);
+            let shown = format!("{} {}", OPEN_COMMAND, self.temp_file);
+            if command.status().is_ok_and(|status| status.success()) {
+                // give the program time to read the file before the next command may delete it
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            } else {
+                self.eprint(&format!("Failed: [{shown}]\n"));
+            }
+            self.pop_output_mode();
+            self.do_xdg_open = false;
+        }
+    }
+
+    /// `ShellState::PushOutputMode`.
+    pub fn push_output_mode(&mut self) {
+        self.prior_output_mode = Some(OutputMode {
+            mode: self.mode,
+            echo: self.echo,
+            newlines: self.newlines,
+            col_separator: self.col_separator.clone(),
+            row_separator: self.row_separator.clone(),
+        });
+    }
+
+    /// `ShellState::PopOutputMode`.
+    fn pop_output_mode(&mut self) {
+        if let Some(prior) = self.prior_output_mode.take() {
+            self.mode = prior.mode;
+            self.echo = prior.echo;
+            self.newlines = prior.newlines;
+            self.col_separator = prior.col_separator;
+            self.row_separator = prior.row_separator;
+        }
+    }
+
+    /// `ShellState::ClearTempFile`: deletes the temporary file, unless it is still to be opened.
+    pub fn clear_temp_file(&mut self) {
+        if self.temp_file.is_empty() || self.do_xdg_open {
+            return;
+        }
+        if std::fs::remove_file(&self.temp_file).is_err() {
+            return;
+        }
+        self.temp_file.clear();
+    }
+
+    /// `ShellState::NewTempFile`: a new temporary file name ending in `.suffix`, in $TEMP, $TMP or /tmp.
+    pub fn new_temp_file(&mut self, suffix: &str) {
+        use std::hash::{BuildHasher, Hasher};
+        self.clear_temp_file();
+        let directory = std::env::var("TEMP")
+            .or_else(|_| std::env::var("TMP"))
+            .unwrap_or_else(|_| if cfg!(windows) { "\\tmp" } else { "/tmp" }.to_string());
+        // `GenerateRandomBytes`: the standard library's random hash keys
+        let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        self.temp_file = format!("{directory}/temp{random:x}.{suffix}");
     }
 
     /// `ShellState::ProcessFile`.
