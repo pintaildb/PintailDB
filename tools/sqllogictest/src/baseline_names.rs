@@ -67,6 +67,22 @@ fn in_path(bytes: &[u8], start: usize, end: usize) -> bool {
     bytes[s..e].contains(&b'/')
 }
 
+/// The start of a compound name the map lists (`<name>_ty` of `<name>_types`), as the input of
+/// `sql_auto_complete` has it: the product prefix replaced as in the full name.
+fn compound_prefix(word: &str) -> Option<String> {
+    static PREFIX: OnceLock<Option<(&'static str, &'static str)>> = OnceLock::new();
+    let (from_product, to_product) = (*PREFIX.get_or_init(|| {
+        names().iter().find(|(_, to)| **to == "pintaildb").map(|(from, to)| (*from, *to))
+    }))?;
+    let rest = word.strip_prefix(from_product)?.strip_prefix('_')?;
+    let full = names().iter().find(|(from, to)| {
+        from.len() > word.len()
+            && from.starts_with(word)
+            && to.strip_prefix(to_product).and_then(|t| t.strip_prefix('_')) == Some(&from[word.len() - rest.len()..])
+    });
+    full.map(|_| format!("{to_product}_{rest}"))
+}
+
 fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
     let names = names();
     let bytes = text.as_bytes();
@@ -92,7 +108,10 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
                     None => continue,
                 }
             }
-            None => continue,
+            None => match compound_prefix(word) {
+                Some(to) => Cow::Owned(to),
+                None => continue,
+            },
         };
         let value = match words {
             Words::All => false,
@@ -275,6 +294,17 @@ mod tests {
         // only a value of its own
         let line = format!("{product} x\t{product}s");
         assert_eq!(translate_result(&line, true), line);
+    }
+
+    #[test]
+    fn starts_of_compound_names() {
+        let types = baseline("pintaildb_types");
+        let start = &types[..types.len() - 3];
+        assert_eq!(translate_sql(&format!("SELECT * FROM f('call {start}')")), "SELECT * FROM f('call pintaildb_ty')");
+        // a word that starts no listed name stays as it is
+        let product = baseline("pintaildb");
+        let other = format!("{product}_zzz");
+        assert_eq!(translate(&other, Words::Compound), other);
     }
 
     #[test]

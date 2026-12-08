@@ -2538,6 +2538,7 @@ test/sql/function/autocomplete/show.test
 test/sql/function/autocomplete/sql_format.test
 test/sql/function/autocomplete/sql_format_literals.test
 test/sql/function/autocomplete/suggest_file.test
+test/sql/function/autocomplete/table_functions.test
 test/sql/function/autocomplete/tpch.test
 test/sql/function/autocomplete/views.test
 test/sql/function/autocomplete/window.test

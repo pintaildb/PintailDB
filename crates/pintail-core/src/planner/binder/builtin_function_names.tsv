@@ -863,6 +863,7 @@ scalar	pg_ts_template_is_visible
 scalar	pg_type_is_visible
 scalar	pg_typeof
 scalar	pi
+scalar	pintaildb_format_sql
 scalar	position
 scalar	pow
 scalar	power
@@ -1067,6 +1068,7 @@ scalar	~~~
 table	add_grammar_extension
 table	arrow_scan
 table	arrow_scan_dumb
+table	check_peg_parser
 table	checkpoint
 table	create_external_resource
 table	deregister_external_resource
@@ -1169,6 +1171,8 @@ table	repeat_row
 table	seq_scan
 table	shell_history
 table	sniff_csv
+table	sql_auto_complete
+table	sql_tokenize
 table	summary
 table	test_all_types
 table	test_vector_types
