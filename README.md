@@ -104,69 +104,52 @@ pintaildb_close(&db);
 
 ### Server
 
-`pintail-server` serves databases to many clients over the Postgres wire protocol and Arrow Flight SQL
-([`docs/PINTAIL_SERVER_DESIGN.md`](docs/PINTAIL_SERVER_DESIGN.md)).
-
-## Repository layout
-
-```
-crates/
-├── pintail/            # the public Rust API
-├── pintail-common/     # types, vectors, data chunks, values
-├── pintail-parser/     # the SQL parser: PEG grammar engine, AST, transformer
-├── pintail-core/       # catalog, functions, binder, planner, optimizer, execution, storage
-├── pintail-main/       # Database, Connection, ClientContext, settings, EXPLAIN
-├── pintail-cli/        # the pintail shell
-├── pintail-notebook/   # the notebook (server and Svelte web app)
-├── pintail-server/     # the network server (Postgres wire protocol, Flight SQL)
-├── pintail-capi/       # the C API, built as libpintail_capi
-├── pintail-python/     # the Python package (PyO3, maturin)
-├── pintail-httpfs/     # HTTP(S), S3 and Google Cloud Storage file systems
-├── pintail-azure/      # Azure Blob Storage and ADLS Gen2
-├── pintail-aws/        # the credential_chain secret provider
-├── pintail-encodings/  # CSV encodings beyond UTF-8, Latin-1 and UTF-16
-├── pintail-excel/      # read_xlsx
-├── pintail-tpch/       # TPC-H generator, queries and answers
-└── pintail-tpcds/      # TPC-DS generator, queries and answers
-tools/sqllogictest/     # the SQL test runner and known_passing.txt
-docs/                   # architecture, porting guide, design notes, status
-```
-
-The main crates have a README each:
-[`pintail-common`](crates/pintail-common/README.md),
-[`pintail-parser`](crates/pintail-parser/README.md),
-[`pintail-core`](crates/pintail-core/README.md),
-[`pintail-main`](crates/pintail-main/README.md),
-[`pintail`](crates/pintail/README.md),
-[`pintail-cli`](crates/pintail-cli/README.md),
-[`pintail-notebook`](crates/pintail-notebook/README.md) and
-[`pintail-python`](crates/pintail-python/README.md).
-[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains how a query flows through them.
-
-## Development
+`pintail-server` serves databases to many clients over the Postgres wire protocol (so `psql` and Postgres
+drivers can connect) and Arrow Flight SQL. Copy
+[`pintail-server.example.toml`](crates/pintail-server/pintail-server.example.toml), set its users and listeners,
+and run:
 
 ```bash
-cargo fmt --all
+cargo build --release -p pintail-server
+echo 'a password' | target/release/pintail-server hash-password alice   # prints a [[users]] entry for the file
+target/release/pintail-server serve --config pintail-server.toml
+```
+
+## Using it
+
+Query files where they are, without loading them first:
+
+```sql
+SELECT * FROM 'data/events.parquet' LIMIT 10;
+SELECT city, count(*) FROM read_csv('data/*.csv') GROUP BY city ORDER BY 2 DESC;
+SELECT * FROM 's3://my-bucket/logs/2026/*.parquet' WHERE status >= 500;
+```
+
+Keep data in a database file, attach others next to it, and write results back out:
+
+```sql
+CREATE TABLE events AS SELECT * FROM 'data/events.parquet';
+ATTACH 'archive.db' AS archive;
+COPY (SELECT * FROM events WHERE day = DATE '2026-12-01') TO 'day.parquet' (FORMAT parquet);
+```
+
+Credentials for remote storage are secrets (`CREATE SECRET (TYPE s3, KEY_ID '...', SECRET '...', REGION '...')`),
+and settings are `SET name = value` (`SET memory_limit = '4GB'`, `SET threads = 8`); `SELECT * FROM
+pintaildb_settings()` lists them all. In the shell, `.help` lists the dot commands, `.mode` changes how results
+are shown, `.timer on` times each statement and `.read file.sql` runs a script.
+
+## Building from source and contributing
+
+The code is a Cargo workspace: one crate per part of the engine and per extension, under [`crates/`](crates/),
+each with a README of its own that describes it. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains how a
+query flows through them.
+
+```bash
 cargo clippy --workspace --all-targets -- -D warnings    # the CI gate
 cargo test --workspace
 ```
 
-### The SQL test suite
-
-`tools/sqllogictest` runs the upstream `.test` files against PintailDB. It expects the upstream source
-checkout at `../cpp-baseline` (or pass `--baseline-root`), at the commit recorded as `CPP_BASELINE` in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) (see [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)).
-
-```bash
-cargo build --release -p sqllogictest
-./target/release/sqllogictest --allow-failures --isolate --timeout 60    # the whole suite
-./target/release/sqllogictest test/sql/select -v                         # one directory, verbose
-```
-
-Useful flags: `-j N`, `--slow` (include `.test_slow` files), `--isolate` with `--timeout` (each file in its own
-process, so a crash or hang fails only that file), `--known-passing` / `--passing-out` (the regression gate CI
-uses), `--status-out docs/STATUS.md`, and `--engine reference` (with `--features reference`, to run the same
-files against the C++ engine).
+The SQL test suite runs with [`tools/sqllogictest`](tools/sqllogictest/); its README explains how.
 
 ## License
 
