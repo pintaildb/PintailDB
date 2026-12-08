@@ -1598,35 +1598,25 @@ fn cast_type_name(e: &Expr) -> Option<&QualifiedName> {
     }
 }
 
-/// A column named with its database, which a statement that runs there doesn't have any more.
+/// A type named with its database, which a statement that runs there doesn't have any more.
 fn strip_database(statement: &mut Statement, database: &str) {
-    let mut strip = |e: &mut Expr| match &mut e.kind {
-        ExprKind::Cast {
+    // (a column qualified by the database finds its table by the catalog of the binding, and `db.f()` a macro of the
+    // database: the binder reads `db` as the database it binds in, which has none of the system's functions,
+    // `BindSchemaOrCatalog`)
+    let mut strip = |e: &mut Expr| {
+        if let ExprKind::Cast {
             target: pintail_parser::ast::CastType::Parsed(target),
             ..
-        } => {
-            if let ExprKind::Type(ty) = &mut target.kind
-                && ty
-                    .name
-                    .qualification
-                    .first()
-                    .is_some_and(|first| first.eq_ignore_ascii_case(database))
-            {
-                ty.name.qualification.remove(0);
-            }
-        }
-        // (a column qualified by the database finds its table by the catalog of the binding)
-        // `db.f()` calls `f` of the database
-        ExprKind::Function(function)
-            if function
+        } = &mut e.kind
+            && let ExprKind::Type(ty) = &mut target.kind
+            && ty
                 .name
                 .qualification
                 .first()
-                .is_some_and(|first| first.eq_ignore_ascii_case(database)) =>
+                .is_some_and(|first| first.eq_ignore_ascii_case(database))
         {
-            function.name.qualification.remove(0);
+            ty.name.qualification.remove(0);
         }
-        _ => {}
     };
     let mut visit = |e: &mut Expr| pintail_parser::transformer::visit_expr_mut(e, &mut strip);
     match statement {

@@ -1632,6 +1632,95 @@ impl Binder<'_> {
                     .is_some_and(|(_, argument)| matches!(argument.kind, ExprKind::Constant(_))))
     }
 
+    /// `CatalogException::MissingEntry`: the `Did you mean` line of a function that is not in the catalog, naming
+    /// the most similar function of the system and the most similar macro of each schema. A lookup `qualified` by
+    /// a database qualifies them as `FindMinimalQualification` does: `main.` for the system's, the database for a
+    /// macro of its main schema, the schema for another's.
+    fn similar_functions_hint(&self, missing: &str, qualified: bool) -> String {
+        let functions = BuiltinFunctions::get();
+        let names = functions
+            .scalar_sets()
+            .into_iter()
+            .map(|set| set.name.clone())
+            .chain(functions.aggregate_sets().into_iter().map(|set| set.name.clone()))
+            .chain(
+                crate::function::extras::STRING_FUNCTIONS
+                    .iter()
+                    .chain(crate::function::extras::OTHER_FUNCTIONS.iter())
+                    .map(|name| name.to_string()),
+            );
+        // the functions bound by name, and the macros of the system catalog
+        const BOUND_BY_NAME: &[&str] = &["nullif", "if", "write_log", "current_setting", "getvariable"];
+        let names = names.chain(BOUND_BY_NAME.iter().map(|name| name.to_string())).chain(
+            crate::catalog::defaults::default_macro_names()
+                .filter(|(_, _, table_macro)| !table_macro)
+                .map(|(_, name, _)| name.to_string()),
+        );
+        let mut best: Option<(f64, String)> = None;
+        for name in names {
+            let score = pintail_common::string_util::similarity_rating(&name, missing);
+            if score > best.as_ref().map_or(0.0, |(b, _)| *b) {
+                best = Some((score, name));
+            }
+        }
+        let best = best.map(|(score, name)| (score, if qualified { format!("main.{name}") } else { name }));
+        // `SimilarEntriesInSchemas`: each schema's best, ties kept
+        let mut found: Vec<(f64, String)> = best.into_iter().collect();
+        for schema in self.catalog.schemas() {
+            let mut schema_best: Option<(f64, String)> = None;
+            for entry in schema.macro_entries(false) {
+                let score = pintail_common::string_util::similarity_rating(&entry.name, missing);
+                if score > schema_best.as_ref().map_or(0.0, |(b, _)| *b) {
+                    schema_best = Some((score, entry.name.clone()));
+                }
+            }
+            let Some((score, name)) = schema_best else { continue };
+            let name = match qualified {
+                false => name,
+                true if schema.name.eq_ignore_ascii_case(crate::catalog::DEFAULT_SCHEMA) => {
+                    format!("{}.{name}", schema.catalog)
+                }
+                true => format!("{}.{name}", schema.name),
+            };
+            match found.first().map(|(b, _)| *b) {
+                Some(b) if score < b => {}
+                Some(b) if score > b => found = vec![(score, name)],
+                _ if found.iter().any(|(_, n)| n == &name) => {}
+                _ => found.push((score, name)),
+            }
+        }
+        let mut suggestions: Vec<String> = found.into_iter().map(|(_, name)| name).collect();
+        suggestions.sort();
+        if suggestions.is_empty() {
+            String::new()
+        } else {
+            format!("\nDid you mean \"{}\"?", suggestions.join(" or "))
+        }
+    }
+
+    /// `Binder::BindSchemaOrCatalog` of a lone qualifier: it names an attached database (the session's
+    /// temporary one too) and no schema of this one, so it is that database. The system catalog is left out:
+    /// its functions are the ones a qualifier of it finds. The schema `temp` is the temporary database, which
+    /// has its own `main` in C++.
+    fn names_database(&self, qualifier: &str) -> bool {
+        let temp = qualifier.eq_ignore_ascii_case(crate::catalog::TEMP_SCHEMA);
+        if qualifier.eq_ignore_ascii_case("system")
+            || (!temp
+                && self
+                    .catalog
+                    .schemas()
+                    .iter()
+                    .any(|schema| schema.name.eq_ignore_ascii_case(qualifier)))
+        {
+            return false;
+        }
+        temp || self
+            .catalog
+            .databases()
+            .iter()
+            .any(|database| database.name.eq_ignore_ascii_case(qualifier))
+    }
+
     /// `ColumnQualifier::CreateStructPack`: a name that is a table of the FROM clause, as
     /// `[schema.]table`, is a STRUCT of its columns.
     fn implicit_struct_pack(&self, names: &[String]) -> Option<Expr> {
@@ -1880,8 +1969,14 @@ impl Binder<'_> {
             ExprKind::ColumnRef(names)
                 if names.len() == 1
                     && sql_value_function(&names[0]).is_some()
-                    && self.bind_context.bind_column_ref(names).is_err() =>
+                    && self.bind_context.bind_column_ref(names).is_err()
+                    // `ColumnQualifier::QualifyColumnName` comes first: a table of that name is a STRUCT
+                    && self.implicit_struct_pack(names).is_none() =>
             {
+                // `TryResolveAliasReference` comes first too: a select list entry of that name
+                if let Some(bound) = self.try_bind_alias_reference(&names[0])? {
+                    return Ok(bound);
+                }
                 let function = sql_value_function(&names[0]).expect("just checked");
                 let call = crate::storage::writer::parse_expression(&format!("{function}()"))?;
                 return self.bind_expression(&call);
@@ -2256,8 +2351,28 @@ impl Binder<'_> {
             }
             ExprKind::Function(function) => {
                 if !builtin_qualification(&function.name.qualification) {
-                    // `ColumnQualifier::QualifyFunction`: a system function with a qualification that
-                    // names no schema of it is a call on a column, "x.lower()" being "lower(x)"
+                    // `ColumnQualifier::QualifyFunction`, after `BindSchemaOrCatalog`: a lone qualifier that
+                    // names a database and no schema is that database, which has none of the system's functions
+                    if let [qualifier] = function
+                        .name
+                        .qualification
+                        .iter()
+                        .filter(|q| !q.is_empty())
+                        .collect::<Vec<_>>()
+                        .as_slice()
+                        && self.names_database(qualifier)
+                    {
+                        return Err(Error::new(
+                            ErrorKind::Catalog,
+                            format!(
+                                "Scalar Function with name {} does not exist!{}",
+                                function.name.name,
+                                self.similar_functions_hint(&function.name.name, true)
+                            ),
+                        ));
+                    }
+                    // a system function with a qualification that names no schema of it is a call on a
+                    // column, "x.lower()" being "lower(x)"
                     if !is_system_function(&function.name.name) {
                         return Err(Error::new(
                             ErrorKind::Catalog,
@@ -2800,52 +2915,6 @@ impl Binder<'_> {
                             function.name.name
                         )));
                     }
-                    // `CatalogException::MissingEntry`: the most similar function of the catalog
-                    let functions = BuiltinFunctions::get();
-                    let mut best: Option<(f64, String)> = None;
-                    let names = functions
-                        .scalar_sets()
-                        .into_iter()
-                        .map(|set| set.name.clone())
-                        .chain(functions.aggregate_sets().into_iter().map(|set| set.name.clone()))
-                        .chain(
-                            crate::function::extras::STRING_FUNCTIONS
-                                .iter()
-                                .chain(crate::function::extras::OTHER_FUNCTIONS.iter())
-                                .map(|name| name.to_string()),
-                        );
-                    // the functions bound by name, and the macros of the system catalog
-                    const BOUND_BY_NAME: &[&str] = &["nullif", "if", "write_log", "current_setting", "getvariable"];
-                    let names = names.chain(BOUND_BY_NAME.iter().map(|name| name.to_string())).chain(
-                        crate::catalog::defaults::default_macro_names()
-                            .filter(|(_, _, table_macro)| !table_macro)
-                            .map(|(_, name, _)| name.to_string()),
-                    );
-                    for name in names {
-                        let score = pintail_common::string_util::similarity_rating(&name, &function.name.name);
-                        if score > best.as_ref().map_or(0.0, |(b, _)| *b) {
-                            best = Some((score, name));
-                        }
-                    }
-                    // `SimilarEntriesInSchemas`: each schema's best, ties kept
-                    let mut found: Vec<(f64, String)> = best.into_iter().collect();
-                    for schema in self.catalog.schemas() {
-                        let mut schema_best: Option<(f64, String)> = None;
-                        for entry in schema.macro_entries(false) {
-                            let score =
-                                pintail_common::string_util::similarity_rating(&entry.name, &function.name.name);
-                            if score > schema_best.as_ref().map_or(0.0, |(b, _)| *b) {
-                                schema_best = Some((score, entry.name.clone()));
-                            }
-                        }
-                        let Some((score, name)) = schema_best else { continue };
-                        match found.first().map(|(b, _)| *b) {
-                            Some(b) if score < b => {}
-                            Some(b) if score > b => found = vec![(score, name)],
-                            _ if found.iter().any(|(_, n)| n == &name) => {}
-                            _ => found.push((score, name)),
-                        }
-                    }
                     // `CMUtils::Bind`: they are in the catalog in C++, for (de)serialization only
                     let lower = function.name.name.to_ascii_lowercase();
                     // `JSONCopyToJSONBind`: the JSON COPY writer's function, which a query can't call
@@ -2857,13 +2926,7 @@ impl Binder<'_> {
                             "Compressed materialization functions are for internal use only!".to_string(),
                         ));
                     }
-                    let mut suggestions: Vec<String> = found.into_iter().map(|(_, name)| name).collect();
-                    suggestions.sort();
-                    let hint = if suggestions.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\nDid you mean \"{}\"?", suggestions.join(" or "))
-                    };
+                    let hint = self.similar_functions_hint(&function.name.name, false);
                     return Err(Error::new(
                         ErrorKind::Catalog,
                         format!("Scalar Function with name {} does not exist!{hint}", function.name.name),

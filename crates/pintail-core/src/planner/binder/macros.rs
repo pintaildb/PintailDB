@@ -336,6 +336,8 @@ impl Binder<'_> {
         let Ok(schema) = self.schema_of(name) else {
             return Ok(None);
         };
+        // `db.f`, `db` being this database (`BindSchemaOrCatalog`): the system's macros are not in it
+        let own_database = schema.is_none() && !name.qualification.iter().all(String::is_empty);
         let schema = schema.as_deref();
         if let Some(schema) = schema
             && self.catalog.get_schema(schema).is_none()
@@ -372,6 +374,7 @@ impl Binder<'_> {
                 .catalog
                 .get_macro_in(schema, search_first, &name.name, !table_macro)?,
         };
+        let found = found.filter(|(_, entry)| !(own_database && entry.internal));
         Ok(found.map(|(schema, entry)| {
             let mut read = self.read_macros.lock().expect("not poisoned");
             let noted = (schema, entry.name.clone(), entry.table_macro);
