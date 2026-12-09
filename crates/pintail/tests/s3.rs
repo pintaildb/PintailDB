@@ -1493,7 +1493,7 @@ fn globs_list_by_directory_when_directories_are_dense() {
     let expected: Vec<String> = (1..=3)
         .flat_map(|y| (0..60).map(move |f| format!("s3://bucket/data/y={y}/f{f:02}.csv")))
         .collect();
-    let mut glob = |connection: &mut pintail::Connection| {
+    let glob = |connection: &mut pintail::Connection| {
         b.targets.lock().unwrap().clear();
         b.most_lists_in_flight.store(0, Ordering::SeqCst);
         let result = connection.query(&format!("SELECT file FROM {files}")).unwrap();
