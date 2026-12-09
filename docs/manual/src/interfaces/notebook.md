@@ -514,17 +514,13 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 
 ## Appearance
 
-The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark, and under Colours, the colour set:
-Pintail (the default), Paper or Slate. They are also in the command list, as Colours: …. The browser remembers both
-choices, and charts follow them.
+The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The browser remembers the choice, and charts
+follow it.
 
-- **Pintail:** graphite text on a warm gray page (a deep green-gray at night), with teal-green for what is picked or run.
-- **Paper:** a warm off-white page with blue ink, soft charcoal at night.
-- **Slate:** cool blue-gray with indigo, deep navy at night.
-
-Each set's accent colour is also its charts' first series colour. In every set, amber marks what needs a look (a result
-out of date, a link to renew) and red what failed, and every text colour has a contrast of at least 4.5:1 with its
-background.
+Cells are white cards on a soft gray page, charcoal on a darker page at night. Each query sits in a box of its own, a
+step off the cell. One blue marks what is picked, run or followed: the run buttons, Run all, the selected cell,
+keywords, links and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
+red what failed. Every text colour has a contrast of at least 4.5:1 with its background.
 
 ## Security
 
