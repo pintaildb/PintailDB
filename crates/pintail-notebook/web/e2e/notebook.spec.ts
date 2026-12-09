@@ -1532,3 +1532,32 @@ test('a result older than what it reads says it is out of date, and runs again f
   await expect(echo.locator('.row .td').first()).toHaveText('x!');
   await expect(page.locator('.outdated')).toHaveCount(0);
 });
+
+test('a result the page has not all of filters and sorts on the server, all its rows', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS i FROM range(1000000)');
+  await expect(meta(first)).toContainText('rows so far');
+  const status = first.locator('.more[role=status]');
+  // the query runs again, filtered: every row of the result with the text, not only those loaded
+  await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('99999');
+  await expect(status).toContainText('19 rows of the result have “99999”: the query ran again, filtered and sorted.');
+  await expect(first.locator('.row .td').first()).toHaveText('99999');
+  // and sorted, down
+  await first.locator('.sortby').first().click();
+  await first.locator('.sortby').first().click();
+  await expect(status).toContainText('sorted by i ↓');
+  await expect(first.locator('.row .td').first()).toHaveText('999999');
+  // the filter cleared: all the rows, still sorted on the server
+  await status.getByRole('button', { name: 'Clear filter' }).click();
+  await expect(status).toContainText('All the rows of the result, sorted by i ↓');
+  await expect(first.locator('.row .td').first()).toHaveText('999999');
+  // the sort cleared too: the result as it ran
+  await status.getByRole('button', { name: 'Clear sort' }).click();
+  await expect(first.locator('.row .td').first()).toHaveText('0');
+  await expect(status).toHaveCount(0);
+  // a result read to its end filters in the page, as before
+  await runIn(first, 'SELECT range AS i FROM range(50)');
+  await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('4');
+  await expect(first.locator('.more[role=status]')).toContainText('of the 50 rows have “4”');
+});

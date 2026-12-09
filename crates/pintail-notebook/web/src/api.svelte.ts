@@ -218,6 +218,29 @@ export async function run(sql: string, runId: string, rows = 2000, named: { view
   }
 }
 
+/** What the grid filters and sorts a result by on the server: rows with `text` in any of `columns` (case aside), and
+ * one column up or down, NULL last. */
+export interface RefineSpec {
+  filter: { text: string; columns: string[] } | null;
+  sort: { column: string; descending: boolean } | null;
+}
+
+/** Runs the last statement of `sql`, a query, again filtered and sorted as `spec` says, as run `runId`; answers as
+ * `run` does. */
+export async function refine(sql: string, spec: RefineSpec, runId: string, rows = 2000): Promise<Outcome> {
+  active.add(runId);
+  try {
+    const response = await send('/refine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql, rows, run: runId, params: params(), filter: spec.filter, sort: spec.sort }),
+    });
+    return await outcome(response);
+  } finally {
+    active.delete(runId);
+  }
+}
+
 /** What running another notebook did: its cells run, in order, and where it stopped if it did. */
 export interface NotebookRun {
   steps: { path: string; cell: number; depth: number; kind: 'query' | 'statement' | 'notebook'; view?: string; ms: number }[];
