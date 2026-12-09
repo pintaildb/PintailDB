@@ -640,6 +640,30 @@ impl UserFunctions {
         Ok(())
     }
 
+    /// An overload of a user-defined aggregate that joins those of its name, in place of one with the same
+    /// parameters: what a loaded extension registers, one overload at a time (and again when loaded again).
+    pub fn add_aggregate_overload(&self, function: AggregateFunction) -> Result<()> {
+        if function.user.is_none() {
+            return Err(Error::new(ErrorKind::Internal, "an aggregate overload that is not user-defined"));
+        }
+        let key = function.name.to_ascii_lowercase();
+        let mut aggregate = self.aggregate.write();
+        let mut set = match aggregate.get(&key) {
+            Some(existing) => AggregateFunctionSet {
+                name: existing.name.clone(),
+                functions: existing.functions.clone(),
+            },
+            None => user_aggregate_set(function.name.clone(), Vec::new()),
+        };
+        let function = Arc::new(function);
+        match set.functions.iter_mut().find(|f| f.arguments == function.arguments) {
+            Some(slot) => *slot = function,
+            None => set.functions.push(function),
+        }
+        aggregate.insert(key, Arc::new(set));
+        Ok(())
+    }
+
     /// `CreateTableFunctionInfo` with `ALTER_ON_CONFLICT`: the overloads join those of the name; one with the
     /// parameters of one there already takes its place.
     pub fn register_table(&self, set: TableUdfSet) -> Result<()> {

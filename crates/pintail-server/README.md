@@ -1,180 +1,171 @@
 # pintail-server
 
 `pintail-server` runs PintailDB as a network service: one process serves its databases to many clients over the
-Postgres wire protocol (`psql`, Postgres drivers, BI tools) and, if configured, over Arrow Flight SQL (ADBC, pyarrow,
-Polars), with TLS, password and token logins, per-database quotas, cancel, health checks, metrics, an audit log and
-scheduled backups. It is a library plus the `pintail-server` binary. It sits at the top of the stack and uses the
-engine only through the public Rust API in [`pintail`](../pintail/README.md) (`Database`, `Connection`,
-`InterruptHandle`, `query_stream`, `chunk_batch`, `arrow_chunks`, ...), never `pintail-core` directly. The network
-dependencies (`tokio`, `pgwire`, `tonic`, `arrow-flight`, `tokio-rustls`, `hyper`) are used only in this crate. No
-other crate depends on it. The design and its history are in
-[`docs/PINTAIL_SERVER_DESIGN.md`](../../docs/PINTAIL_SERVER_DESIGN.md).
+Postgres wire protocol (`psql`, Postgres drivers, BI tools) and, when configured, over Arrow Flight SQL (ADBC,
+pyarrow, Polars). It adds TLS, password and token logins, per-database quotas, query cancel, health checks,
+Prometheus metrics, an audit log and scheduled backups. It is a library plus the `pintail-server` binary. It uses
+the engine only through the public API of `pintail`; the protocols come from `pgwire` and `arrow-flight` on tokio.
+No other crate depends on it. The design notes are in `docs/PINTAIL_SERVER_DESIGN.md`.
 
-## At a glance
+## How a client is served
 
-| | |
+```
+Postgres client ──► TCP listener ──► pgwire ─┐            Flight SQL client ──► tonic (gRPC) ─┐
+                                             ▼                                                ▼
+                    TLS required unless `plaintext = true`; failed-login lockout by address
+                    max_connections (server, then the database's [tenants] quota)
+                    login: SCRAM-SHA-256 password, or an [oidc] JWT
+                                             │
+                                             ▼
+                    a session: one pintail::Connection to the database it named
+                    (database opened on first use, shared by all its sessions)
+                                             │  each statement: wait for a query permit
+                                             │  (max_running_queries, queue_timeout_ms),
+                                             ▼  storage quota check, then spawn_blocking
+                    pintail engine ──► rows streamed back as the query makes them
+                                       (Postgres DataRows / Arrow record batches)
+
+HTTP listener ([http]): GET /healthz, /readyz, /metrics only; it runs no SQL.
+```
+
+## Design
+
+**The network is async and the engine is not.** Listeners, logins and protocol messages run on tokio; every call
+into the engine (opening a database, connecting, running a statement) goes to a blocking thread through
+`spawn_blocking`. A query's chunks pass from that thread to the client's task through a small bounded channel
+(`Connection::query_stream`), so a large result is never all in memory and a slow client slows the query instead
+of filling memory. When the client stops reading, the next send fails and the query ends with an interrupt.
+
+**A session is one connection, made when it is first needed.** Each Postgres socket gets its own `Session`; its
+`Connection` is made at the first statement, after login has checked that the user may open the database it asked
+for (as in Postgres, the user's name when it names none). Every session of a database shares one `Database`, opened
+the first time any session needs it: a `[[databases]]` entry (a local file or a remote one read with the server's
+`[s3]` settings), else `<data_dir>/<name>.db`, else an in-memory database. Opening it sets the database's limits as
+global settings (`max_execution_time`, `memory_limit`, `threads`) and, unless `external_access = true`, turns
+external access off, allows only the settings clients may change, and locks the configuration. A new statement on a
+session closes the result still streaming on it, as one connection can hold only one.
+
+**Every query waits for a permit.** `limits.max_running_queries` is a semaphore over the whole server; a database
+with a `[tenants]` quota has its own, taken first, so a database at its quota holds none of the server's permits
+while it waits. A query that waits longer than `queue_timeout_ms` fails with SQLSTATE `53000`. Sessions are counted
+the same way: past `max_connections` (the server's or the database's) a client is refused with `53300`. A permit is
+held until the query's last row has been sent, so a streaming result counts as running.
+
+**Postgres clients get what they expect, without changing the engine.** Each session starts by creating TEMP
+macros for the `pg_catalog` functions and tables that `psql`'s `\d` commands, drivers and BI tools query and the
+engine lacks (`compat::setup`). Each statement passes through `compat::translate`, which works on tokens: it points
+those names at the macros, drops syntax the engine doesn't parse (`COLLATE pg_catalog.default`, `OPERATOR(...)`),
+and answers `SET` and `SHOW` of Postgres-only settings itself. Values go on the wire as their Postgres types, in text
+or binary, read from the typed vectors (`encode.rs`, `pgtypes.rs`); types Postgres doesn't have go as text. The
+server reports version `16.0` followed by `(PintailDB <version>)`. In the extended protocol a statement is prepared
+on the session's connection; one that can't be prepared (several statements, say) runs as a simple query.
+
+**Logins are checked before a session exists, and again later.** Passwords are stored as SCRAM-SHA-256 salt and
+salted password (`pintail-server hash-password` makes them), and with TLS the exchange is bound to the TLS session
+(SCRAM-SHA-256-PLUS). A user without a password logs in with a JWT from an `[oidc]` provider: sent as the password
+inside TLS, or with `postgres_auth = "oauthbearer"` through the `OAUTHBEARER` SASL method. The token's asymmetric
+signature, issuer, audience and expiry are checked against the provider's keys, and with `databases_claim` a token can
+log in a user the configuration doesn't list. Failed logins from one address, over both protocols, lock it out for
+a while (`lockout.rs`). SIGHUP reloads `[[users]]` from the configuration file; a session whose user is gone, or may
+no longer open its database, ends at its next statement, and so does one whose token has expired.
+
+**Flight SQL sessions are logins, not sockets.** A Flight client logs in with the handshake (HTTP Basic credentials
+of a `[[users]]` entry, the database in a `database` header) and gets a bearer token that names its session: one
+connection, one of `max_connections`, closed after `flight.session_idle_secs` unused. A JWT can stand in for the
+session token. `GetFlightInfo` prepares a query and `DoGet` runs it when its ticket is read, streaming
+Arrow record batches converted from the engine's vectors with no row format between. The service also takes updates,
+prepared statements with parameters, a session transaction, cancel, bulk ingest through `DoPut` (all or nothing) and
+the catalog calls ADBC and BI tools make. Queries take permits, and are counted, logged and audited, as Postgres ones
+are.
+
+**A database can be held to a size.** `[tenants.<database>] max_database_size` starts a task that measures the
+database's used blocks and WAL on a schedule. While it is at the quota, statements that could grow it (`INSERT`,
+`UPDATE`, `CREATE`, `COPY`, `ALTER`, `MERGE`, an ingest) are refused with `53100` and those that read or free space
+still run. The check is between measures, so a database can go somewhat past it.
+
+**Operations need no SQL.** The HTTP listener answers three GETs with no HTTP library: `/healthz` (the process
+answers), `/readyz` (it takes clients) and `/metrics` (Prometheus counters of sessions, queries, outcomes, durations,
+rows and bytes, and each open database's memory). The `healthcheck` subcommand asks `/readyz`, for container health
+checks. The audit log is a JSON-lines file, readable by its owner only, of logins, refusals, session ends and each
+statement's SQL and outcome, never parameter values; SIGHUP reopens it for rotation. Backups run on a schedule:
+each changed database of `data_dir` is copied with `COPY FROM DATABASE` into a timestamped file, written as
+`.partial` and renamed when whole, keeping the newest `keep`.
+
+**Shutdown ends work before it closes files.** On a stop signal the server stops taking clients, waits up to
+`shutdown_grace_ms` for sessions to end, then interrupts the queries left and any running backup, waits up to ten
+seconds for them to stop, runs `CHECKPOINT` on every writable file database, and closes them.
+
+## Where to add things
+
+| To add | Start in |
 |---|---|
-| Lines of Rust | 10,439 (`find src -name '*.rs' \| xargs cat \| wc -l`) |
-| Binary | `pintail-server` (`[[bin]]` in [`Cargo.toml`](Cargo.toml), from [`src/main.rs`](src/main.rs)); the library is `pintail_server` |
-| Entry points | `main.rs` subcommands `serve`, `healthcheck`, `hash-password`; `Server::new`, `Server::serve` (Postgres), `flight::serve`, `http::serve`, `Server::shutdown`, `Config::load` |
-| C++ ported | none: the C++ baseline has no server. Only the Postgres catalog shims (`compat.rs`) answer what Postgres clients expect |
+| a `pg_catalog` function or table clients query | a TEMP macro in `SETUP` and, if the name must be rewritten, `translate` in `src/compat.rs`; the queries clients send are collected in `tests/catalog_queries.sql` |
+| a Postgres setting clients `SET` or `SHOW` | `Settings` and `translate` in `src/compat.rs` |
+| a type on the Postgres wire | `pg_type` and the row encoding in `src/encode.rs`, its formats in `src/pgtypes.rs` |
+| a Flight SQL call | the `FlightSqlService` impl in `src/flight.rs`; calls that layer doesn't route go in `src/flight_service.rs` |
+| a configuration setting | `Config` and `Config::check` in `src/config.rs`, and a commented line in `pintail-server.example.toml` |
+| a limit a client may change with `SET` | `SESSION_SETTINGS` in `src/lib.rs` |
+| a metric | `Metrics` in `src/metrics.rs` |
+| an operations endpoint | `answer` in `src/http.rs` |
 
-## Building and using
+## Files
 
-```
-cargo build --release -p pintail-server
-echo 'the password' | ./target/release/pintail-server hash-password alice --database sales
-./target/release/pintail-server serve --config pintail-server.toml
-psql "host=localhost port=5433 user=alice dbname=sales sslmode=require"
-```
+The sources, the configuration examples and the tests.
 
-- `serve --config FILE` serves the databases the TOML file describes. It refuses to start without `[[users]]`, and
-  without `[tls]` unless `plaintext = true`.
-- `hash-password NAME [--database DB ...]` reads a password from stdin and prints a `[[users]]` entry with its
-  SCRAM-SHA-256 salt and salted password (4096 iterations); without `--database` the user may open every database
-  (`"*"`).
-- `healthcheck [--config FILE | --address ADDR]` asks `/readyz` of a running server's HTTP listener and exits 0 when
-  it is ready (for container health checks; the default address is `127.0.0.1:9187`).
+### Binary and server core
 
-The configuration is documented line by line in [`pintail-server.example.toml`](pintail-server.example.toml). Its
-sections: top-level `listen` (default `127.0.0.1:5433`), `data_dir` (database `sales` is `<data_dir>/sales.db`;
-without it every database is in memory), `external_access`, `plaintext`, `shutdown_grace_ms`; `[tls]`, `[limits]`,
-`[http]`, `[flight]`, `[log]`, `[backup]`, `[audit]`, `[oidc]`, `[[databases]]` (a database at its own path, local
-or remote and read-only), `[s3]` (how remote databases are reached), `[tenants.<database>]` and `[[users]]`. The
-client picks its database with the `database` of its Postgres startup message, or the `database` header in Flight.
-
-Signals: SIGTERM or Ctrl-C stops the server (a second one stops it at once); SIGHUP reopens the audit file and
-reloads `[[users]]` (other sections need a restart).
-
-A Docker image is built from the repository root with the [`Dockerfile`](../../Dockerfile); see
-[`docker/README.md`](docker/README.md) for running it.
-
-## Layout
-
-| File | What it holds |
+| File | What it does |
 |---|---|
-| [`src/main.rs`](src/main.rs) | the CLI (clap): `serve` (listeners, signals, shutdown), `healthcheck`, `hash-password`; logging setup |
-| [`src/lib.rs`](src/lib.rs) | `Server`: open databases and their settings, limits and quotas, users and their reload, the Postgres listener and its pgwire handlers (startup and auth, cancel), metrics rendering, readiness, `shutdown`; `hash_password` |
-| [`src/config.rs`](src/config.rs) | `Config` and its sections (`Tls`, `Limits`, `Http`, `Flight`, `Log`, `Backup`, `Audit`, `Oidc`, `Tenant`, `DatabaseEntry`, `S3`, `User`), `Config::load` and `Config::check` |
-| [`src/session.rs`](src/session.rs) | `Session`: one Postgres client, its `Connection`, the simple and extended query protocols, its cancel key, per-statement logging |
-| [`src/encode.rs`](src/encode.rs) | engine types to Postgres types (`pg_type`), rows and errors as the wire protocol carries them |
-| [`src/pgtypes.rs`](src/pgtypes.rs) | Postgres text and binary formats of dates, times, timestamps, intervals, numerics and UUIDs |
-| [`src/compat.rs`](src/compat.rs) | catalog functions and table macros Postgres clients query (`SETUP`), and `translate`, which rewrites their statements and answers `SET` / `SHOW` of Postgres-only settings |
-| [`src/flight.rs`](src/flight.rs) | the Arrow Flight SQL service: handshake and sessions, queries, updates, prepared statements, transactions, cancel, ingest, metadata |
-| [`src/flight_service.rs`](src/flight_service.rs) | the outer Flight service: `GetSchema` and `PollFlightInfo`, everything else passed to the Flight SQL service |
-| [`src/flight_session_options.rs`](src/flight_session_options.rs) | `SetSessionOptions`, `GetSessionOptions`, `CloseSession` (their messages written out with prost) |
-| [`src/flight_sql_info.rs`](src/flight_sql_info.rs) | what `GetSqlInfo` answers |
-| [`src/flight_catalog.rs`](src/flight_catalog.rs) | primary and foreign keys, and `GetXdbcTypeInfo` |
-| [`src/oidc.rs`](src/oidc.rs) | token logins: JWT checks with `ring`, keys from a JWKS file or fetched from `jwks_uri` |
-| [`src/lockout.rs`](src/lockout.rs) | refusing logins from an address with too many failures |
-| [`src/quota.rs`](src/quota.rs) | the storage quota of a database (`max_database_size`) |
-| [`src/audit.rs`](src/audit.rs) | the audit log (JSON lines) |
-| [`src/backup.rs`](src/backup.rs) | scheduled backups |
-| [`src/metrics.rs`](src/metrics.rs) | the Prometheus counters, gauges and histogram |
-| [`src/http.rs`](src/http.rs) | the operations listener: `GET /healthz`, `/readyz`, `/metrics` |
-| [`src/tls.rs`](src/tls.rs) | the rustls acceptor of `[tls]` |
+| `src/main.rs` | The `pintail-server` binary: `serve` loads the configuration, starts the listeners and handles SIGHUP (reload users, reopen the audit log) and shutdown signals; also the `healthcheck` and `hash-password` commands. |
+| `src/lib.rs` | `Server`: opens the databases, accepts Postgres clients (`serve`), checks logins, keeps the sessions, answers readiness and metrics (`readiness`, `render_metrics`), reloads users (`reload_users`) and shuts down gracefully (`shutdown`); `hash_password` makes a SCRAM salted password. |
+| `src/config.rs` | `Config`: the TOML configuration (listen address, `data_dir`, `[[databases]]`, `[[users]]`, `[tls]`, `[http]`, `[flight]`, `[backup]`, `[audit]`, `[oidc]`, `[log]`, `[limits]`, S3 settings and per-database tenants). |
+| `src/session.rs` | `Session`: one Postgres client's connection, the simple and extended query protocols on it (`Parser`, `Statement`), its cancel key, and statement logging. |
+| `src/compat.rs` | What Postgres clients query that the engine lacks: `setup` makes per-session TEMP macros for `pg_catalog` functions and tables, and `translate` rewrites statements and handles `SET` / `SHOW` of client settings. |
+| `src/encode.rs` | Types, rows and errors on the Postgres wire: `pg_type`, `fields`, `rows` (from typed vectors), `parameters`, and `error` with its SQLSTATE (`sqlstate`). |
+| `src/pgtypes.rs` | Values in Postgres text and binary formats: dates, times, timestamps, intervals, numerics and UUIDs (`Cell`, `numeric_text`). |
+| `src/tls.rs` | `acceptor`: a rustls acceptor from the `[tls]` certificate chain and key. |
 
-## Key types and APIs
+### Logins and limits
 
-- `Config` (`config.rs`): `Config::load(path)` reads and checks a TOML file.
-- `Server` (`lib.rs`): `Server::new(config) -> Arc<Server>` reads the TLS files and opens the audit file;
-  `serve(listener)` serves Postgres clients; `reload_users`, `reopen_audit`, `readiness`, `render_metrics`,
-  `session_count` and `shutdown(grace) -> Shutdown` (sessions closed, databases checkpointed, errors).
-- `flight::serve(server, listener)` and `http::serve(server, listener)` serve the other two listeners with the same
-  `Server`.
-- `hash_password(password) -> (salt, salted_password)`.
-- `Session` (`session.rs`): the per-client state; `Who` names a session in logs, the audit file and quota checks.
+| File | What it does |
+|---|---|
+| `src/oidc.rs` | Token logins (`[oidc]`): `Verifier` checks a JWT's asymmetric signature against the provider's JWKS, its issuer, audience and expiry, and takes the user name from a claim. |
+| `src/lockout.rs` | `Lockout`: refuses logins from a client address after too many failures in a time window, over both protocols. |
+| `src/quota.rs` | `Quota`: measures each database's size on a schedule (`measure_forever`) and refuses statements that could grow it past `max_database_size` with SQLSTATE `53100`. |
 
-## How it works
+### Arrow Flight SQL
 
-**Threads.** The network side is async (tokio); the engine is not. Each session owns one `pintail::Connection`,
-used only on blocking threads (`spawn_blocking`); the tokio task gets the results through a bounded channel, so a
-slow client makes the query wait instead of buffering. A query's rows stream to the client while it runs
-(`Connection::query_stream`). The engine keeps its own thread pool for each query.
+| File | What it does |
+|---|---|
+| `src/flight.rs` | The Flight SQL service (`[flight]`): handshake login with a bearer token, `FlightSession`s with idle timeout, queries and prepared statements streamed as Arrow record batches, catalog commands and ingest; `serve` runs it. |
+| `src/flight_service.rs` | `Service`: wraps the Flight SQL service to answer `GetSchema` and `PollFlightInfo` as well. |
+| `src/flight_session_options.rs` | The session actions `SetSessionOptions`, `GetSessionOptions` (current catalog and schema) and `CloseSession`, with their protobuf messages. |
+| `src/flight_catalog.rs` | Key and type metadata: `primary_keys`, `foreign_keys` (`GetImportedKeys`, `GetExportedKeys`, `GetCrossReference`) and `xdbc_type_info`. |
+| `src/flight_sql_info.rs` | `sql_info`: what `GetSqlInfo` answers about the server and its SQL, with keywords and functions read from the engine. |
 
-**Databases.** Each database is opened once, on first use, and shared by every session that uses it: from
-`[[databases]]` (local, or remote with the `[s3]` keys), `<data_dir>/<name>.db`, or in memory. As it opens, the
-server sets its limits as global settings (`max_execution_time`, `memory_limit`, `threads`) and, unless
-`external_access = true`, turns off `enable_external_access`, allows only a few session settings, and sets
-`lock_configuration`, so a client can neither reach the server's files nor lift a limit. `allow_remote_paths = false`
-disables the HTTP and S3 file systems for statements.
+### Operations
 
-**Postgres protocol.** pgwire runs the protocol. A user with a password logs in with SCRAM-SHA-256; a user without
-one logs in with a JWT, as a cleartext password or with SASL `OAUTHBEARER` (`[oidc] postgres_auth`). A simple query
-runs its statements one by one, streaming the last one's rows; the extended protocol prepares with
-`Connection::prepare` and binds parameters, text or binary. `compat.rs` makes the `pg_catalog` functions and tables
-`psql`, pgjdbc, SQLAlchemy and DBeaver query available, and answers their Postgres-only `SET` / `SHOW`. Common types
-go out as their Postgres types (booleans, integers, floats, text, bytea, date/time types, intervals, numerics, UUIDs);
-nested and other types go as `text`. A cancel request finds the session by its process id and key and interrupts its
-query through its `InterruptHandle`.
+| File | What it does |
+|---|---|
+| `src/http.rs` | The operations listener (`[http]`): `GET /healthz`, `GET /readyz` and `GET /metrics`. |
+| `src/metrics.rs` | `Metrics`: counters of sessions, queries and their outcomes and durations, rows and bytes, rendered for Prometheus. |
+| `src/audit.rs` | `AuditLog` (`[audit]`): a JSON-lines file of logins, refusals, session ends and each statement's SQL and outcome, reopened on SIGHUP. |
+| `src/backup.rs` | Scheduled backups (`[backup]`): `run_backups` copies each changed database with `COPY FROM DATABASE` into a timestamped file and keeps the newest `keep`. |
 
-**Arrow Flight SQL** (`[flight]`, on tonic with the `[tls]` certificate). The handshake takes Basic credentials (or a
-JWT) and returns a bearer token for the session. Query results are record batches converted from the typed vectors
-(`pintail::chunk_batch`), optionally compressed with `lz4` or `zstd`; ingest and parameters are read into typed
-vectors (`pintail::arrow_chunks`). Statements that return no rows run at `GetFlightInfo`; queries run when their
-ticket is read.
+### Configuration examples
 
-**Limits.** Semaphores cap sessions (`max_connections`, Postgres SQLSTATE `53300`) and running queries
-(`max_running_queries`, waiting up to `queue_timeout_ms`, then `53000`), server-wide and per `[tenants.<database>]`.
-A storage quota refuses writes with `53100` while a database is over it. Failed logins per client address are limited
-over both protocols.
+| File | What it does |
+|---|---|
+| `pintail-server.example.toml` | A commented example configuration: listen address, data folder, TLS, limits, the HTTP and Flight listeners, logging and users, with backups, the audit log, token logins and remote databases as commented-out sections. |
+| `docker/pintail-server.toml` | The configuration of the container image, listening on every address with databases in `/var/lib/pintail`. |
+| `docker/README.md` | How to build and run the container image. |
 
-**Operations.** Logs go to stderr as text or JSON (`[log]`), a line per statement without its SQL or values. The
-audit file has logins, statements with their SQL, session ends and user reloads. `/metrics` reports sessions,
-queries, durations, result rows and bytes, refusals, backups, remote I/O and per-database memory (`pintail_*`
-names). Shutdown stops new clients, waits `shutdown_grace_ms`, interrupts what is left, then checkpoints and closes
-every database.
+### Tests
 
-## Status and gaps
-
-From [`docs/PINTAIL_SERVER_DESIGN.md`](../../docs/PINTAIL_SERVER_DESIGN.md) §11. Phases 1 (Postgres protocol), 2
-(Flight SQL) and 3 (tokens, audit, quotas) are built and checked, and remote read-only databases are served
-(§9, [`docs/OBJECT_STORAGE_DESIGN.md`](../../docs/OBJECT_STORAGE_DESIGN.md)).
-
-Not done:
-- `memory_limit` is set per database but the engine does not enforce it, so the "50 concurrent clients within the
-  memory limit" criterion of phase 1, and the memory part of the tenant quotas, wait for the engine's memory
-  accounting (§7, §10 item 6).
-- No savepoints (the engine has none).
-- Only `[[users]]` is reloaded on SIGHUP; other configuration changes need a restart.
-- Queries over HTTP + JSON are not offered; the HTTP listener serves only health and metrics.
-- Replication, high availability, more than one writer process per file, and distributed queries are out of scope.
-
-## Testing
-
-```
-cargo test -p pintail-server
-```
-
-- Unit tests (47) in `src/`: configuration parsing and checks (`config.rs`), Postgres value formats (`pgtypes.rs`,
-  `encode.rs`), statement rewrites (`compat.rs`), JWT checks (`oidc.rs`), the lockout, quota, audit, metrics, backup,
-  SQL info, session options and key metadata.
-- [`tests/postgres_clients.rs`](tests/postgres_clients.rs) (45): `tokio-postgres` against an in-process server:
-  logins, simple and extended queries, binary types, streamed results and `max_rows`, cancel, the file sandbox, TLS,
-  timeouts, connection and query limits, health and metrics, shutdown and the binary's SIGTERM and SIGHUP, the
-  catalog queries of real clients ([`tests/catalog_queries.sql`](tests/catalog_queries.sql)), logs, backups, the
-  audit log, tenant and storage quotas, JWT and `OAUTHBEARER` logins, user reloads, lockout, a remote database.
-- [`tests/flight_sql.rs`](tests/flight_sql.rs) (29): arrow-flight's `FlightSqlServiceClient` against an in-process
-  server: queries and updates, logins and sessions, TLS, prepared statements, metadata, transactions, cancel, ingest,
-  compression, TPC-H matching the engine's own batches, audit, quotas, JWT logins and key rotation, lockout.
-- [`tests/real_provider.rs`](tests/real_provider.rs) (1, ignored): run by `tools/oidc_acceptance/run.sh`.
-
-The tests use the throwaway certificates in [`tests/tls/`](tests/tls/README.md) and, for the remote database,
-the S3 test server of `pintail-httpfs`.
-
-Acceptance scripts, not part of `cargo test` (they need release builds and outside tools):
-- [`tools/server_acceptance/run.sh`](../../tools/server_acceptance/run.sh) `<TPC-H db> <C++ baseline checkout> [memory_limit]`:
-  psql over TLS runs TPC-H Q1–Q22 byte for byte like the CLI, Ctrl-C cancels, 50 clients at once with their peak memory.
-- [`tools/flight_acceptance/run.sh`](../../tools/flight_acceptance/run.sh) `<python> [sf]`: the ADBC Flight SQL driver
-  and pyarrow.flight over TLS with zstd (needs `pyarrow` and `adbc-driver-flightsql`).
-- [`tools/oidc_acceptance/run.sh`](../../tools/oidc_acceptance/run.sh) `[keycloak image]`: token logins against
-  Keycloak in Docker, over psql and Flight SQL.
-
-## Notes for contributors
-
-- No `unsafe` here: the server is not on the project's list of crates that may have it.
-- Use only the `pintail` API. If the server needs something the API lacks, add it to `pintail` (or `pintail-main`)
-  first, as a general hook.
-- Never log SQL text, parameter values or error messages to stderr; they belong only in the audit file (SQL text,
-  never parameter values).
-- `cargo clippy --workspace --all-targets -- -D warnings` is the CI gate.
+| File | What it does |
+|---|---|
+| `tests/postgres_clients.rs` | A real Postgres driver (`tokio-postgres`) against an in-process server: login, the simple and extended query protocols, streamed results, cancel requests, the file sandbox, TLS and the limits. |
+| `tests/catalog_queries.sql` | The catalog queries `psql`, pgjdbc, SQLAlchemy and DBeaver send, one block each, which the Postgres tests run. |
+| `tests/flight_sql.rs` | A real Flight SQL client (`FlightSqlServiceClient`) against an in-process server: login, updates, streamed queries, errors, sessions, TLS and the metrics. |
+| `tests/real_provider.rs` | Flight SQL logins with tokens of a real OIDC provider (Keycloak), against a server `tools/oidc_acceptance/run.sh` started; ignored by a plain `cargo test`. |
+| `tests/tls/` | Test-only CA, certificate and key for `localhost`, used by the TLS tests. |

@@ -4,7 +4,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use pintail_common::{Error, ErrorKind, Result};
-use pintail_core::execution::file_system::FileReader;
+use pintail_extension::InputFile as FileReader;
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message)

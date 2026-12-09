@@ -21,6 +21,31 @@ use pintail_common::{Error, ErrorKind, Result};
 use pintail_parser::ast::{CopyInfo, FunctionExpr, InsertStatement, InsertValues, TableRef};
 use std::sync::Arc;
 
+thread_local! {
+    /// The session of the call of a user-defined function that this thread binds, for [`current_setting`].
+    static BINDING_SESSION: std::cell::RefCell<Option<Arc<super::SessionValues>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `ClientContext::TryGetCurrentSetting` from the bind of a user-defined function (a loaded extension reads its
+/// settings so): the value of setting `name` for the query being bound, or `None` outside such a bind.
+pub fn current_setting(name: &str) -> Option<Result<Value>> {
+    let session = BINDING_SESSION.with(|current| current.borrow().clone())?;
+    Some((session.setting)(name))
+}
+
+/// Runs `bind`, the bind of a user-defined function, with `session` the one [`current_setting`] reads.
+fn with_binding_session<T>(session: Option<Arc<super::SessionValues>>, bind: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<super::SessionValues>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDING_SESSION.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(BINDING_SESSION.with(|current| current.replace(session)));
+    bind()
+}
+
 /// `MapCastFunction`: `child` cast to `target` by the registered `cast`, which runs on the vectors of the rows.
 pub(crate) fn user_cast_expression(
     child: BoundExpr,
@@ -198,10 +223,10 @@ impl Binder<'_> {
                 }
             })
             .collect();
-        let executor = overload.function.bind(&ScalarUdfBindInput {
+        let executor = with_binding_session(self.session.clone(), || overload.function.bind(&ScalarUdfBindInput {
             arguments: &children,
             connection_id: self.connection_id(),
-        })?;
+        }))?;
         let parameters = children.iter().map(|c| c.return_type.clone()).collect();
         let mut scalar = ScalarFunction::new(set.name.clone(), parameters, return_type.clone(), unbound);
         scalar.bound = Some(Arc::new(move |arguments, result| executor.execute(arguments, result)));
@@ -488,10 +513,11 @@ impl Binder<'_> {
             setting: self.setting_lookup(),
             filters,
         };
-        if let Some(replacement) = overload.function.bind_replace(&input)? {
+        let replacement = with_binding_session(self.session.clone(), || overload.function.bind_replace(&input))?;
+        if let Some(replacement) = replacement {
             return self.bind_table_replacement(table_ref, name, replacement);
         }
-        let binding = overload.function.bind(input)?;
+        let binding = with_binding_session(self.session.clone(), || overload.function.bind(input))?;
         if binding.types.is_empty() {
             return Err(binder_error(format!(
                 "Table function \"{name}\" did not return any columns"
@@ -611,12 +637,12 @@ impl Binder<'_> {
         let bound = self.bind_select_statement(&select)?;
         let names = super::copy::unique_names(&bound.names);
         let options = self.user_copy_options(info)?;
-        let copy = copy_to.bind(CopyToBindInput {
+        let copy = with_binding_session(self.session.clone(), || copy_to.bind(CopyToBindInput {
             names: names.clone(),
             types: bound.types.clone(),
             options,
             connection_id: self.connection_id(),
-        })?;
+        }))?;
         let plan = LogicalOperator::new(
             LogicalOperatorKind::UserCopyTo {
                 names,
@@ -716,7 +742,7 @@ impl Binder<'_> {
             };
             named_parameters.push((parameter.clone(), value));
         }
-        let binding = overload.function.bind(TableUdfBindInput {
+        let binding = with_binding_session(self.session.clone(), || overload.function.bind(TableUdfBindInput {
             parameters: vec![Value::varchar(path)],
             named_parameters,
             connection_id: self.connection_id(),
@@ -724,7 +750,7 @@ impl Binder<'_> {
             expected_types: types.clone(),
             setting: self.setting_lookup(),
             filters: Vec::new(),
-        })?;
+        }))?;
         // `FindCopySource`: the stand-in rows give way to the function's scan
         fn replace(
             op: &mut LogicalOperator,

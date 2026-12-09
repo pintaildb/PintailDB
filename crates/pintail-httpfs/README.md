@@ -1,185 +1,92 @@
 # pintail-httpfs
 
-`pintail-httpfs` holds the remote file systems of PintailDB: `HttpFileSystem` reads `http://` and `https://`
-files, and `S3FileSystem` reads and writes `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://` objects. It is
-a port of the C++ baseline's httpfs extension, which lives in its own repository (cloned to `../cpp-baseline-httpfs`
-at the commit `cpp-baseline/.github/config/extensions/httpfs.cmake` pins). It also holds the HTTP client the other
-remote crates share. It sits low in the stack: it depends only on `pintail-common` (the `FileSystem`,
-`FileHandle` and `FileOpener` traits, the metadata and download caches) and on external crates for HTTP and TLS.
-[`pintail-main`](../pintail-main/README.md) registers its two file systems in every new database, behind the
-default cargo feature `httpfs`. [`pintail-azure`](../pintail-azure/README.md) and
-[`pintail-aws`](../pintail-aws/README.md) use its HTTP client, and `pintail-aws` its SigV4 date stamps. The design is
-§4.2 of [`docs/OBJECT_STORAGE_DESIGN.md`](../../docs/OBJECT_STORAGE_DESIGN.md).
+The remote file systems of PintailDB and the HTTP client behind them. `HttpFileSystem` reads `http://` and
+`https://` files; `S3FileSystem` reads and writes `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://` and `r2://`
+objects, and those of the schemes `s3_url_scheme_aliases` names, as plain S3. With them every reader takes a URL (`SELECT * FROM 'https://.../t.parquet'`, `read_csv('s3://...')`, globs
+over a bucket), `COPY ... TO 's3://...'` uploads, and `ATTACH 's3://...'` opens a database file read-only. The crate
+also defines the `http_*`, `s3_*` and related settings (`SETTINGS`) and reads credentials from `s3`, `r2`, `gcs` and
+`aws` secrets. `pintail-main` registers both file systems in every new database; `pintail-aws` and `pintail-azure`
+send their requests through this crate's client. It depends only on `pintail-common`, whose `FileSystem`,
+`FileHandle` and `FileOpener` traits it implements.
 
-## At a glance
+## How a read goes
 
-| | |
+```
+URL ──► file system by scheme (HttpFileSystem / S3FileSystem)
+          │  open: metadata cache hit, or HEAD (a ranged GET where HEAD is refused)
+          │        → size, ETag, last-modified; S3: the request signed (SigV4 or GCS bearer token)
+          ▼
+        FileHandle::read_at(offset, len)
+          │  one GET with Range: bytes=a-b, If-Match the ETag the open saw
+          ▼
+        client::request ──► idle connection to that host, or a new one (TCP / TLS / proxy)
+                        ──► retry on connect errors and retryable statuses, with backoff
+                        ──► follow redirects
+```
+
+The engine's threads are not async. A request is handed to a small tokio runtime the client owns, and the calling
+thread waits for the answer, so a file system can be used from any thread.
+
+## Design
+
+**Reads are positional range requests.** A handle keeps what its open learned (size, ETag, last-modified) and
+turns each `read_at` into one `Range` GET. It keeps no read buffer of its own: read-ahead and block caching are done
+by the callers in `pintail-core` (the Parquet prefetcher and the external file cache), which know which ranges a scan
+will want. Two cases fall back to whole files: a server that answers a range with `200` and the full body has that
+body kept and served from memory afterwards, and `force_download` (or a file under `force_download_threshold`, or
+one with no size) downloads the file in one GET, shared by the handles of one query.
+
+**A file does not change under a query.** Every read sends the ETag its open saw (`If-Match` where the ETag is
+strong) and checks the answer's, so a file replaced mid-query is an error rather than a mix of two versions
+(`unsafe_disable_etag_checks` turns this off). S3 handles can also pin the object version (`s3_version_id_pinning`),
+and GCS reads check the generation (`s3/version.rs`). What an open or a listing learns goes into the opener's
+metadata cache, so the next open of the same path, or of a file a glob just listed, sends no HEAD.
+
+**One client, shared connections, bounded retries.** `client.rs` keeps idle connections per origin and proxy and
+reuses them (`http_keep_alive`). An idempotent request that fails to connect, or gets 408, 418, 429 or a 5xx other
+than 501, 505 and 511 (or S3's `RequestTimeout` 400), is sent again up to `http_retries` times, waiting
+`http_retry_wait_ms × http_retry_backoff^attempt` (capped at a minute). POST is never retried. Requests go through
+`http_proxy` where one is set: plain HTTP in absolute form, HTTPS through `CONNECT`, with Basic authentication when
+a user name is given. TLS uses the Mozilla roots or `ca_cert_file`. Each attempt can be written to the `HTTP` log
+with secrets redacted (`log.rs`).
+
+**S3 requests are signed per path.** `s3/auth.rs` picks the best secret for the path (or the `s3_*` settings, or
+the `AWS_*` environment) and signs with AWS Signature Version 4, or a bearer token for GCS. `s3/endpoint.rs`
+normalizes the endpoint once so routing and signing agree, and `s3/url.rs` builds virtual-hosted URLs
+(`bucket.host/key`) by default, or path-style (`host/bucket/key`) with `s3_url_style = 'path'` or for a dotted bucket
+over TLS. A 301 or 400 naming another region is sent once more to that region; a 401 or 403 refreshes a secret that
+can refresh (`httpfs_enable_credential_refresh`) and tries again.
+
+**Writes are uploads.** An S3 file opened for writing (`s3/upload.rs`) fills a buffered part; the first full part
+starts a multipart upload, and closing the file sends the last part and completes it, or sends the whole object in
+one PUT if no part ever filled. Part sizes grow in tiers so that `s3_uploader_max_filesize` fits in
+`s3_uploader_max_parts_per_file` parts. Several threads can write at once, each sending its own parts. A failed or
+dropped upload is aborted, so no parts are left behind.
+
+## Where to add things
+
+| To add | Start in |
 |---|---|
-| Lines of Rust | 6,494 (`find src -name '*.rs' \| xargs cat \| wc -l`), with the unit tests and the test server |
-| Entry points | `HttpFileSystem`, `S3FileSystem` (both `impl FileSystem`), `SETTINGS` (the extension's settings), `client::request` / `request_with_body`, `s3::auth::AuthParams::resolve` |
-| C++ ported | the httpfs extension: `src/http/httpfs.cpp`, `http_request.cpp`, `http_settings.cpp`, `httpfs_httplib_client.cpp`, the S3 file system, `create_secret_functions.cpp` (in `pintail-main`); `cpp-baseline/src/main/http/http_util.cpp` (retries) and `cpp-baseline/src/common/enums/http_status_code.cpp` |
-| Cargo feature | `test-server`: the test HTTP and S3 server, for this crate's tests and for `crates/pintail/tests` |
+| a setting | `SETTINGS` in `src/lib.rs`, read in `HttpFileSystem::params` or `s3/auth.rs` |
+| a client behaviour (header, timeout, TLS option) | `HttpParams` and `request_with_retries` in `src/client.rs` |
+| an object store that speaks the S3 API | `SCHEMES` and `Provider` in `src/s3/auth.rs`, its URL rules in `src/s3/url.rs` |
+| a test against a server | `src/test_server.rs` (feature `test-server`), which other crates' tests use too |
 
-## Using it
+## Files
 
-The file systems are built in: no `INSTALL` or `LOAD` is needed to read a URL. `LOAD httpfs` and `INSTALL httpfs`
-succeed; `LOAD httpfs`, or the first `SET`/`RESET` of one of its settings, adds the settings, as the C++ baseline
-autoloads the extension there.
+Every source file, with what it holds.
 
-```sql
-SELECT count(*) FROM 'https://example.com/data/t.parquet';
-SELECT * FROM read_csv('https://example.com/t.csv');
-SET http_retries = 5;
-SET extra_http_headers = MAP {'X-Trace': 'abc'};
-CREATE SECRET h (TYPE http, EXTRA_HTTP_HEADERS MAP {'Authorization': 'Bearer ...'}, SCOPE 'https://example.com');
-```
-
-S3 and S3-compatible stores take their credentials from the best secret of type `s3`, `r2`, `gcs` or `aws` for the
-path (longest scope wins), then the `s3_*` settings, then the environment (`AWS_ACCESS_KEY_ID`,
-`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, `PINTAILDB_S3_ENDPOINT`,
-`PINTAILDB_S3_USE_SSL`, `PINTAILDB_S3_KMS_KEY_ID`, `PINTAILDB_S3_REQUESTER_PAYS`). Without keys, requests go
-unsigned.
-
-```sql
-CREATE SECRET s (TYPE s3, KEY_ID 'AKIA...', SECRET '...', REGION 'eu-west-1');
-SELECT sum(amount) FROM 's3://bucket/sales/**/*.parquet';
-COPY (SELECT * FROM t) TO 's3://bucket/out/t.parquet';
-COPY t TO 's3://bucket/out' (FORMAT parquet, PARTITION_BY (year), OVERWRITE);
-ATTACH 's3://bucket/db/sales.db' AS remote;             -- read-only
-CREATE SECRET m (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT 'localhost:9000', URL_STYLE 'path', USE_SSL false);
-CREATE SECRET r (TYPE r2, KEY_ID 'k', SECRET 's', ACCOUNT_ID 'my-account');
-```
-
-The secret options of the `config` provider (in `pintail-main`'s `secret/s3_secrets.rs`) are `KEY_ID`, `SECRET`,
-`REGION`, `SESSION_TOKEN`, `ENDPOINT`, `URL_STYLE`, `USE_SSL`, `VERIFY_SSL`, `KMS_KEY_ID`, `URL_COMPATIBILITY_MODE`,
-`REQUESTER_PAYS` and `EXTRA_HTTP_HEADERS`, plus `ACCOUNT_ID` for `r2` and `BEARER_TOKEN` and `USER_PROJECT` for
-`gcs`. The `credential_chain` provider comes from [`pintail-aws`](../pintail-aws/README.md).
-
-Settings (`SETTINGS` in `src/lib.rs`, in the C++ registration order):
-
-| Settings | What they do |
+| File | What it does |
 |---|---|
-| `http_timeout`, `http_retries`, `http_retry_wait_ms`, `http_retry_backoff`, `http_keep_alive` | the client: timeout per attempt (seconds), retries, wait and backoff, connection reuse |
-| `extra_http_headers` | a `MAP(VARCHAR, VARCHAR)` of headers for every request; a secret's map is merged over it |
-| `force_download`, `force_download_threshold`, `auto_fallback_to_full_download` | download a file whole with one GET (always, or below a size) |
-| `allow_asterisks_in_http_paths` | allow `*` in an HTTP URL |
-| `enable_curl_server_cert_verification`, `ca_cert_file` | certificate checks (a secret's `VERIFY_SSL` overrides the first); `ca_cert_file` replaces the built-in roots |
-| `enable_server_cert_verification` | registered; the C++ httplib client's setting, which this client does not read |
-| `unsafe_disable_etag_checks` | turn off the check that a file did not change since it was opened |
-| `httpfs_enable_credential_refresh` | refresh a `credential_chain` secret when S3 answers 401 or 403 |
-| `s3_region`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_endpoint`, `s3_url_style`, `s3_use_ssl`, `s3_use_global_endpoint`, `s3_kms_key_id`, `s3_url_compatibility_mode`, `s3_requester_pays`, `gcs_user_project` | S3 credentials and addressing, used where no secret matches |
-| `s3_uploader_max_filesize`, `s3_uploader_max_parts_per_file` | the part sizes of multipart uploads |
-
-`enable_http_metadata_cache` (a core setting) keeps what a HEAD learned across queries. `disabled_filesystems =
-'HTTPFileSystem'` (or `'S3FileSystem'`) turns a file system off.
-
-## Layout
-
-| File | What it holds |
-|---|---|
-| [`src/lib.rs`](src/lib.rs) | `Setting`, `SETTINGS`; `HttpFileSystem`, its parameters from settings and secrets (`params`, `params_for`), open (HEAD, ranged-GET fallback, the metadata cache, whole downloads), `HttpFile` and its range reads with the ETag check; the unit tests |
-| [`src/client.rs`](src/client.rs) | the HTTP client: `HttpParams`, `Method`, `Response`, `RequestError`, `request` / `request_with_body`; hyper over TCP or `tokio-rustls`, the connection pool, redirects, retries |
-| [`src/status.rs`](src/status.rs) | `status_message`: the C++ baseline's names of HTTP statuses, for its error texts |
-| [`src/s3/mod.rs`](src/s3/mod.rs) | `S3FileSystem`: open, range reads, globs over `ListObjectsV2`, region redirects, writes, `remove_file`, `remove_files` (bulk delete), credential refresh |
-| [`src/s3/auth.rs`](src/s3/auth.rs) | `Provider`, `SCHEMES`, `SECRET_TYPES`, `AuthParams` (`S3AuthResolver`: secret, settings, environment), SigV4 signing (`create_headers`), checks of configured headers |
-| [`src/s3/endpoint.rs`](src/s3/endpoint.rs) | `Endpoint` (`NormalizedS3Endpoint`): `host`, `host:port`, `http(s)://host/base`, `[ipv6]:port` |
-| [`src/s3/url.rs`](src/s3/url.rs) | `ParsedUrl` (`S3Url::Parse`): bucket, key, path or virtual-host addressing; URL encoding |
-| [`src/s3/upload.rs`](src/s3/upload.rs) | `Upload` (`S3UploadSession`), `Config`, `Policy`: one PUT or a multipart upload, part sizes, abort |
-| [`src/s3/xml.rs`](src/s3/xml.rs) | a small XML reader: S3 `<Error>`, `ListBucketResult`, upload and bulk-delete answers; the request bodies of `CompleteMultipartUpload` and `Delete` |
-| [`src/test_server.rs`](src/test_server.rs) | `TestServer` (feature `test-server`): HTTP and a path-style S3 that checks SigV4, over plain TCP or TLS (`TEST_CA_PEM`) |
-
-## Key types and APIs
-
-- `HttpFileSystem` and `S3FileSystem`: unit structs implementing `pintail_common::file_system::FileSystem`. They
-  read the statement's settings, secrets and caches through the `FileOpener` passed to each call.
-- `client::HttpParams`: timeout, retries, keep-alive, certificate checks, `ca_cert_file`, extra headers, and the
-  database's `RemoteStats` counters (`Stats`). `HttpFileSystem::params_for(path, opener, types)` builds it from the
-  settings and the best secret of `types`.
-- `client::request(method, url, headers, params)` and `request_with_body`: one request with the client's retries,
-  returning a `Response` (status, headers, body) or a `RequestError`.
-- `s3::auth::AuthParams::resolve(path, opener)`: provider, region, keys or bearer token, endpoint, URL style;
-  `create_headers(&params, &Request)` signs a request.
-- `s3::upload::Upload`: shared state behind a lock, so several threads can write one file at their own offsets.
-
-## How it works
-
-**The client.** Engine threads are not async. The client keeps its own tokio runtime of two worker threads; a
-request is sent there and the calling thread waits for the answer, which also works from inside another runtime
-(the server's). It speaks HTTP/1.1 through hyper, over TLS with `tokio-rustls` (the Mozilla roots compiled in, or
-those of `ca_cert_file`, or no check when verification is off). Idle connections are kept per origin and per trust
-settings. It follows up to 10 redirects and retries failed connections and the statuses the C++ baseline retries
-(408, 418, 429, and 5xx except 501, 505 and 511), plus S3's `RequestTimeout`, waiting `http_retry_wait_ms` times
-`http_retry_backoff` to the power of the attempt. A POST is not retried.
-
-**HTTP files.** An open sends HEAD for the size, ETag and last-modified time (a ranged GET of the first bytes where
-HEAD is refused) unless the opener's metadata cache has them; the cache is the statement's, or the database's with
-`enable_http_metadata_cache`, and follows the C++ freshness rules (`Cache-Control`, `Expires`, `Age`). Reads are
-range GETs with `If-Match` on a strong ETag; a 412 or a different ETag is the C++ "file changed" error. A server that
-answers a range with the whole file has it kept in memory. With `force_download`, or below
-`force_download_threshold`, the file is fetched with one GET, shared by the handles of one statement through the
-download cache. HTTP files cannot be written.
-
-**S3.** `AuthParams` picks the provider by scheme and resolves credentials and the endpoint: AWS's regional endpoint
-unless one is given, `storage.googleapis.com` and path style for GCS, an account endpoint for R2. Requests are signed
-with SigV4 (on `ring`), with a GCS bearer token, or not at all. A 301 or 400 that names another region is sent once
-more there. A glob lists the bucket from the prefix before the first wildcard, page by page, matches keys a segment
-at a time (`**` spans segments) and puts each listed object in the metadata cache, so opening it sends no HEAD.
-Writes fill parts: a file that never fills one goes up in one PUT on close; otherwise a multipart upload starts with
-the first full part, parts go up from the writing threads at once, closing completes it, and a failure or a dropped,
-unclosed file aborts it. Part sizes start at 5 MiB and double over eleven tiers so that `s3_uploader_max_filesize`
-fits in `s3_uploader_max_parts_per_file` parts; R2 parts are 8 MiB or more. `remove_files` groups keys by bucket and
-credentials and sends `POST ?delete` with up to 1000 keys (700 for R2). When S3 answers 401 or 403 and the secret
-has a refresher (a `credential_chain` secret), the secret is rebuilt once and the request retried.
-
-Errors copy the C++ baseline's texts, for example `HTTP HEAD error on '...' (HTTP 404 Not Found)` or `HTTP GET error
-reading 's3://...' (HTTP 403 Forbidden)` with S3's code and message.
-
-## Status and gaps
-
-From [`docs/OBJECT_STORAGE_DESIGN.md`](../../docs/OBJECT_STORAGE_DESIGN.md) §6 and the module comments. Not done:
-
-- HTTP proxies (`http_proxy` and its secret options) and HTTP logging.
-- Object versions (`s3_version_id_pinning`, GCS generations), SSE-C keys, URL parameters
-  (`s3_enable_deprecated_url_parameters`), `s3_url_scheme_aliases`.
-- A glob lists flat, one request at a time; not the C++ per-directory strategy or `s3_list_concurrency`.
-- A read answered with 200 instead of a range keeps the file for its own handle only, not in the statement's
-  downloads; a whole download's copy is not checked against the ETag.
-- `ca_cert_file` is read directly, not through the database's file system (`allowed_paths` does not apply), and
-  with no `ca_cert_file` the roots are the compiled-in Mozilla set, not the system bundle.
-- The client sends its own `User-Agent`. The `config` provider refuses `REFRESH`.
-- `RemoveFiles` does not split by credential-refresh identity, as the C++ one does.
-
-## Testing
-
-Unit tests (32) run with:
-
-```
-cargo test -p pintail-httpfs --lib -j 2
-```
-
-- `src/lib.rs` (14): HEAD and range reads, the HEAD fallback, servers that ignore ranges, retries, closed ports,
-  `allow_asterisks_in_http_paths`, the metadata cache and its freshness rules, the ETag checks, whole downloads,
-  extra headers, certificate checks with `TEST_CA_PEM`.
-- `src/client.rs` (3): retryable statuses, S3's `RequestTimeout`, URL parsing.
-- `src/s3/` (15): SigV4 against the C++ test vector, configured headers, unsigned and bearer requests, regional
-  endpoints, endpoint normalization, URL styles and encoding, segment matching, XML errors and listings, upload
-  part sizes and the upload protocol, bulk-delete bodies, `Content-MD5`.
-
-SQL-level tests are in `crates/pintail`, against `pintail_httpfs::test_server` (no network):
-
-```
-cargo test -p pintail --test httpfs -j 2
-cargo test -p pintail --test s3 -j 2
-```
-
-- [`../pintail/tests/httpfs.rs`](../pintail/tests/httpfs.rs): Parquet, CSV and JSON over HTTP, errors, retries,
-  `disabled_filesystems`, autoloading by a setting, certificate checks through settings and secrets, and
-  `extra_http_headers` on HTTP and signed on S3.
-- [`../pintail/tests/s3.rs`](../pintail/tests/s3.rs): signed reads with secrets and settings, globs over paged
-  listings, region correction, uploads (one PUT, multipart, partitioned, OVERWRITE, failures), parts from several
-  threads, ATTACH of remote database files, `read_text`/`read_blob`, retries, the metadata cache, changed files,
-  block prefetch, and `force_download`.
-
-[`tools/s3_acceptance/run.sh`](../../tools/s3_acceptance/run.sh) runs the same paths against MinIO and the C++
-baseline's shell: Parquet and globs from `s3://`, ATTACH of a C++-written database, a multipart COPY read back by
-C++, and `pintail-server` serving a remote database. It needs a MinIO binary or a local image; see its header.
+| `src/lib.rs` | `SETTINGS`, `DATABASE_SETTINGS` and `HttpFileSystem`: opens a URL with HEAD (or a ranged GET), uses the metadata and download caches, reads with range GETs and an ETag check (`HttpFile`, `ReadCheck`); `params` / `params_for` build `HttpParams` from settings and secrets |
+| `src/client.rs` | the HTTP client: `HttpParams`, `Proxy`, `Method`, `Response`, `RequestError`, `request` / `request_with_body` over hyper and `tokio-rustls`, with connection reuse, redirects, retries and the proxy |
+| `src/log.rs` | `Attempt`, `message`, `log_url`: the `HTTP` log entry of each request attempt, with headers and query strings redacted |
+| `src/status.rs` | `status_message`: the name of each HTTP status code, for error messages |
+| `src/s3/mod.rs` | `S3FileSystem`: signed opens and range reads, globs over `ListObjectsV2`, region redirects, uploads, `remove_file` and bulk `remove_files`, credential refresh on 401/403 |
+| `src/s3/auth.rs` | `Provider`, `SCHEMES`, `SECRET_TYPES`, `UrlStyle`, `AuthParams::resolve`: credentials and endpoint from secret, settings or environment; `create_headers` signs with SigV4 or a GCS bearer token |
+| `src/s3/endpoint.rs` | `Endpoint::parse`: normalizes `s3_endpoint` / `ENDPOINT` values: a host name (with an optional port), a URL with a base path, or a bracketed IPv6 address |
+| `src/s3/url.rs` | `ParsedUrl`: bucket, key and request URL in path or virtual-hosted style; `encode` / `decode` and URL query parameters |
+| `src/s3/upload.rs` | `Upload`, `Config`, `Policy`: writes an object as one PUT or a multipart upload, chooses part sizes, aborts on failure |
+| `src/s3/version.rs` | object versions: pins S3 `versionId` with `s3_version_id_pinning` and checks GCS generations on every read |
+| `src/s3/xml.rs` | `parse_error`, `parse_listing`, `parse_upload_response`, `parse_delete_objects`; builds the `CompleteMultipartUpload` and `Delete` bodies |
+| `src/test_server.rs` | `TestServer` and `TestProxy` (feature `test-server`): an in-memory HTTP and path-style S3 server that checks SigV4, over TCP or TLS (`TEST_CA_PEM`), and an HTTP proxy |

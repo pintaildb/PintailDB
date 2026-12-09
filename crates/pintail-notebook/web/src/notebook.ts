@@ -1,6 +1,6 @@
 // The notebook in the page: its cells, and small helpers around them.
 
-import type { CellKind, CellView, InputSpec, NotebookCell, NotebookFile, Param } from './api.svelte';
+import type { CellKind, CellView, InputSpec, NotebookCell, NotebookFile, Param, SavedOutput } from './api.svelte';
 import type { Aggregate, ChartKind, Stack } from './chart';
 
 export function newId(): string {
@@ -14,21 +14,42 @@ export function newCell(kind: CellKind = 'sql', source = ''): NotebookCell {
 }
 
 /** The notebook as its file holds it. `database` is the one it was saved with, which a save keeps; null records the
- * database open now (a new notebook, or one moved to this database). */
-export function toFile(cells: NotebookCell[], database: string | null = null): NotebookFile {
+ * database open now (a new notebook, or one moved to this database). `outputs`, when the notebook keeps results: each
+ * SQL cell's result, by cell id. */
+export function toFile(cells: NotebookCell[], database: string | null = null, outputs: Record<string, SavedOutput | null> | null = null): NotebookFile {
   return {
     format: 'pintail-notebook/1',
     database,
+    ...(outputs ? { results: true } : {}),
     cells: cells.map(({ id, kind, source, collapsed, view, name, input, args }) => {
+      const kept = kind === 'sql' && outputs?.[id] ? { output: outputs[id]! } : {};
       // only what is folded, and nothing when nothing is
       const folded = { ...(collapsed?.source ? { source: true } : {}), ...(collapsed?.output ? { output: true } : {}) };
       const shown = kind === 'sql' ? cleanView(view) : null;
       const named = (kind === 'sql' || kind === 'input') && name && cellName(name) === null ? { name } : {};
       const spec = kind === 'input' ? { input: cleanInput(input) } : {};
       const given = kind === 'run' && args && Object.keys(args).length ? { args: { ...args } } : {};
-      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec, ...given };
+      return { id, kind, source, ...(Object.keys(folded).length ? { collapsed: folded } : {}), ...(shown ? { view: shown } : {}), ...named, ...spec, ...given, ...kept };
     }),
   };
+}
+
+/** The most rows of a result the file keeps, and the most bytes of one (fewer rows when they are wider), and of all. */
+export const SAVED_ROWS = 1000;
+export const SAVED_BYTES = 512 * 1024;
+export const SAVED_TOTAL_BYTES = 8 * 1024 * 1024;
+
+/** Bytes as base64, and back. */
+export function toBase64(bytes: Uint8Array): string {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+export function fromBase64(text: string): Uint8Array {
+  const raw = atob(text);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
 }
 
 /** Why `name` can't name a cell (null when it can): a plain SQL name, as the server takes. */

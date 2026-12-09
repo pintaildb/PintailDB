@@ -8,12 +8,14 @@ license.workspace = true
 publish = false
 
 [features]
-default = []
+default = ["linked-excel"]
+# excel linked into the engine; without it, PINTAIL_EXTENSION_DIR can name where excel.pintail_extension is
+linked-excel = ["pintail/linked-excel"]
 # Link the C++ baseline reference engine (compiles the C++ baseline from source on first build).
 reference = ["dep:libduckdb-sys"]
 
 [dependencies]
-pintail.workspace = true
+pintail = { path = "../../crates/pintail", default-features = false }
 clap.workspace = true
 md-5.workspace = true
 regex.workspace = true

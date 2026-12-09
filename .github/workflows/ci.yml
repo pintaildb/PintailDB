@@ -123,6 +123,10 @@ jobs:
           sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true
       - name: Parse and transform the corpus (parse rate >= 99.9%, every transformed SELECT round trips)
         run: cargo run --release -q -p pintail-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
+      - name: Run the user manual's examples (docs/manual; tools/doccheck.py)
+        run: |
+          cargo build --release -p pintail-cli
+          python3 tools/doccheck.py --pintail target/release/pintail
       - uses: actions/upload-artifact@v4
         with:
           name: sqllogictest-status

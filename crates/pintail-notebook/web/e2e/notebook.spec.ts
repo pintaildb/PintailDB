@@ -238,10 +238,27 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   await page.getByRole('button', { name: 'Theme: Light' }).click();
   await page.getByRole('menuitemradio', { name: 'Dark' }).click();
   await expect(html).toHaveCSS('color-scheme', 'dark');
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(11, 12, 12)');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
   // the choice stays over a reload
   await page.reload();
   await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();
+
+  // the colour set, beside the side: Pintail at first, then Paper and Slate, each kept over a reload
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await expect(page.getByRole('menuitemradio', { name: 'Pintail' })).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('menuitemradio', { name: 'Paper' }).click();
+  await expect(html).toHaveAttribute('data-palette', 'paper');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(30, 29, 26)');
+  await page.reload();
+  await expect(html).toHaveAttribute('data-palette', 'paper');
+  await expect(html).toHaveCSS('color-scheme', 'dark');
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await page.getByRole('menuitemradio', { name: 'Slate' }).click();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(18, 26, 43)');
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await page.getByRole('menuitemradio', { name: 'Pintail' }).click();
+  await expect(html).not.toHaveAttribute('data-palette', /./);
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
 });
 
 test('a Markdown cell is edited and shown, and its HTML never runs', async ({ page }) => {
@@ -1560,4 +1577,47 @@ test('a result the page has not all of filters and sorts on the server, all its 
   await runIn(first, 'SELECT range AS i FROM range(50)');
   await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('4');
   await expect(first.locator('.more[role=status]')).toContainText('of the 50 rows have “4”');
+});
+
+test('a notebook that saves its results opens with them shown, until a cell runs again', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-kept');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-kept.pnb');
+  await runIn(cell(page, 0), "SELECT range AS n, 'v' || range AS s FROM range(1500)");
+  await expect(meta(cell(page, 0))).toContainText('1,500 rows');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await runIn(cell(page, 1), 'SELECT nope');
+  await expect(meta(cell(page, 1))).toContainText('Error');
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-kept.pnb`;
+  const file = JSON.parse(readFileSync(path, 'utf8'));
+  expect(file.results).toBe(true);
+  expect(file.cells[0].output.rows).toBe(1500);
+  expect(file.cells[0].output.done).toBe(true);
+  expect(typeof file.cells[0].output.arrow).toBe('string');
+  expect(file.cells[1].output.error.message).toContain('nope');
+
+  // opened again: the rows kept (the first 1,000), and the error, without running anything
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-kept.pnb');
+  await expect(meta(cell(page, 0))).toContainText('saved');
+  await expect(meta(cell(page, 0))).toContainText('the first 1,000 of 1,500 rows');
+  await expect(cell(page, 0).locator('.row .td').first()).toHaveText('0');
+  await expect(meta(cell(page, 1))).toContainText('saved');
+  // run: the rows now, no longer the kept ones
+  await cell(page, 0).getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(cell(page, 0))).not.toContainText('saved');
+  await expect(meta(cell(page, 0))).toContainText('1,500 rows');
+
+  // turned off: the file keeps none
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const plain = JSON.parse(readFileSync(path, 'utf8'));
+  expect(plain.results).toBeUndefined();
+  expect(plain.cells[0].output).toBeUndefined();
 });
