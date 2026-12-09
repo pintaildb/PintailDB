@@ -314,3 +314,62 @@ fn short_strings_from_their_words_match_their_bytes() {
         }
     }
 }
+
+#[test]
+fn strings_equal_to_a_constant_as_their_bytes_are() {
+    let strings: Vec<Option<&[u8]>> = vec![
+        Some(b""),
+        Some(b"1"),
+        Some(b"1-URGENT"),
+        Some(b"1-URGENTX"),
+        Some(b"2-HIGH"),
+        None,
+        Some(b"twelve bytes"),
+        Some(b"twelve byte!"),
+        Some(b"thirteen byte"),
+        Some(b"thirteen bytf"),
+        Some(b"a string longer than any inlined one"),
+        Some(b"a string longer than any inlined two"),
+    ];
+    let count = strings.len();
+    let mut input = Vector::new(LogicalType::VARCHAR, count);
+    for (i, string) in strings.iter().enumerate() {
+        match string {
+            Some(bytes) => input.set_str(i, bytes),
+            None => input.set_null(i, true),
+        }
+    }
+    let constants: [&[u8]; 6] = [
+        b"",
+        b"1-URGENT",
+        b"twelve bytes",
+        b"thirteen byte",
+        b"a string longer than any inlined one",
+        b"absent and longer than twelve",
+    ];
+    for constant in constants {
+        for equal in [true, false] {
+            let mut got = Vector::new(LogicalType::BOOLEAN, count);
+            equals_str(&input, constant, &mut got, count, equal);
+            for (row, string) in strings.iter().enumerate() {
+                assert_eq!(got.is_valid(row), string.is_some(), "row {row}");
+                if let Some(bytes) = string {
+                    assert_eq!(
+                        got.data::<bool>()[row],
+                        (*bytes == constant) == equal,
+                        "row {row} {constant:?}"
+                    );
+                }
+            }
+        }
+    }
+    // through a selection: the rows backwards
+    let mut reversed = input.clone();
+    reversed.slice(&SelectionVector::from_vec((0..count as u32).rev().collect()), count);
+    let mut got = Vector::new(LogicalType::BOOLEAN, count);
+    equals_str(&reversed, b"1-URGENT", &mut got, count, true);
+    let hits: Vec<usize> = (0..count)
+        .filter(|&row| got.is_valid(row) && got.data::<bool>()[row])
+        .collect();
+    assert_eq!(hits, vec![count - 1 - 2]);
+}

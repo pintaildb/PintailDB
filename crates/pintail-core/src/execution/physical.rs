@@ -156,6 +156,17 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
         false
     }
 
+    /// `PipelineSourceConsumption::MAY_STOP_EARLY`: whether it can stop wanting input before its source is done.
+    fn may_stop_early(&self) -> bool {
+        false
+    }
+
+    /// `CachingPhysicalOperator`: whether its pipeline holds back its small chunks of output and passes them on
+    /// together, so that the operators above it don't run on a few rows at a time.
+    fn caches_output(&self) -> bool {
+        false
+    }
+
     // Sink interface
     fn is_sink(&self) -> bool {
         false
@@ -2584,6 +2595,10 @@ pub struct PhysicalFilter {
 }
 
 impl PhysicalOperator for PhysicalFilter {
+    fn caches_output(&self) -> bool {
+        true
+    }
+
     fn external_input(&self) -> ExternalInput {
         ExternalInput::Pipelined
     }
@@ -4115,6 +4130,10 @@ pub struct PhysicalLimit {
 }
 
 impl PhysicalOperator for PhysicalLimit {
+    fn may_stop_early(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "LIMIT"
     }
@@ -5491,8 +5510,11 @@ impl PhysicalOperator for PhysicalAggregate {
             .expect("aggregate local state");
         // a state that never spilled waits for the others, to be put together by partition
         if self.partitioned_merge() && local.len() == 1 && !local[0].full {
-            // its groups go to their partitions here, on its thread
+            // its groups go to their partitions here, on its thread; its table gets no more of them, so its rows,
+            // entries and lists go now rather than wait, emptied, for the end of the query (the strings stay with the
+            // values in the partitions)
             self.flush_table(&mut local[0])?;
+            local[0].table = None;
             self.locals.lock().push(local.remove(0));
             return Ok(());
         }
@@ -5523,6 +5545,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 let mut state = std::mem::replace(&mut states[0], AggregateSinkState::new(types, &self.aggregates));
                 if state.table.is_some() {
                     self.flush_table(&mut state)?;
+                    state.table = None;
                 }
                 locals.push(state);
             }

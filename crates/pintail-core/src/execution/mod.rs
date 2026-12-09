@@ -945,6 +945,65 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
 
 /// A pipeline (`Pipeline`): chunks flow from the source through the operators into the sink.
 /// Several pipelines can feed one sink, and only the last of them finishes it.
+/// `CachingPhysicalOperator::CACHE_THRESHOLD`: output of an operator that caches it, of at most this many rows, is
+/// held back.
+const CACHE_THRESHOLD: usize = 64;
+
+/// `CachingPhysicalOperator::CanCacheType`: rows of these types can be held back.
+fn can_cache_type(ty: &pintail_common::types::LogicalType) -> bool {
+    use pintail_common::types::LogicalTypeId;
+    match ty.id() {
+        LogicalTypeId::List | LogicalTypeId::Map | LogicalTypeId::Array | LogicalTypeId::Variant => false,
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
+            ty.struct_children().iter().all(|(_, child)| can_cache_type(child))
+        }
+        _ => true,
+    }
+}
+
+/// What a pipeline's operators keep from one chunk to the next: each one's state, and for an operator whose
+/// output is cached, the rows of its small chunks held back (`CachingOperatorState::cached_chunk`).
+struct OperatorStates {
+    states: Vec<OperatorState>,
+    caches: Vec<Option<OutputCache>>,
+}
+
+/// The rows held back of an operator's small chunks of output, copied into a chunk of their own as they come
+/// (`AppendToCache`), so that they keep nothing else of the chunks alive.
+#[derive(Default)]
+struct OutputCache {
+    chunk: Option<DataChunk>,
+}
+
+impl OutputCache {
+    fn rows(&self) -> usize {
+        self.chunk.as_ref().map_or(0, DataChunk::len)
+    }
+
+    fn append(&mut self, output: &DataChunk) {
+        let cache = self.chunk.get_or_insert_with(|| {
+            let mut chunk = DataChunk::with_capacity(&output.types(), pintail_common::STANDARD_VECTOR_SIZE);
+            chunk.set_len(0);
+            chunk
+        });
+        let rows = cache.len();
+        for (column, source) in cache.columns_mut().iter_mut().zip(output.columns()) {
+            column.copy_range_from(
+                source,
+                0,
+                output.len(),
+                rows,
+                pintail_common::vector::StringCopy::Reference,
+            );
+        }
+        cache.set_len(rows + output.len());
+    }
+
+    fn take(&mut self) -> Option<DataChunk> {
+        self.chunk.take().filter(|chunk| !chunk.is_empty())
+    }
+}
+
 struct Pipeline<'a> {
     source: &'a dyn PhysicalOperator,
     operators: Vec<&'a dyn PhysicalOperator>,
@@ -963,7 +1022,7 @@ impl Pipeline<'_> {
         &self,
         chunk: DataChunk,
         index: usize,
-        states: &mut [OperatorState],
+        states: &mut OperatorStates,
         sink: &mut dyn FnMut(&DataChunk) -> Result<()>,
     ) -> Result<()> {
         if chunk.is_empty() {
@@ -979,8 +1038,9 @@ impl Pipeline<'_> {
             return result;
         };
         loop {
-            let (result, time) =
-                profiler::timed(profiler.as_deref(), || op.execute_stateful(&chunk, &mut states[index]));
+            let (result, time) = profiler::timed(profiler.as_deref(), || {
+                op.execute_stateful(&chunk, &mut states.states[index])
+            });
             let (output, result) = result?;
             if let Some(profiler) = &profiler {
                 profiler.record(*op, time, &output, false);
@@ -991,7 +1051,7 @@ impl Pipeline<'_> {
             if output.is_empty() {
                 interrupt::check()?;
             }
-            self.push_into(output, index + 1, states, sink)?;
+            self.pass_on(output, index, states, sink)?;
             // A finished operator wants no more input, which only stops what feeds it: the
             // operators above it still emit the output of the rows it already passed on.
             let finished = self.operators[index + 1..].iter().any(|op| op.is_finished());
@@ -1005,21 +1065,79 @@ impl Pipeline<'_> {
         self.operators.iter().any(|op| op.is_finished())
     }
 
-    fn operator_states(&self) -> Vec<OperatorState> {
-        self.operators.iter().map(|op| op.operator_state()).collect()
+    /// The states of the operators, with caches of the output of those that cache it where `caching` and the
+    /// pipeline allow it (`SelectOperatorCachingMode`): not where something in it can stop before its source is done.
+    fn operator_states(&self, caching: bool) -> OperatorStates {
+        let caching = caching && !self.operators.iter().any(|op| op.may_stop_early()) && !self.sink.may_stop_early();
+        OperatorStates {
+            states: self.operators.iter().map(|op| op.operator_state()).collect(),
+            caches: self
+                .operators
+                .iter()
+                .map(|op| {
+                    (caching && op.caches_output() && op.types().iter().all(can_cache_type)).then(OutputCache::default)
+                })
+                .collect(),
+        }
+    }
+
+    /// The output of operator `index` on up. That of an operator whose output is cached, of few rows, is held back
+    /// until the rows held back would be more than a vector; a chunk of more rows goes on after them, so that the
+    /// rows keep their order (`CachingPhysicalOperator::Execute`, ORDERED).
+    fn pass_on(
+        &self,
+        output: DataChunk,
+        index: usize,
+        states: &mut OperatorStates,
+        sink: &mut dyn FnMut(&DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        let Some(cache) = states.caches[index].as_mut() else {
+            return self.push_into(output, index + 1, states, sink);
+        };
+        if output.len() <= CACHE_THRESHOLD {
+            let full = (cache.rows() + output.len() > pintail_common::STANDARD_VECTOR_SIZE)
+                .then(|| cache.take())
+                .flatten();
+            cache.append(&output);
+            return match full {
+                Some(cached) => self.push_into(cached, index + 1, states, sink),
+                None => Ok(()),
+            };
+        }
+        if let Some(cached) = cache.take() {
+            self.push_into(cached, index + 1, states, sink)?;
+        }
+        self.push_into(output, index + 1, states, sink)
+    }
+
+    /// The rows the operators hold back, on up, the lowest operator's first.
+    fn flush_caches(&self, states: &mut OperatorStates, sink: &mut dyn FnMut(&DataChunk) -> Result<()>) -> Result<()> {
+        for index in 0..self.operators.len() {
+            if let Some(cached) = states.caches[index].as_mut().and_then(OutputCache::take) {
+                self.push_into(cached, index + 1, states, sink)?;
+            }
+        }
+        Ok(())
     }
 
     /// `PipelineExecutor::FinishProcessing`: what the operators hold back goes on up, into `sink`.
     fn finish_operators(
         &self,
-        states: &mut [OperatorState],
+        states: &mut OperatorStates,
         sink: &mut dyn FnMut(&DataChunk) -> Result<()>,
     ) -> Result<()> {
         for index in 0..self.operators.len() {
             while !self.is_finished()
-                && let Some(chunk) = self.operators[index].final_execute(&mut states[index])?
+                && let Some(chunk) = self.operators[index].final_execute(&mut states.states[index])?
             {
-                self.push_into(chunk, index + 1, states, sink)?;
+                self.pass_on(chunk, index, states, sink)?;
+            }
+            // what it held back, after the rest of its output
+            if let Some(cached) = states.caches[index].as_mut().and_then(OutputCache::take) {
+                self.push_into(cached, index + 1, states, sink)?;
             }
         }
         Ok(())
@@ -1029,7 +1147,7 @@ impl Pipeline<'_> {
     /// rows, each into `sink` (`PipelineBroadcastExchange::Push` to direct consumers).
     fn push_direct(
         direct: &[&Pipeline<'_>],
-        states: &mut [Vec<OperatorState>],
+        states: &mut [OperatorStates],
         chunk: &DataChunk,
         sink: &mut dyn FnMut(usize, &Pipeline<'_>, &DataChunk) -> Result<()>,
     ) -> Result<()> {
@@ -1088,10 +1206,10 @@ impl Pipeline<'_> {
         let interrupt = interrupt::state();
         let worker = || -> Result<()> {
             let mut local = self.sink.local_sink_state_input(self.input);
-            let mut states: Vec<OperatorState> = self.operators.iter().map(|op| op.operator_state()).collect();
+            let mut states = self.operator_states(true);
             let mut consumer_locals: Vec<LocalSinkState> =
                 direct.iter().map(|d| d.sink.local_sink_state_input(d.input)).collect();
-            let mut consumer_states: Vec<Vec<OperatorState>> = direct.iter().map(|d| d.operator_states()).collect();
+            let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
             while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 if index >= morsels {
@@ -1099,22 +1217,25 @@ impl Pipeline<'_> {
                 }
                 let profiler = profiler::current();
                 let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
+                let mut sink = |chunk: &DataChunk| -> Result<()> {
+                    self.sink.sink_local_input(self.input, &mut local, index, chunk)?;
+                    Self::push_direct(direct, &mut consumer_states, chunk, &mut |position, d, chunk| {
+                        d.sink
+                            .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
+                    })
+                };
                 self.source.parallel_chunks(&shared, index, &mut |chunk| {
                     if let (Some(profiler), Some(started)) = (&profiler, started) {
                         profiler.record(self.source, started.elapsed(), &chunk, profiler::is_scan(self.source));
                     }
-                    self.push_into(chunk, 0, &mut states, &mut |chunk| {
-                        self.sink.sink_local_input(self.input, &mut local, index, chunk)?;
-                        Self::push_direct(direct, &mut consumer_states, chunk, &mut |position, d, chunk| {
-                            d.sink
-                                .sink_local_input(d.input, &mut consumer_locals[position], base + index, chunk)
-                        })
-                    })?;
+                    self.push_into(chunk, 0, &mut states, &mut sink)?;
                     if started.is_some() {
                         started = Some(std::time::Instant::now());
                     }
                     Ok(())
                 })?;
+                // the rows held back are of this batch (`PARTITIONED`: a cache spans no two of them)
+                self.flush_caches(&mut states, &mut sink)?;
                 self.sink.batch_done_local(&mut local, index)?;
                 for (d, consumer_local) in direct.iter().zip(consumer_locals.iter_mut()) {
                     d.sink.batch_done_local(consumer_local, base + index)?;
@@ -1166,8 +1287,8 @@ impl Pipeline<'_> {
             self.run_parallel(threads, shared, morsels, &direct, me)?;
         } else {
             let mut state = self.source.source_state();
-            let mut operator_states = self.operator_states();
-            let mut consumer_states: Vec<Vec<OperatorState>> = direct.iter().map(|d| d.operator_states()).collect();
+            let mut operator_states = self.operator_states(true);
+            let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
             let mut sink = |chunk: &DataChunk| -> Result<()> {
                 self.sink.sink_input(self.input, chunk)?;
                 Self::push_direct(&direct, &mut consumer_states, chunk, &mut |_, d, chunk| {

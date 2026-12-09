@@ -81,6 +81,13 @@ pub struct Behaviour {
     pub list_page_size: AtomicUsize,
     /// the listings asked for
     pub lists: AtomicUsize,
+    /// the next this many listings of this prefix get 503 `SlowDown`
+    pub throttle_prefix: Mutex<Option<(String, usize)>>,
+    /// each listing waits this long before it answers
+    pub list_delay_ms: AtomicUsize,
+    /// the listings being answered, and the most there were at once
+    pub lists_in_flight: AtomicUsize,
+    pub most_lists_in_flight: AtomicUsize,
     /// HEAD is answered with 405
     pub refuse_head: AtomicBool,
     /// a GET with a range gets the whole file, as 200
@@ -411,9 +418,22 @@ impl TestServer {
         None
     }
 
-    /// `ListObjectsV2` of the bucket `bucket_path` (`/bucket/`): the keys under the prefix, a page at a time.
+    /// `ListObjectsV2` of the bucket `bucket_path` (`/bucket/`): the keys under the prefix, a page at a time; with
+    /// `delimiter=/`, the "directories" just below the prefix as common prefixes, in the same pages.
     fn list(&self, bucket_path: &str, query: &str) -> Vec<u8> {
-        self.behaviour.lists.fetch_add(1, Ordering::SeqCst);
+        let b = &self.behaviour;
+        b.lists.fetch_add(1, Ordering::SeqCst);
+        let in_flight = b.lists_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        b.most_lists_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(
+            b.list_delay_ms.load(Ordering::SeqCst) as u64
+        ));
+        let response = self.list_page(bucket_path, query);
+        b.lists_in_flight.fetch_sub(1, Ordering::SeqCst);
+        response
+    }
+
+    fn list_page(&self, bucket_path: &str, query: &str) -> Vec<u8> {
         let parameter = |name: &str| {
             query
                 .split('&')
@@ -423,8 +443,15 @@ impl TestServer {
         };
         let bucket = format!("{}/", bucket_path.trim_end_matches('/'));
         let prefix = parameter("prefix");
+        if let Some((throttled, left)) = &mut *self.behaviour.throttle_prefix.lock().unwrap()
+            && *throttled == prefix
+            && *left > 0
+        {
+            *left -= 1;
+            return Self::s3_error("503 Slow Down", "SlowDown", "", "");
+        }
         let start: usize = parameter("continuation-token").parse().unwrap_or(0);
-        let mut keys: Vec<(String, usize)> = self
+        let keys: Vec<(String, usize)> = self
             .files
             .lock()
             .unwrap()
@@ -432,6 +459,24 @@ impl TestServer {
             .filter_map(|(path, data)| Some((path.strip_prefix(&bucket)?.to_string(), data.len())))
             .filter(|(key, _)| key.starts_with(&prefix))
             .collect();
+        // a key, or (with no size) a common prefix
+        let mut keys: Vec<(String, Option<usize>)> = if parameter("delimiter") == "/" {
+            let mut entries: Vec<(String, Option<usize>)> = Vec::new();
+            for (key, size) in keys {
+                match key[prefix.len()..].find('/') {
+                    Some(slash) => {
+                        let directory = key[..prefix.len() + slash + 1].to_string();
+                        if !entries.iter().any(|(name, size)| size.is_none() && *name == directory) {
+                            entries.push((directory, None));
+                        }
+                    }
+                    None => entries.push((key, Some(size))),
+                }
+            }
+            entries
+        } else {
+            keys.into_iter().map(|(key, size)| (key, Some(size))).collect()
+        };
         keys.sort();
         let page = match self.behaviour.list_page_size.load(Ordering::SeqCst) {
             0 => keys.len(),
@@ -443,11 +488,14 @@ impl TestServer {
                                      xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
         for (key, size) in &keys[start.min(end)..end] {
-            body += &format!(
-                "<Contents><Key>{}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified><Size>{size}</Size>\
-                 <ETag>&quot;v1&quot;</ETag></Contents>",
-                key.replace(' ', "%20")
-            );
+            let key = key.replace(' ', "%20");
+            body += &match size {
+                Some(size) => format!(
+                    "<Contents><Key>{key}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified>\
+                     <Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>"
+                ),
+                None => format!("<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>"),
+            };
         }
         if end < keys.len() {
             body += &format!("<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>");

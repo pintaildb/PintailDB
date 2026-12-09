@@ -51,5 +51,11 @@ cargo build --release -p pintail-cli
 python3 tools/function_docs.py pages --pintail target/release/pintail  # the pages, with each example's result
 ```
 
+## The settings page
+
+`src/config/settings.md` is generated from `pintaildb_settings()` too. After adding or changing a setting,
+run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
+depend on the machine (shown as a note instead of a value), are kept in that script.
+
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it
 is built.

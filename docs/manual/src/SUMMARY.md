@@ -25,20 +25,32 @@
 
 # Data import and export
 
-- [CSV]()
-- [JSON]()
-- [Parquet]()
-- [Excel and Avro]()
-- [Remote files and secrets]()
-- [COPY, EXPORT and IMPORT DATABASE]()
+- [CSV](data/csv.md)
+- [JSON](data/json.md)
+- [Parquet](data/parquet.md)
+- [Excel and Avro](data/excel-avro.md)
+- [Remote files and secrets](data/remote.md)
+- [COPY, EXPORT and IMPORT DATABASE](data/copy.md)
 
 # SQL reference
 
-- [Introduction to the dialect]()
-- [Data types]()
-- [Expressions and NULL]()
-- [Statements]()
-- [Query features]()
+- [The SQL dialect](sql/README.md)
+- [Data types](sql/types/README.md)
+  - [Numbers](sql/types/numeric.md)
+  - [Text and binary](sql/types/text.md)
+  - [Dates and times](sql/types/datetime.md)
+  - [Nested types](sql/types/nested.md)
+  - [Other types](sql/types/other.md)
+  - [Casting](sql/types/casting.md)
+- [Expressions and NULL](sql/expressions.md)
+- [SELECT](sql/select.md)
+- [Joins](sql/joins.md)
+- [Window functions](sql/window.md)
+- [PIVOT and UNPIVOT](sql/pivot.md)
+- [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
+- [CREATE, ALTER and DROP](sql/ddl.md)
+- [Databases and transactions](sql/databases.md)
+- [Other statements](sql/other.md)
 
 # Function reference
 
@@ -64,15 +76,15 @@
 
 # Configuration
 
-- [Settings]()
-- [PRAGMA statements]()
-- [Memory, threads and temporary files]()
+- [Settings](config/settings.md)
+- [PRAGMA statements](config/pragmas.md)
+- [Memory, threads and temporary files](config/resources.md)
 
 # Storage and performance
 
-- [The database file]()
-- [Compression]()
-- [Performance tips]()
+- [The database file](storage/file.md)
+- [Compression](storage/compression.md)
+- [Performance tips](storage/performance.md)
 
 # Extensions
 
