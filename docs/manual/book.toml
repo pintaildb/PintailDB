@@ -1,0 +1,22 @@
+[book]
+title = "PintailDB Manual"
+description = "PintailDB: an in-process analytical SQL database written in Rust"
+authors = ["The PintailDB contributors"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+site-url = "/pintaildb/"
+git-repository-url = "https://github.com/pintaildb/pintaildb"
+edit-url-template = "https://github.com/pintaildb/pintaildb/edit/main/docs/manual/{path}"
+default-theme = "light"
+preferred-dark-theme = "navy"
+additional-css = ["theme/pintail.css"]
+no-section-label = true
+
+[output.html.search]
+limit-results = 40

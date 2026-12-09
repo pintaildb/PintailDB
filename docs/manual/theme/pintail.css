@@ -1,0 +1,17 @@
+/* PintailDB colours on top of mdBook's themes */
+:root {
+    --pintail-teal: #0f5c6e;
+    --pintail-amber: #e2a33b;
+}
+.light, .rust {
+    --links: var(--pintail-teal);
+    --sidebar-active: var(--pintail-teal);
+}
+.navy, .coal, .ayu {
+    --links: #6cc3d5;
+    --sidebar-active: #6cc3d5;
+}
+.menu-title { font-weight: 600; }
+blockquote {
+    border-inline-start: 4px solid var(--pintail-amber);
+}
