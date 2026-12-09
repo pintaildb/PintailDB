@@ -75,6 +75,22 @@ fn compare_typed<T: NativeType + DuckOrd>(
 
 fn compare_strings(left: &Vector, right: &Vector, result: &mut Vector, count: usize, op: ComparisonType) {
     let null_aware = matches!(op, ComparisonType::DistinctFrom | ComparisonType::NotDistinctFrom);
+    // `=` and `<>` of a column with a constant that is not NULL: on the strings' lengths and leading bytes
+    if matches!(op, ComparisonType::Equal | ComparisonType::NotEqual) {
+        let constant = |v: &Vector| v.vector_type() == VectorType::Constant;
+        let sides = match (constant(left), constant(right)) {
+            (false, true) => Some((left, right)),
+            (true, false) => Some((right, left)),
+            _ => None,
+        };
+        if let Some((column, value)) = sides {
+            let value = value.to_unified(1);
+            if value.is_valid(0) {
+                executor::equals_str(column, value.str_at(0), result, count, op == ComparisonType::Equal);
+                return;
+            }
+        }
+    }
     if !null_aware {
         executor::binary_str::<bool>(left, right, result, count, |a, b| {
             op.evaluate(false, false, || a.cmp(b))
