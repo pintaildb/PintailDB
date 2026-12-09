@@ -35,6 +35,7 @@ Aggregate functions: they combine the values of many rows into one, with GROUP B
 | [`entropy`](#entropy) | Returns the log-2 entropy of count input-values. |
 | [`favg`](#favg) | Calculates the average using a more accurate floating point summation (Kahan Sum) |
 | [`first`](#first) | Returns the first value (NULL or non-NULL) from arg. |
+| [`geomean`](#geomean) | Calculates the geometric mean of the values in `x`: the n-th root of their product. |
 | [`histogram`](#histogram) | Returns a LIST of STRUCTs with the fields bucket and count. |
 | [`histogram_exact`](#histogram_exact) | Returns a LIST of STRUCTs with the fields bucket and count matching the buckets exactly. |
 | [`kahan_sum`](#kahan_sum) | Calculates the sum using a more accurate floating point summation (Kahan Sum). |
@@ -70,6 +71,7 @@ Aggregate functions: they combine the values of many rows into one, with GROUP B
 | [`var_pop`](#var_pop) | Returns the population variance. |
 | [`var_samp`](#var_samp) | Returns the sample variance of all input values. |
 | [`variant_group_object`](#variant_group_object) | Returns a VARIANT object containing all key, value pairs in the aggregation. |
+| [`weighted_avg`](#weighted_avg) | Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL. |
 
 ## any_value
 
@@ -421,6 +423,33 @@ Also: `arbitrary`.
 
 ```sql,no-run
 SELECT first(A);
+```
+
+## geomean
+
+```text
+geomean(x DOUBLE) → DOUBLE
+geomean(x)
+```
+
+Calculates the geometric mean of the values in `x`: the n-th root of their product.
+
+Also: `geometric_mean`.
+
+```sql
+SELECT geomean(x) FROM (VALUES (1), (4)) t(x);
+```
+
+```text,no-check
+2.0
+```
+
+```sql
+SELECT geometric_mean(x) FROM (VALUES (2), (8)) t(x);
+```
+
+```text,no-check
+4.0
 ```
 
 ## histogram
@@ -839,4 +868,30 @@ Returns a VARIANT object containing all key, value pairs in the aggregation.
 
 ```sql,no-run
 SELECT variant_group_object(key, value);
+```
+
+## weighted_avg
+
+```text
+weighted_avg(value, weight)
+```
+
+Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL.
+
+Also: `wavg`.
+
+```sql
+SELECT weighted_avg(v, w) FROM (VALUES (10, 1), (20, 3)) t(v, w);
+```
+
+```text,no-check
+17.5
+```
+
+```sql
+SELECT wavg(v, w) FROM (VALUES (10, 1), (NULL, 3)) t(v, w);
+```
+
+```text,no-check
+10.0
 ```

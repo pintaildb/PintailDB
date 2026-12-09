@@ -675,6 +675,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "ago",
+        &[FunctionDescription {
+            parameter_names: &["i"],
+            parameter_types: &["ANY"],
+            description: "Returns the current timestamp minus the interval `i`. A string such as '2 days' is cast to an interval.",
+            examples: &["ago(INTERVAL '1 hour')", "ago('2 days')"],
+            categories: &[],
+        }],
+    ),
+    (
         "alias",
         &[FunctionDescription {
             parameter_names: &["expr"],
@@ -851,6 +861,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY"],
             description: "Executes the aggregate function `function_name` on the elements of `list`.",
             examples: &["array_aggregate([1, 2, NULL], 'min')"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_append",
+        &[FunctionDescription {
+            parameter_names: &["l", "e"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Appends the element `e` to the end of the list `l`. A NULL `l` is treated as an empty list.",
+            examples: &["array_append([1, 2], 3)"],
             categories: &["list"],
         }],
     ),
@@ -1123,12 +1143,62 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "array_pop_back",
+        &[FunctionDescription {
+            parameter_names: &["arr"],
+            parameter_types: &["ANY"],
+            description: "Returns the list `arr` without its last element.",
+            examples: &["array_pop_back([1, 2, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_pop_front",
+        &[FunctionDescription {
+            parameter_names: &["arr"],
+            parameter_types: &["ANY"],
+            description: "Returns the list `arr` without its first element.",
+            examples: &["array_pop_front([1, 2, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "array_position",
         &[FunctionDescription {
             parameter_names: &["list", "element"],
             parameter_types: &["ANY", "ANY"],
             description: "Returns the index of the `element` if the `list` contains the `element`. If the `element` is not found, it returns `NULL`.",
             examples: &["array_position([1, 2, NULL], 2)"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_prepend",
+        &[FunctionDescription {
+            parameter_names: &["e", "l"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Prepends the element `e` to the start of the list `l`. A NULL `l` is treated as an empty list.",
+            examples: &["array_prepend(1, [2, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_push_back",
+        &[FunctionDescription {
+            parameter_names: &["l", "e"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Appends the element `e` to the end of the list `l`. A NULL `l` is treated as an empty list.",
+            examples: &["array_push_back([1, 2], NULL)"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_push_front",
+        &[FunctionDescription {
+            parameter_names: &["arr", "e"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Prepends the element `e` to the start of the list `arr`. Same as `list_prepend`, with the arguments in the other order.",
+            examples: &["array_push_front([2, 3], 1)"],
             categories: &["list"],
         }],
     ),
@@ -1149,6 +1219,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY", "ANY"],
             description: "Resizes the `list` to contain `size` elements. Initializes new elements with `value` or `NULL` if `value` is not set.",
             examples: &["array_resize([1, 2, 3], 5, 0)"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_reverse",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Reverses the order of the elements of the list `l`.",
+            examples: &["array_reverse([1, 2, NULL, 4])"],
             categories: &["list"],
         }],
     ),
@@ -1202,6 +1282,42 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY", "ANY"],
             description: "Sorts the elements of the list.",
             examples: &["array_sort([3, 6, 1, 2])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_to_json",
+        &[FunctionDescription {
+            parameter_names: &["list"],
+            parameter_types: &["ANY"],
+            description: "Converts a `LIST` or `ARRAY` to a JSON array. Any other argument type is a binder error; `NULL` gives `NULL`.",
+            examples: &["array_to_json([1, 2, 3])", "array_to_json(['a', NULL])"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "array_to_string",
+        &[FunctionDescription {
+            parameter_names: &["arr", "sep"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep`. `NULL` elements are skipped, and an empty list gives an empty string.",
+            examples: &[
+                "array_to_string([1, 2, 3], '-')",
+                "array_to_string(['a', NULL, 'c'], ', ')",
+            ],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "array_to_string_comma_default",
+        &[FunctionDescription {
+            parameter_names: &["arr", "sep"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep` (default `','`). `NULL` elements are skipped, and an empty list gives an empty string.",
+            examples: &[
+                "array_to_string_comma_default([1, 2, 3])",
+                "array_to_string_comma_default(['a', 'b'], ' | ')",
+            ],
             categories: &["list"],
         }],
     ),
@@ -1286,6 +1402,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Computes the inverse hyperbolic sin of x",
             examples: &["asinh(0.5)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "assert_true",
+        &[FunctionDescription {
+            parameter_names: &["condition", "message"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns NULL if `condition` is true, and raises an error otherwise (also when it is NULL). The error text includes `message` when given.",
+            examples: &["assert_true(1 < 2)", "assert_true(1 < 2, 'one must be less than two')"],
             categories: &[],
         }],
     ),
@@ -1630,6 +1756,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "col_description",
+        &[FunctionDescription {
+            parameter_names: &["table_oid", "column_number"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns NULL: PintailDB keeps no PostgreSQL-style column comments. For PostgreSQL compatibility.",
+            examples: &["col_description(1234, 1)"],
+            categories: &[],
+        }],
+    ),
+    (
         "combine",
         &[FunctionDescription {
             parameter_names: &["state1", "state2"],
@@ -1826,6 +1962,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "current_catalog",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the name of the current database, the same as `current_database()`. For PostgreSQL compatibility.",
+            examples: &["current_catalog"],
+            categories: &[],
+        }],
+    ),
+    (
         "current_connection_id",
         &[FunctionDescription {
             parameter_names: &[],
@@ -1846,6 +1992,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "current_date",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the current date, in the time zone of the session. It stays the same for the whole transaction.",
+            examples: &["current_date"],
+            categories: &[],
+        }],
+    ),
+    (
         "current_query",
         &[FunctionDescription {
             parameter_names: &[],
@@ -1862,6 +2018,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &[],
             description: "Get the current query_id",
             examples: &["current_query_id()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "current_role",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the constant user name `'pintaildb'`: PintailDB has no users. For PostgreSQL compatibility.",
+            examples: &["current_role"],
             categories: &[],
         }],
     ),
@@ -1896,12 +2062,32 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "current_timestamp",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the current timestamp with time zone; the same as `get_current_timestamp()`. It stays the same for the whole transaction.",
+            examples: &["current_timestamp"],
+            categories: &[],
+        }],
+    ),
+    (
         "current_transaction_id",
         &[FunctionDescription {
             parameter_names: &[],
             parameter_types: &[],
             description: "Get the current global transaction_id",
             examples: &["current_transaction_id()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "current_user",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the constant user name `'pintaildb'`: PintailDB has no users. For PostgreSQL compatibility.",
+            examples: &["current_user"],
             categories: &[],
         }],
     ),
@@ -1923,6 +2109,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             description: "Extension of Levenshtein distance to also include transposition of adjacent characters as an allowed edit operation. In other words, the minimum number of edit operations (insertions, deletions, substitutions or transpositions) required to change one string to another. Characters of different cases (e.g., `a` and `A`) are considered different.",
             examples: &["damerau_levenshtein('pintaildb', 'udckbd')"],
             categories: &["text_similarity"],
+        }],
+    ),
+    (
+        "date_add",
+        &[FunctionDescription {
+            parameter_names: &["date", "interval"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Adds `interval` to `date`, the same as `date + interval`. A `DATE` plus an interval gives a `TIMESTAMP`.",
+            examples: &[
+                "date_add(DATE '1992-03-22', INTERVAL 5 DAY)",
+                "date_add(TIMESTAMP '1992-03-22 01:02:03', INTERVAL '1 month')",
+            ],
+            categories: &[],
         }],
     ),
     (
@@ -2052,6 +2251,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Extract the dayofyear component from a date or timestamp",
             examples: &["dayofyear(timestamp '2021-08-03 11:59:44.123456')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "days_in_month",
+        &[FunctionDescription {
+            parameter_names: &["date"],
+            parameter_types: &["ANY"],
+            description: "Returns the number of days in the month of `date`.",
+            examples: &[
+                "days_in_month(DATE '2024-02-10')",
+                "days_in_month(TIMESTAMP '2024-04-15 10:00:00')",
+            ],
             categories: &[],
         }],
     ),
@@ -2340,6 +2552,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "fdiv",
+        &[FunctionDescription {
+            parameter_names: &["x", "y"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Divides `x` by `y` and rounds the result down to the nearest integer, returned as a `DOUBLE`. Division by zero gives `inf`.",
+            examples: &["fdiv(7, 2)", "fdiv(-7, 2)"],
+            categories: &["numeric"],
+        }],
+    ),
+    (
         "fill",
         &[FunctionDescription {
             parameter_names: &["expr"],
@@ -2460,6 +2682,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "format_pg_type",
+        &[FunctionDescription {
+            parameter_names: &["logical_type", "type_name"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the PostgreSQL name of the PintailDB type `logical_type` (for example `int4` for `INTEGER`); for an `ENUM` it returns `type_name` in lower case. For PostgreSQL compatibility.",
+            examples: &["format_pg_type('INTEGER', NULL)", "format_pg_type('BLOB', NULL)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "format_type",
+        &[FunctionDescription {
+            parameter_names: &["type_oid", "typemod"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the PostgreSQL name of the type with the OID `type_oid`, with `(precision,scale)` appended when `typemod` is positive. For PostgreSQL compatibility.",
+            examples: &["format_type(23, NULL)", "format_type(1700, 10002)"],
+            categories: &[],
+        }],
+    ),
+    (
         "from_base64",
         &[FunctionDescription {
             parameter_names: &["string"],
@@ -2487,6 +2729,32 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             description: "Converts a `value` from hexadecimal representation to a blob.",
             examples: &["from_hex('2A')"],
             categories: &["string", "blob"],
+        }],
+    ),
+    (
+        "from_json",
+        &[FunctionDescription {
+            parameter_names: &["json", "structure"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Converts `json` to the SQL type described by `structure`, a constant JSON text whose leaves are type names (for example `'{\"a\": \"INTEGER\"}'`). A value that does not fit the type, or a key that is missing, becomes `NULL`; a `NULL` `json` or `structure` gives `NULL`.",
+            examples: &[
+                "from_json('{\"a\": 1, \"b\": \"x\"}', '{\"a\": \"INTEGER\", \"b\": \"VARCHAR\"}')",
+                "from_json('{\"a\": [1, 2]}', '{\"a\": [\"DOUBLE\"]}')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "from_json_strict",
+        &[FunctionDescription {
+            parameter_names: &["json", "structure"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Converts `json` to the SQL type described by `structure`, like `json_transform`, but raises an error when a value does not fit its type, a key is missing or a key appears twice.",
+            examples: &[
+                "from_json_strict('{\"a\": 1}', '{\"a\": \"INTEGER\"}')",
+                "from_json_strict('[1, 2]', '[\"BIGINT\"]')",
+            ],
+            categories: &["json"],
         }],
     ),
     (
@@ -2540,12 +2808,58 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "generate_subscripts",
+        &[FunctionDescription {
+            parameter_names: &["arr", "dim"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns one row for each subscript (1, 2, ...) of dimension `dim` (default 1) of the list `arr`. Only dimension 1 is supported.",
+            examples: &["generate_subscripts([4, 5, 6], 1)"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "geomean",
+        &[FunctionDescription {
+            parameter_names: &["x"],
+            parameter_types: &["ANY"],
+            description: "Calculates the geometric mean of the values in `x`: the n-th root of their product.",
+            examples: &[
+                "SELECT geomean(x) FROM (VALUES (1), (4)) t(x)",
+                "SELECT geometric_mean(x) FROM (VALUES (2), (8)) t(x)",
+            ],
+            categories: &[],
+        }],
+    ),
+    (
+        "geometric_mean",
+        &[FunctionDescription {
+            parameter_names: &["x"],
+            parameter_types: &["ANY"],
+            description: "Calculates the geometric mean of the values in `x`: the n-th root of their product.",
+            examples: &[
+                "SELECT geomean(x) FROM (VALUES (1), (4)) t(x)",
+                "SELECT geometric_mean(x) FROM (VALUES (2), (8)) t(x)",
+            ],
+            categories: &[],
+        }],
+    ),
+    (
         "get_bit",
         &[FunctionDescription {
             parameter_names: &["bitstring", "index"],
             parameter_types: &["ANY", "ANY"],
             description: "Extracts the nth bit from bitstring; the first (leftmost) bit is indexed 0",
             examples: &["get_bit('0110010'::BIT, 2)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "get_block_size",
+        &[FunctionDescription {
+            parameter_names: &["db_name"],
+            parameter_types: &["ANY"],
+            description: "Returns the block size in bytes of the attached database `db_name`, as `pragma_database_size()` reports it; 0 for an in-memory database and NULL for an unknown name.",
+            examples: &["get_block_size(current_database())"],
             categories: &[],
         }],
     ),
@@ -2630,12 +2944,125 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "has_any_column_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "table", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on any column of the table `table`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_any_column_privilege('my_table', 'SELECT')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_column_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "table", "column", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on every column. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_column_privilege('my_table', 'my_column', 'SELECT')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_database_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "database", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the database `database`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_database_privilege('memory', 'CONNECT')"],
+            categories: &[],
+        }],
+    ),
+    (
         "has_error",
         &[FunctionDescription {
             parameter_names: &["expr"],
             parameter_types: &["ANY"],
             description: "Returns true when evaluating the expression raises an error and false otherwise. Errors are captured per row, exactly where try(expr) returns NULL.",
             examples: &["has_error(1 // 0)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_foreign_data_wrapper_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "fdw", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the foreign-data wrapper `fdw`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_foreign_data_wrapper_privilege('my_fdw', 'USAGE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_function_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "function", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the function `function`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_function_privilege('abs(integer)', 'EXECUTE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_language_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "language", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the language `language`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_language_privilege('sql', 'USAGE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_schema_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "schema", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the schema `schema`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_schema_privilege('main', 'USAGE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_sequence_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "sequence", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the sequence `sequence`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_sequence_privilege('my_seq', 'USAGE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_server_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "server", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the foreign server `server`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_server_privilege('my_server', 'USAGE')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_table_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "table", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the table `table`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &[
+                "has_table_privilege('my_table', 'SELECT')",
+                "has_table_privilege('pintaildb', 'my_table', 'SELECT')",
+            ],
+            categories: &[],
+        }],
+    ),
+    (
+        "has_tablespace_privilege",
+        &[FunctionDescription {
+            parameter_names: &["user", "tablespace", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the tablespace `tablespace`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &["has_tablespace_privilege('pg_default', 'CREATE')"],
             categories: &[],
         }],
     ),
@@ -2716,6 +3143,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "if",
+        &[FunctionDescription {
+            parameter_names: &["a", "b", "c"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `b` if `a` is true, and `c` otherwise (also when `a` is NULL).",
+            examples: &["if(2 > 1, 'yes', 'no')", "if(NULL, 'yes', 'no')"],
+            categories: &[],
+        }],
+    ),
+    (
         "ilike_escape",
         &[FunctionDescription {
             parameter_names: &["string", "like_specifier", "escape_character"],
@@ -2742,6 +3179,46 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY"],
             description: "Generate index keys from key column arguments. The path struct requires a 'table' field, optional 'catalog'/'schema' fields, and either an 'index' field naming a user-defined index, or a 'constraint' field ('primary', 'unique' or 'foreign') selecting a constraint index. A 'columns' list selects the constraint by its key columns; it is only required when the table has multiple constraints of the given type. Currently only supports ART indexes.",
             examples: &["index_key({'schema': 'main', 'table': 'tbl3', 'index': 'tbl3_idx'}, key1, key2, key3)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "inet_client_addr",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns NULL in place of the client's address: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+            examples: &["inet_client_addr()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "inet_client_port",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns NULL in place of the client's port: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+            examples: &["inet_client_port()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "inet_server_addr",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns NULL in place of the server's address: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+            examples: &["inet_server_addr()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "inet_server_port",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns NULL in place of the server's port: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+            examples: &["inet_server_port()"],
             categories: &[],
         }],
     ),
@@ -2853,6 +3330,408 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             description: "The Jaro-Winkler similarity between two strings. Characters of different cases (e.g., `a` and `A`) are considered different. Returns a number between 0 and 1. For similarity < `score_cutoff`, 0 is returned instead. `score_cutoff` defaults to 0.",
             examples: &["jaro_winkler_similarity('duck', 'pintaildb')"],
             categories: &["text_similarity"],
+        }],
+    ),
+    (
+        "json",
+        &[FunctionDescription {
+            parameter_names: &["x"],
+            parameter_types: &["ANY"],
+            description: "Parses `x` and returns it as minified JSON. Raises an error if `x` is not valid JSON; `NULL` gives `NULL`.",
+            examples: &["json('{ \"a\" : 1 }')", "json('[1, 2,  3]')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_array",
+        &[FunctionDescription {
+            parameter_names: &["value", "..."],
+            parameter_types: &["ANY", "ANY"],
+            description: "Creates a JSON array from the arguments, converting each value to JSON. `NULL` arguments become JSON `null`.",
+            examples: &["json_array(1, 'two', NULL, [3])"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_array_length",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the number of elements in the JSON array `json`, or in the array at `path` when given; a value that is not an array gives 0. Returns `NULL` if `path` does not exist; with a list of paths, returns a list of lengths.",
+            examples: &[
+                "json_array_length('[1, 2, 3]')",
+                "json_array_length('{\"a\": [1, 2]}', '$.a')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_contains",
+        &[FunctionDescription {
+            parameter_names: &["haystack", "needle"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns `true` if the JSON `needle` occurs in the JSON `haystack`, at the top level or nested at any depth. An object matches if it holds all of `needle`'s keys with matching values, and an array matches if it holds all of `needle`'s elements.",
+            examples: &[
+                "json_contains('{\"a\": 1, \"b\": 2}', '{\"a\": 1}')",
+                "json_contains('{\"a\": [1, 2]}', '2')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_deep_merge",
+        &[FunctionDescription {
+            parameter_names: &["json1", "json2", "..."],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Merges the JSON objects from left to right, merging nested objects at every depth. Unlike `json_merge_patch`, a `null` in a later document keeps the earlier value instead of removing the key; a non-object value replaces the earlier one.",
+            examples: &[
+                "json_deep_merge('{\"a\": {\"x\": 1}}', '{\"a\": {\"y\": 2}}')",
+                "json_deep_merge('{\"a\": 1, \"b\": 2}', '{\"b\": null, \"c\": 3}')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_deserialize_sql",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Converts a document produced by `json_serialize_sql` back into SQL text. Raises an error if `json` is not such a document.",
+            examples: &["json_deserialize_sql(json_serialize_sql('SELECT a + 1 FROM t WHERE b > 2'))"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_exists",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns `true` if `path` exists in `json`, even if its value is `null`, and `false` otherwise. With a list of paths, returns a list of booleans.",
+            examples: &[
+                "json_exists('{\"a\": {\"b\": 1}}', '$.a.b')",
+                "json_exists('{\"a\": 1}', ['$.a', '$.b'])",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_extract",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Extracts the JSON value at `path` from `json`. `path` is a JSONPath (`'$.a[0]'`), a JSON pointer (`'/a/0'`), a plain key, or an integer array index; it returns `NULL` if the path does not exist. A list of paths, or a path with wildcards, returns a list of values.",
+            examples: &[
+                "json_extract('{\"a\": {\"b\": [1, 2]}}', '$.a.b')",
+                "json_extract('{\"a\": [{\"b\": 1}, {\"b\": 2}]}', '$.a[*].b')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_extract_path",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Extracts the JSON value at `path` from `json`. `path` is a JSONPath (`'$.a[0]'`), a JSON pointer (`'/a/0'`), a plain key, or an integer array index; it returns `NULL` if the path does not exist. A list of paths, or a path with wildcards, returns a list of values.",
+            examples: &[
+                "json_extract_path('{\"a\": {\"b\": [1, 2]}}', '$.a.b')",
+                "json_extract_path('{\"a\": [{\"b\": 1}, {\"b\": 2}]}', '$.a[*].b')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_extract_path_text",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Extracts the value at `path` from `json` as `VARCHAR`: strings lose their quotes, other values are returned as JSON text. Returns `NULL` if the path does not exist or holds `null`; a list of paths, or a path with wildcards, returns a list.",
+            examples: &[
+                "json_extract_path_text('{\"a\": \"x\"}', '$.a')",
+                "json_extract_path_text('{\"a\": \"x\", \"b\": 2}', ['$.a', '$.b'])",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_extract_string",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Extracts the value at `path` from `json` as `VARCHAR`: strings lose their quotes, other values are returned as JSON text. Returns `NULL` if the path does not exist or holds `null`; a list of paths, or a path with wildcards, returns a list.",
+            examples: &[
+                "json_extract_string('{\"a\": \"x\"}', '$.a')",
+                "json_extract_string('{\"a\": \"x\", \"b\": 2}', ['$.a', '$.b'])",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_group_array",
+        &[FunctionDescription {
+            parameter_names: &["x"],
+            parameter_types: &["ANY"],
+            description: "Aggregates the values of `x` into a JSON array, with `NULL` values as JSON `null`. Returns `NULL` when there are no input rows.",
+            examples: &["SELECT json_group_array(x) FROM (VALUES (1), (2), (NULL)) t(x)"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_group_object",
+        &[FunctionDescription {
+            parameter_names: &["key", "value"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Aggregates `key`/`value` pairs into a JSON object, converting keys to text and `NULL` values to JSON `null`. A `NULL` key raises an error.",
+            examples: &["SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('b', NULL)) t(k, v)"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_group_structure",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Returns the combined structure of all `json` documents in the group, as `json_structure` describes it. The input should be of type `JSON`; a `VARCHAR` is treated as a JSON string.",
+            examples: &[
+                "SELECT json_group_structure(j) FROM (VALUES ('{\"a\": 1}'::JSON), ('{\"b\": \"x\"}'::JSON)) t(j)",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_insert",
+        &[FunctionDescription {
+            parameter_names: &["json", "path", "value", "..."],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY"],
+            description: "Inserts `value` at `path` in `json` only if nothing is there yet, creating missing parent objects or arrays; existing values are kept. Takes further path/value pairs; `'$[#]'` appends to an array. A `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+            examples: &[
+                "json_insert('{\"a\": 1}', '$.b', 2)",
+                "json_insert('[1, 2]', '$[#]', 3)",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_keys",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the keys of the JSON object `json`, or of the object at `path`, as a list; a value that is not an object gives an empty list. With a list of paths, returns a list of key lists.",
+            examples: &[
+                "json_keys('{\"a\": 1, \"b\": 2}')",
+                "json_keys('{\"a\": {\"x\": 1, \"y\": 2}}', '$.a')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_merge_patch",
+        &[FunctionDescription {
+            parameter_names: &["json1", "json2", "..."],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Applies the documents from left to right as RFC 7396 merge patches: nested objects are merged, a `null` value removes the key, and any other value replaces it. A patch that is not an object replaces the whole document.",
+            examples: &[
+                "json_merge_patch('{\"a\": 1, \"b\": 2}', '{\"b\": null, \"c\": 3}')",
+                "json_merge_patch('{\"a\": {\"x\": 1}}', '{\"a\": {\"y\": 2}}')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_merge_patch_diff",
+        &[FunctionDescription {
+            parameter_names: &["old", "new"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the merge patch that turns `old` into `new`, so that `json_merge_patch(old, result)` equals `new`. Removed keys appear as `null`, and identical documents give `{}`; if either is not an object, returns `new`.",
+            examples: &[
+                "json_merge_patch_diff('{\"a\": 1, \"b\": 2}', '{\"a\": 1, \"b\": 3, \"c\": 4}')",
+                "json_merge_patch_diff('{\"a\": 1, \"b\": 2}', '{\"a\": 1}')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_normalize",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Returns `json` as minified text with the keys of every object sorted, so that equal documents give equal text.",
+            examples: &["json_normalize('{\"b\": 1, \"a\": {\"d\": 2, \"c\": 3}}')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_object",
+        &[FunctionDescription {
+            parameter_names: &["key", "value", "..."],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Creates a JSON object from `key`/`value` pairs. Keys must be `VARCHAR` and not `NULL`; `NULL` values become JSON `null`.",
+            examples: &["json_object('a', 1, 'b', [true, false])"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_pretty",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Formats `json` as indented, multi-line text.",
+            examples: &["json_pretty('{\"a\": 1, \"b\": [1, 2]}')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_quote",
+        &[FunctionDescription {
+            parameter_names: &["value"],
+            parameter_types: &["ANY"],
+            description: "Converts `value` of any type to JSON: structs and maps become objects, lists become arrays and strings are quoted. `NULL` gives `NULL`.",
+            examples: &["json_quote({'a': [1, 2], 'b': NULL})", "json_quote('hello')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_remove",
+        &[FunctionDescription {
+            parameter_names: &["json", "path", "..."],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Removes the values at one or more `path`s from `json`; paths that do not exist are ignored. A `NULL` path or the root path `'$'` gives `NULL`, and paths may not contain wildcards.",
+            examples: &[
+                "json_remove('{\"a\": 1, \"b\": 2}', '$.a')",
+                "json_remove('[1, 2, 3]', '$[0]')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_replace",
+        &[FunctionDescription {
+            parameter_names: &["json", "path", "value", "..."],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY"],
+            description: "Replaces the value at `path` in `json` with `value`, only if the path exists; nothing is inserted. Takes further path/value pairs; a `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+            examples: &[
+                "json_replace('{\"a\": 1}', '$.a', 2)",
+                "json_replace('{\"a\": 1}', '$.b', 2)",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_serialize_plan",
+        &[FunctionDescription {
+            parameter_names: &["sql", "skip_null", "skip_empty", "skip_default", "format", "optimize"],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY", "ANY", "ANY"],
+            description: "Plans the `SELECT` statements in `sql` and returns their logical plans as a JSON document. The optional boolean named arguments omit `NULL`, empty or default fields, pretty-print the output, or optimize the plan first; on failure, returns a document with `\"error\": true` and the error message.",
+            examples: &[],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_serialize_sql",
+        &[FunctionDescription {
+            parameter_names: &["sql", "skip_null", "skip_empty", "skip_default", "format"],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY", "ANY"],
+            description: "Parses the `SELECT` statements in `sql` and returns their syntax trees as a JSON document. The optional boolean named arguments omit `NULL`, empty or default fields or pretty-print the output; a parse error, or a statement other than `SELECT`, returns a document with `\"error\": true` and the message.",
+            examples: &["json_serialize_sql('SELEC 1')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_set",
+        &[FunctionDescription {
+            parameter_names: &["json", "path", "value", "..."],
+            parameter_types: &["ANY", "ANY", "ANY", "ANY"],
+            description: "Sets the value at `path` in `json` to `value`, replacing an existing value or inserting a new one and creating missing parent objects or arrays. Takes further path/value pairs; `'$[#]'` appends to an array. A `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+            examples: &[
+                "json_set('{\"a\": 1}', '$.a', 2, '$.b', 3)",
+                "json_set('{\"a\": 1}', '$.b.c', 2)",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_strip_nulls",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Removes every object member whose value is `null` from `json`, at any depth. `null` elements of arrays are kept.",
+            examples: &["json_strip_nulls('{\"a\": 1, \"b\": null, \"c\": {\"d\": null}}')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_structure",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Returns the structure of `json`: a JSON document of the same shape whose leaves are type names such as `UBIGINT`, `DOUBLE` or `VARCHAR`. Array elements are merged into one structure, and values that do not agree become `JSON`.",
+            examples: &[
+                "json_structure('{\"a\": 1, \"b\": [1.5, 2]}')",
+                "json_structure('[{\"a\": 1}, {\"b\": \"x\"}]')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_transform",
+        &[FunctionDescription {
+            parameter_names: &["json", "structure"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Converts `json` to the SQL type described by `structure`, a constant JSON text whose leaves are type names (for example `'{\"a\": \"INTEGER\"}'`). A value that does not fit the type, or a key that is missing, becomes `NULL`; a `NULL` `json` or `structure` gives `NULL`.",
+            examples: &[
+                "json_transform('{\"a\": 1, \"b\": \"x\"}', '{\"a\": \"INTEGER\", \"b\": \"VARCHAR\"}')",
+                "json_transform('{\"a\": [1, 2]}', '{\"a\": [\"DOUBLE\"]}')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_transform_strict",
+        &[FunctionDescription {
+            parameter_names: &["json", "structure"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Converts `json` to the SQL type described by `structure`, like `json_transform`, but raises an error when a value does not fit its type, a key is missing or a key appears twice.",
+            examples: &[
+                "json_transform_strict('{\"a\": 1}', '{\"a\": \"INTEGER\"}')",
+                "json_transform_strict('[1, 2]', '[\"BIGINT\"]')",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_type",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the type of `json`, or of the value at `path`: one of `OBJECT`, `ARRAY`, `VARCHAR`, `UBIGINT`, `BIGINT`, `DOUBLE`, `BOOLEAN` or `NULL`. Returns `NULL` if the path does not exist; with a list of paths, returns a list of types.",
+            examples: &[
+                "json_type('[1, 2]')",
+                "json_type('{\"a\": 1, \"b\": \"x\"}', ['$.a', '$.b'])",
+            ],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_valid",
+        &[FunctionDescription {
+            parameter_names: &["json"],
+            parameter_types: &["ANY"],
+            description: "Returns `true` if `json` is valid JSON text and `false` otherwise. `NULL` gives `NULL`.",
+            examples: &["json_valid('{\"a\": 1}')", "json_valid('{\"a\": }')"],
+            categories: &["json"],
+        }],
+    ),
+    (
+        "json_value",
+        &[FunctionDescription {
+            parameter_names: &["json", "path"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Extracts the scalar JSON value at `path` from `json`. Returns `NULL` if the path does not exist or holds an object, an array or `null`; with a list of paths, returns a list.",
+            examples: &[
+                "json_value('{\"a\": 5}', '$.a')",
+                "json_value('{\"a\": 1, \"b\": [2]}', ['$.a', '$.b'])",
+            ],
+            categories: &["json"],
         }],
     ),
     (
@@ -3128,6 +4007,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_any_value",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the first non-NULL element of `l`.",
+            examples: &["list_any_value([NULL, 7, 8])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_append",
+        &[FunctionDescription {
+            parameter_names: &["l", "e"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Appends the element `e` to the end of the list `l`. A NULL `l` is treated as an empty list.",
+            examples: &["list_append([1, 2], 3)"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_apply",
         &[FunctionDescription {
             parameter_names: &["list", "lambda"],
@@ -3135,6 +4034,76 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             description: "Returns a list that is the result of applying the `lambda` function to each element of the input `list`. The return type is defined by the return type of the `lambda` function.",
             examples: &["list_apply([1, 2, 3], lambda x : x + 1)"],
             categories: &["list", "lambda"],
+        }],
+    ),
+    (
+        "list_approx_count_distinct",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the approximate number of distinct non-NULL elements of `l`, using HyperLogLog.",
+            examples: &["list_approx_count_distinct([1, 2, 2, 3, NULL])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_avg",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the average of the non-NULL elements of `l`.",
+            examples: &["list_avg([1, 2, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_bit_and",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the bitwise AND of the elements of `l`.",
+            examples: &["list_bit_and([7, 3, 11])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_bit_or",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the bitwise OR of the elements of `l`.",
+            examples: &["list_bit_or([1, 2, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_bit_xor",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the bitwise XOR of the elements of `l`.",
+            examples: &["list_bit_xor([1, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_bool_and",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns TRUE if every non-NULL element of `l` is TRUE, otherwise FALSE.",
+            examples: &["list_bool_and([true, true, false])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_bool_or",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns TRUE if any element of `l` is TRUE, otherwise FALSE.",
+            examples: &["list_bool_or([false, NULL, true])"],
+            categories: &["list"],
         }],
     ),
     (
@@ -3188,6 +4157,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_count",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the number of non-NULL elements of `l`.",
+            examples: &["list_count([1, NULL, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_distance",
         &[FunctionDescription {
             parameter_names: &["list1", "list2"],
@@ -3228,6 +4207,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_entropy",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the log-2 entropy of the elements of `l`.",
+            examples: &["list_entropy([1, 1, 2, 2])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_extract",
         &[FunctionDescription {
             parameter_names: &["list", "index"],
@@ -3245,6 +4234,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             description: "Constructs a list from those elements of the input `list` for which the `lambda` function returns `true`. PintailDB must be able to cast the `lambda` function's return type to `BOOL`. The return type of `list_filter` is the same as the input list's.",
             examples: &["list_filter([3, 4, 5], lambda x : x > 4)"],
             categories: &["list", "lambda"],
+        }],
+    ),
+    (
+        "list_first",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the first element of `l`, NULL or not.",
+            examples: &["list_first([1, 2, 3])", "list_first([NULL, 2, 3])"],
+            categories: &["list"],
         }],
     ),
     (
@@ -3288,6 +4287,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_histogram",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns a map from each distinct non-NULL element of `l` to the number of times it occurs.",
+            examples: &["list_histogram([1, 1, 2, 5])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_indexof",
         &[FunctionDescription {
             parameter_names: &["list", "element"],
@@ -3314,6 +4323,86 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY"],
             description: "Returns a list containing the distinct elements that are present in both `list1` and `list2`.",
             examples: &["list_intersect([1, 2, 3], [2, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_kurtosis",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the excess kurtosis (Fisher's definition) of the elements of `l`, with a bias correction according to the sample size.",
+            examples: &["list_kurtosis([1, 2, 3, 4, 10])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_kurtosis_pop",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the excess kurtosis (Fisher's definition) of the elements of `l`, without bias correction.",
+            examples: &["list_kurtosis_pop([1, 2, 3, 4, 10])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_last",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the last element of `l`, NULL or not.",
+            examples: &["list_last([1, 2, 3])", "list_last([1, 2, NULL])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_mad",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the median absolute deviation of the elements of `l`. NULL elements are ignored.",
+            examples: &["list_mad([1, 2, 3, 4, 10])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_max",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the largest element of `l`. NULL elements are ignored.",
+            examples: &["list_max([3, 7, NULL, 1])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_median",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the median of the elements of `l`. NULL elements are ignored; for an even count of numeric or date/time values, the two middle values are averaged.",
+            examples: &["list_median([1, 2, 3, 10])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_min",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the smallest element of `l`. NULL elements are ignored.",
+            examples: &["list_min([3, 7, NULL, 1])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_mode",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the most frequent element of `l`. NULL elements are ignored.",
+            examples: &["list_mode([1, 2, 2, 3])"],
             categories: &["list"],
         }],
     ),
@@ -3358,6 +4447,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_prepend",
+        &[FunctionDescription {
+            parameter_names: &["e", "l"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Prepends the element `e` to the start of the list `l`. A NULL `l` is treated as an empty list.",
+            examples: &["list_prepend(1, [2, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_product",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the product of the elements of `l`.",
+            examples: &["list_product([2, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_reduce",
         &[FunctionDescription {
             parameter_names: &["list", "lambda", "initial_value"],
@@ -3378,6 +4487,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_reverse",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Reverses the order of the elements of the list `l`.",
+            examples: &["list_reverse([1, 2, NULL, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_reverse_sort",
         &[FunctionDescription {
             parameter_names: &["list", "null_order"],
@@ -3394,6 +4513,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY"],
             description: "Returns a list based on the elements selected by the `index_list`.",
             examples: &["list_select([10, 20, 30, 40], [1, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_sem",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the standard error of the mean of the elements of `l`.",
+            examples: &["list_sem([1, 2, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_skewness",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the skewness of the elements of `l`.",
+            examples: &["list_skewness([1, 2, 3, 10])"],
             categories: &["list"],
         }],
     ),
@@ -3427,6 +4566,46 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "list_stddev_pop",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the population standard deviation of the elements of `l`.",
+            examples: &["list_stddev_pop([2, 4, 4, 4, 5, 5, 7, 9])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_stddev_samp",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the sample standard deviation of the elements of `l`.",
+            examples: &["list_stddev_samp([1, 2, 3, 4])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_string_agg",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Concatenates the elements of `l` as strings, separated by commas. NULL elements are skipped.",
+            examples: &["list_string_agg(['a', 'b', 'c'])", "list_string_agg(['a', NULL, 'c'])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_sum",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the sum of the elements of `l`. NULL elements are ignored; an empty list gives NULL.",
+            examples: &["list_sum([1, 2, 3])", "list_sum([1, NULL, 3])"],
+            categories: &["list"],
+        }],
+    ),
+    (
         "list_transform",
         &[FunctionDescription {
             parameter_names: &["list", "lambda"],
@@ -3453,6 +4632,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY", "ANY"],
             description: "Creates a LIST containing the argument values.",
             examples: &["list_value(4, 5, 6)"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_var_pop",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the population variance of the elements of `l`.",
+            examples: &["list_var_pop([2, 4, 4, 4, 5, 5, 7, 9])"],
+            categories: &["list"],
+        }],
+    ),
+    (
+        "list_var_samp",
+        &[FunctionDescription {
+            parameter_names: &["l"],
+            parameter_types: &["ANY"],
+            description: "Returns the sample variance of the elements of `l`.",
+            examples: &["list_var_samp([1, 2, 3, 4])"],
             categories: &["list"],
         }],
     ),
@@ -3680,6 +4879,29 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "map_contains_entry",
+        &[FunctionDescription {
+            parameter_names: &["map", "key", "value"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true` if `map` contains an entry with the key `key` and the value `value`.",
+            examples: &[
+                "map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 2)",
+                "map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 1)",
+            ],
+            categories: &["map"],
+        }],
+    ),
+    (
+        "map_contains_value",
+        &[FunctionDescription {
+            parameter_names: &["map", "value"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns `true` if `map` contains `value` as one of its values.",
+            examples: &["map_contains_value(MAP {'a': 1, 'b': 2}, 2)"],
+            categories: &["map"],
+        }],
+    ),
+    (
         "map_entries",
         &[FunctionDescription {
             parameter_names: &["map"],
@@ -3726,6 +4948,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Returns the keys of a map as a list",
             examples: &["map_keys(map(['key'], ['val']))"],
+            categories: &[],
+        }],
+    ),
+    (
+        "map_to_pg_oid",
+        &[FunctionDescription {
+            parameter_names: &["type_name"],
+            parameter_types: &["ANY"],
+            description: "Returns the PostgreSQL type OID for the internal type name `type_name` (such as `int` or `double`), or NULL when there is none. For PostgreSQL compatibility.",
+            examples: &["map_to_pg_oid('int')", "map_to_pg_oid('double')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "map_type_id_to_pg_oid",
+        &[FunctionDescription {
+            parameter_names: &["type_id"],
+            parameter_types: &["ANY"],
+            description: "Returns the PostgreSQL type OID for the internal type id `type_id`, or NULL when there is none. For PostgreSQL compatibility.",
+            examples: &["map_type_id_to_pg_oid(13)"],
             categories: &[],
         }],
     ),
@@ -3806,6 +5048,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
                 categories: &["blob"],
             },
         ],
+    ),
+    (
+        "md5_number_lower",
+        &[FunctionDescription {
+            parameter_names: &["param"],
+            parameter_types: &["ANY"],
+            description: "Returns the last 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the high 64 bits of `md5_number(param)`.",
+            examples: &["md5_number_lower('abc')"],
+            categories: &["string"],
+        }],
+    ),
+    (
+        "md5_number_upper",
+        &[FunctionDescription {
+            parameter_names: &["param"],
+            parameter_types: &["ANY"],
+            description: "Returns the first 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the low 64 bits of `md5_number(param)`.",
+            examples: &["md5_number_upper('abc')"],
+            categories: &["string"],
+        }],
     ),
     (
         "mean",
@@ -4048,6 +5310,26 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "nullif",
+        &[FunctionDescription {
+            parameter_names: &["a", "b"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns NULL if `a` equals `b`, and `a` otherwise.",
+            examples: &["nullif(1, 1)", "nullif(1, 2)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "obj_description",
+        &[FunctionDescription {
+            parameter_names: &["object_oid", "catalog_name"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns NULL: PintailDB keeps no PostgreSQL-style object comments. For PostgreSQL compatibility.",
+            examples: &["obj_description(1234, 'pg_class')"],
+            categories: &[],
+        }],
+    ),
+    (
         "octet_length",
         &[
             FunctionDescription {
@@ -4166,6 +5448,239 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &[],
             description: "The relative rank of the current row as a fraction",
             examples: &["PERCENT_RANK() OVER (PARTITION BY event ORDER BY points)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_collation_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["collation_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every collation as visible in the search path, whatever `collation_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_collation_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_conf_load_time",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the current timestamp, as PintailDB has no configuration file load time. For PostgreSQL compatibility.",
+            examples: &["pg_conf_load_time()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_conversion_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["conversion_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every conversion as visible in the search path, whatever `conversion_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_conversion_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_function_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["function_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every function as visible in the search path, whatever `function_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_function_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_get_constraintdef",
+        &[FunctionDescription {
+            parameter_names: &["constraint_oid", "pretty_bool"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns the definition of the constraint with the OID `constraint_oid`, as `pintaildb_constraints()` shows it, or NULL when there is none. `pretty_bool` is optional and ignored. For PostgreSQL compatibility.",
+            examples: &["pg_get_constraintdef(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_get_expr",
+        &[FunctionDescription {
+            parameter_names: &["pg_node_tree", "relation_oid"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns `pg_node_tree` unchanged; `relation_oid` is ignored. For PostgreSQL compatibility.",
+            examples: &["pg_get_expr('a + 1', 0)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_get_viewdef",
+        &[FunctionDescription {
+            parameter_names: &["oid"],
+            parameter_types: &["ANY"],
+            description: "Returns the SQL that defines the view with the OID `oid`, as `pintaildb_views()` shows it, or NULL when there is none. For PostgreSQL compatibility.",
+            examples: &["pg_get_viewdef(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_has_role",
+        &[FunctionDescription {
+            parameter_names: &["user", "role", "privilege"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Returns `true`: PintailDB has no roles, so every user has every `privilege` on every `role`. `user` is optional. For PostgreSQL compatibility.",
+            examples: &[
+                "pg_has_role('pintaildb', 'MEMBER')",
+                "pg_has_role('pintaildb', 'pintaildb', 'MEMBER')",
+            ],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_is_other_temp_schema",
+        &[FunctionDescription {
+            parameter_names: &["schema_id"],
+            parameter_types: &["ANY"],
+            description: "Returns `false`: PintailDB has no temporary schemas of other sessions. For PostgreSQL compatibility.",
+            examples: &["pg_is_other_temp_schema(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_my_temp_schema",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns 0: PintailDB has no OID for the session's temporary schema. For PostgreSQL compatibility.",
+            examples: &["pg_my_temp_schema()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_opclass_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["opclass_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every operator class as visible in the search path, whatever `opclass_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_opclass_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_operator_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["operator_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every operator as visible in the search path, whatever `operator_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_operator_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_opfamily_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["opclass_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every operator family as visible in the search path, whatever `opclass_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_opfamily_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_postmaster_start_time",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the current timestamp, as PintailDB has no server start time. For PostgreSQL compatibility.",
+            examples: &["pg_postmaster_start_time()"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_size_pretty",
+        &[FunctionDescription {
+            parameter_names: &["bytes"],
+            parameter_types: &["ANY"],
+            description: "Converts `bytes` to a human-readable size in powers of 2 (KiB, MiB, GiB, ...), the same as `format_bytes`. For PostgreSQL compatibility.",
+            examples: &["pg_size_pretty(16000)", "pg_size_pretty(1073741824)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_sleep",
+        &[FunctionDescription {
+            parameter_names: &["seconds"],
+            parameter_types: &["ANY"],
+            description: "Sleeps for `seconds` (fractions allowed) and returns NULL. For PostgreSQL compatibility.",
+            examples: &["pg_sleep(0.1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_table_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["table_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every table as visible in the search path, whatever `table_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_table_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_ts_config_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["config_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every text search configuration as visible in the search path, whatever `config_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_ts_config_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_ts_dict_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["dict_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every text search dictionary as visible in the search path, whatever `dict_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_ts_dict_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_ts_parser_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["parser_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every text search parser as visible in the search path, whatever `parser_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_ts_parser_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_ts_template_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["template_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every text search template as visible in the search path, whatever `template_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_ts_template_is_visible(1)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_type_is_visible",
+        &[FunctionDescription {
+            parameter_names: &["type_oid"],
+            parameter_types: &["ANY"],
+            description: "Returns `true`: PintailDB treats every type as visible in the search path, whatever `type_oid` is. For PostgreSQL compatibility.",
+            examples: &["pg_type_is_visible(23)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "pg_typeof",
+        &[FunctionDescription {
+            parameter_names: &["expression"],
+            parameter_types: &["ANY"],
+            description: "Returns the name of the type of `expression` in lower case, as `typeof` does. For PostgreSQL compatibility.",
+            examples: &["pg_typeof(42)", "pg_typeof([1, 2])"],
             categories: &[],
         }],
     ),
@@ -4447,6 +5962,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "regexp_split_to_table",
+        &[FunctionDescription {
+            parameter_names: &["text", "pattern"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Splits `text` at each match of the regular expression `pattern` and returns one row per part.",
+            examples: &[
+                "regexp_split_to_table('a1b22c', '\\d+')",
+                "regexp_split_to_table('a,b,,c', ',')",
+            ],
+            categories: &["regex"],
+        }],
+    ),
+    (
         "regr_avgx",
         &[FunctionDescription {
             parameter_names: &["y", "x"],
@@ -4685,6 +6213,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "row_to_json",
+        &[FunctionDescription {
+            parameter_names: &["struct"],
+            parameter_types: &["ANY"],
+            description: "Converts a `STRUCT` to a JSON object. Any other argument type is a binder error; `NULL` gives `NULL`.",
+            examples: &["row_to_json({'a': 1, 'b': 'x'})"],
+            categories: &["json"],
+        }],
+    ),
+    (
         "rpad",
         &[FunctionDescription {
             parameter_names: &["string", "count", "character"],
@@ -4721,6 +6259,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Returns the standard error of the mean",
             examples: &[],
+            categories: &[],
+        }],
+    ),
+    (
+        "session_user",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the constant user name `'pintaildb'`: PintailDB has no users. For PostgreSQL compatibility.",
+            examples: &["session_user"],
             categories: &[],
         }],
     ),
@@ -4793,6 +6341,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         ],
     ),
     (
+        "shobj_description",
+        &[FunctionDescription {
+            parameter_names: &["object_oid", "catalog_name"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Returns NULL: PintailDB keeps no comments on shared objects. For PostgreSQL compatibility.",
+            examples: &["shobj_description(1, 'pg_database')"],
+            categories: &[],
+        }],
+    ),
+    (
         "sign",
         &[FunctionDescription {
             parameter_names: &["x"],
@@ -4863,6 +6421,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "split_part",
+        &[FunctionDescription {
+            parameter_names: &["string", "delimiter", "position"],
+            parameter_types: &["ANY", "ANY", "ANY"],
+            description: "Splits `string` at `delimiter` and returns the part at `position` (1-based; a negative `position` counts from the end). Returns an empty string when there is no such part, and NULL when any argument is NULL.",
+            examples: &["split_part('a;b;c', ';', 2)", "split_part('a;b;c', ';', -1)"],
+            categories: &["string"],
+        }],
+    ),
+    (
         "sqrt",
         &[FunctionDescription {
             parameter_names: &["x"],
@@ -4879,6 +6447,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Returns the Well-Known Binary (WKB) representation of the geometry",
             examples: &["st_asbinary(ST_GeomFromWKB(X'01010000000000000000000000000000000000000000000000000'))"],
+            categories: &["geometry"],
+        }],
+    ),
+    (
+        "st_asgeojson",
+        &[FunctionDescription {
+            parameter_names: &["geom"],
+            parameter_types: &["ANY"],
+            description: "Returns the GeoJSON representation of the geometry `geom`, as `JSON`.",
+            examples: &[
+                "st_asgeojson(st_geomfromgeojson('{\"type\":\"Point\",\"coordinates\":[1,2]}'))",
+                "st_asgeojson(st_geomfromgeojson('{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}'))",
+            ],
             categories: &["geometry"],
         }],
     ),
@@ -4919,6 +6500,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Returns the Coordinate Reference System (CRS) identifier of the geometry",
             examples: &[],
+            categories: &["geometry"],
+        }],
+    ),
+    (
+        "st_geomfromgeojson",
+        &[FunctionDescription {
+            parameter_names: &["geojson"],
+            parameter_types: &["ANY"],
+            description: "Converts the GeoJSON geometry object `geojson` to a `GEOMETRY`.",
+            examples: &["st_geomfromgeojson('{\"type\":\"Point\",\"coordinates\":[1,2]}')"],
             categories: &["geometry"],
         }],
     ),
@@ -5522,6 +7113,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "to_json",
+        &[FunctionDescription {
+            parameter_names: &["value"],
+            parameter_types: &["ANY"],
+            description: "Converts `value` of any type to JSON: structs and maps become objects, lists become arrays and strings are quoted. `NULL` gives `NULL`.",
+            examples: &["to_json({'a': [1, 2], 'b': NULL})", "to_json('hello')"],
+            categories: &["json"],
+        }],
+    ),
+    (
         "to_microseconds",
         &[FunctionDescription {
             parameter_names: &["integer"],
@@ -5618,6 +7219,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Construct a year interval",
             examples: &["to_years(5)"],
+            categories: &[],
+        }],
+    ),
+    (
+        "today",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the current date, in the time zone of the session. It stays the same for the whole transaction.",
+            examples: &["today()"],
             categories: &[],
         }],
     ),
@@ -5802,6 +7413,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "user",
+        &[FunctionDescription {
+            parameter_names: &[],
+            parameter_types: &[],
+            description: "Returns the constant user name `'pintaildb'`: PintailDB has no users. For PostgreSQL compatibility.",
+            examples: &["user"],
+            categories: &[],
+        }],
+    ),
+    (
         "uuid",
         &[FunctionDescription {
             parameter_names: &[],
@@ -5908,6 +7529,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         ],
     ),
     (
+        "variant_bytes_to_variant",
+        &[FunctionDescription {
+            parameter_names: &["blob"],
+            parameter_types: &["ANY"],
+            description: "Decodes `blob`, a value in the binary Parquet Variant encoding (metadata followed by value), into a `VARIANT`.",
+            examples: &[
+                "variant_bytes_to_variant('\\x01\\x00\\x00\\x14\\x2A\\x00\\x00\\x00'::BLOB)",
+                "variant_bytes_to_variant('\\x01\\x01\\x00\\x01a\\x02\\x01\\x00\\x00\\x05\\x14\\x01\\x00\\x00\\x00'::BLOB)",
+            ],
+            categories: &["variant"],
+        }],
+    ),
+    (
         "variant_comparator",
         &[FunctionDescription {
             parameter_names: &["input_variant"],
@@ -5985,6 +7619,16 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         ],
     ),
     (
+        "variant_group_array",
+        &[FunctionDescription {
+            parameter_names: &["x"],
+            parameter_types: &["ANY"],
+            description: "Collects the values of `x` into a list and returns it as a `VARIANT`.",
+            examples: &["SELECT variant_group_array(x) FROM (VALUES (1), (2), (3)) t(x)"],
+            categories: &["variant"],
+        }],
+    ),
+    (
         "variant_group_object",
         &[FunctionDescription {
             parameter_names: &["key", "value"],
@@ -6027,6 +7671,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Normalizes the `input_variant` to a canonical representation.",
             examples: &["variant_normalize({'b': [1,2,3], 'a': 42}::VARIANT)"],
+            categories: &["variant"],
+        }],
+    ),
+    (
+        "variant_to_parquet_variant",
+        &[FunctionDescription {
+            parameter_names: &["variant"],
+            parameter_types: &["ANY"],
+            description: "Encodes `variant` in the binary Parquet Variant encoding, as a struct of `metadata` and `value` blobs.",
+            examples: &[
+                "variant_to_parquet_variant(42::VARIANT)",
+                "variant_to_parquet_variant({'a': 1}::VARIANT)",
+            ],
             categories: &["variant"],
         }],
     ),
@@ -6097,6 +7754,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
         }],
     ),
     (
+        "wavg",
+        &[FunctionDescription {
+            parameter_names: &["value", "weight"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL.",
+            examples: &[
+                "SELECT weighted_avg(v, w) FROM (VALUES (10, 1), (20, 3)) t(v, w)",
+                "SELECT wavg(v, w) FROM (VALUES (10, 1), (NULL, 3)) t(v, w)",
+            ],
+            categories: &[],
+        }],
+    ),
+    (
         "week",
         &[FunctionDescription {
             parameter_names: &["ts"],
@@ -6123,6 +7793,19 @@ pub(super) static DESCRIPTIONS: &[(&str, &[FunctionDescription])] = &[
             parameter_types: &["ANY"],
             description: "Extract the weekofyear component from a date or timestamp",
             examples: &["weekofyear(timestamp '2021-08-03 11:59:44.123456')"],
+            categories: &[],
+        }],
+    ),
+    (
+        "weighted_avg",
+        &[FunctionDescription {
+            parameter_names: &["value", "weight"],
+            parameter_types: &["ANY", "ANY"],
+            description: "Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL.",
+            examples: &[
+                "SELECT weighted_avg(v, w) FROM (VALUES (10, 1), (20, 3)) t(v, w)",
+                "SELECT wavg(v, w) FROM (VALUES (10, 1), (NULL, 3)) t(v, w)",
+            ],
             categories: &[],
         }],
     ),

@@ -11247,5 +11247,3319 @@
     "categories": []
    }
   ]
+ },
+ {
+  "name": "array_to_json",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "list"
+     }
+    ],
+    "description": "Converts a `LIST` or `ARRAY` to a JSON array. Any other argument type is a binder error; `NULL` gives `NULL`.",
+    "examples": [
+     "array_to_json([1, 2, 3])",
+     "array_to_json(['a', NULL])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json",
+  "kind": "macro",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "x"
+     }
+    ],
+    "description": "Parses `x` and returns it as minified JSON. Raises an error if `x` is not valid JSON; `NULL` gives `NULL`.",
+    "examples": [
+     "json('{ \"a\" : 1 }')",
+     "json('[1, 2,  3]')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_array",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "value"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Creates a JSON array from the arguments, converting each value to JSON. `NULL` arguments become JSON `null`.",
+    "examples": [
+     "json_array(1, 'two', NULL, [3])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_array_length",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Returns the number of elements in the JSON array `json`, or in the array at `path` when given; a value that is not an array gives 0. Returns `NULL` if `path` does not exist; with a list of paths, returns a list of lengths.",
+    "examples": [
+     "json_array_length('[1, 2, 3]')",
+     "json_array_length('{\"a\": [1, 2]}', '$.a')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_contains",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "haystack"
+     },
+     {
+      "name": "needle"
+     }
+    ],
+    "description": "Returns `true` if the JSON `needle` occurs in the JSON `haystack`, at the top level or nested at any depth. An object matches if it holds all of `needle`'s keys with matching values, and an array matches if it holds all of `needle`'s elements.",
+    "examples": [
+     "json_contains('{\"a\": 1, \"b\": 2}', '{\"a\": 1}')",
+     "json_contains('{\"a\": [1, 2]}', '2')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_deep_merge",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json1"
+     },
+     {
+      "name": "json2"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Merges the JSON objects from left to right, merging nested objects at every depth. Unlike `json_merge_patch`, a `null` in a later document keeps the earlier value instead of removing the key; a non-object value replaces the earlier one.",
+    "examples": [
+     "json_deep_merge('{\"a\": {\"x\": 1}}', '{\"a\": {\"y\": 2}}')",
+     "json_deep_merge('{\"a\": 1, \"b\": 2}', '{\"b\": null, \"c\": 3}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_deserialize_sql",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Converts a document produced by `json_serialize_sql` back into SQL text. Raises an error if `json` is not such a document.",
+    "examples": [
+     "json_deserialize_sql(json_serialize_sql('SELECT a + 1 FROM t WHERE b > 2'))"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_exists",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Returns `true` if `path` exists in `json`, even if its value is `null`, and `false` otherwise. With a list of paths, returns a list of booleans.",
+    "examples": [
+     "json_exists('{\"a\": {\"b\": 1}}', '$.a.b')",
+     "json_exists('{\"a\": 1}', ['$.a', '$.b'])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_extract",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [
+   "json_extract_path"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Extracts the JSON value at `path` from `json`. `path` is a JSONPath (`'$.a[0]'`), a JSON pointer (`'/a/0'`), a plain key, or an integer array index; it returns `NULL` if the path does not exist. A list of paths, or a path with wildcards, returns a list of values.",
+    "examples": [
+     "json_extract('{\"a\": {\"b\": [1, 2]}}', '$.a.b')",
+     "json_extract('{\"a\": [{\"b\": 1}, {\"b\": 2}]}', '$.a[*].b')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_extract_string",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [
+   "json_extract_path_text"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Extracts the value at `path` from `json` as `VARCHAR`: strings lose their quotes, other values are returned as JSON text. Returns `NULL` if the path does not exist or holds `null`; a list of paths, or a path with wildcards, returns a list.",
+    "examples": [
+     "json_extract_string('{\"a\": \"x\"}', '$.a')",
+     "json_extract_string('{\"a\": \"x\", \"b\": 2}', ['$.a', '$.b'])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_group_array",
+  "kind": "macro",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "x"
+     }
+    ],
+    "description": "Aggregates the values of `x` into a JSON array, with `NULL` values as JSON `null`. Returns `NULL` when there are no input rows.",
+    "examples": [
+     "SELECT json_group_array(x) FROM (VALUES (1), (2), (NULL)) t(x)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_group_object",
+  "kind": "macro",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "key"
+     },
+     {
+      "name": "value"
+     }
+    ],
+    "description": "Aggregates `key`/`value` pairs into a JSON object, converting keys to text and `NULL` values to JSON `null`. A `NULL` key raises an error.",
+    "examples": [
+     "SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('b', NULL)) t(k, v)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_group_structure",
+  "kind": "macro",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Returns the combined structure of all `json` documents in the group, as `json_structure` describes it. The input should be of type `JSON`; a `VARCHAR` is treated as a JSON string.",
+    "examples": [
+     "SELECT json_group_structure(j) FROM (VALUES ('{\"a\": 1}'::JSON), ('{\"b\": \"x\"}'::JSON)) t(j)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_insert",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     },
+     {
+      "name": "value"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Inserts `value` at `path` in `json` only if nothing is there yet, creating missing parent objects or arrays; existing values are kept. Takes further path/value pairs; `'$[#]'` appends to an array. A `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+    "examples": [
+     "json_insert('{\"a\": 1}', '$.b', 2)",
+     "json_insert('[1, 2]', '$[#]', 3)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_keys",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Returns the keys of the JSON object `json`, or of the object at `path`, as a list; a value that is not an object gives an empty list. With a list of paths, returns a list of key lists.",
+    "examples": [
+     "json_keys('{\"a\": 1, \"b\": 2}')",
+     "json_keys('{\"a\": {\"x\": 1, \"y\": 2}}', '$.a')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_merge_patch",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json1"
+     },
+     {
+      "name": "json2"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Applies the documents from left to right as RFC 7396 merge patches: nested objects are merged, a `null` value removes the key, and any other value replaces it. A patch that is not an object replaces the whole document.",
+    "examples": [
+     "json_merge_patch('{\"a\": 1, \"b\": 2}', '{\"b\": null, \"c\": 3}')",
+     "json_merge_patch('{\"a\": {\"x\": 1}}', '{\"a\": {\"y\": 2}}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_merge_patch_diff",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "old"
+     },
+     {
+      "name": "new"
+     }
+    ],
+    "description": "Returns the merge patch that turns `old` into `new`, so that `json_merge_patch(old, result)` equals `new`. Removed keys appear as `null`, and identical documents give `{}`; if either is not an object, returns `new`.",
+    "examples": [
+     "json_merge_patch_diff('{\"a\": 1, \"b\": 2}', '{\"a\": 1, \"b\": 3, \"c\": 4}')",
+     "json_merge_patch_diff('{\"a\": 1, \"b\": 2}', '{\"a\": 1}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_normalize",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Returns `json` as minified text with the keys of every object sorted, so that equal documents give equal text.",
+    "examples": [
+     "json_normalize('{\"b\": 1, \"a\": {\"d\": 2, \"c\": 3}}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_object",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "key"
+     },
+     {
+      "name": "value"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Creates a JSON object from `key`/`value` pairs. Keys must be `VARCHAR` and not `NULL`; `NULL` values become JSON `null`.",
+    "examples": [
+     "json_object('a', 1, 'b', [true, false])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_pretty",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Formats `json` as indented, multi-line text.",
+    "examples": [
+     "json_pretty('{\"a\": 1, \"b\": [1, 2]}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_remove",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Removes the values at one or more `path`s from `json`; paths that do not exist are ignored. A `NULL` path or the root path `'$'` gives `NULL`, and paths may not contain wildcards.",
+    "examples": [
+     "json_remove('{\"a\": 1, \"b\": 2}', '$.a')",
+     "json_remove('[1, 2, 3]', '$[0]')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_replace",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     },
+     {
+      "name": "value"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Replaces the value at `path` in `json` with `value`, only if the path exists; nothing is inserted. Takes further path/value pairs; a `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+    "examples": [
+     "json_replace('{\"a\": 1}', '$.a', 2)",
+     "json_replace('{\"a\": 1}', '$.b', 2)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_serialize_plan",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "sql"
+     },
+     {
+      "name": "skip_null"
+     },
+     {
+      "name": "skip_empty"
+     },
+     {
+      "name": "skip_default"
+     },
+     {
+      "name": "format"
+     },
+     {
+      "name": "optimize"
+     }
+    ],
+    "description": "Plans the `SELECT` statements in `sql` and returns their logical plans as a JSON document. The optional boolean named arguments omit `NULL`, empty or default fields, pretty-print the output, or optimize the plan first; on failure, returns a document with `\"error\": true` and the error message.",
+    "examples": [],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_serialize_sql",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "sql"
+     },
+     {
+      "name": "skip_null"
+     },
+     {
+      "name": "skip_empty"
+     },
+     {
+      "name": "skip_default"
+     },
+     {
+      "name": "format"
+     }
+    ],
+    "description": "Parses the `SELECT` statements in `sql` and returns their syntax trees as a JSON document. The optional boolean named arguments omit `NULL`, empty or default fields or pretty-print the output; a parse error, or a statement other than `SELECT`, returns a document with `\"error\": true` and the message.",
+    "examples": [
+     "json_serialize_sql('SELEC 1')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_set",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     },
+     {
+      "name": "value"
+     },
+     {
+      "name": "..."
+     }
+    ],
+    "description": "Sets the value at `path` in `json` to `value`, replacing an existing value or inserting a new one and creating missing parent objects or arrays. Takes further path/value pairs; `'$[#]'` appends to an array. A `NULL` path or value gives `NULL`, and paths may not contain wildcards.",
+    "examples": [
+     "json_set('{\"a\": 1}', '$.a', 2, '$.b', 3)",
+     "json_set('{\"a\": 1}', '$.b.c', 2)"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_strip_nulls",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Removes every object member whose value is `null` from `json`, at any depth. `null` elements of arrays are kept.",
+    "examples": [
+     "json_strip_nulls('{\"a\": 1, \"b\": null, \"c\": {\"d\": null}}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_structure",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Returns the structure of `json`: a JSON document of the same shape whose leaves are type names such as `UBIGINT`, `DOUBLE` or `VARCHAR`. Array elements are merged into one structure, and values that do not agree become `JSON`.",
+    "examples": [
+     "json_structure('{\"a\": 1, \"b\": [1.5, 2]}')",
+     "json_structure('[{\"a\": 1}, {\"b\": \"x\"}]')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_transform",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [
+   "from_json"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "structure"
+     }
+    ],
+    "description": "Converts `json` to the SQL type described by `structure`, a constant JSON text whose leaves are type names (for example `'{\"a\": \"INTEGER\"}'`). A value that does not fit the type, or a key that is missing, becomes `NULL`; a `NULL` `json` or `structure` gives `NULL`.",
+    "examples": [
+     "json_transform('{\"a\": 1, \"b\": \"x\"}', '{\"a\": \"INTEGER\", \"b\": \"VARCHAR\"}')",
+     "json_transform('{\"a\": [1, 2]}', '{\"a\": [\"DOUBLE\"]}')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_transform_strict",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [
+   "from_json_strict"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "structure"
+     }
+    ],
+    "description": "Converts `json` to the SQL type described by `structure`, like `json_transform`, but raises an error when a value does not fit its type, a key is missing or a key appears twice.",
+    "examples": [
+     "json_transform_strict('{\"a\": 1}', '{\"a\": \"INTEGER\"}')",
+     "json_transform_strict('[1, 2]', '[\"BIGINT\"]')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_type",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Returns the type of `json`, or of the value at `path`: one of `OBJECT`, `ARRAY`, `VARCHAR`, `UBIGINT`, `BIGINT`, `DOUBLE`, `BOOLEAN` or `NULL`. Returns `NULL` if the path does not exist; with a list of paths, returns a list of types.",
+    "examples": [
+     "json_type('[1, 2]')",
+     "json_type('{\"a\": 1, \"b\": \"x\"}', ['$.a', '$.b'])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_valid",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     }
+    ],
+    "description": "Returns `true` if `json` is valid JSON text and `false` otherwise. `NULL` gives `NULL`.",
+    "examples": [
+     "json_valid('{\"a\": 1}')",
+     "json_valid('{\"a\": }')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "json_value",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "json"
+     },
+     {
+      "name": "path"
+     }
+    ],
+    "description": "Extracts the scalar JSON value at `path` from `json`. Returns `NULL` if the path does not exist or holds an object, an array or `null`; with a list of paths, returns a list.",
+    "examples": [
+     "json_value('{\"a\": 5}', '$.a')",
+     "json_value('{\"a\": 1, \"b\": [2]}', ['$.a', '$.b'])"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "row_to_json",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "struct"
+     }
+    ],
+    "description": "Converts a `STRUCT` to a JSON object. Any other argument type is a binder error; `NULL` gives `NULL`.",
+    "examples": [
+     "row_to_json({'a': 1, 'b': 'x'})"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "to_json",
+  "kind": "scalar",
+  "group": "json",
+  "aliases": [
+   "json_quote"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "value"
+     }
+    ],
+    "description": "Converts `value` of any type to JSON: structs and maps become objects, lists become arrays and strings are quoted. `NULL` gives `NULL`.",
+    "examples": [
+     "to_json({'a': [1, 2], 'b': NULL})",
+     "to_json('hello')"
+    ],
+    "categories": [
+     "json"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "array_pop_back",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     }
+    ],
+    "description": "Returns the list `arr` without its last element.",
+    "examples": [
+     "array_pop_back([1, 2, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "array_pop_front",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     }
+    ],
+    "description": "Returns the list `arr` without its first element.",
+    "examples": [
+     "array_pop_front([1, 2, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "array_push_front",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     },
+     {
+      "name": "e"
+     }
+    ],
+    "description": "Prepends the element `e` to the start of the list `arr`. Same as `list_prepend`, with the arguments in the other order.",
+    "examples": [
+     "array_push_front([2, 3], 1)"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "array_to_string",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     },
+     {
+      "name": "sep"
+     }
+    ],
+    "description": "Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep`. `NULL` elements are skipped, and an empty list gives an empty string.",
+    "examples": [
+     "array_to_string([1, 2, 3], '-')",
+     "array_to_string(['a', NULL, 'c'], ', ')"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "array_to_string_comma_default",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     },
+     {
+      "name": "sep"
+     }
+    ],
+    "description": "Casts the elements of `arr` to VARCHAR and concatenates them, separated by `sep` (default `','`). `NULL` elements are skipped, and an empty list gives an empty string.",
+    "examples": [
+     "array_to_string_comma_default([1, 2, 3])",
+     "array_to_string_comma_default(['a', 'b'], ' | ')"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "generate_subscripts",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "arr"
+     },
+     {
+      "name": "dim"
+     }
+    ],
+    "description": "Returns one row for each subscript (1, 2, ...) of dimension `dim` (default 1) of the list `arr`. Only dimension 1 is supported.",
+    "examples": [
+     "generate_subscripts([4, 5, 6], 1)"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_any_value",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the first non-NULL element of `l`.",
+    "examples": [
+     "list_any_value([NULL, 7, 8])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_append",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [
+   "array_append",
+   "array_push_back"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     },
+     {
+      "name": "e"
+     }
+    ],
+    "description": "Appends the element `e` to the end of the list `l`. A NULL `l` is treated as an empty list.",
+    "examples": [
+     "list_append([1, 2], 3)",
+     "array_push_back([1, 2], NULL)"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_approx_count_distinct",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the approximate number of distinct non-NULL elements of `l`, using HyperLogLog.",
+    "examples": [
+     "list_approx_count_distinct([1, 2, 2, 3, NULL])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_avg",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the average of the non-NULL elements of `l`.",
+    "examples": [
+     "list_avg([1, 2, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_bit_and",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the bitwise AND of the elements of `l`.",
+    "examples": [
+     "list_bit_and([7, 3, 11])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_bit_or",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the bitwise OR of the elements of `l`.",
+    "examples": [
+     "list_bit_or([1, 2, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_bit_xor",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the bitwise XOR of the elements of `l`.",
+    "examples": [
+     "list_bit_xor([1, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_bool_and",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns TRUE if every non-NULL element of `l` is TRUE, otherwise FALSE.",
+    "examples": [
+     "list_bool_and([true, true, false])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_bool_or",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns TRUE if any element of `l` is TRUE, otherwise FALSE.",
+    "examples": [
+     "list_bool_or([false, NULL, true])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_count",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the number of non-NULL elements of `l`.",
+    "examples": [
+     "list_count([1, NULL, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_entropy",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the log-2 entropy of the elements of `l`.",
+    "examples": [
+     "list_entropy([1, 1, 2, 2])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_first",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the first element of `l`, NULL or not.",
+    "examples": [
+     "list_first([1, 2, 3])",
+     "list_first([NULL, 2, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_histogram",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns a map from each distinct non-NULL element of `l` to the number of times it occurs.",
+    "examples": [
+     "list_histogram([1, 1, 2, 5])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_kurtosis",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the excess kurtosis (Fisher's definition) of the elements of `l`, with a bias correction according to the sample size.",
+    "examples": [
+     "list_kurtosis([1, 2, 3, 4, 10])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_kurtosis_pop",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the excess kurtosis (Fisher's definition) of the elements of `l`, without bias correction.",
+    "examples": [
+     "list_kurtosis_pop([1, 2, 3, 4, 10])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_last",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the last element of `l`, NULL or not.",
+    "examples": [
+     "list_last([1, 2, 3])",
+     "list_last([1, 2, NULL])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_mad",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the median absolute deviation of the elements of `l`. NULL elements are ignored.",
+    "examples": [
+     "list_mad([1, 2, 3, 4, 10])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_max",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the largest element of `l`. NULL elements are ignored.",
+    "examples": [
+     "list_max([3, 7, NULL, 1])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_median",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the median of the elements of `l`. NULL elements are ignored; for an even count of numeric or date/time values, the two middle values are averaged.",
+    "examples": [
+     "list_median([1, 2, 3, 10])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_min",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the smallest element of `l`. NULL elements are ignored.",
+    "examples": [
+     "list_min([3, 7, NULL, 1])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_mode",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the most frequent element of `l`. NULL elements are ignored.",
+    "examples": [
+     "list_mode([1, 2, 2, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_prepend",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [
+   "array_prepend"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "e"
+     },
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Prepends the element `e` to the start of the list `l`. A NULL `l` is treated as an empty list.",
+    "examples": [
+     "list_prepend(1, [2, 3])",
+     "array_prepend(1, [2, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_product",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the product of the elements of `l`.",
+    "examples": [
+     "list_product([2, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_reverse",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [
+   "array_reverse"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Reverses the order of the elements of the list `l`.",
+    "examples": [
+     "list_reverse([1, 2, NULL, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_sem",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the standard error of the mean of the elements of `l`.",
+    "examples": [
+     "list_sem([1, 2, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_skewness",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the skewness of the elements of `l`.",
+    "examples": [
+     "list_skewness([1, 2, 3, 10])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_stddev_pop",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the population standard deviation of the elements of `l`.",
+    "examples": [
+     "list_stddev_pop([2, 4, 4, 4, 5, 5, 7, 9])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_stddev_samp",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the sample standard deviation of the elements of `l`.",
+    "examples": [
+     "list_stddev_samp([1, 2, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_string_agg",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Concatenates the elements of `l` as strings, separated by commas. NULL elements are skipped.",
+    "examples": [
+     "list_string_agg(['a', 'b', 'c'])",
+     "list_string_agg(['a', NULL, 'c'])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_sum",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the sum of the elements of `l`. NULL elements are ignored; an empty list gives NULL.",
+    "examples": [
+     "list_sum([1, 2, 3])",
+     "list_sum([1, NULL, 3])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_var_pop",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the population variance of the elements of `l`.",
+    "examples": [
+     "list_var_pop([2, 4, 4, 4, 5, 5, 7, 9])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "list_var_samp",
+  "kind": "macro",
+  "group": "list",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "l"
+     }
+    ],
+    "description": "Returns the sample variance of the elements of `l`.",
+    "examples": [
+     "list_var_samp([1, 2, 3, 4])"
+    ],
+    "categories": [
+     "list"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "map_contains_entry",
+  "kind": "macro",
+  "group": "map",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "map"
+     },
+     {
+      "name": "key"
+     },
+     {
+      "name": "value"
+     }
+    ],
+    "description": "Returns `true` if `map` contains an entry with the key `key` and the value `value`.",
+    "examples": [
+     "map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 2)",
+     "map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 1)"
+    ],
+    "categories": [
+     "map"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "map_contains_value",
+  "kind": "macro",
+  "group": "map",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "map"
+     },
+     {
+      "name": "value"
+     }
+    ],
+    "description": "Returns `true` if `map` contains `value` as one of its values.",
+    "examples": [
+     "map_contains_value(MAP {'a': 1, 'b': 2}, 2)"
+    ],
+    "categories": [
+     "map"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "ago",
+  "kind": "macro",
+  "group": "date",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "i"
+     }
+    ],
+    "description": "Returns the current timestamp minus the interval `i`. A string such as '2 days' is cast to an interval.",
+    "examples": [
+     "ago(INTERVAL '1 hour')",
+     "ago('2 days')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "current_date",
+  "kind": "scalar",
+  "group": "date",
+  "aliases": [
+   "today"
+  ],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the current date, in the time zone of the session. It stays the same for the whole transaction.",
+    "examples": [
+     "current_date",
+     "today()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "current_timestamp",
+  "kind": "scalar",
+  "group": "date",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the current timestamp with time zone; the same as `get_current_timestamp()`. It stays the same for the whole transaction.",
+    "examples": [
+     "current_timestamp"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "date_add",
+  "kind": "macro",
+  "group": "date",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "date"
+     },
+     {
+      "name": "interval"
+     }
+    ],
+    "description": "Adds `interval` to `date`, the same as `date + interval`. A `DATE` plus an interval gives a `TIMESTAMP`.",
+    "examples": [
+     "date_add(DATE '1992-03-22', INTERVAL 5 DAY)",
+     "date_add(TIMESTAMP '1992-03-22 01:02:03', INTERVAL '1 month')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "days_in_month",
+  "kind": "macro",
+  "group": "date",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "date"
+     }
+    ],
+    "description": "Returns the number of days in the month of `date`.",
+    "examples": [
+     "days_in_month(DATE '2024-02-10')",
+     "days_in_month(TIMESTAMP '2024-04-15 10:00:00')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "fdiv",
+  "kind": "macro",
+  "group": "numeric",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "x"
+     },
+     {
+      "name": "y"
+     }
+    ],
+    "description": "Divides `x` by `y` and rounds the result down to the nearest integer, returned as a `DOUBLE`. Division by zero gives `inf`.",
+    "examples": [
+     "fdiv(7, 2)",
+     "fdiv(-7, 2)"
+    ],
+    "categories": [
+     "numeric"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "geomean",
+  "kind": "aggregate",
+  "group": "aggregate",
+  "aliases": [
+   "geometric_mean"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "x"
+     }
+    ],
+    "description": "Calculates the geometric mean of the values in `x`: the n-th root of their product.",
+    "examples": [
+     "SELECT geomean(x) FROM (VALUES (1), (4)) t(x)",
+     "SELECT geometric_mean(x) FROM (VALUES (2), (8)) t(x)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "weighted_avg",
+  "kind": "macro",
+  "group": "aggregate",
+  "aliases": [
+   "wavg"
+  ],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "value"
+     },
+     {
+      "name": "weight"
+     }
+    ],
+    "description": "Calculates the average of `value` weighted by `weight`: `sum(value * weight)` divided by the sum of the weights of the rows where `value` is not NULL.",
+    "examples": [
+     "SELECT weighted_avg(v, w) FROM (VALUES (10, 1), (20, 3)) t(v, w)",
+     "SELECT wavg(v, w) FROM (VALUES (10, 1), (NULL, 3)) t(v, w)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "split_part",
+  "kind": "scalar",
+  "group": "text",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "string"
+     },
+     {
+      "name": "delimiter"
+     },
+     {
+      "name": "position"
+     }
+    ],
+    "description": "Splits `string` at `delimiter` and returns the part at `position` (1-based; a negative `position` counts from the end). Returns an empty string when there is no such part, and NULL when any argument is NULL.",
+    "examples": [
+     "split_part('a;b;c', ';', 2)",
+     "split_part('a;b;c', ';', -1)"
+    ],
+    "categories": [
+     "string"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "regexp_split_to_table",
+  "kind": "macro",
+  "group": "text",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "text"
+     },
+     {
+      "name": "pattern"
+     }
+    ],
+    "description": "Splits `text` at each match of the regular expression `pattern` and returns one row per part.",
+    "examples": [
+     "regexp_split_to_table('a1b22c', '\\d+')",
+     "regexp_split_to_table('a,b,,c', ',')"
+    ],
+    "categories": [
+     "regex"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "md5_number_upper",
+  "kind": "macro",
+  "group": "text",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "param"
+     }
+    ],
+    "description": "Returns the first 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the low 64 bits of `md5_number(param)`.",
+    "examples": [
+     "md5_number_upper('abc')"
+    ],
+    "categories": [
+     "string"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "md5_number_lower",
+  "kind": "macro",
+  "group": "text",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "param"
+     }
+    ],
+    "description": "Returns the last 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the high 64 bits of `md5_number(param)`.",
+    "examples": [
+     "md5_number_lower('abc')"
+    ],
+    "categories": [
+     "string"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "st_asgeojson",
+  "kind": "scalar",
+  "group": "geometry",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "geom"
+     }
+    ],
+    "description": "Returns the GeoJSON representation of the geometry `geom`, as `JSON`.",
+    "examples": [
+     "st_asgeojson(st_geomfromgeojson('{\"type\":\"Point\",\"coordinates\":[1,2]}'))",
+     "st_asgeojson(st_geomfromgeojson('{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}'))"
+    ],
+    "categories": [
+     "geometry"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "st_geomfromgeojson",
+  "kind": "scalar",
+  "group": "geometry",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "geojson"
+     }
+    ],
+    "description": "Converts the GeoJSON geometry object `geojson` to a `GEOMETRY`.",
+    "examples": [
+     "st_geomfromgeojson('{\"type\":\"Point\",\"coordinates\":[1,2]}')",
+     "st_astext(st_geomfromgeojson('{\"type\":\"LineString\",\"coordinates\":[[0,0],[1,1]]}'))"
+    ],
+    "categories": [
+     "geometry"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "variant_bytes_to_variant",
+  "kind": "scalar",
+  "group": "variant",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "blob"
+     }
+    ],
+    "description": "Decodes `blob`, a value in the binary Parquet Variant encoding (metadata followed by value), into a `VARIANT`.",
+    "examples": [
+     "variant_bytes_to_variant('\\x01\\x00\\x00\\x14\\x2A\\x00\\x00\\x00'::BLOB)",
+     "variant_bytes_to_variant('\\x01\\x01\\x00\\x01a\\x02\\x01\\x00\\x00\\x05\\x14\\x01\\x00\\x00\\x00'::BLOB)"
+    ],
+    "categories": [
+     "variant"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "variant_to_parquet_variant",
+  "kind": "scalar",
+  "group": "variant",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "variant"
+     }
+    ],
+    "description": "Encodes `variant` in the binary Parquet Variant encoding, as a struct of `metadata` and `value` blobs.",
+    "examples": [
+     "variant_to_parquet_variant(42::VARIANT)",
+     "variant_to_parquet_variant({'a': 1}::VARIANT)"
+    ],
+    "categories": [
+     "variant"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "variant_group_array",
+  "kind": "macro",
+  "group": "variant",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "x"
+     }
+    ],
+    "description": "Collects the values of `x` into a list and returns it as a `VARIANT`.",
+    "examples": [
+     "SELECT variant_group_array(x) FROM (VALUES (1), (2), (3)) t(x)"
+    ],
+    "categories": [
+     "variant"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "if",
+  "kind": "macro",
+  "group": "utility",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "a"
+     },
+     {
+      "name": "b"
+     },
+     {
+      "name": "c"
+     }
+    ],
+    "description": "Returns `b` if `a` is true, and `c` otherwise (also when `a` is NULL).",
+    "examples": [
+     "if(2 > 1, 'yes', 'no')",
+     "if(NULL, 'yes', 'no')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "nullif",
+  "kind": "macro",
+  "group": "utility",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "a"
+     },
+     {
+      "name": "b"
+     }
+    ],
+    "description": "Returns NULL if `a` equals `b`, and `a` otherwise.",
+    "examples": [
+     "nullif(1, 1)",
+     "nullif(1, 2)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "assert_true",
+  "kind": "macro",
+  "group": "utility",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "condition"
+     },
+     {
+      "name": "message"
+     }
+    ],
+    "description": "Returns NULL if `condition` is true, and raises an error otherwise (also when it is NULL). The error text includes `message` when given.",
+    "examples": [
+     "assert_true(1 < 2)",
+     "assert_true(1 < 2, 'one must be less than two')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "get_block_size",
+  "kind": "macro",
+  "group": "utility",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "db_name"
+     }
+    ],
+    "description": "Returns the block size in bytes of the attached database `db_name`, as `pragma_database_size()` reports it; 0 for an in-memory database and NULL for an unknown name.",
+    "examples": [
+     "get_block_size(current_database())"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "current_user",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [
+   "current_role",
+   "session_user",
+   "user"
+  ],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the constant user name `'pintaildb'`: PintailDB has no users. For PostgreSQL compatibility.",
+    "examples": [
+     "current_user",
+     "session_user"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "current_catalog",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the name of the current database, the same as `current_database()`. For PostgreSQL compatibility.",
+    "examples": [
+     "current_catalog"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "col_description",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "table_oid"
+     },
+     {
+      "name": "column_number"
+     }
+    ],
+    "description": "Returns NULL: PintailDB keeps no PostgreSQL-style column comments. For PostgreSQL compatibility.",
+    "examples": [
+     "col_description(1234, 1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "obj_description",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "object_oid"
+     },
+     {
+      "name": "catalog_name"
+     }
+    ],
+    "description": "Returns NULL: PintailDB keeps no PostgreSQL-style object comments. For PostgreSQL compatibility.",
+    "examples": [
+     "obj_description(1234, 'pg_class')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "shobj_description",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "object_oid"
+     },
+     {
+      "name": "catalog_name"
+     }
+    ],
+    "description": "Returns NULL: PintailDB keeps no comments on shared objects. For PostgreSQL compatibility.",
+    "examples": [
+     "shobj_description(1, 'pg_database')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "format_pg_type",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "logical_type"
+     },
+     {
+      "name": "type_name"
+     }
+    ],
+    "description": "Returns the PostgreSQL name of the PintailDB type `logical_type` (for example `int4` for `INTEGER`); for an `ENUM` it returns `type_name` in lower case. For PostgreSQL compatibility.",
+    "examples": [
+     "format_pg_type('INTEGER', NULL)",
+     "format_pg_type('BLOB', NULL)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "format_type",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "type_oid"
+     },
+     {
+      "name": "typemod"
+     }
+    ],
+    "description": "Returns the PostgreSQL name of the type with the OID `type_oid`, with `(precision,scale)` appended when `typemod` is positive. For PostgreSQL compatibility.",
+    "examples": [
+     "format_type(23, NULL)",
+     "format_type(1700, 10002)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "map_to_pg_oid",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "type_name"
+     }
+    ],
+    "description": "Returns the PostgreSQL type OID for the internal type name `type_name` (such as `int` or `double`), or NULL when there is none. For PostgreSQL compatibility.",
+    "examples": [
+     "map_to_pg_oid('int')",
+     "map_to_pg_oid('double')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "map_type_id_to_pg_oid",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "type_id"
+     }
+    ],
+    "description": "Returns the PostgreSQL type OID for the internal type id `type_id`, or NULL when there is none. For PostgreSQL compatibility.",
+    "examples": [
+     "map_type_id_to_pg_oid(13)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_any_column_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "table"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on any column of the table `table`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_any_column_privilege('my_table', 'SELECT')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_column_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "table"
+     },
+     {
+      "name": "column"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on every column. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_column_privilege('my_table', 'my_column', 'SELECT')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_database_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "database"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the database `database`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_database_privilege('memory', 'CONNECT')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_foreign_data_wrapper_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "fdw"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the foreign-data wrapper `fdw`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_foreign_data_wrapper_privilege('my_fdw', 'USAGE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_function_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "function"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the function `function`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_function_privilege('abs(integer)', 'EXECUTE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_language_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "language"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the language `language`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_language_privilege('sql', 'USAGE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_schema_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "schema"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the schema `schema`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_schema_privilege('main', 'USAGE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_sequence_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "sequence"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the sequence `sequence`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_sequence_privilege('my_seq', 'USAGE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_server_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "server"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the foreign server `server`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_server_privilege('my_server', 'USAGE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_table_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "table"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the table `table`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_table_privilege('my_table', 'SELECT')",
+     "has_table_privilege('pintaildb', 'my_table', 'SELECT')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "has_tablespace_privilege",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "tablespace"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no privileges, so every user has every `privilege` on the tablespace `tablespace`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "has_tablespace_privilege('pg_default', 'CREATE')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_has_role",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "user"
+     },
+     {
+      "name": "role"
+     },
+     {
+      "name": "privilege"
+     }
+    ],
+    "description": "Returns `true`: PintailDB has no roles, so every user has every `privilege` on every `role`. `user` is optional. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_has_role('pintaildb', 'MEMBER')",
+     "pg_has_role('pintaildb', 'pintaildb', 'MEMBER')"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "inet_client_addr",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns NULL in place of the client's address: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+    "examples": [
+     "inet_client_addr()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "inet_client_port",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns NULL in place of the client's port: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+    "examples": [
+     "inet_client_port()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "inet_server_addr",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns NULL in place of the server's address: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+    "examples": [
+     "inet_server_addr()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "inet_server_port",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns NULL in place of the server's port: PintailDB runs in-process, with no network connection. For PostgreSQL compatibility.",
+    "examples": [
+     "inet_server_port()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_collation_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "collation_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every collation as visible in the search path, whatever `collation_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_collation_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_conversion_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "conversion_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every conversion as visible in the search path, whatever `conversion_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_conversion_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_function_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "function_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every function as visible in the search path, whatever `function_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_function_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_opclass_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "opclass_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every operator class as visible in the search path, whatever `opclass_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_opclass_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_operator_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "operator_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every operator as visible in the search path, whatever `operator_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_operator_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_opfamily_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "opclass_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every operator family as visible in the search path, whatever `opclass_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_opfamily_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_table_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "table_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every table as visible in the search path, whatever `table_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_table_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_ts_config_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "config_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every text search configuration as visible in the search path, whatever `config_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_ts_config_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_ts_dict_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "dict_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every text search dictionary as visible in the search path, whatever `dict_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_ts_dict_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_ts_parser_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "parser_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every text search parser as visible in the search path, whatever `parser_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_ts_parser_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_ts_template_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "template_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every text search template as visible in the search path, whatever `template_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_ts_template_is_visible(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_type_is_visible",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "type_oid"
+     }
+    ],
+    "description": "Returns `true`: PintailDB treats every type as visible in the search path, whatever `type_oid` is. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_type_is_visible(23)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_conf_load_time",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the current timestamp, as PintailDB has no configuration file load time. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_conf_load_time()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_postmaster_start_time",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns the current timestamp, as PintailDB has no server start time. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_postmaster_start_time()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_get_constraintdef",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "constraint_oid"
+     },
+     {
+      "name": "pretty_bool"
+     }
+    ],
+    "description": "Returns the definition of the constraint with the OID `constraint_oid`, as `pintaildb_constraints()` shows it, or NULL when there is none. `pretty_bool` is optional and ignored. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_get_constraintdef(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_get_expr",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "pg_node_tree"
+     },
+     {
+      "name": "relation_oid"
+     }
+    ],
+    "description": "Returns `pg_node_tree` unchanged; `relation_oid` is ignored. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_get_expr('a + 1', 0)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_get_viewdef",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "oid"
+     }
+    ],
+    "description": "Returns the SQL that defines the view with the OID `oid`, as `pintaildb_views()` shows it, or NULL when there is none. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_get_viewdef(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_is_other_temp_schema",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "schema_id"
+     }
+    ],
+    "description": "Returns `false`: PintailDB has no temporary schemas of other sessions. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_is_other_temp_schema(1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_my_temp_schema",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [],
+    "description": "Returns 0: PintailDB has no OID for the session's temporary schema. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_my_temp_schema()"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_size_pretty",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "bytes"
+     }
+    ],
+    "description": "Converts `bytes` to a human-readable size in powers of 2 (KiB, MiB, GiB, ...), the same as `format_bytes`. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_size_pretty(16000)",
+     "pg_size_pretty(1073741824)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_sleep",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "seconds"
+     }
+    ],
+    "description": "Sleeps for `seconds` (fractions allowed) and returns NULL. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_sleep(0.1)"
+    ],
+    "categories": []
+   }
+  ]
+ },
+ {
+  "name": "pg_typeof",
+  "kind": "macro",
+  "group": "postgres",
+  "aliases": [],
+  "variants": [
+   {
+    "parameters": [
+     {
+      "name": "expression"
+     }
+    ],
+    "description": "Returns the name of the type of `expression` in lower case, as `typeof` does. For PostgreSQL compatibility.",
+    "examples": [
+     "pg_typeof(42)",
+     "pg_typeof([1, 2])"
+    ],
+    "categories": []
+   }
+  ]
  }
 ]

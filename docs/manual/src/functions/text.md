@@ -39,6 +39,8 @@ Functions on strings (VARCHAR): searching, slicing, formatting and comparing tex
 | [`ltrim`](#ltrim) | Removes any occurrences of any of the `characters` from the left side of the `string`. |
 | [`md5`](#md5) | Returns the MD5 hash of the `string` as a `VARCHAR`. |
 | [`md5_number`](#md5_number) | Returns the MD5 hash of the `string` as a `HUGEINT`. |
+| [`md5_number_lower`](#md5_number_lower) | Returns the last 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the high 64 bits of `md5_number(param)`. |
+| [`md5_number_upper`](#md5_number_upper) | Returns the first 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the low 64 bits of `md5_number(param)`. |
 | [`nfc_normalize`](#nfc_normalize) | Converts `string` to Unicode NFC normalized string. |
 | [`not_ilike_escape`](#not_ilike_escape) | Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-insensitive matching. |
 | [`not_like_escape`](#not_like_escape) | Returns `false` if the `string` matches the `like_specifier` (see Pattern Matching) using case-sensitive matching. |
@@ -58,6 +60,7 @@ Functions on strings (VARCHAR): searching, slicing, formatting and comparing tex
 | [`regexp_full_match`](#regexp_full_match) | Returns `true` if the entire `string` matches the `regex`. |
 | [`regexp_matches`](#regexp_matches) | Returns `true` if `string` contains the `regex`, `false` otherwise. |
 | [`regexp_replace`](#regexp_replace) | If `string` contains the `regex`, replaces the matching part with `replacement`. |
+| [`regexp_split_to_table`](#regexp_split_to_table) | Splits `text` at each match of the regular expression `pattern` and returns one row per part. |
 | [`repeat`](#repeat) | Repeats the `string` `count` number of times. |
 | [`replace`](#replace) | Replaces any occurrences of the `source` with `target` in `string`. |
 | [`reverse`](#reverse) | Reverses the `string`. |
@@ -67,6 +70,7 @@ Functions on strings (VARCHAR): searching, slicing, formatting and comparing tex
 | [`rtrim`](#rtrim) | Removes any occurrences of any of the `characters` from the right side of the `string`. |
 | [`sha1`](#sha1) | Returns a `VARCHAR` with the SHA-1 hash of the `value`. |
 | [`sha256`](#sha256) | Returns a `VARCHAR` with the SHA-256 hash of the `value` |
+| [`split_part`](#split_part) | Splits `string` at `delimiter` and returns the part at `position` (1-based; a negative `position` counts from the end). |
 | [`starts_with`](#starts_with) | Returns `true` if `string` begins with `search_string`. |
 | [`string_split`](#string_split) | Splits the `string` along the `separator`. |
 | [`string_split_regex`](#string_split_regex) | Splits the `string` along the `regex`. |
@@ -736,6 +740,38 @@ SELECT md5_number('\xAA\xBB'::BLOB);
 94525045605907259200829535064523132504
 ```
 
+## md5_number_lower
+
+```text
+md5_number_lower(param)
+```
+
+Returns the last 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the high 64 bits of `md5_number(param)`.
+
+```sql
+SELECT md5_number_lower('abc');
+```
+
+```text,no-check
+8250560606382298838
+```
+
+## md5_number_upper
+
+```text
+md5_number_upper(param)
+```
+
+Returns the first 8 bytes of the MD5 hash of `param`, read as a little-endian `UBIGINT`; this is the low 64 bits of `md5_number(param)`.
+
+```sql
+SELECT md5_number_upper('abc');
+```
+
+```text,no-check
+12704604231530709392
+```
+
 ## nfc_normalize
 
 ```text
@@ -1088,6 +1124,35 @@ SELECT regexp_replace('hello', '[lo]', '-');
 he-lo
 ```
 
+## regexp_split_to_table
+
+```text
+regexp_split_to_table(text, pattern)
+```
+
+Splits `text` at each match of the regular expression `pattern` and returns one row per part.
+
+```sql
+SELECT regexp_split_to_table('a1b22c', '\d+');
+```
+
+```text,no-check
+a
+b
+c
+```
+
+```sql
+SELECT regexp_split_to_table('a,b,,c', ',');
+```
+
+```text,no-check
+a
+b
+
+c
+```
+
 ## repeat
 
 ```text
@@ -1270,6 +1335,31 @@ SELECT sha256('\xAA\xBB'::BLOB);
 
 ```text
 d798d1fac6bd4bb1c11f50312760351013379a0ab6f0a8c0af8a506b96b2525a
+```
+
+## split_part
+
+```text
+split_part(string VARCHAR, delimiter VARCHAR, position BIGINT) → VARCHAR
+split_part(string, delimiter, position)
+```
+
+Splits `string` at `delimiter` and returns the part at `position` (1-based; a negative `position` counts from the end). Returns an empty string when there is no such part, and NULL when any argument is NULL.
+
+```sql
+SELECT split_part('a;b;c', ';', 2);
+```
+
+```text,no-check
+b
+```
+
+```sql
+SELECT split_part('a;b;c', ';', -1);
+```
+
+```text,no-check
+c
 ```
 
 ## starts_with

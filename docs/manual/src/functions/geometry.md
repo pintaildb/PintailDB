@@ -7,13 +7,39 @@ Functions on GEOMETRY values. The result of each example is shown under it.
 
 | Function | Description |
 |---|---|
+| [`st_asgeojson`](#st_asgeojson) | Returns the GeoJSON representation of the geometry `geom`, as `JSON`. |
 | [`st_astext`](#st_astext) | Returns the Well-Known Text (WKT) representation of the geometry |
 | [`st_aswkb`](#st_aswkb) | Returns the Well-Known Binary (WKB) representation of the geometry |
 | [`st_crs`](#st_crs) | Returns the Coordinate Reference System (CRS) identifier of the geometry |
+| [`st_geomfromgeojson`](#st_geomfromgeojson) | Converts the GeoJSON geometry object `geojson` to a `GEOMETRY`. |
 | [`st_geomfromwkb`](#st_geomfromwkb) | Creates a geometry from Well-Known Binary (WKB) representation |
 | [`st_intersects_extent`](#st_intersects_extent) | Returns true if the geometries bounding boxes intersect |
 | [`st_setcrs`](#st_setcrs) | Sets the Coordinate Reference System (CRS) identifier of the geometry |
 | [`vertex_extract`](#vertex_extract) | Extracts the specified coordinate (X, Y, Z, M) from a point geometry |
+
+## st_asgeojson
+
+```text
+st_asgeojson(geom GEOMETRY) → JSON
+```
+
+Returns the GeoJSON representation of the geometry `geom`, as `JSON`.
+
+```sql
+SELECT st_asgeojson(st_geomfromgeojson('{"type":"Point","coordinates":[1,2]}'));
+```
+
+```text
+{"type":"Point","coordinates":[1.0,2.0]}
+```
+
+```sql
+SELECT st_asgeojson(st_geomfromgeojson('{"type":"LineString","coordinates":[[0,0],[1,1]]}'));
+```
+
+```text
+{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}
+```
 
 ## st_astext
 
@@ -50,6 +76,22 @@ st_crs(geom GEOMETRY) → VARCHAR
 ```
 
 Returns the Coordinate Reference System (CRS) identifier of the geometry
+
+## st_geomfromgeojson
+
+```text
+st_geomfromgeojson(geojson JSON) → GEOMETRY
+```
+
+Converts the GeoJSON geometry object `geojson` to a `GEOMETRY`.
+
+```sql
+SELECT st_geomfromgeojson('{"type":"Point","coordinates":[1,2]}');
+```
+
+```text
+POINT (1 2)
+```
 
 ## st_geomfromwkb
 

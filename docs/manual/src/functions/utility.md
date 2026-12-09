@@ -8,6 +8,7 @@ Functions about the system, random values, sequences and types, and other utilit
 | Function | Description |
 |---|---|
 | [`alias`](#alias) | Returns the name of a given expression |
+| [`assert_true`](#assert_true) | Returns NULL if `condition` is true, and raises an error otherwise (also when it is NULL). |
 | [`can_cast_implicitly`](#can_cast_implicitly) | Whether or not we can implicitly cast from the source type to the other type |
 | [`cast_to_type`](#cast_to_type) | Casts the first argument to the type of the second argument |
 | [`combine`](#combine) |  |
@@ -25,17 +26,20 @@ Functions about the system, random values, sequences and types, and other utilit
 | [`equi_width_bins`](#equi_width_bins) | Generates bin_count equi-width bins between the min and max. |
 | [`error`](#error) | Throws the given error message |
 | [`finalize`](#finalize) |  |
+| [`get_block_size`](#get_block_size) | Returns the block size in bytes of the attached database `db_name`, as `pragma_database_size()` reports it; 0 for an in-memory database and NULL for an unknown name. |
 | [`get_type`](#get_type) | Returns the type of the result of the expression |
 | [`getvariable`](#getvariable) |  |
 | [`greatest`](#greatest) | Returns the largest value. |
 | [`has_error`](#has_error) | Returns true when evaluating the expression raises an error and false otherwise. |
 | [`hash`](#hash) | Returns a `UBIGINT` with the hash of the `value`. |
+| [`if`](#if) | Returns `b` if `a` is true, and `c` otherwise (also when `a` is NULL). |
 | [`in_search_path`](#in_search_path) | Returns whether or not the database/schema are in the search path |
 | [`invoke`](#invoke) | Invokes a lambda function with the given arguments |
 | [`is_histogram_other_bin`](#is_histogram_other_bin) | Whether or not the provided value is the histogram "other" bin (used for values not belonging to any provided bin) |
 | [`least`](#least) | Returns the smallest value. |
 | [`make_type`](#make_type) | Construct a type from its name and optional parameters |
 | [`nextval`](#nextval) | Return the following value of the sequence. |
+| [`nullif`](#nullif) | Returns NULL if `a` equals `b`, and `a` otherwise. |
 | [`parse_pintaildb_log_message`](#parse_pintaildb_log_message) | Parse the message into the expected logical type |
 | [`random`](#random) | Returns a random number between 0 and 1 |
 | [`replace_type`](#replace_type) | Casts all fields of type1 to type2 |
@@ -67,6 +71,31 @@ SELECT alias(42 + 1);
 
 ```text
 (42 + 1)
+```
+
+## assert_true
+
+```text
+assert_true(condition)
+assert_true(condition, message)
+```
+
+Returns NULL if `condition` is true, and raises an error otherwise (also when it is NULL). The error text includes `message` when given.
+
+```sql
+SELECT assert_true(1 < 2);
+```
+
+```text,no-check
+NULL
+```
+
+```sql
+SELECT assert_true(1 < 2, 'one must be less than two');
+```
+
+```text,no-check
+NULL
 ```
 
 ## can_cast_implicitly
@@ -200,7 +229,7 @@ SELECT current_query_id();
 ```
 
 ```text,no-check
-73
+89
 ```
 
 ## current_schema
@@ -264,7 +293,7 @@ SELECT current_transaction_id();
 ```
 
 ```text,no-check
-77
+94
 ```
 
 ## currval
@@ -316,6 +345,22 @@ SELECT error('access_mode');
 finalize(state ANY) → INVALID
 ```
 
+
+## get_block_size
+
+```text
+get_block_size(db_name)
+```
+
+Returns the block size in bytes of the attached database `db_name`, as `pragma_database_size()` reports it; 0 for an in-memory database and NULL for an unknown name.
+
+```sql
+SELECT get_block_size(current_database());
+```
+
+```text,no-check
+0
+```
 
 ## get_type
 
@@ -394,6 +439,30 @@ SELECT hash('🦆');
 
 ```text
 4164431626903154684
+```
+
+## if
+
+```text
+if(a, b, c)
+```
+
+Returns `b` if `a` is true, and `c` otherwise (also when `a` is NULL).
+
+```sql
+SELECT if(2 > 1, 'yes', 'no');
+```
+
+```text,no-check
+yes
+```
+
+```sql
+SELECT if(NULL, 'yes', 'no');
+```
+
+```text,no-check
+no
 ```
 
 ## in_search_path
@@ -492,6 +561,30 @@ Return the following value of the sequence.
 SELECT nextval('my_sequence_name');
 ```
 
+## nullif
+
+```text
+nullif(a, b)
+```
+
+Returns NULL if `a` equals `b`, and `a` otherwise.
+
+```sql
+SELECT nullif(1, 1);
+```
+
+```text,no-check
+NULL
+```
+
+```sql
+SELECT nullif(1, 2);
+```
+
+```text,no-check
+1
+```
+
 ## parse_pintaildb_log_message
 
 ```text
@@ -517,7 +610,7 @@ SELECT random();
 ```
 
 ```text,no-check
-0.9172315450727502
+0.2684610357095187
 ```
 
 ## replace_type
@@ -612,7 +705,7 @@ SELECT txid_current();
 ```
 
 ```text,no-check
-382
+566
 ```
 
 ## typeof
@@ -710,7 +803,7 @@ SELECT uuidv7();
 ```
 
 ```text,no-check
-01a258ea-e400-799a-a5c6-7f27a7c03c3b
+01a25903-d796-799a-a5c6-7f27a7c03c3b
 ```
 
 ## version

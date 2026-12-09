@@ -29,6 +29,7 @@ Arithmetic and mathematical functions on numbers. The result of each example is 
 | [`even`](#even) | Rounds x to next even number by rounding away from zero |
 | [`exp`](#exp) | Computes e to the power of x |
 | [`factorial`](#factorial) | Factorial of x. |
+| [`fdiv`](#fdiv) | Divides `x` by `y` and rounds the result down to the nearest integer, returned as a `DOUBLE`. |
 | [`floor`](#floor) | Rounds the number down |
 | [`fmod`](#fmod) | Calculates the modulo value with the sign of y. |
 | [`gamma`](#gamma) | Interpolation of (x-1) factorial (so decimal inputs are allowed) |
@@ -476,6 +477,30 @@ SELECT 4!;
 
 ```text
 24
+```
+
+## fdiv
+
+```text
+fdiv(x, y)
+```
+
+Divides `x` by `y` and rounds the result down to the nearest integer, returned as a `DOUBLE`. Division by zero gives `inf`.
+
+```sql
+SELECT fdiv(7, 2);
+```
+
+```text,no-check
+3.0
+```
+
+```sql
+SELECT fdiv(-7, 2);
+```
+
+```text,no-check
+-4.0
 ```
 
 ## floor
