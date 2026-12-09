@@ -426,11 +426,14 @@ unsafe fn scatter(
         PhysicalType::Double => write!(f64),
         PhysicalType::Interval => write!(Interval),
         PhysicalType::Varchar => {
+            // the long strings copied into the collection's own buffer under one lock of it, not one per string
+            let valid = (0..rows.len()).filter(|&i| u.is_valid(i));
+            let mut added = strings.add_all(valid.map(|i| u.str_at(i))).into_iter();
             for (i, row) in rows.iter().enumerate() {
-                // SAFETY: as above; long strings are copied into the collection's own buffer.
+                // SAFETY: as above.
                 unsafe {
                     if u.is_valid(i) {
-                        let s = strings.add(u.str_at(i));
+                        let s = added.next().expect("a string for each valid row");
                         row.as_ptr().add(offset).cast::<StringT>().write_unaligned(s);
                     } else {
                         set_invalid(row.as_ptr(), column);
