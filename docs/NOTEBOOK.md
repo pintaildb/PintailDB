@@ -81,6 +81,13 @@ After a named cell has run, its header offers **Run the N cells that read it**: 
 yet (since the page opened) fails with "does not exist"; it then says which cell that is, with **Run it, then this
 cell**.
 
+A result older than what it reads says so on its line, **Out of date**, with why and **Run again**; the rows under it
+are dimmed. That is when its SQL was edited since it ran, when a named cell it reads (or one that cell reads) ran with
+other SQL since, or when an input it reads (itself or through a named cell) changed since. Changing an input runs its
+cells again, so they are out of date only when that run stopped before them. A named cell run again with the same SQL
+leaves its readers as they are: its view reads the tables when it is read. Changes to tables (an `INSERT` in another
+cell) aren't followed. **Run the N cells that are out of date** in Commands (Ctrl/⌘+K) runs them all, in order.
+
 ### Inputs
 
 An **Input** cell holds a value that SQL cells read as `$name`: `WHERE region = $region`. Its header has its name
@@ -143,7 +150,7 @@ the match shown, and **Replace all**. Each cell's Ctrl/⌘+Z undoes the replacem
 
 An error underlines its place in the cell and says the line and column. When it names what you may have meant
 ("Candidate bindings", "Did you mean"), a **Use** button puts that name in place of the one it didn't know. A cell
-edited since it ran says so, with **Run again**.
+edited since it ran is **Out of date** (see Cells).
 
 ## Results
 

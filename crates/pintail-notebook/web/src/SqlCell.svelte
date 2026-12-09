@@ -45,8 +45,14 @@
     onrunnamed?: (name: string) => void;
     /** adds an input of this name, which the cell reads as `$name` and none has */
     onaddinput?: (name: string) => void;
+    /** why the result is out of date ("$region changed"), or null; the notebook works it out from the runs */
+    stale?: string | null;
+    /** a run starts on the connection; it ended with a result of `sql` (`view`: the cell's view was made), or with
+     * none (stopped, or cleared) */
+    onstart?: () => void;
+    onresult?: (result: { sql: string; view: boolean } | null) => void;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput, stale = null, onstart, onresult }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -275,6 +281,7 @@
     exportNote = null;
     count = null;
     ranAt = null;
+    onresult?.(null);
   }
 
   /** Whether the cell shows a result or an error, to clear. */
@@ -316,6 +323,7 @@
   async function runNow(): Promise<boolean> {
     if (!text.trim()) {
       cell = { kind: 'idle' };
+      onresult?.(null);
       return true;
     }
     count = nextCount();
@@ -337,15 +345,18 @@
         started = Date.now();
         now = started;
         cell = { kind: 'running', started };
+        onstart?.();
         return runSql(sql, id, undefined, { view: name, forget: madeAs !== (name ?? null) ? madeAs : null });
       });
       if (outcome === null) {
         cell = { kind: 'cancelled', elapsedMs: null };
+        onresult?.(null);
         return false;
       }
       if (outcome.ok) {
         const p = outcome.page;
         cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, sql, query: p.query };
+        onresult?.({ sql, view: !!p.view });
         // the view the run made, for the editors to complete; or the one dropped as the cell lost its name
         if (p.view || (madeAs && madeAs !== (name ?? null))) {
           const columns = p.view ? p.table.schema.fields.map((f) => ({ name: f.name, type: columnOf(f).type })) : [];
@@ -358,10 +369,12 @@
       const elapsedMs = Date.now() - started;
       const stoppedHere = outcome.error.kind === 'INTERRUPT';
       cell = stoppedHere ? { kind: 'cancelled', elapsedMs } : { kind: 'error', error: outcome.error, elapsedMs, sql };
+      onresult?.(stoppedHere ? null : { sql, view: false });
       reveal();
       return false;
     } catch (e) {
       cell = { kind: 'failed', message: (e as Error).message };
+      onresult?.(null);
       return false;
     } finally {
       runId = null;
@@ -457,7 +470,7 @@
 
   // the SQL that made the result on screen, which the plan and the export are of; the editor may have moved on
   const ranSql = $derived(cell.kind === 'rows' ? cell.sql : null);
-  const edited = $derived(ranSql !== null && ranSql !== text);
+  const edited = $derived((cell.kind === 'rows' || cell.kind === 'error') && cell.sql !== text);
 
   async function showPlan(analyze: boolean) {
     const sql = ranSql ?? text;
@@ -608,7 +621,9 @@
   </div>
 
   {#if cell.kind !== 'idle'}
-    <div class="result">
+    <!-- edited here, at once; else what the notebook says (something the cell reads changed since) -->
+    {@const outdated = cell.kind === 'rows' || cell.kind === 'error' ? (edited ? 'edited since it ran' : stale) : null}
+    <div class="result" class:dated={!!outdated}>
       <div class="meta" aria-live="polite" bind:this={metaLine}>
         {#if cell.kind === 'queued'}
           <span class="spin"></span> Queued: waits for the cell running before it
@@ -633,6 +648,11 @@
           · {ms(cell.elapsedMs)}
         {:else if cell.kind === 'cancelled'}
           {cell.elapsedMs === null ? 'Stopped before it ran' : `Stopped after ${ms(cell.elapsedMs)}`}
+        {/if}
+        {#if outdated}
+          <span class="outdated" title="The rows, the plan and an export are of the SQL that ran, with what it read then"
+            ><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.5" /><path d="M8 4.6V8l2.4 1.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" /></svg>Out of date: {outdated}</span>
+          <button type="button" class="rerun" onclick={() => run()}>Run again</button>
         {/if}
       </div>
       {#if foldOutput}
@@ -680,9 +700,6 @@
           </div>
         {/if}
         {#if exportNote}<p class="exported" class:bad={!exportNote.ok}>{exportNote.text}</p>{/if}
-        {#if edited}
-          <p class="stale" title="The rows, the plan and an export are of the SQL that ran">Edited since it ran · <button type="button" class="again" onclick={() => run()}>Run again</button></p>
-        {/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if gridTab}
           <ResultGrid lead={tabsBar} trail={exportButton} table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
@@ -771,6 +788,14 @@
   .formatted { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
   .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
+  /* a result older than what it reads: dimmed under its line, which says why */
+  .result.dated > :not(.meta) { opacity: 0.55; transition: opacity 0.15s; }
+  .result.dated:hover > :not(.meta), .result.dated:focus-within > :not(.meta) { opacity: 0.85; }
+  .outdated { display: inline-flex; align-items: center; gap: 5px; color: var(--num); font-weight: 500; }
+  .outdated svg { flex: none; }
+  .rerun { border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 500 12px Inter, system-ui, sans-serif; padding: 1px 8px; border-radius: 999px; cursor: pointer; }
+  .rerun:hover { border-color: var(--num); }
+  .rerun:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   /* scrolled to after a run with a few rows of the result under it */
   .meta { scroll-margin-bottom: 160px; scroll-margin-top: 64px; font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
@@ -780,9 +805,7 @@
   [role='tablist'], .export { flex: none; }
   summary { white-space: nowrap; }
   .exported { margin: -2px 2px 8px; font-size: 13px; overflow-wrap: anywhere; }
-  .stale { margin: -2px 2px 8px; font-size: 12.5px; color: var(--mute); }
-  .again { border: 0; background: none; padding: 0; font: inherit; color: var(--kw); text-decoration: underline; cursor: pointer; }
-  .again:focus-visible, .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .fold:focus-visible, .folded:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .fold { border: 0; background: none; color: var(--mute); font: 12px Inter, system-ui, sans-serif; padding: 2px 6px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; }
   .fold:hover { color: var(--ink); background: var(--panel); }
   .chev { flex: none; transition: transform 0.12s; }

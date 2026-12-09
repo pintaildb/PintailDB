@@ -210,10 +210,10 @@ test('an error that names candidates puts one in with a click; an edited cell sa
 
   // edited since it ran: one short line with a link that runs it
   await write(first, 'SELECT 5 AS five');
-  await expect(first.locator('.stale')).toHaveText('Edited since it ran · Run again');
-  await first.locator('.stale').getByRole('button', { name: 'Run again' }).click();
+  await expect(first.locator('.outdated')).toHaveText('Out of date: edited since it ran');
+  await first.getByRole('button', { name: 'Run again' }).click();
   await expect(first.getByRole('cell', { name: '5', exact: true })).toBeVisible();
-  await expect(first.locator('.stale')).toHaveCount(0);
+  await expect(first.locator('.outdated')).toHaveCount(0);
 });
 
 test('the keyboard reaches the result tabs, and the theme switches', async ({ page }) => {
@@ -1473,4 +1473,62 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     rmSync(prep, { force: true });
     rmSync(`${dir}/e2e-runner.pnb`, { force: true });
   }
+});
+
+test('a result older than what it reads says it is out of date, and runs again from there', async ({ page }) => {
+  await open(page);
+  const src = cell(page, 0);
+  await src.getByRole('button', { name: 'Name the result' }).click();
+  await src.getByRole('textbox', { name: "Name of the cell's result" }).fill('stale_src');
+  await src.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  await runIn(src, 'SELECT 1 AS n');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const reader = cell(page, 1);
+  await runIn(reader, 'SELECT n * 2 AS m FROM stale_src');
+  await expect(reader.locator('.row .td').first()).toHaveText('2');
+  await expect(page.locator('.outdated')).toHaveCount(0);
+  // the SQL edited: that cell is out of date, its readers not yet (the view is as it was)
+  await write(src, 'SELECT 5 AS n');
+  await expect(src.locator('.outdated')).toHaveText('Out of date: edited since it ran');
+  await expect(reader.locator('.outdated')).toHaveCount(0);
+  // run, the view changes: now the reader is
+  await src.getByRole('button', { name: 'Run cell' }).click();
+  await expect(src.locator('.row .td').first()).toHaveText('5');
+  await expect(src.locator('.outdated')).toHaveCount(0);
+  await expect(reader.locator('.outdated')).toHaveText('Out of date: stale_src changed since it ran');
+  await expect(reader.locator('.result')).toHaveClass(/dated/);
+  await reader.getByRole('button', { name: 'Run again' }).click();
+  await expect(reader.locator('.row .td').first()).toHaveText('10');
+  await expect(reader.locator('.outdated')).toHaveCount(0);
+  // the same SQL run again changes no view: the reader stays as it is
+  await src.getByRole('button', { name: 'Run cell' }).click();
+  await expect(src.locator('.count')).toBeVisible();
+  await expect(reader.locator('.outdated')).toHaveCount(0);
+
+  // an input changed: its cells run again; one that fails stops the rest, which say why
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const cast = cell(page, 2);
+  await runIn(cast, 'SELECT CAST($stale_k AS INTEGER) AS v');
+  await cast.getByRole('button', { name: 'Add an input $stale_k' }).click();
+  const k = cell(page, 2);
+  const value = k.getByRole('textbox', { name: 'Value of $stale_k' });
+  await value.fill('7');
+  await value.press('Enter');
+  await expect(cell(page, 3).locator('.row .td').first()).toHaveText('7');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  const echo = cell(page, 4);
+  await runIn(echo, "SELECT $stale_k || '!' AS s");
+  await expect(echo.locator('.row .td').first()).toHaveText('7!');
+  await value.fill('x');
+  await value.press('Enter');
+  await expect(cell(page, 3).locator('.meta')).toContainText('Error');
+  await expect(echo.locator('.outdated')).toHaveText('Out of date: $stale_k changed since it ran');
+  // the command palette runs every cell out of date
+  await page.keyboard.press('ControlOrMeta+k');
+  const command = page.getByRole('combobox', { name: 'Command' });
+  await command.fill('out of date');
+  await expect(page.getByRole('option').first()).toHaveText(/Run the cell that is out of date/);
+  await command.press('Enter');
+  await expect(echo.locator('.row .td').first()).toHaveText('x!');
+  await expect(page.locator('.outdated')).toHaveCount(0);
 });

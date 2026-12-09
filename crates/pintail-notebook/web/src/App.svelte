@@ -24,7 +24,7 @@
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
+  import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -112,6 +112,47 @@
   // the cells whose query runs (or waits to), whose bar pulses; and the cell whose ⋯ menu is open
   let runningCells = $state<Record<string, boolean>>({});
   let cellMenu = $state<string | null>(null);
+
+  // Out-of-date results. Each run takes a tick of the page's clock when it starts on the connection. A result
+  // remembers its tick and the SQL it ran; a named cell's view, and an input's value, remember the tick they last
+  // changed at. A result is out of date when its SQL was edited since, or when something it reads changed after it
+  // ran. A named cell run again with the same SQL changes nothing: its view reads the tables when it is read.
+  let clock = 0;
+  const started: Record<string, number> = {};
+  let ranWith = $state<Record<string, { at: number; sql: string } | null>>({});
+  let changedAt = $state<Record<string, number>>({});
+  let viewSql: Record<string, string> = {};
+  // a notebook opened (or read again) starts with no results
+  $effect.pre(() => {
+    void generation;
+    ranWith = {};
+    changedAt = {};
+    viewSql = {};
+  });
+  function cellResult(id: string, result: { sql: string; view: boolean } | null) {
+    if (!result) {
+      ranWith[id] = null;
+      return;
+    }
+    const at = started[id] ?? ++clock;
+    ranWith[id] = { at, sql: result.sql };
+    if (result.view && viewSql[id] !== result.sql) {
+      viewSql[id] = result.sql;
+      changedAt[id] = at;
+    }
+  }
+  /** Why cell `cell`'s result is out of date, or null. */
+  function staleWhy(cell: NotebookCell): string | null {
+    const ran = ranWith[cell.id];
+    if (!ran) return null;
+    if (ran.sql !== cell.source) return 'edited since it ran';
+    for (const source of sourcesOf(cells, cell.id)) {
+      const at = changedAt[source.id];
+      if (at !== undefined && at > ran.at) return source.kind === 'input' ? `$${source.name} changed since it ran` : `${source.name} changed since it ran`;
+    }
+    return null;
+  }
+  const staleCells = $derived(cells.filter((c) => c.kind === 'sql' && staleWhy(c) !== null));
   // deleted cells, newest last; they belong to the notebook open at `generation`
   let undos: { generation: number; undo: () => void }[] = [];
   let counter = 0;
@@ -878,6 +919,7 @@
   function inputChanged(id: string, value: string) {
     const cell = cells.find((c) => c.id === id);
     if (!cell) return;
+    if (cell.source !== value) changedAt[id] = ++clock;
     cell.source = value;
     changed();
     const ids = new Set(usersOf(cells, id));
@@ -977,6 +1019,9 @@
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
       { id: 'add-run', label: 'Add a cell that runs another notebook', group: 'Cells', run: () => addCell(after(), 'run') },
+      ...(staleCells.length
+        ? [{ id: 'run-stale', label: staleCells.length === 1 ? 'Run the cell that is out of date' : `Run the ${staleCells.length} cells that are out of date`, group: 'Cells', run: () => runList(staleCells) }]
+        : []),
       ...(cells.some((c) => c.kind === 'input')
         ? [{ id: 'run-inputs', label: 'Run the cells that read inputs', group: 'Cells', run: runInputUsers }]
         : []),
@@ -1462,6 +1507,9 @@
               namedCell={(n) => cells.some((c) => c.id !== cell.id && c.kind === 'sql' && c.name?.toLowerCase() === n.toLowerCase())}
               onrunnamed={(n) => runNamedThen(n, cell.id)}
               onaddinput={(n) => addInputFor(n, cell.id)}
+              stale={staleWhy(cell)}
+              onstart={() => (started[cell.id] = ++clock)}
+              onresult={(r) => cellResult(cell.id, r)}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow
