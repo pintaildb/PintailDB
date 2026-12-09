@@ -134,7 +134,9 @@ def check_page(path, pintail, bless):
         return [], 0
     failures, replacements, ran = [], [], 0
     folder = tempfile.mkdtemp(prefix='doccheck-')
-    env = dict(os.environ, HOME=folder, NO_COLOR='1',
+    # Cloud credentials and settings from the machine would change what the remote examples print.
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(('AWS_', 'AZURE_', 'GOOGLE_', 'GCS_'))}
+    env = dict(clean, HOME=folder, NO_COLOR='1',
                PATH=os.path.dirname(os.path.abspath(pintail)) + os.pathsep + os.environ.get('PATH', ''))
     env.pop('PINTAILDB_HISTORY', None)
     session, db = None, ':memory:'

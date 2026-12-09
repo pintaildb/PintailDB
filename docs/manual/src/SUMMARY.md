@@ -25,12 +25,12 @@
 
 # Data import and export
 
-- [CSV]()
-- [JSON]()
-- [Parquet]()
-- [Excel and Avro]()
-- [Remote files and secrets]()
-- [COPY, EXPORT and IMPORT DATABASE]()
+- [CSV](data/csv.md)
+- [JSON](data/json.md)
+- [Parquet](data/parquet.md)
+- [Excel and Avro](data/excel-avro.md)
+- [Remote files and secrets](data/remote.md)
+- [COPY, EXPORT and IMPORT DATABASE](data/copy.md)
 
 # SQL reference
 
@@ -76,15 +76,15 @@
 
 # Configuration
 
-- [Settings]()
-- [PRAGMA statements]()
-- [Memory, threads and temporary files]()
+- [Settings](config/settings.md)
+- [PRAGMA statements](config/pragmas.md)
+- [Memory, threads and temporary files](config/resources.md)
 
 # Storage and performance
 
-- [The database file]()
-- [Compression]()
-- [Performance tips]()
+- [The database file](storage/file.md)
+- [Compression](storage/compression.md)
+- [Performance tips](storage/performance.md)
 
 # Extensions
 
