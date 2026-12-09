@@ -1,12 +1,105 @@
 # pintail-notebook
 
-PintailDB Notebook: a local web app in which SQL is written in cells and each cell's result is shown under it.
-`pintail notebook [FILE]` opens the database, serves the page (built into the binary) on 127.0.0.1 behind a random
-token, and opens the browser; notebooks are saved as `.pnb` JSON files in one folder. The same code runs a notebook
-with no browser (`--run`) for scheduled reports and CI checks. It uses `pintail`, `pintail-parser` and
-`pintail-common`; `pintail-cli` uses it for its `notebook` subcommand. The user's guide is `docs/NOTEBOOK.md`.
+PintailDB Notebook: a local web app in which SQL is written in cells and each cell's result is shown under it, as a
+scrolling grid, a chart or a column profile. `pintail notebook [FILE]` opens the database, serves the page (built
+into the binary) on 127.0.0.1 behind a random token, and opens the browser; notebooks are saved as `.pnb` JSON files
+in one folder. The same code runs a notebook with no browser (`--run`) for scheduled reports and CI checks. The
+server uses `pintail` for the database, `pintail-parser`'s tokenizer for formatting SQL and reading `$name` inputs,
+and `pintail-common` for display widths; the page is Svelte 5 with CodeMirror 6, Apache Arrow and the FacetViz chart
+library. `pintail-cli` uses this crate for its `notebook` subcommand, and the `pintail-notebook` binary does the
+same on its own. The user's guide is `docs/NOTEBOOK.md`.
+
+## How it works
+
+```
+browser: web/src (Svelte)                                  pintail notebook --run (headless.rs)
+  │  JSON requests, Authorization: Bearer <token>             │
+  │  results come back as Arrow IPC streams                   │
+  ▼                                                           │
+axum server (lib.rs, tokio)  ── Host check, token check       │
+  │                 │                                         │
+  │                 ├── notebooks::Folder ── .pnb files in the notebook folder
+  │                 └── explore: catalog, profiles, peeks ── connections of their own
+  │  spawn_blocking                                           │
+  ▼                                                           ▼
+Kernel: one thread, one Connection ── query_stream ── a few chunks ahead ── pages of rows
+```
+
+Every cell of a notebook runs on the kernel's one connection, so a `SET`, a temporary table or an open transaction
+made by one cell is there for the next.
+
+## Design
+
+**The page talks HTTP, and results travel as Arrow.** There is no socket that stays open: the page sends a request per
+action (`/api/run`, `/api/results/{id}`, `/api/notebooks/...`, `/api/schema`, ...) and the server answers with JSON or,
+for rows, an Arrow IPC stream with the result id, row count, elapsed time and whether the rows are done in response
+headers. The page decodes the stream with `apache-arrow` and reads values from the Arrow buffers, so timestamps,
+decimals and large integers keep their full value.
+
+**One kernel, one result open at a time.** `Kernel` owns one `Connection` on a thread of its own and runs every job
+there. A run streams its rows through a channel of a few chunks (`Connection::query_stream`), so a result of millions
+of rows is never all in memory: `/api/run` answers with the first page (2,000 rows unless the page asks for another
+number), and the grid asks for the next pages as it scrolls. The connection stays in that query until its rows have
+been read or the result is closed, so running a cell closes the result before it; a later page request for the old
+one answers 410. Runs take turns in the order they came, and each can carry a name so Stop (`/api/cancel`) interrupts
+that run, or takes it out of the queue, and nothing else. The page keeps the same order on its side (`turns.ts`), so a
+waiting cell shows "Queued".
+
+**Cells are SQL rewritten as little as possible.** A SQL cell runs as written, with two additions. Inputs (input
+cells) are set as connection variables before the cell, each written as a literal from its kind, and `$name` in the
+cell becomes `getvariable('name')` (`params.rs`). A named cell's last query is also kept as a temporary view of that
+name, so a later cell reads it with `FROM name` (`named.rs`). The server knows where each part of the script it ran
+came from, so an engine error's `LINE n:` and caret are mapped back to a line and column of the cell as written
+(`location.rs`), and the editor marks that place. A run cell runs another notebook of the folder on the same
+connection, at most 8 deep and never round a cycle (`chain.rs`).
+
+**A notebook is a small JSON file with a version.** `notebooks::Notebook` is `{"format": "pintail-notebook/1",
+"database", "results", "cells"}`; each cell has an id, a kind (`sql`, `markdown`, `input`, `run`), its source, and,
+only when set, its name, what is folded, how its result is shown, an input's kind, a run cell's arguments and, when
+the notebook keeps results, its last output. The server reads only what it needs and keeps the rest as written. A
+read returns the file's version, the SHA-256 of its bytes; a save, rename or delete names the version it was made
+from and is refused with 409 when the file changed since, so an edit made elsewhere is never lost silently. A save
+writes beside the file and moves it into place. Paths must end in `.pnb` and stay inside the folder: no `..`, no
+root, no hidden folder, no link leading out. A notebook records the database it was saved with, and opening the
+notebook alone opens that database. The Untitled notebook is kept in the user's data folder (`state.rs`), not in the
+browser.
+
+**The server is reachable only by the page that was given the token.** It listens on 127.0.0.1 (port 8765, or a free
+one), prints a URL with a 48-hex-digit token, and opens the browser there. The page takes the token out of the
+address bar and sends it as a bearer token on every `/api` request; the comparison takes the same time whatever the
+guess. Requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` on that port are refused, which stops another
+site from reaching the API through DNS rebinding, and every answer carries a content security policy that lets the
+page load nothing from elsewhere. A download link can't send a header, so an export gets a ticket instead, good once
+and for two minutes.
+
+**Exploring never disturbs the kernel.** The schema tree and completion (`/api/schema`), a table's first rows, a
+column's profile and an input's list of choices are read on connections of their own (`explore.rs`), so they never
+close the result a cell has open; they see the database's tables but not the kernel's temporary ones. A cell's
+plan, an export (`COPY` to CSV, Parquet or JSON) and a filter or sort over more rows than the page holds run on the
+kernel, in the notebook's session, on the cell's last statement.
+
+**Headless runs are the same runs.** `--run` (`headless.rs`) runs the cells in order as Run all does in the page:
+inputs set first (saved values, or `--set NAME=VALUE`), named cells' views made, run cells run in place. The first
+failing cell stops the run with exit code 1. `--report FILE` writes what the cells show as one HTML file with no
+script or as Markdown, without charts, which only the page draws.
+
+**The web app is built into the binary.** `build.rs` embeds every file of `web/dist` (the output of
+`npm run build`) as the `ASSETS` table. `web/dist` is not in git and cargo doesn't build it, so the build serves
+`src/fallback.html` when it is missing, and warns when the web sources are newer than `web/dist`.
+
+## Where to add things
+
+| To add | Start in |
+|---|---|
+| an API route | its handler and a `.route(...)` in `router` in `src/lib.rs` (blocking work through `spawn_blocking`), and its client function in `web/src/api.svelte.ts` |
+| a cell kind | `CellKind` in `src/notebooks.rs`; how it runs in `src/chain.rs` and `src/headless.rs`; a `*Cell.svelte` component, `newCell` in `web/src/notebook.ts` and the cell list in `web/src/App.svelte` |
+| a field of a cell | `Cell` in `src/notebooks.rs`, with `skip_serializing_if` so files without it stay as they are |
+| something the page shows about a result or table | `src/explore.rs` for what the server reads, a component in `web/src/` for how it is drawn |
+| a report format | `src/headless.rs` (`report_html`, `report_markdown`) and `web/src/report.ts`, which make the same report |
 
 ## Files
+
+The Rust and web sources, their tests, and the build files.
 
 ### Rust (`src/`, `build.rs`)
 
@@ -27,6 +120,18 @@ with no browser (`--run`) for scheduled reports and CI checks. It uses `pintail`
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAIL_NOTEBOOK_DATA`). |
 | `src/upload.rs` | A data file dropped on the page: `check_name` and `place` save a copy in the notebook folder under a free name, never writing over a file. |
 | `src/fallback.html` | The page served when the binary was built without `web/dist`; it says how to build the web app. |
+
+### Rust tests (`tests/`)
+
+| File | What it does |
+|---|---|
+| `tests/run.rs` | Running SQL through the API: pages of rows as Arrow, errors with their place, one open result at a time, cancel. |
+| `tests/large.rs` | Results too large to hold: paging to the end, cancel and close while rows stream. |
+| `tests/notebooks.rs` | Notebook files through the API and the command line: list, read, save with versions, opening a notebook with the database it was saved with. |
+| `tests/chain.rs` | Run cells: one notebook running another's cells on its connection, with saved or given inputs and the views of named cells. |
+| `tests/explore.rs` | The schema, a cell's plan, and exports. |
+| `tests/headless.rs` | `--run`: the exit code when a cell fails, and `--report` as HTML or Markdown. |
+| `tests/serve.rs` | The server over real HTTP: the web app's files, the token on `/api`, and the `Host` check. |
 
 ### Web app (`web/src/`)
 
@@ -63,3 +168,15 @@ with no browser (`--run`) for scheduled reports and CI checks. It uses `pintail`
 | `web/src/turns.ts` | `inTurn` and `busy`: runs, plans and downloads go to the connection one at a time, in order. |
 | `web/src/untitled.ts` | `loadUntitled` and `keepUntitled`: the cells of the Untitled notebook, kept by the server or the browser. |
 | `web/src/app.css` | The page's styles, as `light-dark()` colour pairs. |
+
+### Web build and browser tests (`web/`)
+
+| File | What it does |
+|---|---|
+| `web/package.json` | The page's dependencies and scripts: `npm run build` (into `web/dist`), `check` (svelte-check), `e2e` (Playwright). |
+| `web/index.html`, `web/vite.config.ts`, `web/tsconfig.json` | The page's entry and its Vite and TypeScript settings. |
+| `web/playwright.config.ts` | The browser tests' settings. |
+| `web/e2e/server.ts` | Starts `pintail-notebook` on an in-memory database with a fresh folder and hands its URL with the token to the tests. |
+| `web/e2e/helpers.ts` | Helpers the browser tests share, such as forgetting the Untitled notebook so a test starts as a first visit. |
+| `web/e2e/notebook.spec.ts` | The notebook from the browser: run, scroll, stop, save, explore, chart, export. |
+| `web/e2e/a11y.spec.ts` | Accessibility: axe finds no WCAG 2.1 A/AA problems on the notebook's views, in light and in dark. |

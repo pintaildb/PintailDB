@@ -3,7 +3,7 @@
 PintailDB is an in-process analytical SQL database. This package runs it inside Python through a DB API 2.0
 (PEP 249) connection, with results as Python values or as Arrow for pyarrow, pandas and Polars, dataframes read as
 tables by name, relations built a step at a time, and Python functions callable from SQL. The native part is
-written in Rust over the `pintail` crate and built with maturin.
+written in Rust over the `pintail` crate with PyO3 and `pyo3-arrow`, and built with maturin.
 
 ```bash
 pip install pintaildb
@@ -26,7 +26,87 @@ rel.show()
 
 The full guide is [docs/PYTHON.md](https://github.com/pintaildb/pintaildb/blob/main/docs/PYTHON.md).
 
+## How it works
+
+```
+Python                         native module pintail._pintail (Rust, PyO3)          pintail
+───────────────────────        ─────────────────────────────────────────────        ─────────────────────────
+pintail.connect(path)    ──►   connect: Database + Connection, LOAD icu      ──►    Database, Connection
+con.execute(sql, params) ──►   params.rs: Python values ─► Value                    query_stream /
+                               stream.rs: query on its own thread, GIL let go ──►   execute_stream
+                               chunks ─► RecordBatches (chunk_batch)          ◄──   DataChunks
+con.fetchall()           ◄──   convert.rs: Arrow columns ─► Python objects
+con.arrow() / .df() / .pl()◄── pyo3-arrow: batches as a pyarrow Table / stream
+SELECT * FROM my_df      ──►   scan.rs: replacement scan ─► table function reading my_df as Arrow
+```
+
+The Python layer in `python/pintail/` is small: it defines the exceptions, the default connection and the
+module-level functions, and re-exports `Connection`, `Relation` and `connect` from the native module.
+
+## Design
+
+**The connection is its own cursor.** `pintail.Connection` has `execute`, `executemany`, the `fetch*` methods,
+`description` and `rowcount`, as PEP 249 gives a cursor, and keeps the result of its last statement until the
+next one. `cursor()` opens a new connection to the same database, which runs independently. Parameters are a
+sequence (`?`, `$1`) or a dict (`$name`); names ignore case. `begin`, `commit` and `rollback` run the SQL
+statements, and `commit` or `rollback` without a transaction does nothing. The module-level functions
+(`pintail.execute`, `pintail.sql`, ...) run on a default connection to a database in memory, opened when first
+needed, or on the one passed as `connection=`.
+
+**Results stream while the query runs, and Python is never blocked on the engine.** `execute` starts the
+statement on a thread of its own and returns once the columns and first rows are there; the rest arrives as
+record batches through a channel that holds a few batches, so a reader that falls behind holds the query back and
+a result larger than memory can be read through with `fetchmany`, iteration or `fetch_record_batch`. While Rust
+waits it lets go of the GIL and checks for Ctrl-C every 50 ms; a signal interrupts the query and raises
+`KeyboardInterrupt`. A new `execute` stops a result that is still streaming; other calls that need the
+connection (binding a relation, `append`, ...) first read in what is left of it, so it can still be fetched.
+`abort()` drops it.
+
+**Everything crosses the boundary as Arrow.** Results come from the engine as record batches built from its typed
+vectors. `arrow()` gives a `pyarrow.Table`, `fetch_record_batch()` a `pyarrow.RecordBatchReader`, `df()` the
+pandas frame pyarrow makes of that table, and `pl()` a Polars frame read from the Arrow stream without pyarrow;
+the connection and relations also implement `__arrow_c_stream__`, so any library that reads Arrow streams can
+read them directly. `fetchone` and `fetchall` turn the Arrow columns into Python objects (`int`, `Decimal`,
+`datetime`, `UUID`, ...) column by column, choosing by the SQL type, since some SQL types share an Arrow type.
+There is no NumPy-specific path: NumPy data comes in and goes out through pandas or pyarrow.
+
+**Dataframes are read by name, a chunk at a time, while the query runs.** Each connection has a replacement
+scan: a table name the catalog does not know is looked up in the objects given to `register`, then in the
+variables of the Python code that called into the connection. A pandas frame, a Polars frame or LazyFrame, a
+pyarrow table or dataset, or anything with an Arrow PyCapsule method becomes a call of a table function that opens
+an Arrow stream of the object when the query runs and converts 2048 rows at a time. Only the columns the query
+reads are asked for, so a pandas frame converts only those and a LazyFrame computes only those. A `Relation`
+named in SQL is bound as its query.
+
+**A relation is SQL text that is checked when it is made.** `pintail.Relation` wraps a `pintail::Relation` (SQL
+text) together with its connection, the Python objects it read and the parameter values it was given. Each step
+(`filter`, `project`, `aggregate`, `join`, `order`, `limit`, ...) builds a new relation and binds it at once, so a
+mistake raises where it is made and the column names and types are known; the rows are computed only when they
+are asked for (`fetch*`, `arrow`, `df`, `show`, `write_csv`, `write_parquet`, ...).
+
+**Python functions run on whole chunks.** `create_function` registers a Python function as a SQL scalar
+function. The engine calls it a chunk at a time and the chunk goes to Python as Arrow: a `native` function is
+called once per row with Python values, an `arrow` function once per chunk with `pyarrow` arrays. Results come
+back as Arrow and are copied into the result vector.
+
+**Engine errors keep their kind.** `pintail.exceptions` has the PEP 249 classes and one class per kind of engine
+error (`CatalogException`, `BinderException`, `ConstraintException`, `ConversionException`, ...), each derived
+from the PEP 249 class it belongs under, so `except pintail.ProgrammingError` catches a binder error.
+
+## Where to add things
+
+| To add | Start in |
+|---|---|
+| a `Connection` method | the `#[pymethods]` block in `src/lib.rs`, and its stub in `python/pintail/_pintail.pyi` |
+| a module-level function | `python/pintail/_default.py`, exported from `python/pintail/__init__.py` |
+| a `Relation` method | `src/relation.rs`, and its stub |
+| a Python type as a parameter | `to_value` in `src/params.rs` |
+| a SQL type as a Python value | `column` in `src/convert.rs` |
+| an exception | `python/pintail/exceptions.py`, mapped from the engine's error kind in `src/error.rs` |
+
 ## Files
+
+Every source file, by part.
 
 ### Python package (`python/pintail/`)
 
@@ -54,3 +134,5 @@ The full guide is [docs/PYTHON.md](https://github.com/pintaildb/pintaildb/blob/m
 | `src/udf.rs` | Python functions as SQL scalar functions (`create_function`): `PythonFunction` called per row (`native`) or per chunk with pyarrow arrays (`arrow`), results written back through Arrow. |
 | `src/writers.rs` | `Relation.write_csv` / `to_csv` and `write_parquet` / `to_parquet`: `CopyOptions` turns keyword arguments into `COPY ... TO` options. |
 | `src/error.rs` | Engine errors as the exceptions of `pintail.exceptions` (`engine`, `programming`, `closed`, `not_supported`). |
+
+The tests are in `tests/` and run with pytest.
