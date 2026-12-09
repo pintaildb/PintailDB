@@ -274,7 +274,7 @@
   .out p { margin: 0; }
   .line { display: flex; gap: 8px; align-items: baseline; }
   .mark { flex: none; position: relative; top: 2px; }
-  .mark.ok { color: var(--str); }
+  .mark.ok { color: var(--ok); }
   .problem { color: var(--err); font-size: 12.5px; margin: 0; }
   .mute { color: var(--mute); font-size: 12.5px; }
   code { font: 12px var(--mono); background: var(--panel); padding: 0 4px; border-radius: 4px; }

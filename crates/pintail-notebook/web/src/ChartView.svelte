@@ -164,7 +164,7 @@
   select { font: 13px Inter, system-ui, sans-serif; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); max-width: 220px; }
   .ys { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
   .chip { font: 12.5px var(--mono); border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 2px 10px; cursor: pointer; }
-  .chip.on { background: var(--mint); border-color: var(--mint); color: #0b0c0c; }
+  .chip.on { background: var(--chip-on); border-color: var(--chip-on); color: var(--chip-on-ink); }
   .chip:focus-visible, select:focus-visible, .link:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   .none { color: var(--mute); }
   .chart { height: 360px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }

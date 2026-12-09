@@ -1824,13 +1824,13 @@
   .menu button:hover, .menu button:focus-visible { background: var(--active); outline: none; }
   .conn { font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
   .conn::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
-  .conn.ok::before { background: #14a35a; }
+  .conn.ok::before { background: var(--ok); }
   .conn.bad { color: var(--err); }
   .conn.bad::before { background: var(--err); }
   /* the server answers, but wants the new link: amber, not the red of a server gone */
-  .conn.warn { color: light-dark(#8a5a00, #ffc46b); }
-  .conn.warn::before { background: light-dark(#d18b00, #ffb02e); }
-  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
+  .conn.warn { color: var(--warn); }
+  .conn.warn::before { background: var(--warn-dot); }
+  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; background: var(--page); }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
@@ -1865,7 +1865,7 @@
   .add button:hover { color: var(--ink); border-color: var(--ink); }
   .banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--errbg); color: var(--err); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; overflow-wrap: anywhere; }
   .banner.info { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
-  .banner.warn { background: light-dark(#fff6e5, #2a2112); color: var(--ink); border: 1px solid light-dark(#f0d29a, #5a4520); }
+  .banner.warn { background: var(--warnbg); color: var(--ink); border: 1px solid var(--warnline); }
   .banner .link { display: flex; gap: 8px; flex: 1 1 340px; }
   .banner .link input { flex: 1; min-width: 0; font: 13px var(--mono); padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
   .banner .link input:focus { outline: 2px solid var(--kw); }
@@ -1877,7 +1877,7 @@
   .dropping p { margin: 0; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; font-size: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }
   /* the accent on the toast's dark (light, in dark mode) background: kept readable in both */
-  .toast button { background: none; border: 0; color: light-dark(#7fe3b8, #0b6b45); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
+  .toast button { background: none; border: 0; color: var(--toast-link); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 30; padding: 16px; }
   .dialog { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; width: min(460px, 100%); outline: none; }
   .dialog h2 { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; overflow-wrap: anywhere; }

@@ -62,4 +62,4 @@ with no browser (`--run`) for scheduled reports and CI checks. It uses `pintail`
 | `web/src/theme.svelte.ts` | `theme` and `chooseTheme`: light, dark or the system's. |
 | `web/src/turns.ts` | `inTurn` and `busy`: runs, plans and downloads go to the connection one at a time, in order. |
 | `web/src/untitled.ts` | `loadUntitled` and `keepUntitled`: the cells of the Untitled notebook, kept by the server or the browser. |
-| `web/src/app.css` | The page's styles, as `light-dark()` colour pairs. |
+| `web/src/app.css` | The page's styles, and the Pintail colours as `light-dark()` pairs (the chart's own are in `chartOptions.ts`). |

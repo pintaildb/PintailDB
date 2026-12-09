@@ -30,7 +30,7 @@ export interface ChartSpec {
 }
 
 /** The series colours: the same in the light and the dark theme, each readable on both backgrounds. */
-export const PALETTE = ['#3b6fd8', '#e0683c', '#1f9d6c', '#c2448f', '#8a62d0', '#c49a1c', '#2a9fb5', '#d24a4a', '#6f8f2a', '#9b6a43', '#5f7da8', '#8c8c8c'];
+export const PALETTE = ['#1a8f82', '#e0683c', '#3b6fd8', '#c2448f', '#8a62d0', '#c49a1c', '#1f9d6c', '#d24a4a', '#6f8f2a', '#9b6a43', '#5f7da8', '#8c8c8c'];
 
 export interface Plotted {
   type: Exclude<ChartKind, 'auto'>;
