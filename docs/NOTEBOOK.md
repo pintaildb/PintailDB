@@ -379,11 +379,13 @@ Without a home folder it stays in the browser.
 
 ## Appearance
 
-The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The choice is kept in the browser. Charts follow it. Both themes
-use the Pintail colours: graphite text, cells on a warm gray page (a deep green-gray at night), and the teal-green of
+The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark, and under Colours, the colour set: Pintail,
+Paper or Slate (also in Commands, as Colours: …). Both choices are kept in the browser. Charts follow them. Paper is a
+warm off-white page with blue ink, soft charcoal at night; Slate is cool blue-gray with indigo, deep navy at night. Each
+set's accent is its charts' first series colour. By default both sides use the Pintail colours: graphite text, cells on a warm gray page (a deep green-gray at night), and the teal-green of
 the bird's wing for what is picked, run or followed (the run button, the selected cell, keywords, links, a chart's first
-series). Amber marks what needs a look (a result out of date, a link to renew) and red what failed. Every text colour
-reads at 4.5:1 or more on the backgrounds it is shown on.
+series). Amber marks what needs a look (a result out of date, a link to renew) and red what failed. Every text colour,
+in each set, reads at 4.5:1 or more on the backgrounds it is shown on.
 
 ## Security
 
