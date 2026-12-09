@@ -15,3 +15,27 @@
 blockquote {
     border-inline-start: 4px solid var(--pintail-amber);
 }
+
+/* Part headings in the sidebar fold their chapters away (theme/sidebar.js). */
+.chapter li.part-title {
+    display: flex;
+    cursor: pointer;
+    user-select: none;
+}
+.chapter li.part-title:hover {
+    color: var(--sidebar-active);
+}
+.part-fold-toggle {
+    margin-inline-start: auto;
+    padding: 0 10px;
+    opacity: 0.68;
+}
+.part-fold-toggle div {
+    transition: transform 0.3s;
+}
+.chapter li.part-title.part-expanded .part-fold-toggle div {
+    transform: rotate(90deg);
+}
+.chapter li.part-hidden {
+    display: none;
+}

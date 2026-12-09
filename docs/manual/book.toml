@@ -16,7 +16,12 @@ edit-url-template = "https://github.com/pintaildb/pintaildb/edit/main/docs/manua
 default-theme = "light"
 preferred-dark-theme = "navy"
 additional-css = ["theme/pintail.css"]
+additional-js = ["theme/sidebar.js"]
 no-section-label = true
+
+[output.html.fold]
+enable = true  # nested chapters (Data types, Functions) fold; the current page's stay open
+level = 0
 
 [output.html.search]
 limit-results = 40
