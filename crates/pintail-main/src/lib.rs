@@ -2738,6 +2738,16 @@ impl ClientContext {
                     }
                     Ok(value.clone())
                 }),
+                // `s3_list_concurrency`: at least one listing at a time
+                "s3_list_concurrency" => Some(|_, value| {
+                    if value.is_null() || value.as_i128() == Some(0) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "s3_list_concurrency must be at least 1",
+                        ));
+                    }
+                    Ok(value.clone())
+                }),
                 // the scheme aliases are the database's, and checked (the routing reads what is stored)
                 "s3_url_scheme_aliases" => Some(|scope, value| {
                     use pintail_parser::ast::SetScope;

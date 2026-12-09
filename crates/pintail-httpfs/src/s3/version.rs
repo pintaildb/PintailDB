@@ -272,6 +272,7 @@ mod tests {
             body: bytes::Bytes::new(),
             url: String::new(),
             reason: String::new(),
+            throttled_retries: 0,
         }
     }
 

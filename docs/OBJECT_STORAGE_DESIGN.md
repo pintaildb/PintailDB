@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -248,7 +248,7 @@ CSV from the test server's S3, which checks each request's signature by rebuildi
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
 `s3_url_scheme_aliases` (done in phase 414), object versions, SSE-C (done in phase 401), credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
-proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
+proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time) (done in phase 435);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
 in 4xx answers are not retried (5xx and 429 are, by the client) (done in phase 355).
@@ -740,6 +740,30 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
     scope, another connection and another database, the endpoint errors, and RESET and `[]`.
 - Left: an S3 secret for an alias needs `SCOPE`, as in C++; scopes compare case-sensitively, so `OSS://` routes but
   does not find a secret scoped `oss://` (as in C++). `SET LOCAL` is refused for every setting here.
+
+**Done, phase 435:** the glob's listing strategy (`S3GlobResult` of `s3_list.cpp`), in `s3/glob.rs`.
+- A glob starts with a flat listing under the part before its first wildcard. If that page has a next one and its
+  keys are dense in their directories (`ContainsDenseDirectories`: under a hundredth as many directories as keys, or
+  few enough that the listings at once pay), it is listed again by directory (`delimiter=/`). Then only the
+  directories the pattern may match are listed (`Match` in prefix mode), and a page's objects and directories are
+  merged by key, so what it finds stays in key order.
+- Directories are listed several at once, on threads of their own: a window of at most `async_threads + 1` and
+  `s3_list_concurrency` (256, at least 1). It halves when S3 throttled any listing of a wave (429 or 503, counted by
+  the HTTP client's retries) and grows by one when it did not. A directory that ran out of retries while throttled
+  is listed once more, alone, before its error is the glob's.
+- `s3_allow_recursive_globbing = false` keeps a glob flat. `async_threads` reaches the file systems' opener.
+- Matching is C++'s: segments split without empty ones, and `**` matches no segment only before another (`a/**`
+  no longer matches the file `a`).
+- Tests:
+  - `keys_match_as_cpp_matches_them` in `glob.rs` covers both modes of `Match`.
+  - `globs_list_by_directory_when_directories_are_dense` in `crates/pintail/tests/s3.rs` covers SQL against the test
+    server, which now answers `delimiter=/` with common prefixes: the listing by directory, a directory the pattern
+    cannot match left alone, listings at once, the same files flat with `s3_list_concurrency = 4` and with
+    `s3_allow_recursive_globbing = false`, the setting's refusals, and a throttled directory listed once more, or
+    failing the glob.
+- Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
+  here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
+  opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -20,11 +20,14 @@
 //! Schemes in `s3_url_scheme_aliases` (`oss://`, ...) are served as plain S3, which [`S3FileSystem`] learns from
 //! [`FileSystem::apply_settings`].
 //!
-//! Differences from C++, for now: credential refresh only for secrets that can refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
-//! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
+//! A glob lists as [`glob`] says: flat, or by directory, several at once, where the first page is dense.
+//!
+//! Differences from C++, for now: credential refresh only for secrets that can refresh; S3's retryable error codes in
+//! 4xx answers are not retried.
 
 pub mod auth;
 pub mod endpoint;
+mod glob;
 pub mod upload;
 pub mod url;
 mod version;
@@ -38,7 +41,7 @@ use auth::AuthParams;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pintail_common::file_system::metadata_cache::now_micros;
-use pintail_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags, glob_match};
+use pintail_common::file_system::{FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
 use pintail_common::{Error, ErrorKind, Result};
 use url::ParsedUrl;
 
@@ -449,18 +452,47 @@ impl Requester {
         Ok(Some(info))
     }
 
-    /// `AWSListObjectV2::Request`: a page of the keys under `prefix`, flat.
-    fn list(&self, url: &str, prefix: &str, continuation_token: &str) -> Result<xml::Listing> {
+    /// `AWSListObjectV2::Request`: a page of the keys under `prefix` (by default the key of `url`), flat or by
+    /// directory (`delimiter=/`, which gives the directories as common prefixes), with how often S3 throttled it. A
+    /// failure keeps the status S3 answered with, if any.
+    fn list_page(
+        &self,
+        url: &str,
+        prefix: Option<&str>,
+        continuation_token: &str,
+        hierarchical: bool,
+    ) -> std::result::Result<(xml::Listing, u32), (Error, Option<u16>)> {
+        let key;
+        let prefix = match prefix {
+            Some(prefix) => prefix,
+            None => {
+                key = ParsedUrl::parse(url, &self.params())
+                    .map_err(|error| (error, None))?
+                    .key;
+                &key
+            }
+        };
         let mut query = vec![("encoding-type", "url"), ("list-type", "2"), ("prefix", prefix)];
         if !continuation_token.is_empty() {
             query.push(("continuation-token", continuation_token));
         }
-        let response = self.send(url, Operation::List, &query, &[])?;
-        if response.status != 200 {
-            return Err(status_error(&self.params(), &response, Operation::List, url));
+        if hierarchical {
+            query.push(("delimiter", "/"));
         }
-        xml::parse_listing(&String::from_utf8_lossy(&response.body))
-            .ok_or_else(|| Error::new(ErrorKind::Io, format!("Malformed S3 list response for \"{url}\"")))
+        let response = self
+            .send(url, Operation::List, &query, &[])
+            .map_err(|error| (error, None))?;
+        if response.status != 200 {
+            let error = status_error(&self.params(), &response, Operation::List, url);
+            return Err((error, Some(response.status)));
+        }
+        let listing = xml::parse_listing(&String::from_utf8_lossy(&response.body)).ok_or_else(|| {
+            (
+                Error::new(ErrorKind::Io, format!("Malformed S3 list response for \"{url}\"")),
+                None,
+            )
+        })?;
+        Ok((listing, response.throttled_retries))
     }
 }
 
@@ -664,18 +696,6 @@ fn upload_config(opener: &dyn FileOpener, params: &AuthParams) -> Result<upload:
     )
 }
 
-/// `Match` of s3_list.cpp: whether `key`'s segments match `pattern`'s, `**` matching any number of them.
-fn segments_match(key: &[&str], pattern: &[&str]) -> bool {
-    match (key.split_first(), pattern.split_first()) {
-        (_, Some((&"**", rest))) => rest.is_empty() || (0..key.len()).any(|skip| segments_match(&key[skip..], rest)),
-        (Some((first, key_rest)), Some((pattern_first, pattern_rest))) => {
-            glob_match(first.as_bytes(), pattern_first.as_bytes()) && segments_match(key_rest, pattern_rest)
-        }
-        (None, None) => true,
-        _ => false,
-    }
-}
-
 /// `S3FileSystem`.
 #[derive(Debug, Default)]
 pub struct S3FileSystem {
@@ -836,40 +856,7 @@ impl FileSystem for S3FileSystem {
             ));
         }
         let shared_path = &display[..first_wildcard];
-        let prefix = ParsedUrl::parse(shared_path, &params)?.key;
-        let pattern_segments: Vec<&str> = parsed.key.split('/').collect();
-        let mut result = Vec::new();
-        let mut token = String::new();
-        loop {
-            let page = requester.list(shared_path, &prefix, &token)?;
-            for object in &page.objects {
-                let key = url::decode(&object.key).map_err(|error| {
-                    Error::new(
-                        ErrorKind::Io,
-                        format!("Malformed S3 list response for key \"{}\": {error}", object.key),
-                    )
-                })?;
-                if key.ends_with('/') {
-                    continue;
-                }
-                let segments: Vec<&str> = key.split('/').collect();
-                if segments_match(&segments, &pattern_segments) {
-                    let mut path = format!("{}{}/{key}", parsed.prefix, parsed.bucket);
-                    // what it finds keeps the pattern's URL parameters
-                    if !parsed.query_string.is_empty() {
-                        path += "?";
-                        path += &parsed.query_string;
-                    }
-                    remember_listed(opener, &path, object);
-                    result.push(path);
-                }
-            }
-            if page.continuation_token.is_empty() {
-                break;
-            }
-            token = page.continuation_token;
-        }
-        Ok(result)
+        glob::Glob::new(&requester, opener, &parsed, shared_path, &parsed.key).expand()
     }
 
     /// `HTTPFileSystem::FileExists`: whether S3 has the object.
@@ -1003,10 +990,7 @@ mod tests {
     #[test]
     fn keys_match_by_segment() {
         let m = |key: &str, pattern: &str| {
-            segments_match(
-                &key.split('/').collect::<Vec<_>>(),
-                &pattern.split('/').collect::<Vec<_>>(),
-            )
+            glob::segments_match(&glob::split(key), &glob::split(pattern), glob::MatchMode::Complete)
         };
         assert!(m("a/b.csv", "a/*.csv"));
         assert!(!m("a/b/c.csv", "a/*.csv"));

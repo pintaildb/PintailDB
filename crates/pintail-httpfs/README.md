@@ -16,6 +16,7 @@ send their requests through its client.
 | `src/client.rs` | the HTTP client: `HttpParams`, `Method`, `Response`, `RequestError`, `request` / `request_with_body` over hyper and `tokio-rustls`, with connection reuse, redirects, retries and `http_proxy` |
 | `src/log.rs` | `Attempt`, `message`, `log_url`: the `HTTP` log entry of each request attempt, with headers and query strings redacted |
 | `src/status.rs` | `status_message`: the name of each HTTP status code, for error messages |
+| `src/s3/glob.rs` | `S3GlobResult`: a glob's listings, flat or by directory several at once, and C++'s `Match` |
 | `src/s3/mod.rs` | `S3FileSystem`: signed opens and range reads, globs over `ListObjectsV2`, region redirects, uploads, `remove_file` and bulk `remove_files`, credential refresh on 401/403 |
 | `src/s3/auth.rs` | `Provider`, `SCHEMES`, `SECRET_TYPES`, `AuthParams::resolve`: credentials and endpoint from secret, settings or environment; `create_headers` signs with SigV4 or a GCS bearer token |
 | `src/s3/endpoint.rs` | `Endpoint::parse`: normalizes `s3_endpoint` / `ENDPOINT` values: a host name (optionally with `:9000`-style suffix), a URL with a base path, or a bracketed IPv6 address |

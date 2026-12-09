@@ -1458,3 +1458,100 @@ fn url_scheme_aliases_are_served_as_s3() {
     let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
     assert!(not_found(&message), "{message}");
 }
+
+/// `S3GlobResult`'s strategy: a glob whose first page is dense in its directories lists by directory (`delimiter=/`),
+/// only those the pattern can match and several at once; `s3_list_concurrency` and `s3_allow_recursive_globbing`
+/// keep it flat; a throttled directory is listed once more, alone.
+#[test]
+fn globs_list_by_directory_when_directories_are_dense() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    for directory in ["y=1", "y=2", "y=3"] {
+        for file in 0..60 {
+            server.put(&format!("bucket/data/{directory}/f{file:02}.csv"), b"i\n1\n".to_vec());
+        }
+    }
+    for file in 0..10 {
+        server.put(&format!("bucket/data/z/f{file}.csv"), b"i\n100\n".to_vec());
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(50, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let files = "glob('s3://bucket/data/y=*/*.csv')";
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|y| (0..60).map(move |f| format!("s3://bucket/data/y={y}/f{f:02}.csv")))
+        .collect();
+    let mut glob = |connection: &mut pintail::Connection| {
+        b.targets.lock().unwrap().clear();
+        b.most_lists_in_flight.store(0, Ordering::SeqCst);
+        let result = connection.query(&format!("SELECT file FROM {files}")).unwrap();
+        let found: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        assert_eq!(found, expected);
+        let lists: Vec<String> = b
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|target| target.contains("list-type=2"))
+            .cloned()
+            .collect();
+        lists
+    };
+    // 50 keys of one directory on a first page of more: dense, so listed again by directory, and `data/z/` is not
+    b.list_delay_ms.store(50, Ordering::SeqCst);
+    let lists = glob(&mut connection);
+    assert!(lists.iter().any(|target| target.contains("delimiter=%2F")), "{lists:?}");
+    for directory in ["y%3D1", "y%3D2", "y%3D3"] {
+        assert!(
+            lists
+                .iter()
+                .any(|target| target.contains(&format!("prefix=data%2F{directory}%2F"))),
+            "{directory}: {lists:?}"
+        );
+    }
+    assert!(
+        !lists.iter().any(|target| target.contains("prefix=data%2Fz%2F")),
+        "{lists:?}"
+    );
+    assert!(b.most_lists_in_flight.load(Ordering::SeqCst) > 1);
+    b.list_delay_ms.store(0, Ordering::SeqCst);
+    // and the rows are those of the files found
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/data/y=*/*.csv'"),
+        "180"
+    );
+    // too few listings at once for a directory of 50 keys to pay: flat
+    connection.query("SET s3_list_concurrency = 4").unwrap();
+    let lists = glob(&mut connection);
+    assert!(!lists.iter().any(|target| target.contains("delimiter")), "{lists:?}");
+    connection.query("RESET s3_list_concurrency").unwrap();
+    connection.query("SET s3_allow_recursive_globbing = false").unwrap();
+    let lists = glob(&mut connection);
+    assert!(!lists.iter().any(|target| target.contains("delimiter")), "{lists:?}");
+    connection.query("RESET s3_allow_recursive_globbing").unwrap();
+    for value in ["0", "NULL"] {
+        let message = error(&mut connection, &format!("SET s3_list_concurrency = {value}"));
+        assert!(message.contains("s3_list_concurrency must be at least 1"), "{message}");
+    }
+    // a directory S3 throttles past its retries is listed once more, alone; twice is the glob's error
+    connection.query("SET http_retries = 0").unwrap();
+    *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 1));
+    glob(&mut connection);
+    *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 2));
+    let message = error(&mut connection, &format!("SELECT file FROM {files}"));
+    assert!(message.contains("SlowDown") || message.contains("503"), "{message}");
+}

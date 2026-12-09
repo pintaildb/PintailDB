@@ -65,11 +65,17 @@ const fn setting(
 }
 
 /// The settings of the database (not of the extension) the file systems read: the proxy's (`HTTPParams::Initialize`).
-pub const DATABASE_SETTINGS: &[&str] = &["http_proxy", "http_proxy_username", "http_proxy_password"];
+/// `async_threads` bounds how many listings a glob sends at once (`TaskScheduler::NumberOfAsyncThreads`).
+pub const DATABASE_SETTINGS: &[&str] = &[
+    "http_proxy",
+    "http_proxy_username",
+    "http_proxy_password",
+    "async_threads",
+];
 
 /// `HTTPSettings::Register` and `S3Settings::Register`: the settings of the extension, in the order C++ registers
 /// them. Those this crate reads are marked in [`HttpFileSystem::params`] and `s3::auth`; the S3 settings it has no
-/// use for yet (the uploader's, `s3_list_concurrency`, ...) come with the steps that use them.
+/// use for yet (the uploader's, ...) come with the steps that use them.
 pub const SETTINGS: &[Setting] = &[
     setting(
         "http_timeout",
@@ -203,6 +209,19 @@ pub const SETTINGS: &[Setting] = &[
         None,
         "Additional URL schemes routed to the S3-compatible filesystem (e.g. ['oss', 'cos']). Can only be set \
          globally; secrets for aliased schemes need an explicit SCOPE.",
+    ),
+    setting(
+        "s3_allow_recursive_globbing",
+        "BOOLEAN",
+        Some("true"),
+        "Whether globs on S3-like storage are optimized with recursive strategy (alternative is listing)",
+    ),
+    setting(
+        "s3_list_concurrency",
+        "UBIGINT",
+        Some("256"),
+        "Maximum number of concurrent LIST requests issued while expanding an S3 glob. The window is also bounded by \
+         async_threads + 1 and shrinks automatically when the server throttles.",
     ),
     setting(
         "s3_uploader_max_filesize",
@@ -1113,6 +1132,7 @@ mod tests {
             body: Bytes::new(),
             url: String::new(),
             reason: String::new(),
+            throttled_retries: 0,
         }
     }
 
