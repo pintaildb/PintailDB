@@ -217,8 +217,42 @@ impl Chunk {
         // string points into yet (bytes are only ever appended after `used`), and `bytes` is not in it.
         unsafe {
             let to = self.ptr.as_ptr().add(at);
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+            copy_short(bytes, to);
             to.cast_const()
+        }
+    }
+}
+
+/// Copies `bytes` to `to`: those of most strings, 8 to 32 of them, as their first and their last half, which overlap
+/// where they are fewer, rather than with a call for a copy of any length.
+///
+/// # Safety
+///
+/// `to` is writable for the length of `bytes`, and `bytes` is not there.
+#[inline(always)]
+unsafe fn copy_short(bytes: &[u8], to: *mut u8) {
+    let (from, len) = (bytes.as_ptr(), bytes.len());
+    // SAFETY: each read is of bytes `0..N` or `len - N..len` of `bytes`, and each write of the same bytes at `to`,
+    // where `N <= len` by the arm; arrays of bytes need no alignment, and the two don't overlap (caller).
+    unsafe {
+        match len {
+            16..=32 => {
+                let (first, last) = (
+                    from.cast::<[u8; 16]>().read(),
+                    from.add(len - 16).cast::<[u8; 16]>().read(),
+                );
+                to.cast::<[u8; 16]>().write(first);
+                to.add(len - 16).cast::<[u8; 16]>().write(last);
+            }
+            8..=15 => {
+                let (first, last) = (
+                    from.cast::<[u8; 8]>().read(),
+                    from.add(len - 8).cast::<[u8; 8]>().read(),
+                );
+                to.cast::<[u8; 8]>().write(first);
+                to.add(len - 8).cast::<[u8; 8]>().write(last);
+            }
+            _ => std::ptr::copy_nonoverlapping(from, to, len),
         }
     }
 }
@@ -263,6 +297,22 @@ impl fmt::Debug for StringHeap {
     }
 }
 
+/// A [`StringHeap`] with its lock held ([`StringHeap::writer`]).
+pub struct StringHeapWriter<'a> {
+    arena: parking_lot::MutexGuard<'a, Arena>,
+}
+
+impl StringHeapWriter<'_> {
+    /// [`StringHeap::add`].
+    #[inline]
+    pub fn add(&mut self, bytes: &[u8]) -> StringT {
+        if bytes.len() <= StringT::INLINE_LENGTH {
+            return StringT::inlined(bytes);
+        }
+        StringHeap::add_to(&mut self.arena, bytes)
+    }
+}
+
 impl StringHeap {
     pub fn new() -> Self {
         Self::default()
@@ -292,6 +342,14 @@ impl StringHeap {
                 }
             })
             .collect()
+    }
+
+    /// The heap with its lock held, to add strings one after another. Nothing else may use the heap until it is
+    /// dropped.
+    pub fn writer(&self) -> StringHeapWriter<'_> {
+        StringHeapWriter {
+            arena: self.arena.lock(),
+        }
     }
 
     /// Copies `bytes`, longer than an inlined string, into `arena`.
@@ -362,6 +420,31 @@ mod tests {
             assert_eq!(long.prefix(), *b"a mu");
         }
         assert_eq!(StringT::inlined(b"ab").prefix(), [b'a', b'b', 0, 0]);
+    }
+
+    /// Strings of every length around those copied in halves keep their bytes, and those of their neighbours.
+    #[test]
+    fn strings_written_one_after_another() {
+        let text: Vec<u8> = (0..80).map(|i| b'0' + i).collect();
+        let heap = StringHeap::new();
+        let mut writer = heap.writer();
+        // enough of them for several chunks of the heap
+        let strings: Vec<(usize, StringT)> = (0..20)
+            .flat_map(|_| 0..=70)
+            .map(|len| (len, writer.add(&text[len / 8..len / 8 + len])))
+            .collect();
+        drop(writer);
+        for (len, string) in strings {
+            // SAFETY: heap is alive.
+            assert_eq!(unsafe { string.as_bytes() }, &text[len / 8..len / 8 + len]);
+        }
+        for len in 0..=40 {
+            let mut to = [0xEE; 48];
+            // SAFETY: `to` has 48 bytes, `len` of them from 4 on, and is not `text`.
+            unsafe { copy_short(&text[..len], to.as_mut_ptr().add(4)) };
+            assert_eq!(&to[4..4 + len], &text[..len]);
+            assert!(to[..4].iter().chain(&to[4 + len..]).all(|&b| b == 0xEE), "{len}");
+        }
     }
 
     /// An inlined string of each length holds its bytes and zeros after them, so equal strings are equal as bits.
