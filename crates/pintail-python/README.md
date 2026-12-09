@@ -1,13 +1,13 @@
 # pintaildb: PintailDB for Python
 
-PintailDB in-process from Python, through a DB API 2.0 (PEP 249) connection.
+PintailDB is an in-process analytical SQL database. This package runs it inside Python through a DB API 2.0
+(PEP 249) connection, with results as Python values or as Arrow for pyarrow, pandas and Polars, dataframes read as
+tables by name, relations built a step at a time, and Python functions callable from SQL. The native part is
+written in Rust over the `pintail` crate and built with maturin.
 
 ```bash
 pip install pintaildb
 ```
-
-The full guide is [docs/PYTHON.md](https://github.com/pintaildb/PintailDB/blob/main/docs/PYTHON.md), and the design is
-[docs/PYTHON_PACKAGE_DESIGN.md](https://github.com/pintaildb/PintailDB/blob/main/docs/PYTHON_PACKAGE_DESIGN.md).
 
 ```python
 import pintail
@@ -15,52 +15,42 @@ import pintail
 con = pintail.connect("analytics.db")          # pintail.connect() for a database in memory
 con.execute("CREATE TABLE t AS SELECT * FROM range(10) t(i)")
 con.execute("SELECT sum(i) FROM t WHERE i > ?", [4]).fetchone()   # (35,)
-con.execute("SELECT $name AS greeting", {"name": "hi"}).fetchall()
 
 # results as pyarrow, pandas or Polars, through Arrow
 con.execute("SELECT * FROM t").arrow()      # also .df(), .pl(), .fetch_record_batch(n)
 
-# Python dataframes are tables, by their variable name
-import polars as pl
-scores = pl.DataFrame({"i": [1, 2], "score": [10, 20]})
-con.execute("SELECT * FROM t JOIN scores USING (i)").pl()
-con.register("scores_view", scores)        # a name that outlives the variable
-
 # relations: queries built a step at a time, run when their rows are asked for
 rel = con.table("t").filter("i > 2").aggregate("i % 2 AS odd, count(*) AS n", "i % 2")
 rel.show()
-con.read_csv("data.csv", header=True).join(con.table("t"), "i").pl()
-con.append("t", scores.select("i"))         # bulk insert from a dataframe or a list of tuples
-
-# Python functions in SQL (results go through pyarrow, which must be installed)
-def shout(s: str) -> str:
-    return s.upper() + "!"
-con.create_function("shout", shout)
-import pyarrow.compute as pc
-con.create_function("plus", lambda a, b: pc.add(a, b), [int, int], int, type="arrow")  # a chunk at a time
-
-# Ctrl-C stops a running query (KeyboardInterrupt); con.interrupt() stops it from another thread
 ```
 
-## Develop
+The full guide is [docs/PYTHON.md](https://github.com/pintaildb/pintaildb/blob/main/docs/PYTHON.md).
 
-From this folder, in a virtual environment:
+## Files
 
-```bash
-pip install maturin pytest
-maturin develop            # builds the extension and installs the package, editable
-pytest tests
-```
+### Python package (`python/pintail/`)
 
-`maturin develop --release` for an optimized engine. `maturin build --release` makes a wheel in
-`../../target/wheels`; it is an abi3 wheel, one per platform for every CPython from 3.9.
+| File | What it does |
+|---|---|
+| `python/pintail/__init__.py` | The `pintail` module: re-exports `Connection` and `Relation` from the native module, `connect` and the module-level functions from `_default`, and the exceptions. |
+| `python/pintail/_default.py` | The default connection (an in-memory database opened when first needed): `connect`, `default_connection`, `set_default_connection`, and module-level `execute`, `fetchone`, `fetchall`, ... that run on it or on `connection=`. |
+| `python/pintail/exceptions.py` | The exceptions: the PEP 249 classes (`Error`, `DatabaseError`, `ProgrammingError`, ...) and the engine's own errors, which derive from them. |
+| `python/pintail/_scan.py` | `pandas_schema` and `pandas_reader`: a pandas frame's schema and an Arrow stream of some of its columns, a batch at a time, for the scan in `src/scan.rs`. |
+| `python/pintail/_pintail.pyi` | Type stubs of the native module (`Connection`, `Relation`, `connect`). |
+| `python/pintail/py.typed` | Marks the package as typed (PEP 561). |
 
-To check the stubs (`python/pintail/_pintail.pyi`) against the built module, as CI does:
+### Native module (`src/`)
 
-```bash
-pip install mypy
-python -m mypy.stubtest pintail --allowlist stubtest-allowlist.txt
-```
-
-CI (`.github/workflows/python.yml`) builds the wheels for Linux, macOS and Windows and tests each installed wheel
-under Python 3.9 and 3.13. A `v*` tag also publishes them to PyPI.
+| File | What it does |
+|---|---|
+| `src/lib.rs` | The `pintail._pintail` module: `PyConnection` (`Connection`), the DB-API connection that is its own cursor, with `execute`, the `fetch*` methods, Arrow results, `register`, `append`, `create_function` and `interrupt`. |
+| `src/relation.rs` | `PyRelation` (`Relation`): a query built a step at a time (`filter`, `aggregate`, `join`, ...), bound when made and run when its rows are asked for. |
+| `src/stream.rs` | Streamed results: `start` runs the query on a thread of its own and sends record batches through a `Channel`, so `fetchmany`, iteration and record batch readers read a result larger than memory. |
+| `src/arrow_io.rs` | Arrow across the Python boundary through `pyo3-arrow`: results out to pyarrow, pandas and Polars, and Python dataframes in (`read`, `ScanState`). |
+| `src/scan.rs` | Python dataframes read as a table function while the query runs: `register` adds the function, `replacement` maps an object's name to it, and only the columns the query reads are converted. |
+| `src/convert.rs` | `column` and `value`: result columns, as Arrow arrays, to Python objects for `fetchone` / `fetchall`, by SQL type. |
+| `src/params.rs` | `to_value`: Python parameters to SQL values for prepared statements. |
+| `src/pytypes.rs` | `PyTypes`: the standard-library classes (datetime, Decimal, UUID, ...) that results and parameters use, looked up once per call; date helpers. |
+| `src/udf.rs` | Python functions as SQL scalar functions (`create_function`): `PythonFunction` called per row (`native`) or per chunk with pyarrow arrays (`arrow`), results written back through Arrow. |
+| `src/writers.rs` | `Relation.write_csv` / `to_csv` and `write_parquet` / `to_parquet`: `CopyOptions` turns keyword arguments into `COPY ... TO` options. |
+| `src/error.rs` | Engine errors as the exceptions of `pintail.exceptions` (`engine`, `programming`, `closed`, `not_supported`). |
