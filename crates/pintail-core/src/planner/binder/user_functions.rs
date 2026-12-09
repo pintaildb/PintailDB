@@ -216,6 +216,39 @@ impl Binder<'_> {
         ))
     }
 
+    /// The settings of the session, for a table function's bind.
+    fn setting_lookup(&self) -> Option<crate::function::udf::SettingLookupFn> {
+        let session = self.session.clone()?;
+        Some(Arc::new(move |name: &str| (session.setting)(name)))
+    }
+
+    /// `Binder::BindTableFunctionInternal` with a `bind_replace` result: its query, bound as a subquery named after
+    /// the function, with its own parameters in place of any the statement has.
+    fn bind_table_replacement(
+        &mut self,
+        table_ref: &TableRef,
+        name: &str,
+        replacement: crate::function::udf::TableUdfReplacement,
+    ) -> Result<LogicalOperator> {
+        let select = super::table_functions::parse_select(&replacement.sql, "Expected exactly one SELECT statement")?;
+        let mut values = std::collections::HashMap::new();
+        let mut typed = std::collections::HashSet::new();
+        for (key, value) in replacement.parameters {
+            let key = key.to_lowercase();
+            typed.insert(key.clone());
+            values.insert(key, value);
+        }
+        let parameters = super::ParameterValues {
+            values: Some(values),
+            typed,
+            ..super::ParameterValues::default()
+        };
+        let outer = self.parameters.replace(Arc::new(parameters));
+        let bound = self.bind_rewritten(&select, table_ref, name);
+        self.parameters = outer;
+        bound
+    }
+
     /// `FunctionBinder::BindTableFunction` and `Binder::BindTableFunctionInternal` of a call of a user-defined
     /// table function: its positional parameters choose the overload and are cast to its parameters, its named ones
     /// are cast to their types, and the function's own bind gives the columns.
@@ -308,13 +341,18 @@ impl Binder<'_> {
             };
             named_parameters.push((option.clone(), value));
         }
-        let binding = overload.function.bind(TableUdfBindInput {
+        let input = TableUdfBindInput {
             parameters,
             named_parameters,
             connection_id: self.connection_id(),
             expected_names: Vec::new(),
             expected_types: Vec::new(),
-        })?;
+            setting: self.setting_lookup(),
+        };
+        if let Some(replacement) = overload.function.bind_replace(&input)? {
+            return self.bind_table_replacement(table_ref, name, replacement);
+        }
+        let binding = overload.function.bind(input)?;
         if binding.types.is_empty() {
             return Err(binder_error(format!(
                 "Table function \"{name}\" did not return any columns"
@@ -545,6 +583,7 @@ impl Binder<'_> {
             connection_id: self.connection_id(),
             expected_names: names,
             expected_types: types.clone(),
+            setting: self.setting_lookup(),
         })?;
         // `FindCopySource`: the stand-in rows give way to the function's scan
         fn replace(

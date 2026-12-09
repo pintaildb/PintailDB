@@ -490,8 +490,8 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
 
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
 /// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
-/// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, and with the `avro`
-/// feature `read_avro`.
+/// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, with the `avro`
+/// feature `read_avro`, and with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions.
 fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
@@ -504,6 +504,8 @@ fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     pintail_inet::register(&functions).expect("a new database has no INET yet");
     #[cfg(feature = "avro")]
     pintail_avro::register(&functions).expect("a new database has no read_avro yet");
+    #[cfg(feature = "iceberg")]
+    pintail_iceberg::register(&functions).expect("a new database has no iceberg_scan yet");
     Arc::new(functions)
 }
 
@@ -2756,6 +2758,26 @@ impl ClientContext {
                 description: setting.description.to_string(),
                 ty,
                 default_value,
+                default_scope: pintail_parser::ast::SetScope::Session,
+                on_set: None,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `IcebergExtension::Load`: its settings, once per database. Its functions are there from the start, as C++
+    /// autoloads the extension for them.
+    #[cfg(feature = "iceberg")]
+    fn load_iceberg(&self) -> Result<()> {
+        if self.lookup_setting(pintail_iceberg::VERSION_GUESSING_SETTING).is_some() {
+            return Ok(());
+        }
+        for setting in pintail_iceberg::SETTINGS {
+            self.add_extension_option(settings::ExtensionOption {
+                name: setting.name.to_string(),
+                description: setting.description.to_string(),
+                ty: LogicalType::BOOLEAN,
+                default_value: Value::boolean(setting.default),
                 default_scope: pintail_parser::ast::SetScope::Session,
                 on_set: None,
             })?;
@@ -6451,6 +6473,16 @@ impl ClientContext {
         {
             self.load_azure()?;
         }
+        // an iceberg setting loads iceberg, which is compiled in
+        #[cfg(feature = "iceberg")]
+        if let Statement::SetVariable { name, scope, .. } | Statement::ResetVariable { name, scope } = statement
+            && *scope != pintail_parser::ast::SetScope::Variable
+            && pintail_iceberg::SETTINGS
+                .iter()
+                .any(|setting| setting.name.eq_ignore_ascii_case(name))
+        {
+            self.load_iceberg()?;
+        }
         match statement {
             Statement::Export { database, info } => return self.export_database(database, info),
             // statistics here are made when they are needed, and in-memory tables have nothing to
@@ -7127,6 +7159,19 @@ impl ClientContext {
             {
                 if info.load_type == pintail_parser::ast::LoadType::Load {
                     self.load_azure()?;
+                }
+                return Ok(Self::success());
+            }
+            // iceberg is compiled in; loading it adds its settings
+            #[cfg(feature = "iceberg")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("iceberg") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_iceberg()?;
                 }
                 return Ok(Self::success());
             }

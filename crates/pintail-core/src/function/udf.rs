@@ -274,6 +274,28 @@ pub struct TableUdfBindInput {
     /// function's columns; empty for a call in a query
     pub expected_names: Vec<String>,
     pub expected_types: Vec<LogicalType>,
+    /// `ClientContext::TryGetCurrentSetting`: the current value of a setting of the connection, by name; `None`
+    /// where nothing binds the call for a connection
+    pub setting: Option<SettingLookupFn>,
+}
+
+/// The current value of a setting by name; an error for a name that is no setting.
+pub type SettingLookupFn = Arc<dyn Fn(&str) -> Result<Value> + Send + Sync>;
+
+impl TableUdfBindInput {
+    /// The current value of the setting `name`, `None` if there is no such setting (an extension option that was not
+    /// registered) or nothing to ask.
+    pub fn try_setting(&self, name: &str) -> Option<Value> {
+        self.setting.as_ref().and_then(|lookup| lookup(name).ok())
+    }
+}
+
+/// What `TableFunction::bind_replace` gives in place of a call: a SELECT, bound as a subquery of the function's name.
+/// Its `$name` parameters are `parameters` (by lowercase name), each bound as a constant of its value's type, so that
+/// values SQL text cannot spell (a MAP whose values are STRUCTs of different shapes) reach the query as they are.
+pub struct TableUdfReplacement {
+    pub sql: String,
+    pub parameters: Vec<(String, Value)>,
 }
 
 /// What a table function's bind gives: its columns, how many rows it expects to give (and whether that is
@@ -289,6 +311,12 @@ pub struct TableUdfBinding {
 pub trait TableUdf: Send + Sync {
     /// `CTableFunctionBind`. An error is a binder error of the query.
     fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding>;
+
+    /// `TableFunction::bind_replace`: a query bound in place of the call, asked before [`TableUdf::bind`]; `None`
+    /// (the default) binds the function itself. A COPY FROM never asks it.
+    fn bind_replace(&self, _input: &TableUdfBindInput) -> Result<Option<TableUdfReplacement>> {
+        Ok(None)
+    }
 }
 
 /// A bound call of a user-defined table function (its `FunctionData`).

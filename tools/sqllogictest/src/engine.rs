@@ -178,6 +178,8 @@ impl Connection for PintailConnection {
             // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
             "httpfs" => self.query("LOAD httpfs").is_ok(),
             "aws" => self.query("LOAD aws").is_ok(),
+            // iceberg is compiled in; loading it adds its settings
+            "iceberg" => self.query("LOAD iceberg").is_ok(),
             _ => false,
         }
     }
