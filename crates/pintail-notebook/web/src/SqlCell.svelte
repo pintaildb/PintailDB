@@ -1,13 +1,13 @@
 <script lang="ts">
   // A SQL cell: the editor, Run / Stop, and the result under it (a grid of rows, or the error). The notebook runs it
   // through `run()` too (Run all), and moves on after a run through `onran`.
-  import type { Table } from 'apache-arrow';
+  import { tableFromIPC, tableToIPC, type Table } from 'apache-arrow';
   import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SqlError } from './api.svelte';
+  import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
-  import { cellName, cleanView, newId } from './notebook';
+  import { SAVED_BYTES, SAVED_ROWS, cellName, cleanView, fromBase64, newId, toBase64 } from './notebook';
   import { setCellView } from './catalog.svelte';
   import { columnOf } from './format';
   import { busy, inTurn } from './turns';
@@ -51,8 +51,10 @@
      * none (stopped, or cleared) */
     onstart?: () => void;
     onresult?: (result: { sql: string; view: boolean } | null) => void;
+    /** the result the file kept, shown until the cell runs; read when the cell is made */
+    output?: SavedOutput | null;
   }
-  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput, stale = null, onstart, onresult }: Props = $props();
+  let { source, notebook, autofocus = false, nextCount, onchange, onran, onfocus, onrunning, onleave, foldSource = false, foldOutput = false, onfold, view, onview, name, onname, nameTaken, readers = 0, onrunreaders, namedCell, onrunnamed, onaddinput, stale = null, onstart, onresult, output = null }: Props = $props();
   // svelte-ignore state_referenced_locally
   const opened = cleanView(view);
 
@@ -62,12 +64,37 @@
     | { kind: 'running'; started: number }
     // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
     // `refine`: the rows are the query's run again on the server, filtered and sorted so
-    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean; refine?: RefineSpec | null }
-    | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string }
+    // `saved`: the rows the file kept, from the run then (when, and how many rows the result had)
+    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean; refine?: RefineSpec | null; saved?: { ran: string; rows: number; done: boolean } }
+    | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string; saved?: { ran: string; rows: number; done: boolean } }
     | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
 
-  let cell = $state<CellState>({ kind: 'idle' });
+  /** The result the file kept, as the cell shows it; null when there is none, or it can't be read. */
+  function restore(o: SavedOutput | null, sql: string): CellState | null {
+    if (!o || typeof o !== 'object') return null;
+    try {
+      const ran = typeof o.ran === 'string' ? o.ran : '';
+      const ms = Number(o.ms) || 0;
+      if ('arrow' in o && typeof o.arrow === 'string') {
+        const table = tableFromIPC(fromBase64(o.arrow));
+        const rows = Math.max(Number(o.rows) || 0, table.numRows);
+        return { kind: 'rows', id: -1, table, done: !!o.done && rows === table.numRows, elapsedMs: ms, closed: true, sql, query: o.query !== false, saved: { ran, rows, done: !!o.done } };
+      }
+      if ('error' in o && o.error && typeof o.error.message === 'string') {
+        return { kind: 'error', error: o.error, elapsedMs: ms, sql, saved: { ran, rows: 0, done: true } };
+      }
+    } catch {
+      // a file written by hand, or by a later version: the cell starts as if it never ran
+    }
+    return null;
+  }
+  // svelte-ignore state_referenced_locally
+  const restored = restore(output, source);
+  // the output as the file had it, given back as it is while the cell shows it (it isn't encoded again)
+  // svelte-ignore state_referenced_locally
+  const keptOutput: SavedOutput | null = restored ? output : null;
+  let cell = $state<CellState>(restored ?? { kind: 'idle' });
   let loadingMore = $state(false);
   let now = $state(Date.now());
   // svelte-ignore state_referenced_locally
@@ -392,6 +419,8 @@
   let refining = $state(false);
   let refineNote = $state<string | null>(null);
   let refineSeq = 0;
+  // the server's name for the one running, stopped when another is asked for
+  let refineRun: string | null = null;
   async function refineRows(spec: RefineSpec | null) {
     wanted = spec;
     if (cell.kind !== 'rows' || !cell.query) return;
@@ -401,11 +430,22 @@
     const seq = ++refineSeq;
     refining = true;
     refineNote = null;
+    // the one asked for before is of no use now: stopped if it runs, and skipped if it waits
+    if (refineRun) cancel(refineRun);
     try {
-      const outcome = await inTurn(() => refineSql(base.sql, spec ?? { filter: null, sort: null }, newId()));
+      const outcome = await inTurn(async () => {
+        if (seq !== refineSeq) return null;
+        const id = newId();
+        refineRun = id;
+        try {
+          return await refineSql(base.sql, spec ?? { filter: null, sort: null }, id);
+        } finally {
+          if (refineRun === id) refineRun = null;
+        }
+      });
       const now = cell;
-      if (seq !== refineSeq || now.kind !== 'rows' || now.sql !== base.sql) {
-        if (outcome.ok && !outcome.page.done) closeResult(outcome.page.id);
+      if (outcome === null || seq !== refineSeq || now.kind !== 'rows' || now.sql !== base.sql) {
+        if (outcome?.ok && !outcome.page.done) closeResult(outcome.page.id);
         return;
       }
       if (outcome.ok) {
@@ -420,6 +460,32 @@
     } finally {
       if (seq === refineSeq) refining = false;
     }
+  }
+
+  // The result as the file keeps it, for a notebook that keeps results: the first rows as Arrow, fewer when they
+  // are wide; worked out again only when the rows change. A result filtered or sorted on the server isn't kept: its
+  // rows are what the grid's filter asked for, which the file doesn't keep.
+  let encodedFor: Table | null = null;
+  let encoded: SavedOutput | null = null;
+  export function saved(): SavedOutput | null {
+    const ran = new Date(ranAt ?? Date.now()).toISOString();
+    if (cell.kind === 'error') {
+      if (cell.saved) return keptOutput;
+      return { error: $state.snapshot(cell.error), ms: cell.elapsedMs, ran };
+    }
+    if (cell.kind !== 'rows' || cell.refine) return null;
+    if (cell.saved) return keptOutput;
+    if (encodedFor === cell.table && encoded) return encoded;
+    const table = cell.table;
+    let n = Math.min(table.numRows, SAVED_ROWS);
+    let bytes = tableToIPC(table.slice(0, n), 'stream');
+    while (bytes.length > SAVED_BYTES && n > 0) {
+      n = Math.floor(n / 2);
+      bytes = tableToIPC(table.slice(0, n), 'stream');
+    }
+    encoded = { arrow: toBase64(bytes), rows: table.numRows, done: cell.done, query: cell.query, ms: cell.elapsedMs, ran };
+    encodedFor = table;
+    return encoded;
   }
 
   /** What stopped the cell's last run, for Run all to say: "Binder Error", "Stopped", or null when it gave rows. */
@@ -578,6 +644,12 @@
   const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
   const fmt = new Intl.NumberFormat();
   const clockTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  const savedFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  /** When a kept result ran, as the meta line says it: "Dec 9, 2026, 6:50 AM". */
+  function savedTime(ran: string): string {
+    const at = Date.parse(ran);
+    return Number.isNaN(at) ? 'earlier' : savedFormat.format(at);
+  }
   const ms = (n: number) => (n < 1000 ? `${n} ms` : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} s`);
 </script>
 
@@ -674,18 +746,20 @@
           {#if summary}
             {summary} · {ms(cell.elapsedMs)}
           {:else}
-            {#if cell.done}
+            {#if cell.done || cell.saved}
               {fmt.format(cell.table.numRows)} {cell.table.numRows === 1 ? 'row' : 'rows'}
             {:else}
               <span title="The result has more rows; they load as you scroll">{fmt.format(cell.table.numRows)} rows so far</span>
             {/if}
             · {cell.table.numCols} {cell.table.numCols === 1 ? 'column' : 'columns'}{#if tab === 'table' && hiddenRight > 0}&nbsp;<span class="scroll" title="{hiddenRight} {hiddenRight === 1 ? 'column is' : 'columns are'} to the right">(scroll →)</span>{/if} · {ms(cell.elapsedMs)}
             {#if loadingMore}<span>· loading more…</span>{/if}
-            {#if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
+            {#if cell.saved}<span class="kept" title="Kept in the notebook file from the run then; run the cell for the rows now">· saved {savedTime(cell.saved.ran)}{cell.table.numRows < cell.saved.rows ? `: the first ${fmt.format(cell.table.numRows)} of ${cell.saved.done ? '' : 'the '}${fmt.format(cell.saved.rows)} rows${cell.saved.done ? '' : ' loaded then'}` : cell.saved.done ? '' : ': the rows loaded then'}</span>
+            {:else if cell.closed}<span>· closed when another cell ran; run again for the rest</span>{/if}
           {/if}
         {:else if cell.kind === 'error'}
           {#if cell.error.line}Error at line {cell.error.line}, column {cell.error.column}{:else}Error{/if}
           · {ms(cell.elapsedMs)}
+          {#if cell.saved}<span class="kept" title="Kept in the notebook file from the run then">· saved {savedTime(cell.saved.ran)}</span>{/if}
         {:else if cell.kind === 'cancelled'}
           {cell.elapsedMs === null ? 'Stopped before it ran' : `Stopped after ${ms(cell.elapsedMs)}`}
         {/if}
