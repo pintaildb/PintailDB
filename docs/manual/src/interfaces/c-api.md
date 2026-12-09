@@ -1,6 +1,6 @@
 # C API
 
-The C library `libpintail_capi` lets programs in C, and in any language that can call C, use PintailDB in-process.
+The C library `libpintaildb_capi` lets programs in C, and in any language that can call C, use PintailDB in-process.
 Its functions are declared in the header `pintaildb.h` and are all named `pintaildb_*`.
 
 ## Getting the library
@@ -11,15 +11,15 @@ Each [release](https://github.com/pintaildb/pintaildb/releases) has an archive f
 silicon) with everything you need:
 
 ```text
-pintail-v1.0.0-aarch64-apple-darwin/
-  bin/pintail
+pintaildb-v0.1.0-aarch64-apple-darwin/
+  bin/pintaildb
   include/pintaildb.h
-  lib/libpintail_capi.dylib      (libpintail_capi.so on Linux)
-  lib/libpintail_capi.a
+  lib/libpintaildb_capi.dylib      (libpintaildb_capi.so on Linux)
+  lib/libpintaildb_capi.a
 ```
 
 ```bash
-tar xzf pintail-v1.0.0-aarch64-apple-darwin.tar.gz
+tar xzf pintaildb-v0.1.0-aarch64-apple-darwin.tar.gz
 ```
 
 ### From source
@@ -27,24 +27,24 @@ tar xzf pintail-v1.0.0-aarch64-apple-darwin.tar.gz
 ```bash
 git clone https://github.com/pintaildb/pintaildb.git
 cd pintaildb
-cargo build --release -p pintail-capi
+cargo build --release -p pintaildb-capi
 ```
 
-This writes `target/release/libpintail_capi.dylib` (`.so` on Linux) and `target/release/libpintail_capi.a`. The
+This writes `target/release/libpintaildb_capi.dylib` (`.so` on Linux) and `target/release/libpintaildb_capi.a`. The
 source build does not write the header: take `include/pintaildb.h` from a release archive of the same version.
 
 ## Compiling and linking
 
-Include the header and link with `-lpintail_capi`. Point the compiler at the folders with `-I` and `-L`. In these
+Include the header and link with `-lpintaildb_capi`. Point the compiler at the folders with `-I` and `-L`. In these
 commands `pintail/` is the folder you unpacked (or one where you put the header and the library):
 
 ```bash
 # macOS
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,"$PWD/pintail/lib" -o example
 
 # Linux
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,'$ORIGIN/pintail/lib' -o example
 ```
 
@@ -53,18 +53,18 @@ The `-rpath` option records where the shared library is, so the program finds it
 system looks for libraries. On Linux, `$ORIGIN` means the folder the program is in; the single quotes keep the
 shell from expanding it.
 
-To link the static library instead, give its path (`pintail/lib/libpintail_capi.a`) in place of `-lpintail_capi`.
+To link the static library instead, give its path (`pintail/lib/libpintaildb_capi.a`) in place of `-lpintaildb_capi`.
 It needs some system libraries as well. On macOS this links:
 
 ```bash
-cc -std=c11 -Ipintail/include example.c pintail/lib/libpintail_capi.a \
+cc -std=c11 -Ipintail/include example.c pintail/lib/libpintaildb_capi.a \
    -framework CoreFoundation -framework Security -framework SystemConfiguration -liconv -o example
 ```
 
 In a source checkout, this command lists the libraries your platform needs:
 
 ```bash
-cargo rustc --release -p pintail-capi --crate-type staticlib -- --print native-static-libs
+cargo rustc --release -p pintaildb-capi --crate-type staticlib -- --print native-static-libs
 ```
 
 ## Opening, connecting and querying
@@ -401,7 +401,7 @@ int main(void) {
 Build and run it (macOS; on Linux use the `$ORIGIN` form shown above):
 
 ```bash
-cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintail_capi \
+cc -std=c11 -Ipintail/include example.c -Lpintail/lib -lpintaildb_capi \
    -Wl,-rpath,"$PWD/pintail/lib" -o example
 ./example
 ```
@@ -419,5 +419,5 @@ error: Catalog Error: Table with name no_such_table does not exist!
 The header has much more than this page covers: values and logical types of every kind (lists, structs, maps,
 decimals), table descriptions, pending (step-by-step) execution, profiling information, and user-defined scalar,
 aggregate, table, cast and copy functions written in C. Each function is documented in `pintaildb.h`. The
-crate's [README](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-capi/README.md) lists which
+crate's [README](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-capi/README.md) lists which
 source file implements each area.

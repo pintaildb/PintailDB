@@ -28,12 +28,12 @@
 
 | Interface | For |
 |---|---|
-| `pintail` shell | interactive work and scripts |
+| `pintaildb` shell | interactive work and scripts |
 | Notebook | SQL in cells in the browser, with tables, charts and query plans |
 | Python (`pip install pintaildb`) | DB API 2.0, results as Arrow, pandas or Polars, query dataframes by name |
-| Rust (`pintail` crate) | embedding in Rust programs |
-| C library (`libpintail_capi`) | embedding from C and any language with a C FFI |
-| `pintail-server` | many clients over the Postgres wire protocol and Arrow Flight SQL |
+| Rust (`pintaildb` crate) | embedding in Rust programs |
+| C library (`libpintaildb_capi`) | embedding from C and any language with a C FFI |
+| `pintaildb-server` | many clients over the Postgres wire protocol and Arrow Flight SQL |
 
 ## Built in
 

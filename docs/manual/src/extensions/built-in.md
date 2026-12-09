@@ -45,10 +45,10 @@ A name that is not built in is an error: PintailDB does not download extensions.
 your own from a file, give the file's path:
 
 ```sql,no-run
-LOAD 'extensions/textstats.pintail_extension';
+LOAD 'extensions/textstats.pintaildb_extension';
 ```
 
-A name with a `/` or `\`, or one that ends in `.pintail_extension`, is read as a path. Extension files are
+A name with a `/` or `\`, or one that ends in `.pintaildb_extension`, is read as a path. Extension files are
 not signed yet, so loading one needs the setting `allow_unsigned_extensions`, or the shell's `-unsigned` flag.
 See [Writing an extension](writing.md#load-it) for the details.
 

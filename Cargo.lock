@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "benchmark"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "regex",
  "sqllogictest",
@@ -2056,89 +2056,89 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
-name = "pintail"
-version = "1.0.0"
+name = "pintaildb"
+version = "0.1.0"
 dependencies = [
  "arrow",
  "bytes",
  "criterion",
  "libc",
- "pintail-aws",
- "pintail-azure",
- "pintail-common",
- "pintail-core",
- "pintail-httpfs",
- "pintail-main",
+ "pintaildb-aws",
+ "pintaildb-azure",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-httpfs",
+ "pintaildb-main",
 ]
 
 [[package]]
-name = "pintail-avro"
-version = "1.0.0"
+name = "pintaildb-avro"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "bzip2",
  "crc32fast",
  "flate2",
- "pintail-common",
- "pintail-core",
+ "pintaildb-common",
+ "pintaildb-core",
  "snap",
  "zstd",
 ]
 
 [[package]]
-name = "pintail-aws"
-version = "1.0.0"
+name = "pintaildb-aws"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
- "pintail-core",
- "pintail-httpfs",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-httpfs",
  "ring",
  "serde_json",
  "sha1",
 ]
 
 [[package]]
-name = "pintail-azure"
-version = "1.0.0"
+name = "pintaildb-azure"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "httpdate",
  "parking_lot 0.13.0",
- "pintail-common",
- "pintail-httpfs",
+ "pintaildb-common",
+ "pintaildb-httpfs",
  "quick-xml",
  "ring",
  "serde_json",
 ]
 
 [[package]]
-name = "pintail-capi"
-version = "1.0.0"
+name = "pintaildb-capi"
+version = "0.1.0"
 dependencies = [
  "arrow",
  "libc",
- "pintail",
- "pintail-common",
- "pintail-httpfs",
+ "pintaildb",
+ "pintaildb-common",
+ "pintaildb-httpfs",
 ]
 
 [[package]]
-name = "pintail-cli"
-version = "1.0.0"
+name = "pintaildb-cli"
+version = "0.1.0"
 dependencies = [
  "libc",
- "pintail",
- "pintail-common",
- "pintail-core",
- "pintail-notebook",
- "pintail-parser",
+ "pintaildb",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-notebook",
+ "pintaildb-parser",
  "rustyline",
 ]
 
 [[package]]
-name = "pintail-common"
-version = "1.0.0"
+name = "pintaildb-common"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -2151,8 +2151,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintail-core"
-version = "1.0.0"
+name = "pintaildb-core"
+version = "0.1.0"
 dependencies = [
  "arrow",
  "brotli",
@@ -2166,10 +2166,10 @@ dependencies = [
  "miniz_oxide",
  "parking_lot 0.13.0",
  "parquet",
- "pintail-common",
- "pintail-parser",
- "pintail-tpcds",
- "pintail-tpch",
+ "pintaildb-common",
+ "pintaildb-parser",
+ "pintaildb-tpcds",
+ "pintaildb-tpch",
  "proptest",
  "rayon",
  "regex",
@@ -2186,78 +2186,78 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintail-encodings"
-version = "1.0.0"
+name = "pintaildb-encodings"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
- "pintail-core",
+ "pintaildb-common",
+ "pintaildb-core",
  "zstd",
 ]
 
 [[package]]
-name = "pintail-excel"
-version = "1.0.0"
+name = "pintaildb-excel"
+version = "0.1.0"
 dependencies = [
  "flate2",
- "pintail-common",
- "pintail-ext-host",
- "pintail-extension",
+ "pintaildb-common",
+ "pintaildb-ext-host",
+ "pintaildb-extension",
  "quick-xml",
  "unicode-normalization",
 ]
 
 [[package]]
-name = "pintail-ext-demo"
-version = "1.0.0"
+name = "pintaildb-ext-demo"
+version = "0.1.0"
 dependencies = [
- "pintail-extension",
+ "pintaildb-extension",
 ]
 
 [[package]]
-name = "pintail-ext-excel"
-version = "1.0.0"
+name = "pintaildb-ext-excel"
+version = "0.1.0"
 dependencies = [
- "pintail-excel",
- "pintail-extension",
+ "pintaildb-excel",
+ "pintaildb-extension",
 ]
 
 [[package]]
-name = "pintail-ext-host"
-version = "1.0.0"
+name = "pintaildb-ext-host"
+version = "0.1.0"
 dependencies = [
  "libloading",
  "parking_lot 0.13.0",
- "pintail-common",
- "pintail-core",
- "pintail-extension",
- "pintail-extension-abi",
- "pintail-parser",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-extension",
+ "pintaildb-extension-abi",
+ "pintaildb-parser",
 ]
 
 [[package]]
-name = "pintail-extension"
-version = "1.0.0"
+name = "pintaildb-extension"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
- "pintail-extension-abi",
+ "pintaildb-common",
+ "pintaildb-extension-abi",
 ]
 
 [[package]]
-name = "pintail-extension-abi"
-version = "1.0.0"
+name = "pintaildb-extension-abi"
+version = "0.1.0"
 
 [[package]]
-name = "pintail-fts"
-version = "1.0.0"
+name = "pintaildb-fts"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
- "pintail-core",
- "pintail-parser",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-parser",
 ]
 
 [[package]]
-name = "pintail-httpfs"
-version = "1.0.0"
+name = "pintaildb-httpfs"
+version = "0.1.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2266,7 +2266,7 @@ dependencies = [
  "hyper-util",
  "md-5",
  "parking_lot 0.13.0",
- "pintail-common",
+ "pintaildb-common",
  "ring",
  "rustls-pki-types",
  "tokio",
@@ -2275,59 +2275,59 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintail-iceberg"
-version = "1.0.0"
+name = "pintaildb-iceberg"
+version = "0.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
- "pintail-avro",
- "pintail-common",
- "pintail-core",
+ "pintaildb-avro",
+ "pintaildb-common",
+ "pintaildb-core",
 ]
 
 [[package]]
-name = "pintail-inet"
-version = "1.0.0"
+name = "pintaildb-inet"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
- "pintail-core",
+ "pintaildb-common",
+ "pintaildb-core",
 ]
 
 [[package]]
-name = "pintail-main"
-version = "1.0.0"
+name = "pintaildb-main"
+version = "0.1.0"
 dependencies = [
  "parking_lot 0.13.0",
- "pintail-avro",
- "pintail-aws",
- "pintail-azure",
- "pintail-common",
- "pintail-core",
- "pintail-encodings",
- "pintail-excel",
- "pintail-ext-demo",
- "pintail-ext-host",
- "pintail-extension-abi",
- "pintail-fts",
- "pintail-httpfs",
- "pintail-iceberg",
- "pintail-inet",
- "pintail-parser",
- "pintail-tpcds",
- "pintail-tpch",
+ "pintaildb-avro",
+ "pintaildb-aws",
+ "pintaildb-azure",
+ "pintaildb-common",
+ "pintaildb-core",
+ "pintaildb-encodings",
+ "pintaildb-excel",
+ "pintaildb-ext-demo",
+ "pintaildb-ext-host",
+ "pintaildb-extension-abi",
+ "pintaildb-fts",
+ "pintaildb-httpfs",
+ "pintaildb-iceberg",
+ "pintaildb-inet",
+ "pintaildb-parser",
+ "pintaildb-tpcds",
+ "pintaildb-tpch",
 ]
 
 [[package]]
-name = "pintail-notebook"
-version = "1.0.0"
+name = "pintaildb-notebook"
+version = "0.1.0"
 dependencies = [
  "arrow-ipc",
  "axum",
  "clap",
  "markdown",
- "pintail",
- "pintail-common",
- "pintail-parser",
+ "pintaildb",
+ "pintaildb-common",
+ "pintaildb-parser",
  "ring",
  "serde",
  "serde_json",
@@ -2336,26 +2336,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintail-parser"
-version = "1.0.0"
+name = "pintaildb-parser"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
+ "pintaildb-common",
  "proptest",
  "sqllogictest",
 ]
 
 [[package]]
-name = "pintail-python"
-version = "1.0.0"
+name = "pintaildb-python"
+version = "0.1.0"
 dependencies = [
- "pintail",
+ "pintaildb",
  "pyo3",
  "pyo3-arrow",
 ]
 
 [[package]]
-name = "pintail-server"
-version = "1.0.0"
+name = "pintaildb-server"
+version = "0.1.0"
 dependencies = [
  "arrow-flight",
  "arrow-ipc",
@@ -2369,8 +2369,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "pgwire",
- "pintail",
- "pintail-httpfs",
+ "pintaildb",
+ "pintaildb-httpfs",
  "postgres-types",
  "prost",
  "ring",
@@ -2390,17 +2390,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "pintail-tpcds"
-version = "1.0.0"
+name = "pintaildb-tpcds"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
+ "pintaildb-common",
 ]
 
 [[package]]
-name = "pintail-tpch"
-version = "1.0.0"
+name = "pintaildb-tpch"
+version = "0.1.0"
 dependencies = [
- "pintail-common",
+ "pintaildb-common",
 ]
 
 [[package]]
@@ -3152,13 +3152,13 @@ dependencies = [
 
 [[package]]
 name = "sqllogictest"
-version = "1.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
  "libduckdb-sys",
  "md-5",
- "pintail",
+ "pintaildb",
  "regex",
  "walkdir",
 ]

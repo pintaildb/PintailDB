@@ -106,7 +106,7 @@
 				<div class="window">
 					<div class="window-bar">
 						<span class="lights"><i></i><i></i><i></i></span>
-						<span class="window-title">pintail</span>
+						<span class="window-title">pintaildb</span>
 					</div>
 					<div class="query">{@html data.query}</div>
 					<pre class="result">{data.result}</pre>

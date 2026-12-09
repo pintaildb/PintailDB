@@ -5,7 +5,7 @@
 
 	let { nav, current } = $props();
 
-	const STORAGE = 'pintail-sidebar-collapsed';
+	const STORAGE = 'pintaildb-sidebar-collapsed';
 	let collapsed = $state(new Set());
 	let list = $state();
 

@@ -567,7 +567,7 @@ SELECT name, secret_string FROM pintaildb_secrets() WHERE name = 'logs';
 `true` before the first use of a secret, as at the start of a script:
 
 ```bash,run
-pintail -c "
+pintaildb -c "
 SET allow_unredacted_secrets = true;
 CREATE SECRET s (TYPE s3, KEY_ID 'AKIAEXAMPLE', SECRET 'example-secret');
 SELECT secret_string FROM pintaildb_secrets(redact := false);"
@@ -602,7 +602,7 @@ read only by your user, but the values in it are not encrypted. A new session fi
 
 ```bash,run
 ls ~/.pintaildb/stored_secrets
-pintail -c "SELECT name, persistent, storage FROM pintaildb_secrets()"
+pintaildb -c "SELECT name, persistent, storage FROM pintaildb_secrets()"
 ```
 
 ```text

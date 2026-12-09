@@ -99,8 +99,8 @@ impl Engine for PintailEngine {
 
     fn open(&self, path: Option<&Path>, read_only: bool) -> Result<Box<dyn Database>, String> {
         let db = match path {
-            Some(path) => pintail::Database::open(path, read_only),
-            None => pintail::Database::open_in_memory(),
+            Some(path) => pintaildb::Database::open(path, read_only),
+            None => pintaildb::Database::open_in_memory(),
         };
         Ok(Box::new(PintailDatabase(db.map_err(|e| e.to_string())?)))
     }
@@ -113,7 +113,7 @@ impl Engine for PintailEngine {
     ) -> Result<Box<dyn Database>, String> {
         match (path, version) {
             (Some(path), Some(version)) => {
-                let db = pintail::Database::open_with_storage_version(path, read_only, version);
+                let db = pintaildb::Database::open_with_storage_version(path, read_only, version);
                 Ok(Box::new(PintailDatabase(db.map_err(|e| e.to_string())?)))
             }
             _ => self.open(path, read_only),
@@ -121,7 +121,7 @@ impl Engine for PintailEngine {
     }
 }
 
-struct PintailDatabase(pintail::Database);
+struct PintailDatabase(pintaildb::Database);
 
 impl Database for PintailDatabase {
     fn connect(&self) -> Result<Box<dyn Connection>, String> {
@@ -131,7 +131,7 @@ impl Database for PintailDatabase {
     }
 }
 
-struct PintailConnection(pintail::Connection);
+struct PintailConnection(pintaildb::Connection);
 
 impl Connection for PintailConnection {
     fn query(&mut self, sql: &str) -> Result<QueryOutput, String> {
@@ -171,10 +171,10 @@ impl Connection for PintailConnection {
     }
 
     fn load_extension(&mut self, name: &str) -> bool {
-        // PINTAIL_EXTENSION_DIR: an extension with a file `name.pintail_extension` there is loaded from it (for a
+        // PINTAILDB_EXTENSION_DIR: an extension with a file `name.pintaildb_extension` there is loaded from it (for a
         // runner built without that extension linked in: `--no-default-features` leaves out excel)
-        if let Some(dir) = std::env::var_os("PINTAIL_EXTENSION_DIR") {
-            let path = std::path::Path::new(&dir).join(format!("{name}.pintail_extension"));
+        if let Some(dir) = std::env::var_os("PINTAILDB_EXTENSION_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.pintaildb_extension"));
             if path.is_file() {
                 let load = format!("LOAD '{}'", path.display().to_string().replace('\'', "''"));
                 return self.query("SET allow_unsigned_extensions = true").is_ok() && self.query(&load).is_ok();
@@ -196,8 +196,8 @@ impl Connection for PintailConnection {
 }
 
 /// The comparison category of a result column (as the reference engine maps C API types).
-fn column_type(ty: &pintail::LogicalType) -> ColumnType {
-    use pintail::LogicalTypeId::*;
+fn column_type(ty: &pintaildb::LogicalType) -> ColumnType {
+    use pintaildb::LogicalTypeId::*;
     match ty.id() {
         Boolean => ColumnType::Boolean,
         TinyInt | SmallInt | Integer | BigInt | HugeInt | UTinyInt | USmallInt | UInteger | UBigInt | UHugeInt => {

@@ -1,0 +1,15 @@
+[package]
+name = "pintaildb-fts"
+description = "Full-text search for PintailDB: a port of the C++ baseline's fts extension (stem, create_fts_index, match_bm25)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-parser.workspace = true
+
+[lints]
+workspace = true

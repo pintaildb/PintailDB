@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0
+## 0.1.0
 
 The first release of PintailDB, a port of the C++ baseline to Rust. It follows the C++ baseline commit `d4eea3f208d`
 (see [`docs/UPSTREAM_SYNC.md`](docs/UPSTREAM_SYNC.md)) and is measured against that commit's test
@@ -9,7 +9,7 @@ suite.
 ### Name
 
 - The project is PintailDB. While it was being ported it was called duckrs; the crates are now
-  `pintail-*`, the shell is `pintail` and the C library is `libpintail_capi`. The C API keeps
+  `pintaildb-*`, the shell is `pintaildb` and the C library is `libpintaildb_capi`. The C API keeps
   The C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
 
 ### SQL
@@ -33,18 +33,18 @@ suite.
 
 ### Interfaces
 
-- The `pintail` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
-- `pintail notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
+- The `pintaildb` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
+- `pintaildb notebook`: a notebook in the browser, served on this machine. SQL and Markdown cells,
   results that scroll through millions of rows, charts, plans, export to CSV, Parquet or JSON
   lines, and notebooks saved as `.pnb` files. See [`docs/NOTEBOOK.md`](docs/NOTEBOOK.md).
-- The Rust API (`pintail::Database`, `Connection`, prepared statements, appenders, user-defined
+- The Rust API (`pintaildb::Database`, `Connection`, prepared statements, appenders, user-defined
   scalar, aggregate and table functions, replacement scans).
 - The C++ baseline's C API (`pintaildb.h`, v1): all 548 functions, including prepared statements, appenders
   (also over a query), data chunks and vectors, Arrow, user-defined functions, casts, types, copy
   functions, config options, profiling, logging, the instance cache, the catalog and threading.
   167 of the 179 test cases of the C++ baseline's C API tests pass.
 
-### Not in 1.0.0
+### Not in 0.1.0
 
 - Extensions (`LOAD`, ICU, httpfs, ...), an event-driven executor and streaming CTEs, and the
   C API v2. See [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).

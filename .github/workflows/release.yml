@@ -1,7 +1,7 @@
 name: Release
 
-# Builds the shell `pintail` (with the notebook's web app in it) and the C library for Linux, macOS and Windows.
-# A tag like v1.0.0 attaches the archives to a GitHub release of that tag, with the release notes of its section of
+# Builds the shell `pintaildb` (with the notebook's web app in it) and the C library for Linux, macOS and Windows.
+# A tag like v0.1.0 attaches the archives to a GitHub release of that tag, with the release notes of its section of
 # CHANGELOG.md. Run by hand (workflow_dispatch), it only builds them and keeps them as artifacts of the run.
 #
 # The macOS and Windows binaries are not signed with a developer certificate: macOS binaries carry the linker's
@@ -17,7 +17,7 @@ env:
   # next to this one's folder (file:../../../../../facetviz)
   FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
   # the notebook's web app must be in the binary: build.rs fails without it rather than serve the fallback page
-  PINTAIL_NOTEBOOK_REQUIRE_WEB: "1"
+  PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
   # The C++ baseline commit whose C API header the C library implements (as in ci.yml).
   CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
   # make_header.py reads and writes UTF-8 on Windows too
@@ -73,7 +73,7 @@ jobs:
           npm ci --ignore-scripts
           npm run build
       - name: Build the notebook's web app
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: |
           npm ci --ignore-scripts
           npm run build
@@ -83,29 +83,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }} -p pintail-cli -p pintail-capi
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pintaildb-cli -p pintaildb-capi
       - name: Package
         run: |
           out="target/${{ matrix.target }}/release"
-          name="pintail-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$name/bin" "$name/lib" "$name/include"
           case "${{ matrix.target }}" in
             *windows*)
-              cp "$out/pintail.exe" "$out/pintail_capi.dll" "$name/bin/"
-              # pintail_capi.dll.lib links against the DLL, pintail_capi.lib is the static library
-              cp "$out/pintail_capi.dll.lib" "$out/pintail_capi.lib" "$name/lib/" ;;
+              cp "$out/pintaildb.exe" "$out/pintaildb_capi.dll" "$name/bin/"
+              # pintaildb_capi.dll.lib links against the DLL, pintaildb_capi.lib is the static library
+              cp "$out/pintaildb_capi.dll.lib" "$out/pintaildb_capi.lib" "$name/lib/" ;;
             *apple*)
-              cp "$out/pintail" "$name/bin/"
-              cp "$out/libpintail_capi.dylib" "$out/libpintail_capi.a" "$name/lib/" ;;
+              cp "$out/pintaildb" "$name/bin/"
+              cp "$out/libpintaildb_capi.dylib" "$out/libpintaildb_capi.a" "$name/lib/" ;;
             *)
-              cp "$out/pintail" "$name/bin/"
-              cp "$out/libpintail_capi.so" "$out/libpintail_capi.a" "$name/lib/" ;;
+              cp "$out/pintaildb" "$name/bin/"
+              cp "$out/libpintaildb_capi.so" "$out/libpintaildb_capi.a" "$name/lib/" ;;
           esac
           python third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
           cp README.md CHANGELOG.md LICENSE "$name/"
           mkdir -p "$name/licenses"
-          cp crates/pintail-tpch/LICENSE "$name/licenses/TPC-H-EULA"
-          cp crates/pintail-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
+          cp crates/pintaildb-tpch/LICENSE "$name/licenses/TPC-H-EULA"
+          cp crates/pintaildb-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
           case "${{ matrix.target }}" in
             *windows*) archive="$name.zip"; 7z a -tzip -bso0 "$archive" "$name" ;;
             *)         archive="$name.tar.gz"; tar czf "$archive" "$name" ;;
@@ -113,7 +113,7 @@ jobs:
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
       - name: Smoke test the packaged shell
         run: |
-          shell="pintail-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintail"
+          shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintaildb"
           result=$(echo "SELECT 40 + 2 AS answer;" | "$shell" -csv)
           echo "$result"
           echo "$result" | tr -d '\r' | grep -qx 42
@@ -145,8 +145,8 @@ jobs:
           signed with a developer certificate yet, so the system warns the first time:
 
           - **macOS**: remove the quarantine flag the browser set before you run it:
-            `xattr -dr com.apple.quarantine pintail-*-apple-darwin`
-          - **Windows**: if SmartScreen stops `pintail.exe`, choose *More info*, then *Run anyway*.
+            `xattr -dr com.apple.quarantine pintaildb-*-apple-darwin`
+          - **Windows**: if SmartScreen stops `pintaildb.exe`, choose *More info*, then *Run anyway*.
           NOTES
       - name: Create the release
         env:
