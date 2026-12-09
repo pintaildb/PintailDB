@@ -101,7 +101,7 @@ impl ScanState {
     /// which would run it on its connection, which may be the one binding now, and so wait for itself. Only on a
     /// connection to the relation's database: its names mean nothing in another one.
     fn relation(self: &Arc<Self>, py: Python<'_>, name: &str, relation: &PyRelation) -> pintail::Result<Replacement> {
-        let (connection, sql, objects) = relation.source();
+        let (connection, sql, objects, has_values) = relation.source();
         let connection = connection.get();
         let unsuitable = |why: String| {
             Error::new(
@@ -112,6 +112,12 @@ impl ScanState {
         if connection.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(unsuitable(
                 "The connection the relation was built on is closed, so it cannot be read.".to_string(),
+            ));
+        }
+        if has_values {
+            return Err(unsuitable(
+                "The relation was made with params=, and a query that names it can't take those values yet."
+                    .to_string(),
             ));
         }
         if !connection.database.same_database(&self.database) {

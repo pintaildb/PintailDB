@@ -64,6 +64,7 @@ from pintail._default import (
     order as order,
     distinct as distinct,
     write_csv as write_csv,
+    query_df as query_df,
 )
 from pintail.exceptions import (
     Warning as Warning,
@@ -158,6 +159,7 @@ __all__ = [
     "order",
     "distinct",
     "write_csv",
+    "query_df",
     "apilevel",
     "threadsafety",
     "paramstyle",
