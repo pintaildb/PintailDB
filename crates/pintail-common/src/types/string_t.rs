@@ -512,4 +512,18 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn adopted_bytes_stay_readable_while_the_heap_takes_more() {
+        let heap = StringHeap::new();
+        assert!(heap.only_adopted().is_none());
+        heap.adopt(b"bytes the heap takes as they are".to_vec());
+        let bytes = heap.only_adopted().expect("nothing else is in the heap");
+        // more than one of them: the list of what was adopted grows and moves
+        for n in 0..20u8 {
+            heap.adopt(vec![n; 64]);
+        }
+        assert!(heap.only_adopted().is_none());
+        assert_eq!(bytes, b"bytes the heap takes as they are");
+    }
 }
