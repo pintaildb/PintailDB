@@ -736,6 +736,18 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 .zip(modifiers)
                 .map(|(expr, modifiers)| crate::planner::logical::BoundOrderByNode { modifiers, expr })
                 .collect();
+            // DISTINCT of every column, as it is: a hash aggregate with them as its groups and no aggregates, as C++
+            // plans it (`PhysicalPlanGenerator::CreatePlan(LogicalDistinct)`), which keeps each group once in rows
+            // rather than a key and a copy of each row, and runs on threads
+            let all_columns = keys.len() == child.types().len()
+                && keys
+                    .iter()
+                    .enumerate()
+                    .all(|(i, key)| matches!(key.kind, BoundExprKind::Reference(at) if at == i));
+            if orders.is_empty() && columns.is_none() && all_columns {
+                let types = child.types().to_vec();
+                return Box::new(PhysicalAggregate::new(types, keys, Vec::new(), &[], &[], vec![child]));
+            }
             drop_computed(Box::new(PhysicalDistinct::new(&keys, &orders, child)), columns)
         }
         LogicalOperatorKind::Delete {
