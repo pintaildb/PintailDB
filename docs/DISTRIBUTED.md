@@ -1,6 +1,8 @@
 # Distributed queries: design draft ("Level 3")
 
-Status, 2026-12-08: a draft, nothing built. Revised twice the same day: after a survey of about 25
+Status, 2026-12-09: a draft; the first part of phase 2 is built (§5.5): exchanges between plan fragments
+over an in-memory transport, pausable pipelines, and a forced-exchange test mode that the corpus runs in CI.
+Everything else is planned. Revised twice on 2026-12-08 the same day: after a survey of about 25
 distributed engines (Spark, Flink, Daft, Ray Data, Trino, Prestissimo/Velox, Impala, Greenplum, StarRocks,
 Doris, ClickHouse, CockroachDB, Ballista, datafusion-distributed, Databend, Polars Cloud, Sail, Snowflake,
 BigQuery/Dremel, Redshift, Polaris, MotherDuck, smallpond), and after a survey of research papers on
@@ -189,7 +191,7 @@ We already have zone maps, the page index and local min/max and Bloom join filte
   CIDR 2024: 3.3× over Bloom join on average, up to 61×; Robust Predicate Transfer, built on the C++ baseline: about
   1.5× geomean and join order within 1.6×, single node). The distributed version reports 3× and 2.7× less
   data exchanged *(unverified)*. Filters travel as small control messages through the multiplexer (§5.3).
-- Building and merging filters stays in typed kernels (CLAUDE.md item 2).
+- Building and merging filters stays in typed kernels (hot paths work on typed vector data, not per-row `Value`).
 
 Most of §4.1 also speeds up single mode and Level 2b, so it is built before phase 4 (§10).
 
@@ -271,9 +273,13 @@ early. A sink/source pair in `execution/`:
 
 A full output buffer must pause the producing pipeline, not block a worker thread; otherwise a few slow
 receivers stall the whole morsel pool. MotherDuck had to make the C++ baseline's pipelines pausable for exactly this.
-There is no blocked or paused pipeline state under `execution/` today, so a "sink blocked, reschedule
-later" result is added to the executor before any exchange is written. Exchange sources need the matching
-"source not ready" result.
+Built in phase 406, in a simpler form than a "sink blocked, reschedule later" result: a sink can ask a
+parallel worker to stop at the end of its morsel (`pause_local`); the worker's local state is kept, and the
+workers resume once `wait_resume` says the exchange has room. No pool thread waits. Serial sinks block their
+own driver thread, which is safe because fragments run on threads of their own (`run_fragments`), never on the
+worker pool. Exchange sources wait for frames the same way. Still planned: true rescheduling, so that a
+fragment waiting for input holds no thread, which many fragments per node will need, and pausing within a
+morsel, since a buffer can overshoot its cap by up to one morsel per thread today.
 
 ### 5.3 Transport
 
@@ -287,7 +293,7 @@ implementation is behind it:
 Each node has **one multiplexer** that batches, serializes and schedules sends for all exchanges of all
 queries, instead of every thread holding its own connections (Rödiger et al.: "decoupled exchanges").
 That multiplexer is the network implementation of the trait. It lives in `pintail-cluster` (§8) and is
-passed in, as CLAUDE.md item 1 asks: `execution` imports nothing above it.
+passed in, as the crate order requires: `execution` imports nothing above it.
 
 Multiplexer tuning (measured on InfiniBand and RDMA; to be checked on cloud TCP):
 
@@ -331,7 +337,29 @@ storage at hundreds of workers. Worker-to-worker shuffle doesn't need it.
   with a decode-throughput gate per core and a compression on/off sweep at simulated 1, 10, 25 and
   100 Gbit.
 
-Operators work on typed vector data (CLAUDE.md item 2); per-row `Value` stays out of the exchange path.
+Operators work on typed vector data; per-row `Value` stays out of the exchange path.
+
+### 5.5 Built so far (phases 406 and 409)
+
+In `crates/pintail-core/src/execution/exchange/`:
+
+- `ExchangeTransport` and `InMemoryTransport` (`mod.rs`, `memory.rs`): frames numbered per partition, read by
+  sequence number and freed only when acknowledged; push never blocks and returns `false` past the byte cap
+  (`DEFAULT_BYTE_CAP` 32 MiB, `DEFAULT_BROADCAST_BYTE_CAP` 200 MiB); rows and bytes per partition; a failure
+  wakes both sides, and the first real error is reported rather than its echoes.
+- `PhysicalExchangeSink` (hash, broadcast, gather; the high bits of the hash pick the partition) and
+  `PhysicalExchangeSource` (`operators.rs`).
+- `run_fragments`: fragments on threads of their own, carrying the query's memory, interrupt state, file
+  system, time zone and profiler.
+- Forced exchanges (`forced.rs`), the test mode of §9: with `PINTAIL_FORCE_EXCHANGE=N`, every hash aggregate
+  that groups by columns runs as N copies over a hash exchange on its groups, and every hash join as N copies
+  over hash exchanges of both sides on its keys; `PhysicalFragmentGather` (`Fragment Gather` in EXPLAIN) hands
+  on their rows. Mark joins and keys of different types are not partitioned, and join filters into scans are
+  left out in this mode, as each copy would set them from its own partition.
+
+Not built yet: range partitioning, frames (a frame is one chunk today), the chunk codec of §5.4, the replay
+window (frames are acknowledged as soon as they are read), exact sizes of string data in the byte cap, and
+the distributed planner of §4, which will place exchanges itself.
 
 ## 6. Storage and catalog
 
@@ -522,7 +550,7 @@ persisting anything:
 - `pintail-server` gains `--coordinator` and `--worker <coordinator-address>`; plain `pintail` stays as
   it is.
 
-**Prerequisite: the crate split of `pintail-core`** (CLAUDE.md item 1). The distributed planner and the
+**Prerequisite: the crate split of `pintail-core`** into the crates of §8, with dependencies one way. The distributed planner and the
 exchange trait need the boundaries the split creates; building a cluster on today's cycle would make the
 split harder.
 
@@ -539,6 +567,15 @@ Meta's Prestissimo migration report suggests correctness tooling takes as much w
 
   Results must match. MotherDuck reused the C++ baseline's test suite the same way, with a fake network in one
   process. This runs in the normal test suite, before any networking exists.
+
+  Built so far (phase 409): mode 3 without forced spill and without two-phase aggregates, as
+  `sqllogictest --force-exchange N` (it sets `PINTAIL_FORCE_EXCHANGE` in each test process, so it needs
+  `--isolate`). Forced exchanges change plans and the order of rows, so in that mode the runner doesn't check
+  results that show the plan (EXPLAIN, profiles, logs, scan counters) or a LIMIT without ORDER BY, and compares
+  the rows of a query without a top-level ORDER BY in any order. `tools/sqllogictest/forced_exchange_differences.txt`
+  lists the files that differ for a reason that isn't a bug (an overflow that depends on row order, a row lost
+  to pruning by design). The corpus has no regressions at N = 1, 3 and 4, and CI runs it at N = 3
+  (`sqllogictest-forced-exchange`). Mode 2 needs the planner of phase 3.
 - **Random strategy forcing:** broadcast vs partitioned join chosen at random gives identical results.
 - **Differential runner** in CI: MD5 of sorted results, single vs distributed, over the corpus and TPC-H.
   SQLancer-style oracles (TLP, NoREC, differential query plans) later.
@@ -567,7 +604,7 @@ that runs real queries on several nodes. Track A runs before phase 4 and pays in
 | A (before 4) | Object-store reader (§6.1); decode improvements (§6.2); join filters pruning splits, row groups and pages, sized from actual counts, LIP order (§4.1); top-k and LIMIT pruning; adaptive pre-aggregation (§4.2); stride scheduler (§7.1) | Single-node TPC-H on S3 at SF100 within 2.5× of the in-memory run (Durner: 2.42×); average GET ≥ 8 MiB; pruning measured on a skewed workload; single-mode TPC-H not slower | Durner et al., BtrBlocks, Snowflake pruning, LIP, Umbra scheduler |
 | 0 | Crate split of `pintail-core`. Move process-wide and thread-local state (`RANDOM_STATE`, optimizer thread-locals, others found) onto the database instance | Clippy gate clean; two engine instances in one process with different settings and extensions give independent results; TPC-H timings unchanged | Doris (per-task local state) |
 | 1 | Close the plan serializer's gaps; fragment envelope; `verify_fragment_serialization`; worker capability descriptor | Corpus passes with round-trip verification on; unsupported operators fail clearly | Polars Cloud, Polaris, Prestissimo (capability check) |
-| 2 | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintail-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
+| 2 (in progress: §5.5) | Pausable pipelines; exchange sink/source (hash, broadcast, gather, range); sequence-numbered capped buffers with per-partition statistics and 256 KB–1 MB frames; `ExchangeTransport` and the in-memory transport; chunk codec in `pintail-common` with encoded dictionaries and constants and per-stream LZ4 | Corpus matches in distributed in-process mode (N = 1, 3, 4) and in forced mode; a slow-consumer test shows bounded memory and no stalled thread pool; codec decode GB/s per core gate and a compression sweep at 1/10/25/100 Gbit; codec vs Arrow IPC benchmark; single-mode TPC-H within noise | MotherDuck bridge operators, Trino output buffers, Rödiger (multiplexer), Raasveldt & Mühleisen, Databend exchange |
 | 3 | Distributed planner: distribution property and enforcers; scan splits; two-phase aggregate; broadcast join with cap; top-N and gather; LIMIT pushdown; placeholder exchanges; cost model for distribute-or-not and N; co-partition awareness; estimated-vs-actual logging; `EXPLAIN` of fragments | Corpus passes in all three modes; random strategy forcing gives identical results; small queries plan as single mode; on TPC-H and TPC-DS the chosen N is within 1.25× of the best N found by sweeping, in node-seconds | Impala, datafusion-distributed, Ballista `planner.rs`, CockroachDB, Leis & Kuschewski, AutoExecutor |
 | 4 | `pintail-cluster`: coordinator and worker roles, registration with capability check, heartbeats, tonic control plane, Flight data plane through the multiplexer (core spreading, several streams per peer); one worker per node; consistent-hash file assignment and stealing; cache with owner pushdown; runtime filters with split pruning; runtime broadcast switch; whole-query retry; tail cloning for short queries; cancellation; TLS and secret; OpenTelemetry; deterministic simulation suite | Local multi-process cluster runs the corpus; TPC-H on Parquet in S3 past one node's memory completes; distributed queries **beat single node at equal or lower $ per query, or meet a latency single node cannot**; $/TB scanned reported against the Leis model; killing a worker mid-query retries transparently | Daft Flotilla, Snowflake, Trino, Sail, FlexPushdownDB, Dolly |
 | 5 | Partitioned hash join; distributed sort; window; DISTINCT and set operations; holistic aggregates; partitioned-join runtime filters merged at the coordinator; predicate transfer over the join graph; heavy-hitter sketch at shuffle write; local rebalancing after shuffles; per-node memory pool with exchange budget; differential runner in CI | All 22 TPC-H queries and a TPC-DS subset distributed; bytes shuffled per query lower than in phase 4; a one-hot-key skew test completes without OOM | Greenplum Motions, Doris runtime filters and Local Exchange, Predicate Transfer, Flow-Join, Ray range sampling |
