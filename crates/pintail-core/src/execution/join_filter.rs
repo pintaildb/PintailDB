@@ -598,16 +598,16 @@ impl Keys {
         // a value out of the range, which wraps to past it where it is below, reads the bit past the last key's,
         // which is never set
         let past = (self.max.wrapping_sub(self.min) as u64).wrapping_add(1);
-        let word = |value: T| {
-            let at = (value.into().wrapping_sub(self.min) as u64).min(past);
-            // the value's bit comes out lowest
-            bits[(at / 64) as usize] >> (at % 64)
-        };
+        // [`SMALL_EXACT_PRF_BITS`] at most, so it fits; in a loop of its own, which runs on vectors
+        let offsets: [u32; 64] =
+            std::array::from_fn(|i| (block[i].into().wrapping_sub(self.min) as u64).min(past) as u32);
+        // the value's bit comes out lowest
+        let word = |at: u32| bits[(at / 64) as usize] >> (at % 64);
         // four masks of 16 rows, so that a row waits only for every fourth before it; a bit goes in at the top
         let mut masks = [0u64; 4];
         for i in 0..16 {
             for (part, mask) in masks.iter_mut().enumerate() {
-                *mask = (*mask >> 1) | (word(block[part * 16 + i]) << 63);
+                *mask = (*mask >> 1) | (word(offsets[part * 16 + i]) << 63);
             }
         }
         (masks[0] >> 48) | ((masks[1] >> 48) << 16) | ((masks[2] >> 48) << 32) | ((masks[3] >> 48) << 48)

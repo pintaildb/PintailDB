@@ -123,6 +123,12 @@ impl StringBuffer {
         self.heap.adopt_owner(owner)
     }
 
+    /// The bytes this buffer took without copying them, where it has no others of its own
+    /// ([`StringHeap::only_adopted`]).
+    pub fn only_adopted(&self) -> Option<&[u8]> {
+        self.heap.only_adopted()
+    }
+
     /// Keeps `other` alive as long as this buffer, so strings pointing into it stay valid.
     pub(crate) fn add_reference(&self, other: &Arc<StringBuffer>) {
         // A buffer referencing itself would be a reference cycle (a leak).

@@ -1121,6 +1121,13 @@ impl UnifiedFormat {
         // string's bytes alive, and `&self` borrows it.
         unsafe { s.as_bytes() }
     }
+
+    /// The one buffer of bytes the vector of a VARCHAR/BLOB format took for its strings
+    /// ([`Vector::set_strs_owned`]), where it has no other: what [`Self::str_at`] gives is a part of it, unless the
+    /// string is inlined or of another vector, whose address tells.
+    pub fn str_buffer(&self) -> Option<&[u8]> {
+        self._strings.as_ref()?.only_adopted()
+    }
 }
 
 #[cfg(test)]

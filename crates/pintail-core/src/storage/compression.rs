@@ -1066,8 +1066,9 @@ fn select_narrow(
                 macro_rules! take {
                     ($size:literal) => {{
                         let (values, _) = unpacked.as_chunks::<$size>();
-                        let values: &[[u8; $size]; METADATA_GROUP_SIZE] =
-                            values[..METADATA_GROUP_SIZE].try_into().expect("the values of a group");
+                        let values: &[[u8; $size]; METADATA_GROUP_SIZE] = values[..METADATA_GROUP_SIZE]
+                            .try_into()
+                            .expect("the values of a group");
                         let (slots, _) = out.as_chunks_mut::<$size>();
                         for (slot, &row) in slots.iter_mut().zip(rows) {
                             *slot = values[row.wrapping_add(delta) as usize % METADATA_GROUP_SIZE];
@@ -1669,6 +1670,10 @@ fn fsst_import(data: &[u8]) -> Result<Option<FsstDecoder>> {
     Ok(Some(decoder))
 }
 
+fn no_byte_after_escape() -> Error {
+    corrupted("Failed to decompress FSST string - escape code has no following byte")
+}
+
 impl FsstDecoder {
     /// `pintaildb_fsst_decompress`.
     #[cfg(test)]
@@ -1676,6 +1681,76 @@ impl FsstDecoder {
         let mut result = Vec::with_capacity(input.len() * 2);
         self.decompress_into(input, &mut result)?;
         Ok(result)
+    }
+
+    /// What [`Self::decompress_into`] gives for the strings of `input` one after another, up to each of `ends` in
+    /// turn, onto `out`: as one stream, as a string's codes say nothing of those of the next, so that the decoder
+    /// doesn't stop for each string. `decoded` and `offsets` are room to work in.
+    fn decompress_strings(
+        &self,
+        input: &[u8],
+        ends: impl Iterator<Item = usize>,
+        decoded: &mut Vec<u8>,
+        offsets: &mut Vec<usize>,
+        out: &mut StringRows,
+    ) -> Result<()> {
+        const ESCAPE: u8 = 255;
+        /// the offset of the byte after an escape, where no string may end
+        const WITHIN: usize = usize::MAX;
+        // each code gives at most 8 bytes, but mostly far fewer: not `out`, which would keep all that room
+        decoded.clear();
+        decoded.reserve(input.len() * 8 + 8);
+        // where in the result each code's bytes start: all are written before they are read
+        if offsets.len() <= input.len() {
+            offsets.resize(input.len() + 1, 0);
+        }
+        let base = decoded.as_mut_ptr();
+        let mut length = 0;
+        let mut at = 0;
+        while at < input.len() {
+            if let (Some(codes), Some(starts)) = (input[at..].first_chunk::<4>(), offsets[at..].first_chunk_mut::<4>())
+                && !codes.contains(&ESCAPE)
+            {
+                for (&code, start) in codes.iter().zip(starts) {
+                    *start = length;
+                    let code = usize::from(code);
+                    // SAFETY: `length` + 8 is within the capacity reserved above (8 bytes per code, and 8 more), and
+                    // a symbol is 8 bytes, of which the first `lengths[code]`, at most 8, count.
+                    unsafe { std::ptr::copy_nonoverlapping(self.symbols[code].as_ptr(), base.add(length), 8) };
+                    length += usize::from(self.lengths[code]);
+                }
+                at += 4;
+                continue;
+            }
+            offsets[at] = length;
+            let code = input[at];
+            if code == ESCAPE {
+                let literal = input.get(at + 1).copied().ok_or_else(no_byte_after_escape)?;
+                // SAFETY: `length` + 1 is within the capacity reserved above (8 bytes per code).
+                unsafe { base.add(length).write(literal) };
+                length += 1;
+                offsets[at + 1] = WITHIN;
+                at += 2;
+            } else {
+                let code = usize::from(code);
+                // SAFETY: as for four codes above.
+                unsafe { std::ptr::copy_nonoverlapping(self.symbols[code].as_ptr(), base.add(length), 8) };
+                length += usize::from(self.lengths[code]);
+                at += 1;
+            }
+        }
+        offsets[input.len()] = length;
+        // SAFETY: the bytes up to `length` were written above, within the capacity.
+        unsafe { decoded.set_len(length) };
+        let before = out.bytes.len();
+        out.bytes.extend_from_slice(decoded);
+        for end in ends {
+            match offsets[..=input.len()].get(end) {
+                Some(&WITHIN) | None => return Err(no_byte_after_escape()),
+                Some(&offset) => out.ends.push(before + offset),
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::decompress`], onto the end of `result`.
@@ -1692,7 +1767,7 @@ impl FsstDecoder {
                 let &literal = bytes.next().ok_or_else(|| {
                     // SAFETY: the bytes up to `length` were written below, within the capacity.
                     unsafe { result.set_len(length) };
-                    corrupted("Failed to decompress FSST string - escape code has no following byte")
+                    no_byte_after_escape()
                 })?;
                 // SAFETY: `length` + 1 is within the capacity reserved above (8 bytes per code).
                 unsafe { base.add(length).write(literal) };
@@ -2465,6 +2540,10 @@ pub fn decode_dict_fsst_rows_onto(
     Ok(())
 }
 
+/// The most codes [`DictFsstSegment::new_entries`] decodes as one stream, so that what they decode to, up to 8 bytes
+/// each, stays in a core's first cache until it is copied.
+const STREAM_CODES: usize = 4096;
+
 /// A DICT_FSST segment read a vector at a time (`DictFSSTCompressionStorage::StringScanPartial`): its block stays
 /// pinned, its dictionary lengths and symbol table are read once, and for each range of rows only their indices are
 /// unpacked and only the entries they use are decoded.
@@ -2481,6 +2560,10 @@ pub struct DictFsstSegment {
     stamp: Vec<u32>,
     epoch: u32,
     indices: Vec<u32>,
+    /// the entries of the current range that are still to be decoded, in the order of their positions
+    new: Vec<u32>,
+    /// what [`FsstDecoder::decompress_strings`] works in
+    scratch: (Vec<u8>, Vec<usize>),
 }
 
 impl std::fmt::Debug for DictFsstSegment {
@@ -2514,6 +2597,8 @@ impl DictFsstSegment {
             stamp: vec![0; entries],
             epoch: 0,
             indices: Vec::new(),
+            new: Vec::new(),
+            scratch: Default::default(),
         })
     }
 
@@ -2562,13 +2647,13 @@ impl DictFsstSegment {
             }
             self.next_epoch();
             selection.reserve(indices.len());
-            let result = indices.iter().try_for_each(|&index| {
-                let position = self.position_of(index as usize, entries)?;
-                selection.push(position);
-                Ok(())
-            });
+            selection.extend(
+                indices
+                    .iter()
+                    .map(|&index| self.position_of(index as usize, entries.len())),
+            );
             self.indices = indices;
-            return result;
+            return self.new_entries(entries);
         }
         self.unpack_indices(rows.clone())?;
         self.next_epoch();
@@ -2580,26 +2665,26 @@ impl DictFsstSegment {
                     let index = *indices
                         .get(i as usize)
                         .ok_or_else(|| corrupt("a row past the rows of a column"))?;
-                    let position = self.position_of(index as usize, entries)?;
-                    selection.push(position);
+                    selection.push(self.position_of(index as usize, entries.len()));
                     Ok(())
                 })
             }
             None => {
-                selection.reserve(indices.len());
-                indices.iter().try_for_each(|&index| {
-                    let position = self.position_of(index as usize, entries)?;
-                    selection.push(position);
-                    Ok(())
-                })
+                selection.extend(
+                    indices
+                        .iter()
+                        .map(|&index| self.position_of(index as usize, entries.len())),
+                );
+                Ok(())
             }
         };
         self.indices = indices;
-        result
+        result.and_then(|()| self.new_entries(entries))
     }
 
     /// A new range: the entries decoded for the last one are not in `entries` any more.
     fn next_epoch(&mut self) {
+        self.new.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamp.fill(0);
@@ -2607,17 +2692,61 @@ impl DictFsstSegment {
         }
     }
 
-    /// Where entry `index` is in `entries`, decoded there the first time in this range.
-    fn position_of(&mut self, index: usize, entries: &mut StringRows) -> Result<u32> {
+    /// Where entry `index` is in the entries of this range, of which `before` are there: the first time it is asked
+    /// for, after them and those of `new`, for [`Self::new_entries`] to decode there.
+    #[inline]
+    fn position_of(&mut self, index: usize, before: usize) -> u32 {
         if index == 0 {
-            return Ok(0);
+            return 0;
         }
         if self.stamp[index] != self.epoch {
             self.stamp[index] = self.epoch;
-            self.position[index] = entries.len() as u32;
-            self.entry(index, entries)?;
+            self.position[index] = (before + self.new.len()) as u32;
+            self.new.push(index as u32);
         }
-        Ok(self.position[index])
+        self.position[index]
+    }
+
+    /// Decodes the entries [`Self::position_of`] was asked for the first time onto `entries`: those next to each other
+    /// in the dictionary, as those of strings that are mostly distinct are, as one stream.
+    fn new_entries(&mut self, entries: &mut StringRows) -> Result<()> {
+        let new = std::mem::take(&mut self.new);
+        let (mut decoded, mut offsets) = std::mem::take(&mut self.scratch);
+        // the codes of entries `first` to `last`; entry 0 is the NULL's, which is never asked for
+        let codes = |first: u32, last: u32| self.ends[first as usize - 1]..self.ends[last as usize];
+        // text takes about twice the room of its codes
+        let total: usize = new.iter().map(|&index| codes(index, index).len()).sum();
+        entries.bytes.reserve(total.min(self.dictionary.len()) * 2);
+        let mut rest = new.as_slice();
+        let mut result = Ok(());
+        while let (Some(&first), Ok(())) = (rest.first(), &result) {
+            let taken = 1 + rest
+                .windows(2)
+                .take_while(|pair| pair[0] + 1 == pair[1] && codes(first, pair[1]).len() <= STREAM_CODES)
+                .count();
+            let (run, after) = rest.split_at(taken);
+            rest = after;
+            result = match &self.decoder {
+                Some(decoder) if taken > 1 => {
+                    let last = run[taken - 1];
+                    let range = codes(first, last);
+                    let ends = self.ends[first as usize..=last as usize]
+                        .iter()
+                        .map(|end| end - range.start);
+                    match self.block[self.dictionary.clone()].get(range.clone()) {
+                        Some(input) => decoder.decompress_strings(input, ends, &mut decoded, &mut offsets, entries),
+                        None => Err(corrupted(
+                            "Corrupted DICT_FSST segment: string lengths exceed the dictionary size",
+                        )),
+                    }
+                }
+                _ => run.iter().try_for_each(|&index| self.entry(index as usize, entries)),
+            };
+        }
+        self.scratch = (decoded, offsets);
+        self.new = new;
+        self.new.clear();
+        result
     }
 
     /// The entries of the dictionary, the NULL's (0) included.
@@ -2744,7 +2873,9 @@ mod tests {
     /// Whole runs unpacked where they go, the rest after them, and rows selected from them are the values one by one.
     #[test]
     fn values_unpack_in_place() {
-        let data: Vec<u8> = (0..METADATA_GROUP_SIZE * 8 + 64).map(|i| (i * 167 + i / 7) as u8).collect();
+        let data: Vec<u8> = (0..METADATA_GROUP_SIZE * 8 + 64)
+            .map(|i| (i * 167 + i / 7) as u8)
+            .collect();
         for packed_width in 0..=32 {
             for rows in [0, 1, 31, 32, 33, 100, 2016, METADATA_GROUP_SIZE] {
                 // with and without bytes past the last run
@@ -2790,6 +2921,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn strings_decode_as_one_stream() {
+        let mut decoder = FsstDecoder {
+            symbols: [[0; 8]; 255],
+            lengths: [0; 255],
+            size: 0,
+        };
+        for code in 0..200usize {
+            decoder.symbols[code] = std::array::from_fn(|i| (code + i * 31) as u8);
+            decoder.lengths[code] = (code % 8 + 1) as u8;
+        }
+        // strings of codes and escaped bytes, empty ones among them
+        let strings: Vec<Vec<u8>> = (0..50usize)
+            .map(|n| {
+                (0..n * 7 % 23)
+                    .flat_map(|i| match (n + i) % 5 {
+                        0 => vec![255, (n * i) as u8],
+                        _ => vec![((n * 13 + i * 7) % 200) as u8],
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut end = 0;
+        let ends: Vec<usize> = strings
+            .iter()
+            .map(|string| {
+                end += string.len();
+                end
+            })
+            .collect();
+        let (mut one_by_one, mut stream) = (StringRows::default(), StringRows::default());
+        one_by_one.push(b"before");
+        stream.push(b"before");
+        for string in &strings {
+            one_by_one
+                .push_with(|out| decoder.decompress_into(string, out))
+                .unwrap();
+        }
+        let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
+        decoder
+            .decompress_strings(
+                &strings.concat(),
+                ends.into_iter(),
+                &mut decoded,
+                &mut offsets,
+                &mut stream,
+            )
+            .unwrap();
+        assert_eq!(one_by_one.into_parts(), stream.into_parts());
+        // a string may not end between an escape and its byte, nor may the stream
+        let mut out = StringRows::default();
+        assert!(
+            decoder
+                .decompress_strings(&[1, 255, 2], [2, 3].into_iter(), &mut decoded, &mut offsets, &mut out)
+                .is_err()
+        );
+        assert!(
+            decoder
+                .decompress_strings(&[1, 255], [2].into_iter(), &mut decoded, &mut offsets, &mut out)
+                .is_err()
+        );
     }
 
     fn fsst_segment(dict_end: u32, width: u32, table_offset: u32) -> Vec<u8> {
