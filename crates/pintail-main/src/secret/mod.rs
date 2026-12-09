@@ -397,6 +397,18 @@ impl SecretManager {
         settings: &SecretSettings,
         connection: &ConnectionSecrets,
     ) -> Result<Option<SecretUndo>> {
+        self.create_secret_with(info, settings, connection, true)
+    }
+
+    /// `CreateSecret`; with `bind`, the options are first checked against and cast to the provider's parameters,
+    /// as binding `CREATE SECRET` does (`BindCreateSecret`). A refresh passes its options as they are.
+    fn create_secret_with(
+        &self,
+        info: &BoundCreateSecret,
+        settings: &SecretSettings,
+        connection: &ConnectionSecrets,
+        bind: bool,
+    ) -> Result<Option<SecretUndo>> {
         if info.persist_type == SecretPersistType::Transaction
             || info.storage.eq_ignore_ascii_case(TRANSACTION_STORAGE_NAME)
         {
@@ -422,6 +434,10 @@ impl SecretManager {
         // the parameters are cast to the types the provider takes
         let mut options = Vec::new();
         for (name, value) in &info.options {
+            if !bind {
+                options.push((name.clone(), value.clone()));
+                continue;
+            }
             let Some((parameter, ty)) = function
                 .named_parameters
                 .iter()
@@ -868,17 +884,38 @@ impl SecretManager {
                 on_conflict: OnConflict::Replace,
                 persist_type: entry.persist_type,
             };
-            self.create_secret(&bound, settings, connection).map_err(|error| {
+            let name = quoted(&secret.name);
+            self.create_secret_with(&bound, settings, connection, false).map_err(|error| {
                 Error::new(
                     error.kind,
                     format!(
-                        "Exception thrown while trying to refresh secret {}. To fix this, please recreate or remove \
-                         the secret and try again. Error: '{error}'",
-                        secret.name
+                        "Exception thrown while trying to refresh secret {name}. To fix this, please recreate or \
+                         remove the secret and try again. Error: '{error}'",
                     ),
                 )
             })?;
             refreshed = true;
+            let Some(new_entry) = self.lookup_secret(path, secret_type, settings, connection)? else {
+                continue;
+            };
+            if credential_material_changed(secret, &new_entry.secret)
+                && let Some(target) = settings.log.as_ref()
+            {
+                let key_id = new_entry
+                    .secret
+                    .map
+                    .get("key_id")
+                    .map_or(Ok("NULL".to_string()), |(_, value)| value.try_to_string())?;
+                let logger = target.logger.lock().expect("not poisoned").clone();
+                let warnings_as_errors = target.warnings_as_errors.load(std::sync::atomic::Ordering::Relaxed);
+                logger.log(
+                    &target.manager,
+                    "",
+                    pintail_core::logging::LogLevel::Info,
+                    &format!("Successfully refreshed secret: {name}, new key_id: {key_id}"),
+                    warnings_as_errors,
+                )?;
+            }
         }
         Ok(refreshed)
     }
@@ -1365,4 +1402,33 @@ mod tests {
              extra_http_headers=redacted;verify_ssl=false"
         );
     }
+}
+
+/// `S3SecretConfig::CredentialMaterialKeys`: the keys a refresh that changes any of is logged for.
+const CREDENTIAL_MATERIAL_KEYS: [&str; 14] = [
+    "key_id",
+    "secret",
+    "session_token",
+    "region",
+    "endpoint",
+    "kms_key_id",
+    "url_style",
+    "use_ssl",
+    "url_compatibility_mode",
+    "requester_pays",
+    "bearer_token",
+    "user_project",
+    "account_id",
+    "sse_c_key",
+];
+
+/// `SecretCredentialMaterialChanged`: whether a key of [`CREDENTIAL_MATERIAL_KEYS`] was added, dropped or changed.
+fn credential_material_changed(old: &KeyValueSecret, new: &KeyValueSecret) -> bool {
+    CREDENTIAL_MATERIAL_KEYS
+        .iter()
+        .any(|key| match (old.map.get(*key), new.map.get(*key)) {
+            (None, None) => false,
+            (Some((_, old)), Some((_, new))) => old != new,
+            _ => true,
+        })
 }

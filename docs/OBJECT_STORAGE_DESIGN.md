@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435; refresh of `config` secrets in phase 444. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -715,7 +715,8 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
     cleared.
 - Left: credential refresh, which would rebuild these headers with a refreshed key, is not ported for the S3 secrets
   that take a key (`REFRESH` is refused; phase 375 refreshes `credential_chain` secrets, which take none, and a URL's
-  key is read again with the refreshed secret); a secret's key is not tried against a real S3 or MinIO.
+  key is read again with the refreshed secret) (done in phase 444); a secret's key is not tried against a real S3 or
+  MinIO.
 
 **Done, phase 414:** `s3_url_scheme_aliases`, schemes served as plain S3 (`S3UrlScheme`'s aliases).
 - The setting is a `VARCHAR[]` of the database, `[]` by default. A SET is checked as C++'s `NormalizeAliases` does:
@@ -764,6 +765,28 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
 - Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
   here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
   opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
+
+**Done, phase 444:** refresh of the `config` secrets, which hold a key (`S3SecretBuilder::SetRefresh` and
+`SetRefreshInfo` of `create_secret_functions.cpp`).
+- `REFRESH` (any value) keeps the options the secret was made with as its `refresh_info`, and sets `refresh=auto`;
+  `REFRESH_INFO MAP {...}` keeps others. Both at once is C++'s "Can not set `refresh` and `refresh_info` at the
+  same time" (`REFRESH` only counts when it is `auto`). A `refresh_info` with `SSE_C_KEY` in it is redacted.
+- When S3 refuses the key, phase 375's refresh makes the secret again from `refresh_info`, now without binding the
+  options, as C++'s `SecretManager::CreateSecret` does not: they reach the provider as given, so an unknown one is
+  the provider's error inside the refresh's. The refreshed secret replaces the old one where it is stored, a
+  persistent one in its file.
+- A refresh that changed a key of `CredentialMaterialKeys` is logged at INFO: `Successfully refreshed secret: "s1",
+  new key_id: ...`. The secret's name is quoted in that and in the refresh's error, as C++ prints an `Identifier`.
+- A 400 whose S3 error code is `ExpiredToken`, `InvalidToken` or `TokenRefreshRequired` refreshes too
+  (`IsAuthRefreshStatus`), as a 401 or 403 does; any other 400 does not.
+- Tests: `config_secrets_refresh_when_s3_refuses_their_key` in `crates/pintail/tests/s3.rs`, after C++'s
+  `secret_refresh.test` and `secret_refresh_persistent.test` (their S3 server is the test server here): a secret
+  wrong at first and right once refreshed, with its log; `REFRESH 1`, refused again and not logged; a
+  `REFRESH_INFO` the provider refuses; the conflict; a redacted `refresh_info`; the 400 codes on a read and a glob's
+  listing, and a 400 that is not one of them; a persistent secret refreshed in its file and read again by a new
+  database. The test server can answer a stale key with a 400 and a chosen code.
+- Left: C++'s unit tests of a refresh racing a region correction, a refreshed endpoint's bulk delete limits, and one
+  refresh shared by stale handles, which need its mock server's hooks; `RemoveFiles` grouping by refresh identity.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

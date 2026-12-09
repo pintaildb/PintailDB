@@ -350,7 +350,7 @@ fn refreshes_a_secret_s3_refuses() {
     let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
     assert!(
         message.starts_with(
-            "Invalid Configuration Error: Exception thrown while trying to refresh secret s. To fix this, please \
+            "Invalid Configuration Error: Exception thrown while trying to refresh secret \"s\". To fix this, please \
              recreate or remove the secret and try again. Error: 'Invalid Configuration Error: Secret Validation \
              Failure: during `generate`"
         ),
