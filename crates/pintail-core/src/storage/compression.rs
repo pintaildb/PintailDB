@@ -254,6 +254,14 @@ fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &
     bytes(data, 0, packed_size(skip + count, width), what)?;
     out.reserve(count);
     let mut position = 0;
+    if width <= MAX_LANE_WIDTH {
+        unpack_groups_u32(data, skip + count, width, |group| {
+            let from = skip.saturating_sub(position).min(group.len());
+            out.extend_from_slice(&group[from..]);
+            position += group.len();
+        });
+        return Ok(());
+    }
     unpack_groups(data, skip + count, width, |group| {
         let from = skip.saturating_sub(position).min(group.len());
         out.extend(group[from..].iter().map(|&value| value as u32));
@@ -302,6 +310,103 @@ fn unpack_groups_of<const W: usize>(data: &[u8], count: usize, each: &mut impl F
     }
 }
 
+/// The most bits [`unpack_groups_u32`] takes: a value and the bits before it in its first byte fit one `u32`.
+const MAX_LANE_WIDTH: usize = 25;
+
+/// How many bytes past a group [`unpack_lanes`] may read.
+const LANE_PADDING: usize = 16;
+
+/// [`unpack_groups`] of values of at most [`MAX_LANE_WIDTH`] bits, as `u32`s: four at a time where the machine can
+/// shuffle bytes.
+fn unpack_groups_u32(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut impl FnMut(&[u32])) {
+    let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let mut padded = [0u8; ALGORITHM_GROUP_SIZE * MAX_LANE_WIDTH / 8 + LANE_PADDING];
+    let mut values = [0u32; ALGORITHM_GROUP_SIZE];
+    for start in (0..count).step_by(ALGORITHM_GROUP_SIZE) {
+        let at = start / ALGORITHM_GROUP_SIZE * group_bytes;
+        let group = match data.get(at..at + group_bytes + LANE_PADDING) {
+            Some(group) => group,
+            None => {
+                let available = &data[at..at + group_bytes];
+                padded[..group_bytes].copy_from_slice(available);
+                &padded[..group_bytes + LANE_PADDING]
+            }
+        };
+        unpack_lanes::<W>(group, &mut values);
+        each(&values[..ALGORITHM_GROUP_SIZE.min(count - start)]);
+    }
+}
+
+/// For each value of four that start `first` bits into a byte, `W` bits each: the four bytes it is in, as the
+/// indexes of a byte shuffle, and how far to shift them right (negative, as `USHL` takes it).
+#[cfg(target_arch = "aarch64")]
+const fn lane_shuffle<const W: usize>(first: usize) -> ([u8; 16], [i32; 4]) {
+    let mut bytes = [0u8; 16];
+    let mut shifts = [0i32; 4];
+    let mut lane = 0;
+    while lane < 4 {
+        let bit = first + lane * W;
+        shifts[lane] = -((bit % 8) as i32);
+        let mut byte = 0;
+        while byte < 4 {
+            bytes[lane * 4 + byte] = (bit / 8 + byte) as u8;
+            byte += 1;
+        }
+        lane += 1;
+    }
+    (bytes, shifts)
+}
+
+/// The 32 values of `W` bits (at most [`MAX_LANE_WIDTH`]) at the start of `group`, which has [`LANE_PADDING`] bytes
+/// past them.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    use std::arch::aarch64::{vandq_u32, vdupq_n_u32, vld1q_s32, vld1q_u8, vqtbl1q_u8, vreinterpretq_u32_u8};
+    use std::arch::aarch64::{vshlq_u32, vst1q_u32};
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    // eight values take `W` bytes, so the first four of each eight start at a bit of a byte that is the same for
+    // all, and so do the other four
+    let shuffles = const { [lane_shuffle::<W>(0), lane_shuffle::<W>((4 * W) % 8)] };
+    // SAFETY: NEON is part of every aarch64 target. Four values from value `i` on are read from byte `i * W / 8`,
+    // with `i` at most 28: 16 bytes from there end before `group`'s `32 * W / 8 + 16`, which the assertion checked.
+    // The four lanes written from `i` on end at 32 at most, the length of `values`.
+    unsafe {
+        let mask = vdupq_n_u32((1u32 << W) - 1);
+        for (n, lanes) in values.chunks_exact_mut(4).enumerate() {
+            let (bytes, shifts) = &shuffles[n % 2];
+            let packed = vld1q_u8(group.as_ptr().add(n * 4 * W / 8));
+            let words = vreinterpretq_u32_u8(vqtbl1q_u8(packed, vld1q_u8(bytes.as_ptr())));
+            let shifted = vshlq_u32(words, vld1q_s32(shifts.as_ptr()));
+            vst1q_u32(lanes.as_mut_ptr(), vandq_u32(shifted, mask));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    let mask = (1u32 << W) - 1;
+    for (i, value) in values.iter_mut().enumerate() {
+        let bit = i * W;
+        let word = u32::from_le_bytes(group[bit / 8..bit / 8 + 4].try_into().expect("4 bytes"));
+        *value = (word >> (bit % 8)) & mask;
+    }
+}
+
 /// The 32 values of `W` bits at the start of `group`, which has 8 bytes past them.
 #[inline(always)]
 fn unpack_32<const W: usize>(group: &[u8], values: &mut [u64; ALGORITHM_GROUP_SIZE]) {
@@ -333,6 +438,12 @@ fn load_bits(data: &[u8], bit: usize, mask: u64) -> u64 {
 /// Where a decoder puts the bytes of its values, in order: a buffer that grows, or a vector's own memory.
 pub trait ByteSink {
     fn push(&mut self, bytes: &[u8]);
+
+    /// [`Self::push`] of a number of bytes known when compiling, which copies them without a call.
+    #[inline]
+    fn push_array<const N: usize>(&mut self, bytes: &[u8; N]) {
+        self.push(bytes);
+    }
 }
 
 impl ByteSink for Vec<u8> {
@@ -362,6 +473,17 @@ impl ByteSink for SliceSink<'_> {
         self.target[self.written..self.written + fits].copy_from_slice(&bytes[..fits]);
         self.written += fits;
     }
+
+    #[inline]
+    fn push_array<const N: usize>(&mut self, bytes: &[u8; N]) {
+        match self.target[self.written..].first_chunk_mut::<N>() {
+            Some(target) => {
+                *target = *bytes;
+                self.written += N;
+            }
+            None => self.push(bytes),
+        }
+    }
 }
 
 /// [`unpack`] of values of at most 57 bits into values of at most 8 bytes, with the frame (and for
@@ -377,33 +499,43 @@ fn unpack_narrow(
     width: usize,
     out: &mut impl ByteSink,
 ) {
+    macro_rules! write_group {
+        ($ty:ty, $values:ident) => {{
+            const SIZE: usize = std::mem::size_of::<$ty>();
+            let mut group = [0 as $ty; ALGORITHM_GROUP_SIZE];
+            if delta {
+                for (slot, &value) in group.iter_mut().zip($values) {
+                    carry = u64::from(value).wrapping_add(frame).wrapping_add(carry);
+                    *slot = carry as $ty;
+                }
+            } else {
+                for (slot, &value) in group.iter_mut().zip($values) {
+                    *slot = u64::from(value).wrapping_add(frame) as $ty;
+                }
+            }
+            if cfg!(target_endian = "little") {
+                // SAFETY: an integer has no padding, so its memory is `SIZE` initialized bytes, which on a
+                // little-endian machine are those of the file
+                let bytes = unsafe { &*std::ptr::from_ref(&group).cast::<[u8; ALGORITHM_GROUP_SIZE * SIZE]>() };
+                if $values.len() == ALGORITHM_GROUP_SIZE {
+                    out.push_array(bytes);
+                } else {
+                    out.push(&bytes[..$values.len() * SIZE]);
+                }
+            } else {
+                for value in &group[..$values.len()] {
+                    out.push(&value.to_le_bytes());
+                }
+            }
+        }};
+    }
     macro_rules! write_all {
         ($ty:ty) => {{
-            const SIZE: usize = std::mem::size_of::<$ty>();
-            unpack_groups(packed, rows, packed_width, |values| {
-                let mut group = [0 as $ty; ALGORITHM_GROUP_SIZE];
-                let group = &mut group[..values.len()];
-                if delta {
-                    for (slot, &value) in group.iter_mut().zip(values) {
-                        carry = value.wrapping_add(frame).wrapping_add(carry);
-                        *slot = carry as $ty;
-                    }
-                } else {
-                    for (slot, &value) in group.iter_mut().zip(values) {
-                        *slot = value.wrapping_add(frame) as $ty;
-                    }
-                }
-                if cfg!(target_endian = "little") {
-                    // SAFETY: an integer has no padding, so its memory is `SIZE` initialized bytes, which on a
-                    // little-endian machine are those of the file
-                    let bytes = unsafe { std::slice::from_raw_parts(group.as_ptr().cast::<u8>(), group.len() * SIZE) };
-                    out.push(bytes);
-                } else {
-                    for value in group.iter() {
-                        out.push(&value.to_le_bytes());
-                    }
-                }
-            });
+            if packed_width <= MAX_LANE_WIDTH {
+                unpack_groups_u32(packed, rows, packed_width, |values| write_group!($ty, values));
+            } else {
+                unpack_groups(packed, rows, packed_width, |values| write_group!($ty, values));
+            }
         }};
     }
     match width {
@@ -2409,6 +2541,13 @@ mod tests {
                 unpack_groups(packed, count, width, |group| unpacked.extend_from_slice(group));
                 let expected: Vec<u64> = (0..count).map(|i| read_bits(packed, i * width, width) as u64).collect();
                 assert_eq!(unpacked, expected, "{count} values of {width} bits");
+                if width <= MAX_LANE_WIDTH {
+                    let mut lanes = Vec::new();
+                    unpack_groups_u32(packed, count, width, |group| {
+                        lanes.extend(group.iter().map(|&value| u64::from(value)));
+                    });
+                    assert_eq!(lanes, expected, "{count} values of {width} bits in lanes");
+                }
             }
         }
     }

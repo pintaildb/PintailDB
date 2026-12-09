@@ -908,10 +908,10 @@ impl JoinBuild {
     }
 
     /// Copies the chunks that came in into `columns`. Once the build is `done`, into room for its rows only, each
-    /// column on a thread of its own when there are many rows. Not before: while threads sink, a thread waiting for
+    /// column on a thread of its own when there are many rows and the query has more than one of `threads`. Not before: while threads sink, a thread waiting for
     /// the copies may take up another sink's task, which waits for the build this thread holds; and more rows come,
     /// so the columns get twice the room, not to be copied each time.
-    fn materialize(&mut self, done: bool) {
+    fn materialize(&mut self, done: bool, threads: usize) {
         let rows: usize = self
             .pending
             .first()
@@ -931,7 +931,7 @@ impl JoinBuild {
             }
         };
         let pending: Vec<_> = self.pending.iter_mut().map(std::mem::take).collect();
-        if !done || rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
+        if !done || threads < 2 || rows < MIN_PARALLEL_BUILD_ROWS || self.columns.len() < 2 {
             for (target, sources) in self.columns.iter_mut().zip(pending) {
                 copy(target, sources);
             }
@@ -1882,7 +1882,7 @@ impl PhysicalJoin {
     /// Writes the largest partitions in memory to their files, about half of the rows with keys,
     /// and keeps the rest of the build rows in their order.
     fn spill_partitions(&self, build: &mut JoinBuild, spill: &JoinSpill) -> Result<()> {
-        build.materialize(false);
+        build.materialize(false, 1);
         build.settle_keys();
         if !build.partitioned {
             for (key, row) in std::mem::take(&mut build.keys[0]).into_iter() {
@@ -1946,7 +1946,7 @@ impl PhysicalJoin {
 
     /// The build side, done.
     fn finish_build(build: &mut JoinBuild, threads: usize, total_count: usize, has_null_key: bool) -> FinishedBuild {
-        build.materialize(true);
+        build.materialize(true, threads);
         let count = build.count;
         let keys = std::mem::take(&mut build.keys);
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
