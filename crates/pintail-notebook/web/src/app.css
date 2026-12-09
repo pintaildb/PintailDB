@@ -8,7 +8,7 @@
   --line: light-dark(#dde2df, #2b3331);
   --panel: light-dark(#f7f8f7, #1e2422);
   --active: light-dark(#edf1ef, #242b29);
-  --sel: light-dark(#d8efea, #1a3b37);
+  --sel: light-dark(#c2e4dd, #24564f);
   /* a picked chip (the chart's Y columns): the accent's soft tint, its dark ink on it */
   --chip-on: light-dark(#cdeae4, #1f4540);
   --chip-on-ink: light-dark(#0a4f49, #bdeee6);
@@ -16,7 +16,7 @@
   --cell-on-line: light-dark(#8cc7bd, #2f6b63);
   --cell-on-bar: light-dark(#0f766e, #5ccfbf);
   --cell-on-tint: light-dark(#f3faf8, #162220);
-  /* the line the cursor is on, a step off the tint so it shows */
+  /* a soft accent tint: the picked item in the sidebar and in Commands, a filter box in focus */
   --cell-on-cursor-line: light-dark(#e1f1ed, #1e302d);
   /* text on the accent's fill (the run button) */
   --on-accent: light-dark(#ffffff, #0b1f1c);
@@ -45,7 +45,7 @@
   --line: light-dark(#e3ddd1, #2f2d29);
   --panel: light-dark(#f3efe6, #252320);
   --active: light-dark(#ece7dc, #2b2925);
-  --sel: light-dark(#dfe7f6, #24324a);
+  --sel: light-dark(#cfdcf3, #2b4166);
   --chip-on: light-dark(#dbe5f7, #263650);
   --chip-on-ink: light-dark(#173f86, #cfe0ff);
   --cell-on-line: light-dark(#a9bfe6, #3d5a85);
@@ -74,7 +74,7 @@
   --line: light-dark(#dbe1ea, #243049);
   --panel: light-dark(#f6f8fb, #18223a);
   --active: light-dark(#edf1f7, #1d2842);
-  --sel: light-dark(#e2e3fb, #262d66);
+  --sel: light-dark(#d4d5fa, #313a85);
   --chip-on: light-dark(#e3e2fd, #2a3170);
   --chip-on-ink: light-dark(#312a9e, #d4dbff);
   --cell-on-line: light-dark(#aeb0f0, #4a4fa8);

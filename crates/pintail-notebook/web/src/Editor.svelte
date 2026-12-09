@@ -223,12 +223,11 @@
     '&': { fontSize: '13.5px', backgroundColor: 'transparent', color: 'var(--ink)', scrollMarginTop: '64px', scrollMarginBottom: '24px' },
     '.cm-content': { fontFamily: 'var(--mono)', padding: '10px 0', caretColor: 'var(--ink)' },
     '.cm-gutters': { backgroundColor: 'transparent', border: 'none', color: 'var(--mute)' },
-    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--cell-on-cursor-line)' },
+    // no band on the cursor's line: it hid the selection, which is drawn behind the text
+    '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'transparent' },
     // basicSetup draws its own cursor, black unless the theme is marked dark: give it the text colour
     '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)', borderLeftWidth: '2px' },
     '&.cm-focused': { outline: 'none' },
-    // the line the cursor is on shows only in the cell being edited
-    '&:not(.cm-focused) .cm-activeLine, &:not(.cm-focused) .cm-activeLineGutter': { backgroundColor: 'transparent' },
     '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--sel)', color: 'var(--ink)' },
     '.cm-sql-error': { textDecoration: 'underline wavy var(--err)', textUnderlineOffset: '3px', backgroundColor: 'var(--errbg)' },
     '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--sel) !important' },
