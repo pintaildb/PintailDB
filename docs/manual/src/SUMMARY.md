@@ -34,11 +34,23 @@
 
 # SQL reference
 
-- [Introduction to the dialect]()
-- [Data types]()
-- [Expressions and NULL]()
-- [Statements]()
-- [Query features]()
+- [The SQL dialect](sql/README.md)
+- [Data types](sql/types/README.md)
+  - [Numbers](sql/types/numeric.md)
+  - [Text and binary](sql/types/text.md)
+  - [Dates and times](sql/types/datetime.md)
+  - [Nested types](sql/types/nested.md)
+  - [Other types](sql/types/other.md)
+  - [Casting](sql/types/casting.md)
+- [Expressions and NULL](sql/expressions.md)
+- [SELECT](sql/select.md)
+- [Joins](sql/joins.md)
+- [Window functions](sql/window.md)
+- [PIVOT and UNPIVOT](sql/pivot.md)
+- [INSERT, UPDATE, DELETE and MERGE](sql/dml.md)
+- [CREATE, ALTER and DROP](sql/ddl.md)
+- [Databases and transactions](sql/databases.md)
+- [Other statements](sql/other.md)
 
 # Function reference
 
