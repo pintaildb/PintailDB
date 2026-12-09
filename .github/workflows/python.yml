@@ -1,7 +1,7 @@
 name: Python
 
 # Builds the pintaildb wheels (abi3: one wheel per platform serves Python 3.9 and later) and the sdist, installs each wheel in a
-# fresh environment and runs the package's tests against it. A tag like v1.0.0 also publishes them to PyPI, through PyPI's trusted
+# fresh environment and runs the package's tests against it. A tag like v0.1.0 also publishes them to PyPI, through PyPI's trusted
 # publishing (no token in the repository: the project on PyPI names this repository, this workflow and the `pypi` environment).
 on:
   push:
@@ -22,7 +22,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  PACKAGE: crates/pintail-python
+  PACKAGE: crates/pintaildb-python
 
 permissions:
   contents: read
@@ -121,7 +121,7 @@ jobs:
           python -m pip install --only-binary :all: pyarrow pandas polars || python -m pip install --only-binary :all: pyarrow || true
       - name: Run the tests against the installed wheel
         shell: bash
-        # from a folder without the package's sources, so `import pintail` finds the wheel
+        # from a folder without the package's sources, so `import pintaildb` finds the wheel
         working-directory: ${{ env.PACKAGE }}/tests
         run: python -m pytest -q -p no:cacheprovider .
 
@@ -140,8 +140,8 @@ jobs:
       - name: Check the stubs against the compiled module
         run: |
           python -m pip install --find-links dist pintaildb mypy
-          python -m mypy.stubtest pintail --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
-          python -m mypy --strict ${{ env.PACKAGE }}/python/pintail/__init__.py ${{ env.PACKAGE }}/python/pintail/exceptions.py ${{ env.PACKAGE }}/python/pintail/_default.py
+          python -m mypy.stubtest pintaildb --allowlist ${{ env.PACKAGE }}/stubtest-allowlist.txt
+          python -m mypy --strict ${{ env.PACKAGE }}/python/pintaildb/__init__.py ${{ env.PACKAGE }}/python/pintaildb/exceptions.py ${{ env.PACKAGE }}/python/pintaildb/_default.py
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

@@ -11,7 +11,7 @@ If you have not used the shell before, read the [Quick start](quick-start.md) fi
 Open the shell with a database in memory:
 
 ```bash
-pintail
+pintaildb
 ```
 
 Then generate the data. `sf` is the scale factor: `0.1` gives about 870,000 rows over eight tables and takes a
@@ -414,7 +414,7 @@ DETACH tpch;
 Now quit the shell and open the file. All the tables are there, including `region_revenue`:
 
 ```bash
-pintail tpch.db
+pintaildb tpch.db
 ```
 
 ```sql
@@ -453,5 +453,5 @@ SELECT region, sum(revenue) AS revenue FROM region_revenue GROUP BY region ORDER
 └─────────────┴───────────────┘
 ```
 
-Next time, you can skip the copy: start with `pintail tpch.db` and run `CALL dbgen(sf = 0.1);` there, and the
+Next time, you can skip the copy: start with `pintaildb tpch.db` and run `CALL dbgen(sf = 0.1);` there, and the
 data is written to the file as it is generated.

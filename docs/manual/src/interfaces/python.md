@@ -1,7 +1,7 @@
 # Python
 
 The `pintaildb` package runs PintailDB inside your Python process: there is no server to start, and the database is
-a file (or lives in memory). You import it as `pintail`. It follows the DB API 2.0 (PEP 249). Results come out as
+a file (or lives in memory). You import it as `pintaildb`. It follows the DB API 2.0 (PEP 249). Results come out as
 Python tuples, pyarrow tables, or pandas or Polars dataframes, and you can query the dataframes in your program by
 their variable names.
 
@@ -17,20 +17,17 @@ optional: install the ones you use. Python functions in SQL need pyarrow.
 
 On other platforms, pip builds the package from source. That needs a Rust toolchain (1.95 or later).
 
-The import name `pintail` is also used by an unrelated package on PyPI (`pintail`, a documentation site builder).
-Don't install both in one environment.
-
 See also [Install](../getting-started/install.md).
 
 ## Connect and query
 
 ```python
-import pintail
+import pintaildb
 
-con = pintail.connect()                  # a database in memory, gone when the process ends
-con = pintail.connect("sales.db")        # a database file, created if it isn't there
-con = pintail.connect("sales.db", read_only=True)
-con = pintail.connect(config={"threads": 4, "memory_limit": "2GB"})
+con = pintaildb.connect()                  # a database in memory, gone when the process ends
+con = pintaildb.connect("sales.db")        # a database file, created if it isn't there
+con = pintaildb.connect("sales.db", read_only=True)
+con = pintaildb.connect(config={"threads": 4, "memory_limit": "2GB"})
 ```
 
 A connection is also a cursor: `execute` returns the connection, so calls chain.
@@ -53,25 +50,25 @@ con.execute("SELECT * FROM trips WHERE city = $city", {"city": "Pune"})
 con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])   # prepared once
 ```
 
-`con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
+`con.close()` closes the connection. Use `with pintaildb.connect(...) as con:` to close it at the end of a block.
 
 ### The default connection
 
-The module has functions with the same names as the connection's methods: `pintail.sql`, `pintail.execute`,
-`pintail.fetchall`, `pintail.register`, `pintail.from_df`, `pintail.read_parquet`, `pintail.begin`, and so on. They
+The module has functions with the same names as the connection's methods: `pintaildb.sql`, `pintaildb.execute`,
+`pintaildb.fetchall`, `pintaildb.register`, `pintaildb.from_df`, `pintaildb.read_parquet`, `pintaildb.begin`, and so on. They
 run on the connection you pass as `connection=`, or else on the module's default connection, a database in memory
 opened the first time it is needed:
 
 ```python
-pintail.execute("CREATE TABLE t AS SELECT * FROM range(10)")
-pintail.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
-pintail.sql("SELECT 1", connection=con)                            # on `con` instead
-pintail.filter(frame, "fare > 20")                                 # a relation over a DataFrame
-pintail.default_connection()                                       # the same as pintail.connect(":default:")
-pintail.set_default_connection(con)
+pintaildb.execute("CREATE TABLE t AS SELECT * FROM range(10)")
+pintaildb.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
+pintaildb.sql("SELECT 1", connection=con)                            # on `con` instead
+pintaildb.filter(frame, "fare > 20")                                 # a relation over a DataFrame
+pintaildb.default_connection()                                       # the same as pintaildb.connect(":default:")
+pintaildb.set_default_connection(con)
 ```
 
-Closing the default connection (`pintail.close()`) loses what its database held; the next call opens a new one.
+Closing the default connection (`pintaildb.close()`) loses what its database held; the next call opens a new one.
 
 ### Big results
 
@@ -198,7 +195,7 @@ a relation, and a query can't name one yet.
 ```python
 recent = con.sql("SELECT * FROM trips WHERE fare > ?", params=[20.0])
 recent.filter("city = 'Pune'").fetchall()
-pintail.query_df(frame, "f", "SELECT count(*) FROM f")       # a DataFrame named `f` in the query
+pintaildb.query_df(frame, "f", "SELECT count(*) FROM f")       # a DataFrame named `f` in the query
 ```
 
 The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`, `distinct`, `join` (`how` is
@@ -221,7 +218,7 @@ run `COPY ... TO`. The keyword arguments are:
 ```python
 rel.write_parquet("trips.parquet", compression="zstd")
 rel.write_csv("by_city", partition_by=["city"])
-pintail.write_csv(frame, "frame.csv")                  # a DataFrame, on the default connection
+pintaildb.write_csv(frame, "frame.csv")                  # a DataFrame, on the default connection
 ```
 
 ### Relations in SQL
@@ -303,12 +300,12 @@ From another thread, `con.interrupt()` stops the query running on `con`.
 ## Errors
 
 Errors are the PEP 249 classes, with subclasses for each kind of engine error. All of them are subclasses of
-`pintail.Error`:
+`pintaildb.Error`:
 
 ```python
 try:
     con.execute("SELECT * FROM no_such_table")
-except pintail.CatalogException as e:      # a ProgrammingError
+except pintaildb.CatalogException as e:      # a ProgrammingError
     print(e)
 ```
 

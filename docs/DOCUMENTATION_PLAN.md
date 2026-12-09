@@ -32,7 +32,7 @@ There is no SQL reference and no function reference. `pintaildb_functions()` has
 3. **Generated reference, written guides.** The function and settings reference are generated from the
    engine itself, so they cannot drift. Guides and the SQL statement pages are written by hand.
 4. **Every example is tested.** A checker runs every ```` ```sql ```` block in the manual through
-   `pintail` and compares the result with the output block below it. CI fails on a broken example.
+   `pintaildb` and compares the result with the output block below it. CI fails on a broken example.
 5. **Naming.** Per the rule of 2026-12-08: the manual names the C++ baseline only as "the C++ baseline". The lineage and licence note
    stays in the top `README.md`; the manual's "About" page links to it. Text taken from the baseline's
    `functions.json` is checked for those names when imported.
@@ -52,11 +52,11 @@ Getting started
   Quick start                — five minutes: create, load a CSV, query, export Parquet
   Tutorial: analyse a dataset
 Interfaces
-  The pintail shell          — options, dot-commands, output modes, completion, shortcuts
+  The pintaildb shell          — options, dot-commands, output modes, completion, shortcuts
   Notebook                   — from docs/NOTEBOOK.md
   Python                     — from docs/PYTHON.md (DB API, Arrow/pandas/Polars, querying dataframes)
-  Rust                       — the pintail crate API
-  C API                      — libpintail_capi, header, linking, example program
+  Rust                       — the pintaildb crate API
+  C API                      — libpintaildb_capi, header, linking, example program
   Server                     — Postgres wire protocol, Arrow Flight SQL, TLS, auth (OIDC), Docker
 Data import and export
   CSV, JSON, Parquet, Excel, Avro, Iceberg
@@ -113,7 +113,7 @@ could be compiled as tests).
 ## Publishing
 
 - `.github/workflows/docs.yml`: on push to `main` that touches `docs/manual/**` (or the generated
-  inputs), build `pintail`, run `doccheck`, regenerate the reference and fail if it differs,
+  inputs), build `pintaildb`, run `doccheck`, regenerate the reference and fail if it differs,
   build `docs/site` (`npm run build`), then deploy with `actions/upload-pages-artifact` + `actions/deploy-pages`.
 - On PRs: build and check only, no deploy.
 - Repository settings: Pages source "GitHub Actions" (a one-time click by the owner).

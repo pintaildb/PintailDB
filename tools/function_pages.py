@@ -1,6 +1,6 @@
 """The manual's function reference (docs/manual/src/functions/), written from pintaildb_functions().
 
-Run through `python3 tools/function_docs.py pages --pintail target/release/pintail`. Every function the
+Run through `python3 tools/function_docs.py pages --pintail target/release/pintaildb`. Every function the
 engine has gets a section: its signatures, description, aliases and examples. Each example is run, and its
 result is written under it, so tools/doccheck.py checks it on every CI run; an example that does not run on
 its own (an aggregate over a column, say) is shown without a result. The page a function goes on is the

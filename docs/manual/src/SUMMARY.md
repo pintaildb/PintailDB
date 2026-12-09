@@ -16,7 +16,7 @@
 
 # Interfaces
 
-- [The pintail shell](interfaces/shell.md)
+- [The pintaildb shell](interfaces/shell.md)
 - [Notebook](interfaces/notebook.md)
 - [Python](interfaces/python.md)
 - [Rust](interfaces/rust.md)

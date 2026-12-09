@@ -13,7 +13,7 @@ in PintailDB, and PintailDB extensions do not load elsewhere.
 
 ## Create the project
 
-An extension is a Rust library crate of type `cdylib`, which depends on the SDK crate `pintail-extension`:
+An extension is a Rust library crate of type `cdylib`, which depends on the SDK crate `pintaildb-extension`:
 
 ```bash
 cargo new --lib textstats
@@ -32,11 +32,11 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-pintail-extension = { git = "https://github.com/pintaildb/pintaildb" }
+pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }
 ```
 
 The SDK is not published on crates.io yet, so it comes from the PintailDB repository. If you have a checkout
-of it, `pintail-extension = { path = "../pintaildb/crates/pintail-extension" }` works too.
+of it, `pintaildb-extension = { path = "../pintaildb/crates/pintaildb-extension" }` works too.
 
 ## A first function
 
@@ -44,7 +44,7 @@ Replace `src/lib.rs` with this. It adds one scalar function, `word_count(text)`,
 string:
 
 ```rust
-use pintail_extension::{Chunk, ColumnMut, Extension, LogicalType, Result, Scalar};
+use pintaildb_extension::{Chunk, ColumnMut, Extension, LogicalType, Result, Scalar};
 
 fn init(ext: &mut Extension) -> Result<()> {
     ext.scalar(Scalar::new(
@@ -66,7 +66,7 @@ fn word_count(args: &Chunk<'_>, out: &mut ColumnMut<'_>) -> Result<()> {
     Ok(())
 }
 
-pintail_extension::export_extension!(name: "textstats", version: "0.1.0", init: init);
+pintaildb_extension::export_extension!(name: "textstats", version: "0.1.0", init: init);
 ```
 
 There are three parts:
@@ -90,20 +90,20 @@ cargo build --release
 
 That gives `target/release/libtextstats.dylib` on macOS, `libtextstats.so` on Linux, or `textstats.dll` on
 Windows. PintailDB loads a library only once it has a short footer that names the extension, its version, the
-platform it was built for and the interface version. The tool `pintail-pack` adds the footer. Install it from
+platform it was built for and the interface version. The tool `pintaildb-pack` adds the footer. Install it from
 the PintailDB repository once:
 
 ```bash
-cargo install --git https://github.com/pintaildb/pintaildb pintail-ext-host --bin pintail-pack
+cargo install --git https://github.com/pintaildb/pintaildb pintaildb-ext-host --bin pintaildb-pack
 ```
 
 Then pack the library, with the same name and version as in `export_extension!`:
 
 ```bash
-pintail-pack target/release/libtextstats.dylib textstats.pintail_extension textstats 0.1.0
+pintaildb-pack target/release/libtextstats.dylib textstats.pintaildb_extension textstats 0.1.0
 ```
 
-The result, `textstats.pintail_extension`, is the file to load and to share with others on the same platform.
+The result, `textstats.pintaildb_extension`, is the file to load and to share with others on the same platform.
 
 ## Load it
 
@@ -112,11 +112,11 @@ the shell with `-unsigned`, or run `SET allow_unsigned_extensions = true` before
 file by its path:
 
 ```bash
-pintail -unsigned
+pintaildb -unsigned
 ```
 
 ```sql,no-run
-LOAD 'textstats.pintail_extension';
+LOAD 'textstats.pintaildb_extension';
 SELECT s, word_count(s) AS words
 FROM (VALUES ('the quick brown fox'), (NULL), ('  spaced   out  ')) t(s);
 ```
@@ -191,7 +191,7 @@ single values, not for every row.
 Return an `Err` to fail the query with a message:
 
 ```rust
-use pintail_extension::{Error, ErrorKind};
+use pintaildb_extension::{Error, ErrorKind};
 
 return Err(Error::new(ErrorKind::InvalidInput, "countdown: step must be positive"));
 ```
@@ -212,7 +212,7 @@ a query using it is bound, by giving `Scalar::bind` a function that returns the 
 
 ```rust
 use std::sync::Arc;
-use pintail_extension::{Setting, Value, current_setting};
+use pintaildb_extension::{Setting, Value, current_setting};
 
 // in init:
 ext.setting(Setting {
@@ -288,7 +288,7 @@ A table function returns rows, and is used in `FROM`. It has three parts, each a
 `countdown(n, step := 1)` counts down from `n` to 0:
 
 ```rust
-use pintail_extension::{ChunkMut, Error, ErrorKind, Table, TableBindInput, TableBinding, TableFunction,
+use pintaildb_extension::{ChunkMut, Error, ErrorKind, Table, TableBindInput, TableBinding, TableFunction,
                         TableRun, TableScan, Value};
 
 // in init:
@@ -381,7 +381,7 @@ An aggregate function keeps a *state* for each group and implements `AggregateFu
 `geo_mean(x)`, the geometric mean, keeps the sum of the logarithms and a count:
 
 ```rust
-use pintail_extension::{Aggregate, AggregateFunction};
+use pintaildb_extension::{Aggregate, AggregateFunction};
 
 // in init:
 ext.aggregate(Aggregate::new("geo_mean", vec![LogicalType::DOUBLE], LogicalType::DOUBLE, GeoMean))?;
@@ -473,16 +473,16 @@ function, and a replacement scan for file names that end in `.demo_bin`.
 
 The SDK is the easy way to write an extension, but the interface underneath it is plain C, so an extension
 can be written in any language that can export a C function. The header is
-[`crates/pintail-extension-abi/include/pintail_extension.h`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-extension-abi/include/pintail_extension.h)
+[`crates/pintaildb-extension-abi/include/pintaildb_extension.h`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-extension-abi/include/pintaildb_extension.h)
 in the repository. A library exports one function:
 
 ```c
-bool pintail_extension_init(const pintail_host_api *host, pintail_extension_info *info);
+bool pintaildb_extension_init(const pintaildb_ext_host_api *host, pintaildb_ext_info *info);
 ```
 
 It checks the host's interface version, fills in its name, version and interface version in `info`, and
 registers its functions through the `register_*` functions of `host`, which also has the functions to read
-and write vectors. On failure it sets `info->error` and returns false. Pack the library with `pintail-pack`
+and write vectors. On failure it sets `info->error` and returns false. Pack the library with `pintaildb-pack`
 as above.
 
 ## Versions

@@ -11,7 +11,7 @@ ORDER BY revenue DESC
 LIMIT 5;
 ```
 
-Use it from the `pintail` shell, a notebook in the browser, Python, Rust or C, or run it as a server that
+Use it from the `pintaildb` shell, a notebook in the browser, Python, Rust or C, or run it as a server that
 Postgres clients and Arrow Flight SQL clients connect to.
 
 ## Where to start

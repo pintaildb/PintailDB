@@ -8,7 +8,7 @@
 		<script>
 			// the theme before the first paint: the reader's choice, else the system's
 			try {
-				const saved = localStorage.getItem('pintail-theme');
+				const saved = localStorage.getItem('pintaildb-theme');
 				const dark = saved ? saved === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
 				document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 			} catch {}

@@ -23,6 +23,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 --------------------------------------------------------------------------------
 
-The TPC-H and TPC-DS data generators (crates/pintail-tpch, crates/pintail-tpcds) are ports of the
+The TPC-H and TPC-DS data generators (crates/pintaildb-tpch, crates/pintaildb-tpcds) are ports of the
 TPC's dbgen and dsdgen and come under the TPC's end user license agreements, in
-crates/pintail-tpch/LICENSE and crates/pintail-tpcds/LICENSE-TPC.
+crates/pintaildb-tpch/LICENSE and crates/pintaildb-tpcds/LICENSE-TPC.

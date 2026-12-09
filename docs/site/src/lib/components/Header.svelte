@@ -16,7 +16,7 @@
 		theme = theme === 'dark' ? 'light' : 'dark';
 		document.documentElement.dataset.theme = theme;
 		try {
-			localStorage.setItem('pintail-theme', theme);
+			localStorage.setItem('pintaildb-theme', theme);
 		} catch {}
 	}
 

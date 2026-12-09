@@ -54,8 +54,8 @@ if result.returncode != 0:
     sys.exit(result.returncode)
 sys.exit(
     subprocess.run(
-        ["cargo", "test", "-q", "-p", "pintail-core", "an_art_that_pintaildb_wrote", "--", "--ignored", "--nocapture"],
+        ["cargo", "test", "-q", "-p", "pintaildb-core", "an_art_that_pintaildb_wrote", "--", "--ignored", "--nocapture"],
         cwd=root,
-        env={**os.environ, "PINTAIL_ART_FILES": ":".join(files)},
+        env={**os.environ, "PINTAILDB_ART_FILES": ":".join(files)},
     ).returncode
 )

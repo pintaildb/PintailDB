@@ -1,6 +1,6 @@
 # Server
 
-`pintail-server` runs PintailDB as a network service. One process serves its databases to many clients at once,
+`pintaildb-server` runs PintailDB as a network service. One process serves its databases to many clients at once,
 over two protocols:
 
 - the **Postgres wire protocol**, so `psql`, Postgres drivers and BI tools can connect;
@@ -18,8 +18,8 @@ in-process instead, from [Rust](rust.md), [C](c-api.md) or Python: there is no n
 Build it from source (see [Install](../getting-started/install.md) for what you need):
 
 ```bash
-cargo build --release -p pintail-server
-target/release/pintail-server --help
+cargo build --release -p pintaildb-server
+target/release/pintaildb-server --help
 ```
 
 The binary has four commands:
@@ -37,38 +37,38 @@ The repository's [`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main
 Build it from the repository root:
 
 ```bash
-docker build -t pintail-server .
+docker build -t pintaildb-server .
 ```
 
-Copy [`docker/pintail-server.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/docker/pintail-server.toml),
+Copy [`docker/pintaildb-server.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-server/docker/pintaildb-server.toml),
 add your users (the image can make the entries), and run the container with your configuration, your TLS
 certificate and key, and a volume for the databases:
 
 ```bash
-echo 'the password' | docker run --rm -i pintail-server hash-password alice --database sales
+echo 'the password' | docker run --rm -i pintaildb-server hash-password alice --database sales
 
-docker run -d --name pintail \
+docker run -d --name pintaildb \
   -p 5432:5432 -p 127.0.0.1:9187:9187 \
-  -v "$PWD/pintail-server.toml:/etc/pintail/pintail-server.toml:ro" \
-  -v "$PWD/tls:/etc/pintail/tls:ro" \
-  -v pintail-data:/var/lib/pintail \
-  pintail-server
+  -v "$PWD/pintaildb-server.toml:/etc/pintaildb/pintaildb-server.toml:ro" \
+  -v "$PWD/tls:/etc/pintaildb/tls:ro" \
+  -v pintaildb-data:/var/lib/pintaildb \
+  pintaildb-server
 ```
 
 What the image does:
 
-- It runs as user `pintail` (uid 10001), which owns `/var/lib/pintail`. A host folder mounted there must be
+- It runs as user `pintaildb` (uid 10001), which owns `/var/lib/pintaildb`. A host folder mounted there must be
   writable by that uid.
 - It exposes 5432 (Postgres), 9187 (HTTP) and 31337 (Flight SQL). Flight SQL is off until you uncomment `[flight]`
   in the configuration.
-- Its `HEALTHCHECK` runs `pintail-server healthcheck`, which needs an `[http]` section in the configuration.
+- Its `HEALTHCHECK` runs `pintaildb-server healthcheck`, which needs an `[http]` section in the configuration.
 - `docker stop` sends SIGTERM. The server stops taking clients, gives open sessions `shutdown_grace_ms` (5 s by
   default) to end, interrupts what is left, checkpoints every database and exits. Docker kills after 10 s, so keep
   the grace period below that, or raise `docker stop --time`.
 - Set `limits.memory_limit` below the container's memory limit. The default is a share of the host's memory, not
   the container's.
 
-For more, see [`docker/README.md`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/docker/README.md).
+For more, see [`docker/README.md`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-server/docker/README.md).
 
 ## A first run
 
@@ -77,7 +77,7 @@ This starts a server on your own machine, without TLS, and connects to it with `
 1. Make a user. The command prints a `[[users]]` entry; the password itself is never stored:
 
    ```bash
-   echo 'secret' | pintail-server hash-password alice
+   echo 'secret' | pintaildb-server hash-password alice
    ```
 
    ```toml
@@ -88,7 +88,7 @@ This starts a server on your own machine, without TLS, and connects to it with `
    databases = ["*"]
    ```
 
-2. Write `pintail-server.toml` with that entry:
+2. Write `pintaildb-server.toml` with that entry:
 
    ```toml
    listen = "127.0.0.1:5433"
@@ -109,7 +109,7 @@ This starts a server on your own machine, without TLS, and connects to it with `
 
    ```bash
    mkdir -p data
-   pintail-server serve --config pintail-server.toml
+   pintaildb-server serve --config pintaildb-server.toml
    ```
 
    ```bash
@@ -131,7 +131,7 @@ The database `sales` is the file `data/sales.db`. The server made it the first t
 ## The configuration file
 
 The server reads one TOML file. The repository's
-[`pintail-server.example.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/pintail-server.example.toml)
+[`pintaildb-server.example.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintaildb-server/pintaildb-server.example.toml)
 has every section, with comments. An unknown key is an error, so a typo does not go unnoticed. This section walks
 through it.
 
@@ -139,7 +139,7 @@ through it.
 
 ```toml
 listen = "127.0.0.1:5433"          # where Postgres clients connect; this is the default
-data_dir = "/var/lib/pintail"      # database `sales` is <data_dir>/sales.db
+data_dir = "/var/lib/pintaildb"      # database `sales` is <data_dir>/sales.db
 external_access = false            # may SQL read and write the server's files and URLs?
 plaintext = false                  # may clients connect without TLS?
 shutdown_grace_ms = 5000           # how long sessions get to end on shutdown
@@ -189,12 +189,12 @@ databases = ["sales"]   # or ["*"] for every database
 Make each entry with `hash-password`; repeat `--database` for each database the user may open:
 
 ```bash
-echo 'the password' | pintail-server hash-password alice --database sales --database staging
+echo 'the password' | pintaildb-server hash-password alice --database sales --database staging
 ```
 
 Passwords are checked with SCRAM-SHA-256, the method Postgres uses, and only a salted hash is stored.
 
-Send the server SIGHUP (`kill -HUP <pid>`, or `docker kill -s HUP pintail`) to read `[[users]]` again without a
+Send the server SIGHUP (`kill -HUP <pid>`, or `docker kill -s HUP pintaildb`) to read `[[users]]` again without a
 restart. A session whose user is gone, or may no longer open its database, ends at its next statement. Changes to
 the other sections need a restart.
 
@@ -202,8 +202,8 @@ the other sections need a restart.
 
 ```toml
 [tls]
-cert = "/etc/pintail/server.crt"   # the certificate chain, PEM
-key = "/etc/pintail/server.key"    # the private key, PEM
+cert = "/etc/pintaildb/server.crt"   # the certificate chain, PEM
+key = "/etc/pintaildb/server.key"    # the private key, PEM
 ```
 
 With `[tls]`, Postgres clients must use TLS (`sslmode=require` or stricter) unless `plaintext = true`, and the
@@ -275,7 +275,7 @@ or its values), sessions opening and closing, and failed logins.
 
 ```toml
 [audit]
-path = "/var/log/pintail/audit.jsonl"
+path = "/var/log/pintaildb/audit.jsonl"
 statements = "all"              # "all", "changes" (all but reads) or "none"
 ```
 
@@ -285,7 +285,7 @@ rename it and send SIGHUP, which opens a new file at the path.
 
 ```toml
 [backup]
-dir = "/var/backups/pintail"    # must be outside data_dir
+dir = "/var/backups/pintaildb"    # must be outside data_dir
 interval_minutes = 60
 keep = 24
 ```
@@ -299,11 +299,11 @@ the backup over `<data_dir>/<name>.db`, remove `<name>.db.wal` beside it if ther
 ```toml
 [oidc]
 issuer = "https://login.example.com/"
-audience = "pintail"
+audience = "pintaildb"
 jwks_uri = "https://login.example.com/.well-known/jwks.json"   # or jwks_path = "<file>"
 user_claim = "email"            # default "sub"
 leeway_secs = 60
-# databases_claim = "pintail_databases"
+# databases_claim = "pintaildb_databases"
 # postgres_auth = "password"    # or "oauthbearer"
 ```
 
