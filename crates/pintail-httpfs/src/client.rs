@@ -105,6 +105,37 @@ pub fn base64(bytes: &[u8]) -> String {
     result
 }
 
+/// The bytes of padded base64 (RFC 4648), `None` where `text` is not that.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let sextet = |byte: u8| match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut result = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let padding = chunk.iter().rev().take_while(|&&byte| byte == b'=').count();
+        if padding > 2 || (padding > 0 && !last) {
+            return None;
+        }
+        let mut triple = 0u32;
+        for &byte in &chunk[..4 - padding] {
+            triple = (triple << 6) | u32::from(sextet(byte)?);
+        }
+        triple <<= 6 * padding;
+        result.extend_from_slice(&triple.to_be_bytes()[1..4 - padding]);
+    }
+    Some(result)
+}
+
 /// The counters a request is added to when it ends, if any; parameters that differ in them alone are the same.
 #[derive(Debug, Clone, Default)]
 pub struct Stats(pub Option<Arc<pintail_common::file_system::RemoteStats>>);

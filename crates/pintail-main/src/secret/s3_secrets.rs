@@ -4,8 +4,8 @@
 //
 //! The secret types of httpfs's S3 file system, which is compiled in (feature `httpfs`): `s3`, `r2`, `gcs` and `aws`,
 //! each with the `config` provider, whose options become the secret's keys. An R2 secret's `ACCOUNT_ID` names its
-//! endpoint. Differences from C++: `REFRESH` and `REFRESH_INFO` are refused (secrets are not refreshed), and `SSE_C_KEY`
-//! is not taken (the S3 file system does not send customer keys yet).
+//! endpoint. An S3 secret's `SSE_C_KEY` is checked when the secret is made, and redacted. Differences from C++:
+//! `REFRESH` and `REFRESH_INFO` are refused (secrets are not refreshed).
 
 use super::default_secrets::{CreateSecretFunction, CreateSecretInput, SecretType};
 use super::key_value::KeyValueSecret;
@@ -56,6 +56,7 @@ fn named_parameters(secret_type: &str) -> Vec<(&'static str, LogicalType)> {
         ),
     ];
     match secret_type {
+        "s3" => parameters.push(("sse_c_key", LogicalType::VARCHAR)),
         "r2" => parameters.push(("account_id", LogicalType::VARCHAR)),
         "gcs" => {
             parameters.push(("bearer_token", LogicalType::VARCHAR));
@@ -148,6 +149,12 @@ fn create_secret_from_config(input: &CreateSecretInput) -> Result<KeyValueSecret
                     ErrorKind::NotImplemented,
                     format!("The secret option '{name}' is not supported: secrets are not refreshed"),
                 ));
+            }
+            "sse_c_key" if input.secret_type == "s3" => {
+                // `S3SecretConfig::TryApplySecretOption`
+                let key = pintail_httpfs::s3::auth::SseCustomerKey::create(&value.try_to_string()?)?;
+                secret.set(&name, Value::varchar(key.key()));
+                secret.redact_keys.insert(name.clone());
             }
             "account_id" if input.secret_type == "r2" => {}
             "bearer_token" if input.secret_type == "gcs" => {
