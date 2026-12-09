@@ -269,7 +269,7 @@
   .keeps { color: var(--ink); }
   .argtype { font: 11px var(--mono); color: var(--mute); margin-left: 6px; }
   .hint { margin: 0; padding: 4px 12px 8px; color: var(--mute); font-size: 11.5px; }
-  .out { padding: 7px 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--panel); }
+  .out { padding: 7px 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--result); }
   .out.bad { background: var(--errbg); }
   .out p { margin: 0; }
   .line { display: flex; gap: 8px; align-items: baseline; }

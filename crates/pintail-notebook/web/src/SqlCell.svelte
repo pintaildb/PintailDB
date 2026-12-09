@@ -904,7 +904,7 @@
   .notrun code { font: 12.5px var(--mono); background: var(--panel); padding: 1px 6px; border-radius: 4px; }
   .formatted { color: var(--err); font-size: 12px; }
   .count { font-variant-numeric: tabular-nums; font-size: 12px; }
-  .result { border-top: 1px solid var(--line); padding: 8px 10px 10px; }
+  .result { border-top: 1px solid var(--line); border-radius: 0 0 9px 9px; padding: 8px 10px 10px; background: var(--result); }
   /* a result older than what it reads: dimmed under its line, which says why */
   .result.dated > :not(.meta) { opacity: 0.55; transition: opacity 0.15s; }
   .result.dated:hover > :not(.meta), .result.dated:focus-within > :not(.meta) { opacity: 0.85; }
