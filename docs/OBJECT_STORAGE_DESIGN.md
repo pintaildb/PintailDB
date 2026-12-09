@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -247,7 +247,7 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
-`s3_url_scheme_aliases`, object versions, SSE-C (done in phase 401), credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
+`s3_url_scheme_aliases` (done in phase 414), object versions, SSE-C (done in phase 401), credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
@@ -713,8 +713,33 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
     display and refusals, reads, a PUT, a multipart upload, a glob and an overwrite with the key on exactly the
     object requests, the log, the checks with no request sent, and the URL's key over none, over a secret's, and
     cleared.
-- Left: credential refresh, which would rebuild these headers with a refreshed key, is not ported (`REFRESH` is
-  refused); a secret's key is not tried against a real S3 or MinIO.
+- Left: credential refresh, which would rebuild these headers with a refreshed key, is not ported for the S3 secrets
+  that take a key (`REFRESH` is refused; phase 375 refreshes `credential_chain` secrets, which take none, and a URL's
+  key is read again with the refreshed secret); a secret's key is not tried against a real S3 or MinIO.
+
+**Done, phase 414:** `s3_url_scheme_aliases`, schemes served as plain S3 (`S3UrlScheme`'s aliases).
+- The setting is a `VARCHAR[]` of the database, `[]` by default. A SET is checked as C++'s `NormalizeAliases` does:
+  each scheme lower case, trimmed and once; not NULL; a bare scheme (`oss`, not `oss://`); and not one another file
+  system serves (S3's own, C++'s `EXTENSION_FILE_PREFIXES`, `file` and `abfs`). `SET SESSION` and `RESET SESSION`
+  are refused ("can only be set globally"). Extension options' `on_set` now get the scope, and RESET calls it, as
+  C++'s `set_function`.
+- `FileSystem::apply_settings` gives a file system the settings a statement starts with, before it routes a path;
+  `S3FileSystem` keeps the prefixes of the aliases (`GetAliasPrefixes`, which filters a value that is not normalised)
+  and takes those paths in `can_handle`, as C++'s `CanHandleFile` reads `DBConfig`. Built-in schemes and local paths
+  are decided without the lock. Each database has its own.
+- An aliased URL is S3 (`MatchRoutedUrl`): its secret is the one scoped to it (an S3 secret's default scope has no
+  alias), it never takes AWS's automatic endpoint, and no endpoint is C++'s error, which a URL parameter cannot clear.
+  Globs keep the alias in what they find.
+- The errors of a missing R2 endpoint, an alias's endpoint and GCS Requester Pays now end with the URL-parameter hint,
+  as in C++.
+- Tests:
+  - `scheme_aliases_are_checked_matched_and_need_an_endpoint` in `auth.rs` covers normalising, the refusals, the
+    filter, matching and the endpoint rule.
+  - `url_scheme_aliases_are_served_as_s3` in `crates/pintail/tests/s3.rs` covers SQL: no routing before the setting,
+    reads, a glob and a write signed with the alias's secret, the default scope, `which_secret`, every refusal, the
+    scope, another connection and another database, the endpoint errors, and RESET and `[]`.
+- Left: an S3 secret for an alias needs `SCOPE`, as in C++; scopes compare case-sensitively, so `OSS://` routes but
+  does not find a secret scoped `oss://` (as in C++). `SET LOCAL` is refused for every setting here.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

@@ -21,8 +21,7 @@
 //!
 //! Requests go through `http_proxy` (the setting, or a secret's) where one is set.
 //!
-//! Differences from C++, for now: no object versions, no HTTP logging; the client is this crate's own
-//! (`client.rs`), not curl or httplib.
+//! Differences from C++, for now: the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
 mod log;
@@ -197,6 +196,13 @@ pub const SETTINGS: &[Setting] = &[
         "VARCHAR",
         None,
         "GCS billing project for Requester Pays",
+    ),
+    setting(
+        "s3_url_scheme_aliases",
+        "VARCHAR[]",
+        None,
+        "Additional URL schemes routed to the S3-compatible filesystem (e.g. ['oss', 'cos']). Can only be set \
+         globally; secrets for aliased schemes need an explicit SCOPE.",
     ),
     setting(
         "s3_uploader_max_filesize",

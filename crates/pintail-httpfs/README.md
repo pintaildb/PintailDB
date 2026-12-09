@@ -90,8 +90,9 @@ Settings (`SETTINGS` in `src/lib.rs`, in the C++ registration order):
 
 ## Key types and APIs
 
-- `HttpFileSystem` and `S3FileSystem`: unit structs implementing `pintail_common::file_system::FileSystem`. They
-  read the statement's settings, secrets and caches through the `FileOpener` passed to each call.
+- `HttpFileSystem` and `S3FileSystem`: implementations of `pintail_common::file_system::FileSystem`. They read the
+  statement's settings, secrets and caches through the `FileOpener` passed to each call; `S3FileSystem` also keeps
+  the `s3_url_scheme_aliases` prefixes that `apply_settings` gives it, which `can_handle` routes by.
 - `client::HttpParams`: timeout, retries, keep-alive, certificate checks, `ca_cert_file`, extra headers, and the
   database's `RemoteStats` counters (`Stats`). `HttpFileSystem::params_for(path, opener, types)` builds it from the
   settings and the best secret of `types`.

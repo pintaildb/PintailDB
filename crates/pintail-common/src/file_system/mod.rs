@@ -162,8 +162,7 @@ pub struct SecretValues {
 
 /// Refreshes the best secrets of `types` for `path` that can be (a `credential_chain` secret with `refresh_info`) and
 /// gives the best secret for the path then, of the first of `types` that has one; `None` if none was refreshed.
-pub type SecretRefresher =
-    std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
+pub type SecretRefresher = std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
 
 /// An opener with no client: every setting at its default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -211,6 +210,11 @@ pub trait FileSystem: Send + Sync {
     /// `CanHandleFile`: whether `path` is one of this file system's. The local one takes what no other does, and
     /// says no to every path here.
     fn can_handle(&self, path: &str) -> bool;
+
+    /// What the file system keeps of the database's settings that [`FileSystem::can_handle`] depends on, as C++'s
+    /// `CanHandleFile` reads them from `DBConfig` (`s3_url_scheme_aliases`): given the settings a statement starts
+    /// with, before it routes a path. Nothing by default.
+    fn apply_settings(&self, _opener: &dyn FileOpener) {}
 
     /// `OpenFile`.
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>>;

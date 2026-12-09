@@ -17,7 +17,10 @@
 //! With `s3_enable_deprecated_url_parameters` (off by default, as in C++), a URL's query holds parameters that
 //! override the secret and settings (`?s3_region=...`) or choose a version, and a glob passes it on to what it finds.
 //!
-//! Differences from C++, for now: no `s3_url_scheme_aliases`; credential refresh only for secrets that can refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
+//! Schemes in `s3_url_scheme_aliases` (`oss://`, ...) are served as plain S3, which [`S3FileSystem`] learns from
+//! [`FileSystem::apply_settings`].
+//!
+//! Differences from C++, for now: credential refresh only for secrets that can refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
 //! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
@@ -675,7 +678,11 @@ fn segments_match(key: &[&str], pattern: &[&str]) -> bool {
 
 /// `S3FileSystem`.
 #[derive(Debug, Default)]
-pub struct S3FileSystem;
+pub struct S3FileSystem {
+    /// `S3UrlScheme::GetAliasPrefixes` of the database's `s3_url_scheme_aliases` (`oss://`, ...), the schemes it
+    /// serves besides its own
+    alias_prefixes: parking_lot::RwLock<Vec<String>>,
+}
 
 /// What a listing says of an object, in the opener's metadata cache, so that opening it sends no HEAD. C++ hands it
 /// to the handle the glob's caller opens (`ExtendedOpenFileInfo`, which skips the HEAD when it has the size, ETag and
@@ -708,9 +715,23 @@ impl FileSystem for S3FileSystem {
         "S3FileSystem"
     }
 
-    /// `S3FileSystem::CanHandleFile`.
+    /// `S3FileSystem::CanHandleFile`: the built-in schemes, and the aliases.
     fn can_handle(&self, path: &str) -> bool {
-        auth::match_scheme(path).is_some()
+        // every path the file systems are asked about comes here: local ones and built-in schemes take no lock
+        if auth::match_scheme(path).is_some() {
+            return true;
+        }
+        if !path.contains("://") {
+            return false;
+        }
+        auth::match_scheme_with_aliases(path, &self.alias_prefixes.read()).is_some()
+    }
+
+    fn apply_settings(&self, opener: &dyn FileOpener) {
+        let prefixes = auth::alias_prefixes(opener.setting("s3_url_scheme_aliases").as_ref());
+        if *self.alias_prefixes.read() != prefixes {
+            *self.alias_prefixes.write() = prefixes;
+        }
     }
 
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>> {
