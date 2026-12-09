@@ -647,3 +647,8 @@ macro	json_group_array		x	NULL
 macro	json_group_object		n;v	NULL		
 macro	json_group_structure		x	NULL		
 macro	json		x	NULL		
+table	sql_auto_complete		sql;max_suggestion_count;max_file_suggestion_count;max_exact_suggestion_count	VARCHAR;UBIGINT;UBIGINT;UBIGINT		
+table	check_peg_parser		sql	VARCHAR		
+table	sql_tokenize		sql	VARCHAR		
+scalar	pintaildb_format_sql	VARCHAR	sql	VARCHAR	false	CONSISTENT
+scalar	pintaildb_format_sql	VARCHAR	sql;config	VARCHAR;MAP(VARCHAR, VARCHAR)	false	CONSISTENT
