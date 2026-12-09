@@ -103,7 +103,6 @@ jobs:
           esac
           python third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
           cp README.md CHANGELOG.md LICENSE "$name/"
-          mkdir -p "$name/third_party/cpp-baseline" && cp third_party/cpp-baseline/LICENSE "$name/third_party/cpp-baseline/"
           mkdir -p "$name/licenses"
           cp crates/pintail-tpch/LICENSE "$name/licenses/TPC-H-EULA"
           cp crates/pintail-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
