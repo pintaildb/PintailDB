@@ -2197,6 +2197,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-fts"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "pintail-parser",
+]
+
+[[package]]
 name = "pintail-httpfs"
 version = "1.0.0"
 dependencies = [
@@ -2235,6 +2244,7 @@ dependencies = [
  "pintail-core",
  "pintail-encodings",
  "pintail-excel",
+ "pintail-fts",
  "pintail-httpfs",
  "pintail-inet",
  "pintail-parser",
