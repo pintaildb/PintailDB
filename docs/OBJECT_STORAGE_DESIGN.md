@@ -1,6 +1,6 @@
 # Object storage: design (pintail-server phase 4, "Level 2")
 
-Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371. `PINTAIL_SERVER_DESIGN.md` §9 points here.
+Status: designed in phase 268; 4a done in phase 269, 4b in phase 273, 4c in phase 281, 4d in phase 291, 4e in phase 309, 4f in phase 312, 4g in phase 319; the MinIO acceptance run passed in phase 329 (§6); `read_text`/`read_blob` remote in phase 331; remote block prefetch in phase 334; S3 bulk delete and concurrent parts in phase 337; `storage_block_prefetch` in phase 345; the HTTP metadata cache in phase 346; S3's retryable answers in phase 355; the ETag check between reads in phase 356; `force_download` and `force_download_threshold` in phase 365; certificate verification in phase 370; `extra_http_headers` in phase 371; HTTP proxies in phase 391; SSE-C in phase 401; `s3_url_scheme_aliases` in phase 414; the glob's listing strategy in phase 435. `PINTAIL_SERVER_DESIGN.md` §9 points here.
 
 ## 1. Goal
 
@@ -224,7 +224,7 @@ the retries and the disabled file system. Left for later: no metadata cache, so 
 file (C++'s `http_metadata_cache`) (done in phase 346), and no ETag check between reads (done in phase 356); `force_download` (done in phase
 365) and `enable_server_cert_verification` exist but do nothing (certificates are always verified) (done in
 phase 370); no extra headers
-(`http_headers` secrets) (done in phase 371), proxy settings or HTTP logging; `current_setting('http_timeout')` before any of the above
+(`http_headers` secrets) (done in phase 371), proxy settings (done in phase 391) or HTTP logging (done in phase 392); `current_setting('http_timeout')` before any of the above
 does not autoload. The C++ comparison on the same files waits for a C++ build with httpfs: the local build has
 none and installs none.
 
@@ -246,9 +246,9 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 `secret`, which looks the path up in the connection's secret manager. `crates/pintail/tests/s3.rs` reads Parquet and
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
-later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well),
-`s3_url_scheme_aliases`, object versions, SSE-C, credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
-proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
+later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
+`s3_url_scheme_aliases` (done in phase 414), object versions, SSE-C (done in phase 401), credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
+proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time) (done in phase 435);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
 in 4xx answers are not retried (5xx and 429 are, by the client) (done in phase 355).
@@ -278,7 +278,7 @@ the size setting. The test server's S3 takes PUT, the multipart calls and DELETE
 its signature and S3's 5 MiB minimum part, and `writes_s3_files_by_upload` checks a one-PUT file, a multipart one, a
 partitioned write with and without OVERWRITE, a refused part and a failing query (no upload left, no object), and the
 uploader's limits. Left: parts go up one at a time from the writing thread (C++ sends them concurrently); OVERWRITE
-deletes one object at a time (not `POST ?delete`) (both done in phase 337); SSE-C; not yet run against MinIO or AWS.
+deletes one object at a time (not `POST ?delete`) (both done in phase 337); SSE-C (done in phase 401); not yet run against MinIO or AWS.
 
 **Done, 4f (phase 312):** `ATTACH` of an `s3://` or `http(s)://` database file. A remote ATTACH with no mode given is
 READ_ONLY, as C++'s `DatabaseManager::AttachDatabase` makes it; an explicit READ_WRITE gets httpfs's "Cannot open an
@@ -431,8 +431,8 @@ longer sends a HEAD each time.
   - `reads_check_the_etag_the_open_saw` in `pintail-httpfs` covers both errors, a new open, and the setting.
   - `a_file_that_changed_since_it_was_opened_is_an_error` in `crates/pintail/tests/s3.rs` changes an object under
     a stale cache entry and checks the error, the recovery, and the setting.
-- Left: object versions (`s3_version_id_pinning`, GCS generations); a full download's cached copy is not checked
-  against the ETag (`ValidateCachedFile`), as it is the handle's own.
+- Left: object versions (`s3_version_id_pinning`, GCS generations) (done in phase 398); a full download's cached
+  copy is not checked against the ETag (`ValidateCachedFile`), as it is the handle's own.
 
 **Done, phase 365:** whole-file downloads, as C++'s `FullDownload`.
 - `force_download`: an HTTP or S3 open sends no HEAD. It downloads the whole file with one GET and reads from memory
@@ -595,6 +595,175 @@ crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs an
     and was not run.
   - The C++ extension compared against is the one 2.0.1 installs (bf93a0af8f), not the commit
     `cpp-baseline/.github/config/extensions/azure.cmake` pins.
+
+**Done, phase 391:** HTTP proxies, as C++'s curl client uses them.
+- The database's `http_proxy`, `http_proxy_username` and `http_proxy_password` reach the file systems
+  (`HTTPParams::Initialize`). `http_proxy` starts as the `HTTP_PROXY` environment variable
+  (`HTTPProxySetting::ResetGlobal`).
+- The best secret for a URL overrides them (`ReadSecrets`): an `http` secret for `http(s)://`, an S3 one for S3. A
+  non-empty `HTTP_PROXY` replaces the proxy; `HTTP_PROXY_USERNAME` and `HTTP_PROXY_PASSWORD` replace the
+  credentials where the secret has them.
+- `[http://]host[:port]` is parsed as `ParseHTTPProxyHost` parses it, port 80 by default, with C++'s two errors.
+- Plain HTTP requests go to the proxy in absolute form. HTTPS goes through a `CONNECT` tunnel, with TLS inside it.
+  With a user name, requests (or the `CONNECT`) carry `Proxy-Authorization: Basic`. A tunnel the proxy refuses is
+  `CONNECT tunnel failed, response N`.
+- Idle connections are kept apart by proxy and credentials, as `HTTPTransportConfig` compares them.
+- `TestProxy` in the test server is such a proxy: it passes requests on, opens tunnels, can require credentials
+  (407), and keeps each connection's first request. The test server takes absolute-form targets.
+- Tests:
+  - `proxies_parse_as_cpp_parses_them` in `client.rs` covers the parsing, its errors and the Basic credentials.
+  - `requests_go_through_the_http_proxy` in `crates/pintail/tests/httpfs.rs` covers SQL: plain HTTP in absolute
+    form, a 407 then the settings' credentials, HTTPS through `CONNECT`, a secret's proxy and credentials, none
+    after it is dropped, and the parse error.
+  - `s3_requests_go_through_a_secret_s_proxy` covers an S3 secret's proxy.
+- Left: no HTTPS proxy (`https://` in `http_proxy`), as C++ has none either; no `NO_PROXY`.
+
+**Done, phase 392:** HTTP logging (`HTTPUtil::LogRequest`).
+- With `CALL enable_logging('HTTP')`, every attempt of a request is logged as an `HTTP` entry at `DEBUG`, in the
+  message `HTTPLogType::ConstructLogMessage` writes, so `pintaildb_logs_parsed('HTTP')` reads it.
+  - The request part has its type, URL, headers (the client's `User-Agent` first), start time, duration in ms and µs,
+    and body length (NULL for none).
+  - The response part has the status by its enum name (`OK_200`, or the number for one without a name), the reason
+    and the headers. A request that got no answer has the status `INVALID` and the error as its reason.
+- `redact_http_logs` (on by default) redacts as C++ does:
+  - header values outside C++'s allow lists of request and response headers;
+  - the URL's user info, and its query string or fragment.
+  - `x-amz-server-side-encryption-customer-key` is redacted even when it is off, as `HTTPFSUtil::LogRequest` does.
+- How it reaches the client: `pintail-httpfs` cannot name the log manager, so `FileOpener::http_logger` gives it a
+  `pintail_common::file_system::HttpLogger`. `pintail_core::logging::HttpLog` implements it with the connection's
+  `LogTarget`, and `HttpParams.logger` carries it.
+- Tests:
+  - `crates/pintail-httpfs/src/log.rs` covers the URL redaction, the status names and the header redaction.
+  - `requests_are_logged_with_their_headers_redacted` in `crates/pintail/tests/httpfs.rs` covers SQL: timings, a
+    HEAD and the statuses, the redacted and plain values of a header, the URL, and `INVALID` once per attempt.
+- Left: a redirect is one attempt, logged with the URL first asked for, as curl follows it inside one request.
+
+**Done, phase 393:** a remote CSV file is asked for once when its query is bound.
+- The binder sizes a file to decide whether to sniff it a buffer at a time (`streamed_size`). For a remote file that
+  was an `is_file` (an open) and then the open of the read, so a missing or unreachable file was asked for twice,
+  each time with all its retries. C++ opens it once.
+- `try_plain_file_size` now opens a remote file once for its size and returns the open's error, which is the error
+  the read would fail with. Local files are unchanged, and the scan's own callers keep `streamed_size`.
+- `a_csv_file_is_asked_for_once` in `crates/pintail/tests/httpfs.rs` counts one HEAD for a missing file and one
+  for a file that is there. The HTTP logging test now expects exactly three attempts with `http_retries = 2`, as
+  C++'s `http_log_timing.test` does.
+
+**Done, phase 398:** object versions, as C++'s `HTTPObjectVersion` keeps them (`crates/pintail-httpfs/src/s3/version.rs`).
+- The metadata cache keeps the version a store served (`CachedMetadata.object_version`), so the database's cache
+  carries it across queries.
+- S3 answers with `x-amz-version-id`. With `s3_version_id_pinning` (a new setting, off by default), a handle keeps
+  the version its open saw, or the cache had, and its reads and downloads ask for it with `versionId`, signed.
+  Those reads send no `If-Match`, and still check the ETag they get.
+- GCS answers with `x-goog-generation` (a positive decimal; two that differ are an error). It is kept always, and
+  reads check it in place of the ETag (`GCS generation on reading file ... was initially N and now it returned M`),
+  which drops the database cache's entry.
+  - With a bearer token, reads also send `x-goog-if-generation-match`, and a 412 is C++'s `Object version ...
+    changed after it was opened` error.
+  - HMAC-signed requests don't send it, as GCS refuses it on them.
+- A GCS handle's version tag (for the caches of file contents) is `gcs-generation:N`.
+- The test server keeps every version of a file: answers carry `x-amz-version-id: vN` and `x-goog-generation: N`,
+  a read can ask for `versionId=vN`, and `x-goog-if-generation-match` is checked.
+- Tests:
+  - `version.rs` covers parsing, the provider rules and the version tag.
+  - `s3_version_id_pinning_reads_the_version_a_file_was_opened_at` and `gcs_reads_check_the_generation_they_opened`
+    in `crates/pintail/tests/s3.rs` cover SQL.
+- Left: choosing a version in the URL (`?s3_version_id=`, `?gcs_generation=`), which is one of C++'s URL parameters
+  (`s3_enable_deprecated_url_parameters`), not taken here (done in phase 399). A cached copy of a whole file is not
+  checked against the version (`ValidateCachedFile`).
+
+**Done, phase 399:** S3 URL parameters, C++'s deprecated behaviour, off by default as there.
+- `s3_enable_deprecated_url_parameters` (BOOLEAN, NULL by default, set for the database) turns them on. Once set
+  to false it stays false: SET to anything else, or RESET, is refused, as `S3URLParametersOption::Set` refuses it.
+- With it on, and `s3_url_compatibility_mode` off, what follows a URL's `?` is not part of the key
+  (`S3Url::ReadQueryParams`, `ParseQueryParameters`):
+  - `s3_region`, `s3_access_key_id`, `s3_secret_access_key`, `s3_session_token`, `s3_endpoint`, `s3_url_style`,
+    `s3_use_ssl` and `s3_requester_pays` override the secret and the settings; for GCS so does `gcs_user_project`.
+  - `s3_version_id`, or `gcs_generation` for GCS, chooses the version that the HEAD and every GET ask for
+    (`versionId`, `generation`). A chosen GCS generation is checked in place of the ETag. Writing to a version, or
+    globbing with one, is refused with C++'s errors.
+  - Unknown, duplicate and malformed parameters get C++'s errors.
+  - `s3_sse_c_key` is recognised but refused, as SSE-C is not ported (taken since phase 401).
+- A glob matches what precedes the query, and passes the query on to the files it finds.
+- Errors show the URL without its parameters. While they are off, an error of a URL with a `?` adds C++'s hint
+  (`LegacyURLBehaviorHint`).
+- Tests:
+  - `auth.rs` and `url.rs` cover parsing, overrides and errors.
+  - `url_parameters_override_secrets_and_choose_versions` in `crates/pintail/tests/s3.rs` covers SQL: the hint,
+    a URL's key over a wrong secret, a chosen version, globs, the write and glob refusals, and the lock.
+- Left: SSE-C (`s3_sse_c_key`) (done in phase 401); `endpoint_from_url` does not exempt the request from
+  `allowed_paths` checks, as remote paths are not checked against them here.
+
+**Done, phase 401:** SSE-C, server-side encryption with a customer's key (`S3SSECustomerKey`).
+- An S3 secret takes `SSE_C_KEY`: canonical base64 of 256 bits, checked when the secret is made (C++'s error, which
+  does not repeat the key) and redacted in `pintaildb_secrets()`. AWS, R2 and GCS secrets do not take it, and there is
+  no setting, as in C++.
+- With URL parameters on, `?s3_sse_c_key=` overrides the secret's key, and an empty one clears it. A `+` decoded to a
+  space is put back; a malformed key gets C++'s error with the hint to percent-encode.
+- Before any request, C++'s checks in its order: not with `KMS_KEY_ID`, the S3 profile only (not GCS or R2, by
+  scheme or endpoint), an HTTPS endpoint, and both `KEY_ID` and `SECRET`.
+- `x-amz-server-side-encryption-customer-algorithm` (`AES256`), `-key` and `-key-md5` are sent and signed with the
+  requests of an object's contents (`uses_sse_customer_headers`): HEAD, GET, PUT, and a multipart upload's start,
+  parts and completion. A listing, a delete, a bulk delete and an abort send none.
+- The key header is redacted in the HTTP log even with `redact_http_logs = false` (phase 392), and parameters print
+  without it (`Debug`).
+- Tests:
+  - `sse_c_keys_are_checked_and_sent_with_object_requests` in `auth.rs` covers C++'s test keys and digests, the bad
+    keys, the URL parameter, the checks and the signed headers.
+  - `sse_c_keys_go_with_object_requests_only` in `crates/pintail/tests/s3.rs` covers SQL over TLS: the secret's
+    display and refusals, reads, a PUT, a multipart upload, a glob and an overwrite with the key on exactly the
+    object requests, the log, the checks with no request sent, and the URL's key over none, over a secret's, and
+    cleared.
+- Left: credential refresh, which would rebuild these headers with a refreshed key, is not ported for the S3 secrets
+  that take a key (`REFRESH` is refused; phase 375 refreshes `credential_chain` secrets, which take none, and a URL's
+  key is read again with the refreshed secret); a secret's key is not tried against a real S3 or MinIO.
+
+**Done, phase 414:** `s3_url_scheme_aliases`, schemes served as plain S3 (`S3UrlScheme`'s aliases).
+- The setting is a `VARCHAR[]` of the database, `[]` by default. A SET is checked as C++'s `NormalizeAliases` does:
+  each scheme lower case, trimmed and once; not NULL; a bare scheme (`oss`, not `oss://`); and not one another file
+  system serves (S3's own, C++'s `EXTENSION_FILE_PREFIXES`, `file` and `abfs`). `SET SESSION` and `RESET SESSION`
+  are refused ("can only be set globally"). Extension options' `on_set` now get the scope, and RESET calls it, as
+  C++'s `set_function`.
+- `FileSystem::apply_settings` gives a file system the settings a statement starts with, before it routes a path;
+  `S3FileSystem` keeps the prefixes of the aliases (`GetAliasPrefixes`, which filters a value that is not normalised)
+  and takes those paths in `can_handle`, as C++'s `CanHandleFile` reads `DBConfig`. Built-in schemes and local paths
+  are decided without the lock. Each database has its own.
+- An aliased URL is S3 (`MatchRoutedUrl`): its secret is the one scoped to it (an S3 secret's default scope has no
+  alias), it never takes AWS's automatic endpoint, and no endpoint is C++'s error, which a URL parameter cannot clear.
+  Globs keep the alias in what they find.
+- The errors of a missing R2 endpoint, an alias's endpoint and GCS Requester Pays now end with the URL-parameter hint,
+  as in C++.
+- Tests:
+  - `scheme_aliases_are_checked_matched_and_need_an_endpoint` in `auth.rs` covers normalising, the refusals, the
+    filter, matching and the endpoint rule.
+  - `url_scheme_aliases_are_served_as_s3` in `crates/pintail/tests/s3.rs` covers SQL: no routing before the setting,
+    reads, a glob and a write signed with the alias's secret, the default scope, `which_secret`, every refusal, the
+    scope, another connection and another database, the endpoint errors, and RESET and `[]`.
+- Left: an S3 secret for an alias needs `SCOPE`, as in C++; scopes compare case-sensitively, so `OSS://` routes but
+  does not find a secret scoped `oss://` (as in C++). `SET LOCAL` is refused for every setting here.
+
+**Done, phase 435:** the glob's listing strategy (`S3GlobResult` of `s3_list.cpp`), in `s3/glob.rs`.
+- A glob starts with a flat listing under the part before its first wildcard. If that page has a next one and its
+  keys are dense in their directories (`ContainsDenseDirectories`: under a hundredth as many directories as keys, or
+  few enough that the listings at once pay), it is listed again by directory (`delimiter=/`). Then only the
+  directories the pattern may match are listed (`Match` in prefix mode), and a page's objects and directories are
+  merged by key, so what it finds stays in key order.
+- Directories are listed several at once, on threads of their own: a window of at most `async_threads + 1` and
+  `s3_list_concurrency` (256, at least 1). It halves when S3 throttled any listing of a wave (429 or 503, counted by
+  the HTTP client's retries) and grows by one when it did not. A directory that ran out of retries while throttled
+  is listed once more, alone, before its error is the glob's.
+- `s3_allow_recursive_globbing = false` keeps a glob flat. `async_threads` reaches the file systems' opener.
+- Matching is C++'s: segments split without empty ones, and `**` matches no segment only before another (`a/**`
+  no longer matches the file `a`).
+- Tests:
+  - `keys_match_as_cpp_matches_them` in `glob.rs` covers both modes of `Match`.
+  - `globs_list_by_directory_when_directories_are_dense` in `crates/pintail/tests/s3.rs` covers SQL against the test
+    server, which now answers `delimiter=/` with common prefixes: the listing by directory, a directory the pattern
+    cannot match left alone, listings at once, the same files flat with `s3_list_concurrency = 4` and with
+    `s3_allow_recursive_globbing = false`, the setting's refusals, and a throttled directory listed once more, or
+    failing the glob.
+- Left: C++'s warning when S3 throttles the window down, and its region warning of a glob (no log of the context
+  here, only the HTTP log); C++ gives the files a glob found the region S3 redirected it to (`s3_region`), which
+  opening each one learns again here; C++ expands a glob lazily, a page at a time, where this lists it whole.
 
 4a and 4b touch files under `execution/`, `planner/` and `storage/` in many places: they go in while no other
 session holds those files, and other sessions merge main after each. The crate split of `CLAUDE.md` §1 is not

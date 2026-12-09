@@ -938,15 +938,34 @@ packed!(u8, u16, u32, u64, u128);
 
 /// `StringCompress`: the bytes from the most significant byte down, the length in the lowest.
 fn compress_string<R: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    executor::unary_str::<R>(args.column(0), result, args.len(), |bytes| {
-        // the bytes copied in at once, the length in the last of the type's bytes, read big-endian (`BSwap`)
-        let mut packed = [0u8; 16];
-        let length = bytes.len().min(R::SIZE - 1);
-        packed[..length].copy_from_slice(&bytes[..length]);
-        packed[R::SIZE - 1] = bytes.len() as u8;
-        R::from_u128(u128::from_be_bytes(packed) >> (8 * (16 - R::SIZE)))
-    });
+    executor::unary_short_str::<R>(
+        args.column(0),
+        result,
+        args.len(),
+        |low, high, length| {
+            // an inlined string's bytes as they are, zero past its length, so that the byte the length goes in is
+            // zero too: two copies of fixed size rather than one of the string's
+            let mut packed = [0u8; 16];
+            packed[..8].copy_from_slice(&low.to_le_bytes());
+            packed[8..12].copy_from_slice(&high.to_le_bytes());
+            if length > R::SIZE - 1 {
+                return pack_string(&packed[..length]);
+            }
+            packed[R::SIZE - 1] = length as u8;
+            R::from_u128(u128::from_be_bytes(packed) >> (8 * (16 - R::SIZE)))
+        },
+        pack_string::<R>,
+    );
     Ok(())
+}
+
+/// `StringCompress` of one string: its bytes, the length in the last of the type's bytes, read big-endian (`BSwap`).
+fn pack_string<R: Packed>(bytes: &[u8]) -> R {
+    let mut packed = [0u8; 16];
+    let length = bytes.len().min(R::SIZE - 1);
+    packed[..length].copy_from_slice(&bytes[..length]);
+    packed[R::SIZE - 1] = bytes.len() as u8;
+    R::from_u128(u128::from_be_bytes(packed) >> (8 * (16 - R::SIZE)))
 }
 
 /// `MiniStringCompress`: the length plus the byte of a string of at most one.
@@ -1220,7 +1239,10 @@ mod tests {
             .collect();
         let mut packed = Vector::new(ty, count);
         compress_string::<R>(&DataChunk::from_columns(vec![input], count), &mut packed).unwrap();
-        let values = packed.data::<R>();
+        // a dictionary when the input is one (the selection above), and flat values to read here
+        let mut flat = packed.clone();
+        flat.flatten(count);
+        let values = flat.data::<R>();
         for (a, b) in (0..count).zip(1..count) {
             if let (Some(left), Some(right)) = (expected[a], expected[b]) {
                 assert_eq!(

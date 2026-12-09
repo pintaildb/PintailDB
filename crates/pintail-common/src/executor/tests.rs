@@ -251,3 +251,125 @@ fn unary_pure_of_small_and_large_dictionaries() {
         assert_eq!(read_ints(&result, rows), expected, "{entries} entries");
     }
 }
+
+/// `unary_short_str` gives what `unary_str` gives: the inlined strings from their words and length, the others from
+/// their bytes, NULLs as NULLs, and a dictionary's entries once each.
+#[test]
+fn short_strings_from_their_words_match_their_bytes() {
+    let strings: Vec<Option<&[u8]>> = vec![
+        Some(b""),
+        Some(b"a"),
+        Some(b"Brand#45"),
+        Some(b"twelve bytes"),
+        None,
+        Some(b"thirteen byte"),
+        Some(b"a string longer than any inlined one"),
+    ];
+    let mut input = Vector::new(LogicalType::VARCHAR, strings.len());
+    for (i, string) in strings.iter().enumerate() {
+        match string {
+            Some(bytes) => input.set_str(i, bytes),
+            None => input.set_null(i, true),
+        }
+    }
+    // a value that depends on every byte and the length, the same from either side
+    let of_bytes = |bytes: &[u8]| -> u64 {
+        bytes.iter().fold(bytes.len() as u64, |h, &b| {
+            h.wrapping_mul(31).wrapping_add(u64::from(b))
+        })
+    };
+    let of_words = |low: u64, high: u32, length: usize| -> u64 {
+        let mut bytes = [0u8; 12];
+        bytes[..8].copy_from_slice(&low.to_le_bytes());
+        bytes[8..].copy_from_slice(&high.to_le_bytes());
+        assert!(bytes[length..].iter().all(|&b| b == 0), "zero past the length");
+        of_bytes(&bytes[..length])
+    };
+    let count = strings.len();
+    let (mut want, mut got) = (
+        Vector::new(LogicalType::UBIGINT, count),
+        Vector::new(LogicalType::UBIGINT, count),
+    );
+    unary_str::<u64>(&input, &mut want, count, of_bytes);
+    unary_short_str::<u64>(&input, &mut got, count, of_words, of_bytes);
+    for (row, string) in strings.iter().enumerate() {
+        assert_eq!(got.is_valid(row), string.is_some(), "row {row}");
+        if string.is_some() {
+            assert_eq!(got.data::<u64>()[row], want.data::<u64>()[row], "row {row}");
+        }
+    }
+
+    // a dictionary of the strings, each entry read many times
+    let rows = 64;
+    let mut dictionary = input.clone();
+    let indices: Vec<u32> = (0..rows).map(|row| (row * 5 % count) as u32).collect();
+    dictionary.slice(&SelectionVector::from_vec(indices.clone()), rows);
+    let mut got = Vector::new(LogicalType::UBIGINT, rows);
+    unary_short_str::<u64>(&dictionary, &mut got, rows, of_words, of_bytes);
+    for (row, &index) in indices.iter().enumerate() {
+        let index = index as usize;
+        assert_eq!(got.is_valid(row), strings[index].is_some(), "row {row}");
+        if strings[index].is_some() {
+            assert_eq!(got.get_value(row), want.get_value(index), "row {row}");
+        }
+    }
+}
+
+#[test]
+fn strings_equal_to_a_constant_as_their_bytes_are() {
+    let strings: Vec<Option<&[u8]>> = vec![
+        Some(b""),
+        Some(b"1"),
+        Some(b"1-URGENT"),
+        Some(b"1-URGENTX"),
+        Some(b"2-HIGH"),
+        None,
+        Some(b"twelve bytes"),
+        Some(b"twelve byte!"),
+        Some(b"thirteen byte"),
+        Some(b"thirteen bytf"),
+        Some(b"a string longer than any inlined one"),
+        Some(b"a string longer than any inlined two"),
+    ];
+    let count = strings.len();
+    let mut input = Vector::new(LogicalType::VARCHAR, count);
+    for (i, string) in strings.iter().enumerate() {
+        match string {
+            Some(bytes) => input.set_str(i, bytes),
+            None => input.set_null(i, true),
+        }
+    }
+    let constants: [&[u8]; 6] = [
+        b"",
+        b"1-URGENT",
+        b"twelve bytes",
+        b"thirteen byte",
+        b"a string longer than any inlined one",
+        b"absent and longer than twelve",
+    ];
+    for constant in constants {
+        for equal in [true, false] {
+            let mut got = Vector::new(LogicalType::BOOLEAN, count);
+            equals_str(&input, constant, &mut got, count, equal);
+            for (row, string) in strings.iter().enumerate() {
+                assert_eq!(got.is_valid(row), string.is_some(), "row {row}");
+                if let Some(bytes) = string {
+                    assert_eq!(
+                        got.data::<bool>()[row],
+                        (*bytes == constant) == equal,
+                        "row {row} {constant:?}"
+                    );
+                }
+            }
+        }
+    }
+    // through a selection: the rows backwards
+    let mut reversed = input.clone();
+    reversed.slice(&SelectionVector::from_vec((0..count as u32).rev().collect()), count);
+    let mut got = Vector::new(LogicalType::BOOLEAN, count);
+    equals_str(&reversed, b"1-URGENT", &mut got, count, true);
+    let hits: Vec<usize> = (0..count)
+        .filter(|&row| got.is_valid(row) && got.data::<bool>()[row])
+        .collect();
+    assert_eq!(hits, vec![count - 1 - 2]);
+}

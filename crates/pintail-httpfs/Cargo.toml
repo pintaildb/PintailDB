@@ -10,7 +10,7 @@ license.workspace = true
 pintail-common.workspace = true
 parking_lot.workspace = true
 bytes.workspace = true
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "io-util"] }
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

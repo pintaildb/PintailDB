@@ -115,6 +115,17 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
             None => Ok(()),
         }
     }
+    /// `GetData` of a source that makes several chunks at a time: the next of them go into `emit` as they are
+    /// made, rather than queued for [`Self::get_data`], so that each is done with before the next is read, and
+    /// the readers' vectors go back into their buffers (C++ scans a vector at a time). `Some(false)` once there
+    /// are no more; `None` where the source gives its chunks by `get_data` only.
+    fn push_data(
+        &self,
+        _state: &mut SourceState,
+        _emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Option<Result<bool>> {
+        None
+    }
 
     // Operator interface: one input chunk becomes one output chunk
     fn execute(&self, _input: DataChunk) -> Result<DataChunk> {
@@ -142,6 +153,17 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
 
     /// Whether the operator needs no more input, so that its pipeline can stop early.
     fn is_finished(&self) -> bool {
+        false
+    }
+
+    /// `PipelineSourceConsumption::MAY_STOP_EARLY`: whether it can stop wanting input before its source is done.
+    fn may_stop_early(&self) -> bool {
+        false
+    }
+
+    /// `CachingPhysicalOperator`: whether its pipeline holds back its small chunks of output and passes them on
+    /// together, so that the operators above it don't run on a few rows at a time.
+    fn caches_output(&self) -> bool {
         false
     }
 
@@ -927,6 +949,39 @@ fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
 }
 
 impl PhysicalTableScan {
+    /// The chunks of the next row group a filtered scan reads (of those before `rows`, that the zone maps and a
+    /// top N leave), into `emit`; `false` once no group is left.
+    fn next_filtered_group(
+        &self,
+        next_group: &mut usize,
+        starts: &[usize],
+        rows: usize,
+        groups: &[bool],
+        ids: &RowIds,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        let source = self.table.source().expect("a filtered scan reads a file");
+        let group_rows = self.table.row_group_size();
+        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
+        loop {
+            if *next_group >= source.group_count() {
+                return Ok(false);
+            }
+            let group = *next_group;
+            *next_group += 1;
+            let first_row = starts[group];
+            if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
+                continue;
+            }
+            if aligned && self.top_n_skips(group, rows) {
+                continue;
+            }
+            let group_rows = source.group_rows(group).min(rows - first_row);
+            self.scan_group_filtered(&*source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
+            return Ok(true);
+        }
+    }
+
     /// `TableScanState` with table filters, on a row group of a table in its file: the conjuncts of the
     /// filter one by one (those of one column first), each reading its columns only for the rows the ones
     /// before kept (`ColumnData::Select`), then the columns of the output for the rows left, in chunks.
@@ -1721,6 +1776,27 @@ impl PhysicalOperator for PhysicalTableScan {
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
         (!groups.is_empty()).then(|| (groups.iter().filter(|g| **g).count(), groups.len()))
     }
+    fn push_data(
+        &self,
+        state: &mut SourceState,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Option<Result<bool>> {
+        let TableScanState {
+            ids,
+            remaining,
+            groups,
+            filtered,
+            ..
+        } = state.downcast_mut().expect("table scan state");
+        let (next_group, starts, pending) = filtered.as_mut().filter(|_| self.index_rows.is_none())?;
+        // what `get_data` queued goes first
+        while let Some(chunk) = pending.pop_front() {
+            if let Err(error) = emit(chunk) {
+                return Some(Err(error));
+            }
+        }
+        Some(self.next_filtered_group(next_group, starts, *remaining, groups, ids, emit))
+    }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let TableScanState {
             ids,
@@ -1739,40 +1815,17 @@ impl PhysicalOperator for PhysicalTableScan {
             return self.next_index_chunk(rows, next_index_row);
         }
         if let Some((next_group, starts, pending)) = filtered {
-            let source = self.table.source().expect("a filtered scan reads a file");
-            let rows = *remaining;
-            let group_rows = self.table.row_group_size();
-            let aligned =
-                group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
             loop {
                 if let Some(chunk) = pending.pop_front() {
                     return Ok(Some(chunk));
                 }
-                if *next_group >= source.group_count() {
+                let more = self.next_filtered_group(next_group, starts, *remaining, groups, ids, &mut |chunk| {
+                    pending.push_back(chunk);
+                    Ok(())
+                })?;
+                if !more {
                     return Ok(None);
                 }
-                let group = *next_group;
-                *next_group += 1;
-                let first_row = starts[group];
-                if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
-                    continue;
-                }
-                if aligned && self.top_n_skips(group, rows) {
-                    continue;
-                }
-                let group_rows = source.group_rows(group).min(rows - first_row);
-                self.scan_group_filtered(
-                    &*source,
-                    group,
-                    first_row,
-                    group_rows,
-                    0..group_rows,
-                    ids,
-                    &mut |chunk| {
-                        pending.push_back(chunk);
-                        Ok(())
-                    },
-                )?;
             }
         }
         while *remaining > 0 {
@@ -2022,7 +2075,7 @@ impl Drop for LoggedFile {
 /// The file of a COPY TO, compressed or not.
 enum CopyWriter {
     Plain(std::io::BufWriter<LoggedFile>),
-    Gzip(Box<flate2::write::GzEncoder<std::io::BufWriter<LoggedFile>>>),
+    Gzip(Box<super::gzip_writer::GzipWriter<std::io::BufWriter<LoggedFile>>>),
     Zstd(Box<zstd::stream::Encoder<'static, std::io::BufWriter<LoggedFile>>>),
 }
 
@@ -2121,10 +2174,11 @@ impl PhysicalCopyToFile {
             logger: self.logger.clone(),
         });
         let mut opened = match self.compression {
-            super::file_system::Compression::Gzip => CopyWriter::Gzip(Box::new(flate2::write::GzEncoder::new(
-                file,
-                flate2::Compression::default(),
-            ))),
+            super::file_system::Compression::Gzip => {
+                CopyWriter::Gzip(Box::new(super::gzip_writer::GzipWriter::new(file).map_err(|e| {
+                    Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}"))
+                })?))
+            }
             super::file_system::Compression::Zstd => {
                 CopyWriter::Zstd(Box::new(zstd::stream::Encoder::new(file, 0).map_err(|e| {
                     Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {e}"))
@@ -2541,6 +2595,10 @@ pub struct PhysicalFilter {
 }
 
 impl PhysicalOperator for PhysicalFilter {
+    fn caches_output(&self) -> bool {
+        true
+    }
+
     fn external_input(&self) -> ExternalInput {
         ExternalInput::Pipelined
     }
@@ -4072,6 +4130,10 @@ pub struct PhysicalLimit {
 }
 
 impl PhysicalOperator for PhysicalLimit {
+    fn may_stop_early(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "LIMIT"
     }
@@ -5448,8 +5510,11 @@ impl PhysicalOperator for PhysicalAggregate {
             .expect("aggregate local state");
         // a state that never spilled waits for the others, to be put together by partition
         if self.partitioned_merge() && local.len() == 1 && !local[0].full {
-            // its groups go to their partitions here, on its thread
+            // its groups go to their partitions here, on its thread; its table gets no more of them, so its rows,
+            // entries and lists go now rather than wait, emptied, for the end of the query (the strings stay with the
+            // values in the partitions)
             self.flush_table(&mut local[0])?;
+            local[0].table = None;
             self.locals.lock().push(local.remove(0));
             return Ok(());
         }
@@ -5480,6 +5545,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 let mut state = std::mem::replace(&mut states[0], AggregateSinkState::new(types, &self.aggregates));
                 if state.table.is_some() {
                     self.flush_table(&mut state)?;
+                    state.table = None;
                 }
                 locals.push(state);
             }

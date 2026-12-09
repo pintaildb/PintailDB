@@ -12,6 +12,7 @@ pintail-parser.workspace = true
 pintail-tpch.workspace = true
 pintail-tpcds.workspace = true
 flate2.workspace = true
+miniz_oxide.workspace = true
 snap.workspace = true
 brotli.workspace = true
 lz4_flex.workspace = true

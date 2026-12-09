@@ -243,13 +243,23 @@ fn unpack(data: &[u8], count: usize, width: usize, what: &str) -> Result<Vec<u12
 
 /// [`unpack`] of values of at most 32 bits, as `u32`s.
 fn unpack_u32(data: &[u8], count: usize, width: usize, what: &str) -> Result<Vec<u32>> {
-    debug_assert!(width <= 32);
-    bytes(data, 0, packed_size(count, width), what)?;
     let mut values = Vec::with_capacity(count);
-    unpack_groups(data, count, width, |group| {
-        values.extend(group.iter().map(|&value| value as u32))
-    });
+    unpack_u32_into(data, 0, count, width, what, &mut values)?;
     Ok(values)
+}
+
+/// [`unpack_u32`] of the `count` values after the first `skip`, added to `out`.
+fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &str, out: &mut Vec<u32>) -> Result<()> {
+    debug_assert!(width <= 32);
+    bytes(data, 0, packed_size(skip + count, width), what)?;
+    out.reserve(count);
+    let mut position = 0;
+    unpack_groups(data, skip + count, width, |group| {
+        let from = skip.saturating_sub(position).min(group.len());
+        out.extend(group[from..].iter().map(|&value| value as u32));
+        position += group.len();
+    });
+    Ok(())
 }
 
 /// The most bits [`unpack_groups`] takes: a value and the bits before it in its first byte fit one `u64`.
@@ -2339,12 +2349,17 @@ impl DictFsstSegment {
                 let first_group = rows.start / ALGORITHM_GROUP_SIZE;
                 let skip = rows.start - first_group * ALGORITHM_GROUP_SIZE;
                 let data = &self.block[packed.start + first_group * (ALGORITHM_GROUP_SIZE * width / 8)..packed.end];
-                let unpacked = unpack_u32(data, skip + rows.len(), *width, "a DICT_FSST segment")?;
-                self.indices.extend_from_slice(&unpacked[skip..]);
+                unpack_u32_into(data, skip, rows.len(), *width, "a DICT_FSST segment", &mut self.indices)?;
             }
             None => self.indices.extend((rows.start as u32 + 1)..(rows.end as u32 + 1)),
         }
-        if self.indices.iter().any(|&index| index as usize >= self.ends.len()) {
+        // the largest, in a loop that vectorizes; none is checked where the bits of an index can't go past the
+        // dictionary
+        let in_range = match &self.packed_indices {
+            Some((_, width)) => *width < 32 && 1usize << width <= self.ends.len(),
+            None => false,
+        };
+        if !in_range && self.indices.iter().fold(0, |max, &index| max.max(index)) as usize >= self.ends.len() {
             return Err(corrupted(
                 "Corrupted DICT_FSST segment: dictionary index is out of range",
             ));

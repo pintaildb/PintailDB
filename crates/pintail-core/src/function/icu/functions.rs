@@ -144,10 +144,8 @@ pub(in crate::function) fn part_of(zone: &Zone, part: DatePart, instant: i64) ->
         DatePart::Epoch => Part::Double(instant as f64 / MICROS_PER_SEC as f64),
         // the year of the calendar is that of its era: 1 BC is year 1 of era 0
         DatePart::Era | DatePart::Year | DatePart::Decade | DatePart::Century | DatePart::Millennium => {
-            let local = instant
-                .checked_add(i64::from(offset) * MICROS_PER_SEC)
-                .ok_or_else(overflow)?;
-            let (year, _, _) = pintail_common::types::Date(local.div_euclid(MICROS_PER_DAY) as i32).to_ymd();
+            let (days, _) = local_day_time(instant, offset)?;
+            let (year, _, _) = pintail_common::types::Date(days).to_ymd();
             let year = i64::from(year);
             let (era, year) = if year > 0 { (1, year) } else { (0, 1 - year) };
             let signed = |v: i64| if era > 0 { v } else { -v };
@@ -160,16 +158,18 @@ pub(in crate::function) fn part_of(zone: &Zone, part: DatePart, instant: i64) ->
             })
         }
         _ => {
-            let local = instant
-                .checked_add(i64::from(offset) * MICROS_PER_SEC)
-                .ok_or_else(overflow)?;
-            date_part_of(
-                part,
-                local.div_euclid(MICROS_PER_DAY) as i32,
-                local.rem_euclid(MICROS_PER_DAY),
-            )?
+            let (days, time) = local_day_time(instant, offset)?;
+            date_part_of(part, days, time)?
         }
     }))
+}
+
+/// The local day and time of day of `instant` at `offset` seconds. ICU's calendar fields don't overflow
+/// at the ends of the timestamp range, where the local time can pass `i64`.
+fn local_day_time(instant: i64, offset: i32) -> Result<(i32, i64)> {
+    let local = i128::from(instant) + i128::from(offset) * i128::from(MICROS_PER_SEC);
+    let day = i32::try_from(local.div_euclid(i128::from(MICROS_PER_DAY))).map_err(|_| overflow())?;
+    Ok((day, local.rem_euclid(i128::from(MICROS_PER_DAY)) as i64))
 }
 
 /// The microseconds of an instant of TIMESTAMPTZ or TIMESTAMPTZ_NS.
@@ -299,6 +299,15 @@ pub fn truncate_instant(zone: &Zone, part: DatePart, instant: i64) -> Result<i64
             "Unable to get calendar time: timestamp out of range",
         )
     };
+    // ICU's years are years of an era: those parts count them from 1 BC down, and in the era itself
+    if matches!(
+        part,
+        DatePart::Era | DatePart::Decade | DatePart::Century | DatePart::Millennium
+    ) {
+        let mut cal = super::calendar::create("gregorian", std::sync::Arc::new(zone.clone()))
+            .ok_or_else(|| Error::new(ErrorKind::Internal, "no Gregorian calendar"))?;
+        return calendared::truncate(&mut cal, part, instant);
+    }
     let local = zone.local(instant).ok_or_else(out_of_range)?;
     let truncated = truncate(part, local).map_err(|e| {
         if e.kind == ErrorKind::Conversion {
@@ -785,25 +794,18 @@ fn make_instant(zone: &Zone, parts: [i64; 5], seconds: f64) -> Result<i64> {
     if let Some(cal) = Clock::named(zone, Clock::session_calendar()).calendar() {
         return calendared::make(cal, parts, seconds);
     }
-    let [year, month, day, hour, minute] = parts;
-    let out_of_range = || Error::new(ErrorKind::Conversion, "ICU date overflows timestamp range");
-    // a negative year counts from 1 BC
-    let year = year.checked_add(i64::from(year < 0)).ok_or_else(out_of_range)?;
-    let months = year
-        .checked_mul(12)
-        .and_then(|m| m.checked_add(month.checked_sub(1)?))
-        .ok_or_else(out_of_range)?;
+    let f = calendared::make_fields(parts, seconds)?;
+    let out_of_range = overflow;
+    // the lenient calendar: months past the year carry into the next
+    let months = i64::from(f.year) * 12 + i64::from(f.month);
     let year = i32::try_from(months.div_euclid(12)).map_err(|_| out_of_range())?;
     let first = Date::from_ymd(year, months.rem_euclid(12) as i32 + 1, 1).ok_or_else(out_of_range)?;
-    let whole = seconds.trunc();
-    let fraction = ((seconds - whole) * 1000.0 * 1000.0).round() as i64;
-    let local = i64::from(first.0)
-        .checked_add(day.checked_sub(1).ok_or_else(out_of_range)?)
-        .and_then(|days| days.checked_mul(MICROS_PER_DAY))
-        .and_then(|m| m.checked_add(hour.checked_mul(3_600 * MICROS_PER_SEC)?))
-        .and_then(|m| m.checked_add(minute.checked_mul(60 * MICROS_PER_SEC)?))
-        .and_then(|m| m.checked_add((whole as i64).checked_mul(MICROS_PER_SEC)?))
-        .and_then(|m| m.checked_add(fraction))
+    let local = (i64::from(first.0) + i64::from(f.day) - 1)
+        .checked_mul(MICROS_PER_DAY)
+        .and_then(|m| m.checked_add(i64::from(f.hour) * 3_600 * MICROS_PER_SEC))
+        .and_then(|m| m.checked_add(i64::from(f.minute) * 60 * MICROS_PER_SEC))
+        .and_then(|m| m.checked_add(i64::from(f.second) * MICROS_PER_SEC))
+        .and_then(|m| m.checked_add(i64::from(f.millis) * 1000 + f.micros))
         .ok_or_else(out_of_range)?;
     zone.instant(local).filter(|v| is_finite(*v)).ok_or_else(out_of_range)
 }
@@ -1302,7 +1304,20 @@ pub fn calendar_unary(zone: &Zone, name: &str, args: &DataChunk, result: &mut Ve
 /// `date_diff` (`truncate`) and `date_sub` of TIMESTAMPTZ in a calendar other than the Gregorian one
 /// (`ICUDateDiff` and `ICUCalendarSub`); `None` for the Gregorian calendar. An infinity gives NULL.
 pub fn calendar_difference(zone: &Zone, truncate: bool, args: &DataChunk, result: &mut Vector) -> Option<Result<()>> {
-    let mut cal = calendared::calendar_of(zone)?;
+    let cal = calendared::calendar_of(zone)?;
+    Some(difference_in(cal, truncate, args, result))
+}
+
+/// `date_sub` of TIMESTAMPTZ in the Gregorian calendar through its fields (`ICUCalendarSub`), for the parts where
+/// `fieldDifference` is not the difference of the local times: a month that ends before the day of the start
+/// counts forward but not backward.
+pub fn gregorian_difference(zone: &Zone, args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let cal = super::calendar::create("gregorian", std::sync::Arc::new(zone.clone()))
+        .ok_or_else(|| Error::new(ErrorKind::Internal, "no Gregorian calendar"))?;
+    difference_in(cal, false, args, result)
+}
+
+fn difference_in(mut cal: calendared::Cal, truncate: bool, args: &DataChunk, result: &mut Vector) -> Result<()> {
     let count = args.len();
     let columns = args.columns();
     let (parts, starts, ends) = (
@@ -1315,7 +1330,7 @@ pub fn calendar_difference(zone: &Zone, truncate: bool, args: &DataChunk, result
         .all(|c| c.vector_type() == VectorType::Constant);
     let rows = if constant { 1 } else { count };
     let (names, starts, ends) = (parts.to_unified(rows), starts.to_unified(rows), ends.to_unified(rows));
-    Some((|| {
+    {
         result.prepare_flat(rows.max(1));
         let mut last: Option<(Vec<u8>, DatePart)> = None;
         for row in 0..rows {
@@ -1348,7 +1363,7 @@ pub fn calendar_difference(zone: &Zone, truncate: bool, args: &DataChunk, result
             result.set_constant();
         }
         Ok(())
-    })())
+    }
 }
 
 /// `age` of TIMESTAMPTZ in a calendar other than the Gregorian one (`ICUCalendarAge`): of two instants, or of one

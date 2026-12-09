@@ -8,11 +8,54 @@
 
 use super::endpoint::Endpoint;
 use pintail_common::file_system::{FileOpener, SecretValues};
-use pintail_common::value::Value;
+use pintail_common::types::LogicalType;
+use pintail_common::value::{Value, ValueData};
 use pintail_common::{Error, ErrorKind, Result};
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, message)
+}
+
+/// `S3SSECustomerKey`: an SSE-C key, as sent (base64 of 256 bits), and the base64 MD5 of its bits.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SseCustomerKey {
+    key: String,
+    key_md5: String,
+}
+
+impl std::fmt::Debug for SseCustomerKey {
+    /// The key is not shown, so that no error or log made from these parameters gives it away.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SseCustomerKey")
+            .field("key_md5", &self.key_md5)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SseCustomerKey {
+    /// `S3SSECustomerKey::Create`: the key of `key`, which must be canonical base64 of 32 bytes. The error does not
+    /// repeat it.
+    pub fn create(key: &str) -> Result<Self> {
+        let error = || invalid("SSE_C_KEY must be a valid base64-encoded 256-bit key");
+        let decoded = crate::client::base64_decode(key).ok_or_else(error)?;
+        if decoded.len() != 32 || crate::client::base64(&decoded) != key {
+            return Err(error());
+        }
+        use md5::Digest as _;
+        Ok(Self {
+            key: key.to_string(),
+            key_md5: crate::client::base64(&md5::Md5::digest(&decoded)),
+        })
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn key_md5(&self) -> &str {
+        &self.key_md5
+    }
 }
 
 /// `S3ProviderType`.
@@ -40,10 +83,13 @@ pub const SECRET_TYPES: [&str; 4] = ["s3", "r2", "gcs", "aws"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub provider: Provider,
-    pub prefix: &'static str,
+    /// the scheme, lower case, as `s3://`
+    pub prefix: String,
+    /// `IsAlias`: the scheme is one of `s3_url_scheme_aliases`, served as plain S3
+    pub alias: bool,
 }
 
-/// `S3UrlScheme::TryMatch`.
+/// `S3UrlScheme::TryMatch`: the built-in schemes.
 pub fn match_scheme(url: &str) -> Option<Route> {
     let lower = url.get(..6).unwrap_or(url).to_ascii_lowercase();
     SCHEMES
@@ -51,8 +97,121 @@ pub fn match_scheme(url: &str) -> Option<Route> {
         .find(|(prefix, _)| lower.starts_with(prefix))
         .map(|(prefix, provider)| Route {
             provider: *provider,
-            prefix,
+            prefix: prefix.to_string(),
+            alias: false,
         })
+}
+
+/// `S3UrlScheme::TryMatch` with `alias_prefixes` (from [`alias_prefixes`]): the built-in schemes, then the aliases,
+/// which plain S3 serves.
+pub fn match_scheme_with_aliases(url: &str, alias_prefixes: &[String]) -> Option<Route> {
+    if let Some(route) = match_scheme(url) {
+        return Some(route);
+    }
+    let lower = url.to_ascii_lowercase();
+    alias_prefixes
+        .iter()
+        .find(|prefix| lower.starts_with(prefix.as_str()))
+        .map(|prefix| Route {
+            provider: Provider::S3,
+            prefix: prefix.clone(),
+            alias: true,
+        })
+}
+
+/// `S3UrlScheme::MatchRoutedUrl`: the route of a URL the S3 file system took, so a scheme that is not built in is an
+/// alias.
+fn match_routed_url(url: &str) -> Result<Route> {
+    if let Some(route) = match_scheme(url) {
+        return Ok(route);
+    }
+    let Some(scheme_end) = url.find("://") else {
+        let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "URL needs to start with {} (or a scheme listed in the 's3_url_scheme_aliases' setting)",
+                prefixes.join(", ")
+            ),
+        ));
+    };
+    Ok(Route {
+        provider: Provider::S3,
+        prefix: url[..scheme_end + 3].to_ascii_lowercase(),
+        alias: true,
+    })
+}
+
+/// `EXTENSION_FILE_PREFIXES` of the C++ baseline: the schemes another file system (or extension) serves.
+const EXTENSION_FILE_PREFIXES: [&str; 12] = [
+    "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://", "abfss://",
+    "hf://",
+];
+
+/// `SchemeIsReserved`: a scheme an alias may not take, as its own file system serves it.
+fn scheme_is_reserved(scheme: &str) -> bool {
+    let prefix = format!("{scheme}://");
+    SCHEMES.iter().any(|(builtin, _)| *builtin == prefix)
+        || EXTENSION_FILE_PREFIXES.contains(&prefix.as_str())
+        // the local file system's, and the `abfs` the azure file system serves beside `abfss`
+        || scheme == "file"
+        || scheme == "abfs"
+}
+
+/// `SchemeSyntaxIsValid`: RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn scheme_syntax_is_valid(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// `S3UrlScheme::NormalizeAliases`, what `SET s3_url_scheme_aliases` stores: the schemes lower case, trimmed and
+/// without repeats, each checked.
+pub fn normalize_aliases(aliases: &Value) -> Result<Value> {
+    let mut normalized: Vec<String> = Vec::new();
+    if let ValueData::List(elements) = aliases.data() {
+        for element in elements {
+            if element.is_null() {
+                return Err(invalid("s3_url_scheme_aliases does not accept NULL elements"));
+            }
+            let text = element.try_to_string()?;
+            let alias = text.to_lowercase().trim().to_string();
+            if !scheme_syntax_is_valid(&alias) {
+                return Err(invalid(format!(
+                    "Invalid URL scheme alias '{text}': provide bare scheme names such as 'oss'"
+                )));
+            }
+            if scheme_is_reserved(&alias) {
+                return Err(invalid(format!(
+                    "Scheme '{alias}' is already handled by a built-in filesystem and cannot be added to \
+                     's3_url_scheme_aliases'"
+                )));
+            }
+            if !normalized.contains(&alias) {
+                normalized.push(alias);
+            }
+        }
+    }
+    Value::list(
+        LogicalType::VARCHAR,
+        normalized.into_iter().map(Value::varchar).collect(),
+    )
+}
+
+/// `S3UrlScheme::GetAliasPrefixes`: the prefixes (`oss://`) of the aliases `s3_url_scheme_aliases` holds. A value
+/// that was not normalised is filtered, not trusted: a reserved scheme would take the file system that serves it.
+pub fn alias_prefixes(aliases: Option<&Value>) -> Vec<String> {
+    let Some(ValueData::List(elements)) = aliases.map(Value::data) else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter(|element| !element.is_null())
+        .filter_map(|element| element.try_to_string().ok())
+        .map(|alias| alias.to_lowercase())
+        .filter(|alias| scheme_syntax_is_valid(alias) && !scheme_is_reserved(alias))
+        .map(|alias| alias + "://")
+        .collect()
 }
 
 /// `S3URLStyle`.
@@ -165,6 +324,10 @@ struct Config {
     requester_pays: bool,
     user_project: String,
     kms_key_id: String,
+    /// the secret's `sse_c_key`, or the URL's `s3_sse_c_key` (`None` for none)
+    sse_c_key: Option<String>,
+    /// `s3_enable_deprecated_url_parameters`, set to true
+    url_parameters: bool,
 }
 
 /// `S3AuthParams`: the provider, the credentials, where requests go and how URLs are addressed.
@@ -187,6 +350,97 @@ pub struct AuthParams {
     pub user_project: String,
     /// `s3_kms_key_id`: uploads are encrypted with this KMS key (`x-amz-server-side-encryption`)
     pub kms_key_id: String,
+    /// `sse_c_key` (a secret's only, there is no setting): objects are encrypted and read with this key (SSE-C)
+    pub sse_customer_key: Option<SseCustomerKey>,
+    /// `ParseURLParameters`: the query of a URL holds parameters, not part of the key
+    /// (`s3_enable_deprecated_url_parameters`, and not `s3_url_compatibility_mode`)
+    pub url_parameters: bool,
+}
+
+/// `S3Settings::LegacyURLBehaviorHint`: what an error of a URL with a `?` adds while URL parameters are off.
+pub fn legacy_url_hint() -> &'static str {
+    "\nS3 URL parameters are disabled by default: '?' and the following text are part of the object key. If this \
+     workflow requires legacy behavior, opt in with SET s3_enable_deprecated_url_parameters = true. URL \
+     compatibility mode must also be disabled to interpret URL parameters. The setting cannot be re-enabled in this \
+     database instance after it has been explicitly set to false."
+}
+
+/// `S3Url::ReadQueryParams`: what the parameters of `query` say over the secret and the settings.
+fn read_query_parameters(query: &str, config: &mut Config) -> Result<()> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    let mut parameters = super::url::parse_query_parameters(query)?;
+    let mut take = |name: &str| parameters.remove(name);
+    let flag = |name: &str, value: String| match value.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(Error::new(
+            ErrorKind::Io,
+            format!("Incorrect setting found for {name}, allowed values are: 'true' or 'false'"),
+        )),
+    };
+    if let Some(region) = take("s3_region") {
+        config.region = region;
+    }
+    if let Some(key) = take("s3_access_key_id") {
+        config.access_key_id = key;
+    }
+    if let Some(secret) = take("s3_secret_access_key") {
+        config.secret_access_key = secret;
+    }
+    if let Some(token) = take("s3_session_token") {
+        config.session_token = token;
+    }
+    if let Some(use_ssl) = take("s3_use_ssl") {
+        config.use_ssl = flag("s3_use_ssl", use_ssl)?;
+    }
+    if let Some(endpoint) = take("s3_endpoint") {
+        config.set_endpoint(endpoint);
+    }
+    if let Some(style) = take("s3_url_style") {
+        config.url_style = style;
+    }
+    if let Some(requester_pays) = take("s3_requester_pays") {
+        config.requester_pays = flag("s3_requester_pays", requester_pays)?;
+    }
+    if let Some(key) = take("s3_sse_c_key") {
+        if key.is_empty() {
+            // an empty key clears a secret's
+            config.sse_c_key = None;
+        } else {
+            // a `+` of base64 is a space once decoded, unless it was written `%2B`; a key has no spaces
+            let key = key.replace(' ', "+");
+            SseCustomerKey::create(&key).map_err(|_| {
+                Error::new(
+                    ErrorKind::Io,
+                    "Incorrect setting found for s3_sse_c_key, expected a base64-encoded 256-bit key \
+                     (percent-encode '+' as %2B, '/' as %2F and '=' as %3D)",
+                )
+            })?;
+            config.sse_c_key = Some(key);
+        }
+    }
+    let gcs = config.route.provider == Provider::Gcs;
+    if gcs && let Some(project) = take("gcs_user_project") {
+        config.user_project = project;
+    }
+    // the version is checked here, and taken by `S3Url::Parse`
+    super::version::parse_object_version(config.route.provider, &mut parameters)?;
+    if !parameters.is_empty() {
+        let mut supported = String::from(
+            "'s3_region', 's3_access_key_id', 's3_secret_access_key', 's3_session_token',\n's3_endpoint', \
+             's3_url_style', 's3_use_ssl', 's3_requester_pays', 's3_sse_c_key', 's3_version_id'",
+        );
+        if gcs {
+            supported += ", 'gcs_user_project', 'gcs_generation'";
+        }
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!("Invalid query parameters found. Supported parameters are:\n{supported}"),
+        ));
+    }
+    Ok(())
 }
 
 /// `EndpointIsAWS`.
@@ -214,22 +468,31 @@ impl AuthParams {
 
     /// [`AuthParams::resolve`] with `secret` in place of the opener's, if given (the secret a refresh made).
     pub fn resolve_with_secret(path: &str, secret: Option<SecretValues>, opener: &dyn FileOpener) -> Result<Self> {
-        let route = match_scheme(path).ok_or_else(|| {
-            let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "URL needs to start with {} (or a scheme listed in the 's3_url_scheme_aliases' setting)",
-                    prefixes.join(", ")
-                ),
-            )
-        })?;
+        let route = match_routed_url(path)?;
         let secret = match secret {
             Some(secret) => Some(secret),
             None => opener.secret(path, &SECRET_TYPES)?,
         };
         let reader = Reader { secret, opener };
-        Self::finish(Self::read_config(route, &reader))
+        let mut config = Self::read_config(route, &reader);
+        // `ApplyAuthQueryParameters`
+        config.url_parameters = opener
+            .setting("s3_enable_deprecated_url_parameters")
+            .and_then(|value| value.try_to_string().ok())
+            .is_some_and(|value| value == "true");
+        if config.url_parameters
+            && !config.compatibility_mode
+            && let Some((_, query)) = path.split_once('?')
+        {
+            read_query_parameters(query, &mut config)?;
+        }
+        // `GetLegacyURLParameterHint`: what an error says of a `?` in a URL whose parameters are not read
+        let hint = if !config.url_parameters && !config.compatibility_mode && path.contains('?') {
+            legacy_url_hint()
+        } else {
+            ""
+        };
+        Self::finish(config, hint)
     }
 
     /// `S3AuthResolver::ReadConfig`.
@@ -250,12 +513,15 @@ impl AuthParams {
             requester_pays: false,
             user_project: String::new(),
             kms_key_id: String::new(),
+            sse_c_key: None,
+            url_parameters: false,
         };
         reader.text("region", "s3_region", &mut config.region);
         reader.text("key_id", "s3_access_key_id", &mut config.access_key_id);
         reader.text("secret", "s3_secret_access_key", &mut config.secret_access_key);
         reader.text("session_token", "s3_session_token", &mut config.session_token);
         reader.text("kms_key_id", "s3_kms_key_id", &mut config.kms_key_id);
+        config.sse_c_key = reader.secret_key("sse_c_key").and_then(|key| key.try_to_string().ok());
         reader.flag("use_ssl", "s3_use_ssl", &mut config.use_ssl);
         reader.flag(
             "s3_use_global_endpoint",
@@ -297,7 +563,7 @@ impl AuthParams {
 
     /// The resolving half of `S3AuthResolver::Resolve`: the GCS defaults, the R2 endpoint, and for AWS the region's
     /// endpoint.
-    fn finish(mut config: Config) -> Result<Self> {
+    fn finish(mut config: Config, hint: &str) -> Result<Self> {
         if config.route.provider == Provider::Gcs {
             if config.endpoint.trim().is_empty() {
                 config.endpoint = "storage.googleapis.com".into();
@@ -315,19 +581,25 @@ impl AuthParams {
         }
         let style = parse_url_style(&config.url_style)?;
         if config.route.provider == Provider::Gcs && config.requester_pays && config.user_project.is_empty() {
-            return Err(invalid(
+            return Err(invalid(format!(
                 "GCS Requester Pays requires a billing project; set USER_PROJECT in the GCS secret, or set \
-                 gcs_user_project.",
-            ));
+                 gcs_user_project.{hint}"
+            )));
         }
-        if config.route.provider == Provider::R2 && config.endpoint.trim().is_empty() {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret",
-            ));
+        // an aliased scheme is not AWS: no endpoint is an error, not `s3.amazonaws.com`
+        if (config.route.alias || config.route.provider == Provider::R2) && config.endpoint.trim().is_empty() {
+            let message = if config.route.provider == Provider::R2 {
+                format!("R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret{hint}")
+            } else {
+                format!(
+                    "An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint{hint}"
+                )
+            };
+            return Err(Error::new(ErrorKind::Io, message));
         }
         let mut endpoint = Endpoint::parse(&config.endpoint, config.use_ssl)?;
         if config.route.provider == Provider::S3
+            && !config.route.alias
             && endpoint.host() == "s3.amazonaws.com"
             && endpoint.base_path().is_empty()
             && endpoint.is_default_port()
@@ -355,8 +627,27 @@ impl AuthParams {
                 }
             }
         }
+        let sse_customer_key = config.sse_c_key.as_deref().map(SseCustomerKey::create).transpose()?;
+        let r2_profile = config.route.provider == Provider::R2 || endpoint_is_r2(&endpoint);
+        if sse_customer_key.is_some() {
+            if !config.kms_key_id.is_empty() {
+                return Err(invalid("SSE_C_KEY and KMS_KEY_ID cannot be configured together"));
+            }
+            // `SupportsSSECustomerKey`: the S3 profile, not GCS's or R2's
+            if config.route.provider == Provider::Gcs || r2_profile {
+                return Err(invalid("SSE_C_KEY is only supported for S3-compatible endpoints"));
+            }
+            if !endpoint.uses_ssl() {
+                return Err(invalid("SSE_C_KEY requires an HTTPS endpoint"));
+            }
+            if config.access_key_id.is_empty() || config.secret_access_key.is_empty() {
+                return Err(invalid(
+                    "SSE_C_KEY requires both KEY_ID and SECRET for signed S3 requests",
+                ));
+            }
+        }
         Ok(Self {
-            r2_profile: config.route.provider == Provider::R2 || endpoint_is_r2(&endpoint),
+            r2_profile,
             route: config.route,
             region: config.region,
             access_key_id: config.access_key_id,
@@ -370,6 +661,8 @@ impl AuthParams {
             requester_pays: config.requester_pays,
             user_project: config.user_project,
             kms_key_id: config.kms_key_id,
+            sse_customer_key,
+            url_parameters: config.url_parameters && !config.compatibility_mode,
         })
     }
 
@@ -382,6 +675,11 @@ impl AuthParams {
         }
         result.r2_profile = result.route.provider == Provider::R2 || endpoint_is_r2(&result.endpoint);
         Ok(result)
+    }
+
+    /// Whether requests carry a GCS bearer token, not an HMAC signature (`S3AuthType::BEARER`).
+    pub(crate) fn is_bearer(&self) -> bool {
+        self.auth_type() == AuthType::Bearer
     }
 
     /// `S3Provider::GetAuthType`.
@@ -531,6 +829,9 @@ pub struct Request<'a> {
     pub content_md5: &'a str,
     /// `uses_kms_headers`: an upload (PUT of an object, or a multipart upload's start)
     pub kms: bool,
+    /// `uses_sse_customer_headers`: a request of an object's contents (HEAD, GET, PUT, and a multipart upload's start,
+    /// parts and completion)
+    pub sse_customer: bool,
     /// `extra_http_headers`, checked by [`check_configured_headers`]: sent, and signed where S3 signs such a header
     pub configured: &'a [(String, String)],
 }
@@ -548,6 +849,7 @@ impl<'a> Request<'a> {
             content_type: "",
             content_md5: "",
             kms: false,
+            sse_customer: false,
             configured: &[],
         }
     }
@@ -630,21 +932,7 @@ fn normalize_header_value(value: &str) -> String {
 /// `GetS3DeleteContentMD5`: the base64 MD5 of a body, for `Content-MD5`.
 pub fn content_md5(body: &[u8]) -> String {
     use md5::Digest as _;
-    let digest = md5::Md5::digest(body);
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(24);
-    for chunk in digest.chunks(3) {
-        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let triple = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
-        for index in 0..4 {
-            if index <= chunk.len() {
-                result.push(ALPHABET[(triple >> (18 - 6 * index) & 63) as usize] as char);
-            } else {
-                result.push('=');
-            }
-        }
-    }
-    result
+    crate::client::base64(&md5::Md5::digest(body))
 }
 
 /// `S3RequestUtil::GetPayloadHash`: the hex SHA-256 of a body, empty for an empty one.
@@ -702,6 +990,22 @@ pub fn create_headers(params: &AuthParams, request: &Request<'_>) -> Vec<(String
                 headers.push((
                     "x-amz-server-side-encryption-aws-kms-key-id".into(),
                     params.kms_key_id.clone(),
+                ));
+            }
+            if request.sse_customer
+                && let Some(key) = &params.sse_customer_key
+            {
+                headers.push((
+                    "x-amz-server-side-encryption-customer-algorithm".into(),
+                    "AES256".into(),
+                ));
+                headers.push((
+                    "x-amz-server-side-encryption-customer-key".into(),
+                    key.key().to_string(),
+                ));
+                headers.push((
+                    "x-amz-server-side-encryption-customer-key-md5".into(),
+                    key.key_md5().to_string(),
                 ));
             }
             if params.requester_pays && params.route.provider != Provider::Gcs {
@@ -785,6 +1089,261 @@ mod tests {
     use super::tests_support::Settings;
     use super::*;
     use pintail_common::file_system::NoOpener;
+
+    #[test]
+    fn scheme_aliases_are_checked_matched_and_need_an_endpoint() {
+        let list = |items: &[Option<&str>]| {
+            Value::list(
+                LogicalType::VARCHAR,
+                items
+                    .iter()
+                    .map(|item| item.map_or_else(|| Value::null(LogicalType::VARCHAR), Value::varchar))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            normalize_aliases(&list(&[Some("OSS"), Some(" oss "), Some("c-o.s+3")])).unwrap(),
+            list(&[Some("oss"), Some("c-o.s+3")])
+        );
+        assert_eq!(
+            normalize_aliases(&Value::null(LogicalType::list(LogicalType::VARCHAR))).unwrap(),
+            list(&[])
+        );
+        for bad in [
+            "3oss", "oss://", "o ss", "", "s3a", "gs", "r2", "http", "azure", "hf", "file", "abfs",
+        ] {
+            assert!(normalize_aliases(&list(&[Some(bad)])).is_err(), "{bad}");
+        }
+        // a stored value that was not normalised is filtered, not trusted
+        let prefixes = alias_prefixes(Some(&list(&[
+            Some("OSS"),
+            None,
+            Some("s3"),
+            Some("bad scheme"),
+            Some("cos"),
+        ])));
+        assert_eq!(prefixes, ["oss://", "cos://"]);
+        assert!(alias_prefixes(None).is_empty());
+        // built-in schemes first; an alias is plain S3
+        let route = match_scheme_with_aliases("OSS://b/k", &prefixes).unwrap();
+        assert_eq!(
+            (route.provider, route.prefix.as_str(), route.alias),
+            (Provider::S3, "oss://", true)
+        );
+        assert!(!match_scheme_with_aliases("gs://b/k", &prefixes).unwrap().alias);
+        assert!(match_scheme_with_aliases("ftp://b/k", &prefixes).is_none());
+        assert!(match_scheme_with_aliases("oss-x://b/k", &prefixes).is_none());
+        // a routed URL of a scheme that is not built in is an alias, and needs an endpoint
+        let resolve =
+            |path: &str, pairs: Vec<(&'static str, &'static str)>| AuthParams::resolve(path, &Settings(pairs));
+        let message = resolve("oss://b/k", vec![]).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "IO Error: An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint"
+        );
+        let message = resolve("oss://b/k?x", vec![]).unwrap_err().to_string();
+        assert!(
+            message.contains("S3 URL parameters are disabled by default"),
+            "{message}"
+        );
+        let params = resolve(
+            "oss://b/k",
+            vec![("s3_endpoint", "s3.amazonaws.com"), ("s3_region", "")],
+        )
+        .unwrap();
+        // not taken for AWS's own endpoint, which would pick the region's
+        assert_eq!(params.endpoint.authority(), "s3.amazonaws.com");
+        assert!(params.route.alias);
+        let url = super::super::url::ParsedUrl::parse("OSS://b/k", &params).unwrap();
+        assert_eq!(url.prefix, "oss://");
+        assert!(
+            resolve("no-scheme", vec![])
+                .unwrap_err()
+                .to_string()
+                .contains("s3_url_scheme_aliases")
+        );
+    }
+
+    #[test]
+    fn url_parameters_override_the_settings_when_enabled() {
+        let resolve = |path: &str, enabled: &'static str| {
+            AuthParams::resolve(
+                path,
+                &Settings(vec![
+                    ("s3_enable_deprecated_url_parameters", enabled),
+                    ("s3_region", "eu-west-1"),
+                ]),
+            )
+        };
+        // off: the query is part of the key, and nothing is read from it
+        let off = resolve("s3://b/k?s3_region=us-west-2&anything=1", "false").unwrap();
+        assert_eq!((off.region.as_str(), off.url_parameters), ("eu-west-1", false));
+        let on = resolve(
+            "s3://b/k?s3_region=us-west-2&s3_access_key_id=id&s3_endpoint=127.0.0.1:9&s3_use_ssl=false&s3_url_style=path",
+            "true",
+        )
+        .unwrap();
+        assert_eq!(on.region, "us-west-2");
+        assert_eq!(on.access_key_id, "id");
+        assert_eq!(on.endpoint.authority(), "127.0.0.1:9");
+        assert!(!on.endpoint.uses_ssl() && on.url_parameters && on.style == UrlStyle::Path);
+        let message = |path: &str| resolve(path, "true").unwrap_err().message;
+        assert_eq!(
+            message("s3://b/k?s3_bogus=1"),
+            "Invalid query parameters found. Supported parameters are:\n's3_region', 's3_access_key_id', \
+             's3_secret_access_key', 's3_session_token',\n's3_endpoint', 's3_url_style', 's3_use_ssl', \
+             's3_requester_pays', 's3_sse_c_key', 's3_version_id'"
+        );
+        assert!(message("gs://b/k?bogus").ends_with("'s3_version_id', 'gcs_user_project', 'gcs_generation'"));
+        assert_eq!(
+            message("s3://b/k?s3_use_ssl=yes"),
+            "Incorrect setting found for s3_use_ssl, allowed values are: 'true' or 'false'"
+        );
+        assert_eq!(
+            message("s3://b/k?s3_region=a&s3_region=b"),
+            "Duplicate S3 URL query parameter 's3_region'"
+        );
+        assert_eq!(
+            message("s3://b/k?gcs_generation=1"),
+            "gcs_generation is only supported for GCS URLs"
+        );
+        assert_eq!(
+            message("gs://b/k?gcs_generation=1&s3_version_id=opaque"),
+            "gcs_generation and s3_version_id cannot be combined"
+        );
+        assert_eq!(message("s3://b/k?s3_version_id="), "s3_version_id cannot be empty");
+        for generation in ["0", "-1", "1.0", "1e3", "18446744073709551616", ""] {
+            assert_eq!(
+                message(&format!("gs://b/k?gcs_generation={generation}")),
+                "gcs_generation must be a positive uint64 decimal"
+            );
+        }
+        // compatibility mode keeps the query in the key
+        let compatible = AuthParams::resolve(
+            "s3://b/k?s3_region=us-west-2",
+            &Settings(vec![
+                ("s3_enable_deprecated_url_parameters", "true"),
+                ("s3_url_compatibility_mode", "true"),
+            ]),
+        )
+        .unwrap();
+        assert!(!compatible.url_parameters && compatible.region.is_empty());
+    }
+
+    /// C++'s test keys (`s3_sse_test.cpp`) and their MD5s.
+    const SSE_C_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const SSE_C_KEY_MD5: &str = "hRasmdxgYDKV3nvbahU1MA==";
+    const URL_SSE_C_KEY: &str = "NGC+MSAeaf7aoO7ouZl/XHwpmf2v5ZMlPNZUr0361xQ=";
+    const URL_SSE_C_KEY_MD5: &str = "stVppzwFuOlcRX0E+I8krg==";
+
+    #[test]
+    fn sse_c_keys_are_checked_and_sent_with_object_requests() {
+        let key = SseCustomerKey::create(SSE_C_KEY).unwrap();
+        assert_eq!((key.key(), key.key_md5()), (SSE_C_KEY, SSE_C_KEY_MD5));
+        assert!(!format!("{key:?}").contains(SSE_C_KEY));
+        // not base64, 31 bytes, and base64 that is not as it would be written: the error does not repeat the key
+        for bad in [
+            "SSE_C_KEY_SENTINEL_NOT_BASE64!",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZQ==",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWa=",
+            "",
+        ] {
+            assert_eq!(
+                SseCustomerKey::create(bad).unwrap_err().to_string(),
+                "Invalid Input Error: SSE_C_KEY must be a valid base64-encoded 256-bit key"
+            );
+        }
+        // a key comes from a secret or the URL; the URL's here, with URL parameters on
+        let resolve = |path: &str, extra: &[(&'static str, &'static str)]| {
+            let mut settings = vec![
+                ("s3_enable_deprecated_url_parameters", "true"),
+                ("s3_access_key_id", "id"),
+                ("s3_secret_access_key", "secret"),
+                ("s3_region", "us-east-1"),
+                ("s3_endpoint", "https://127.0.0.1:9"),
+            ];
+            // the opener gives the first of a name: the test's own first
+            settings.splice(0..0, extra.iter().copied());
+            AuthParams::resolve(path, &Settings(settings))
+        };
+        // `+` is a space once decoded, and is put back
+        let encoded = "s3://b/k?s3_sse_c_key=NGC%2BMSAeaf7aoO7ouZl%2FXHwpmf2v5ZMlPNZUr0361xQ%3D";
+        let plus = "s3://b/k?s3_sse_c_key=NGC+MSAeaf7aoO7ouZl/XHwpmf2v5ZMlPNZUr0361xQ=";
+        for path in [encoded, plus] {
+            let params = resolve(path, &[]).unwrap();
+            assert_eq!(
+                params.sse_customer_key.as_ref().map(SseCustomerKey::key_md5),
+                Some(URL_SSE_C_KEY_MD5)
+            );
+        }
+        assert_eq!(resolve("s3://b/k?s3_sse_c_key=", &[]).unwrap().sse_customer_key, None);
+        assert_eq!(
+            resolve("s3://b/k?s3_sse_c_key=not-a-key", &[]).unwrap_err().to_string(),
+            "IO Error: Incorrect setting found for s3_sse_c_key, expected a base64-encoded 256-bit key \
+             (percent-encode '+' as %2B, '/' as %2F and '=' as %3D)"
+        );
+        // C++'s checks, in its order, before any request
+        let message =
+            |path: &str, extra: &[(&'static str, &'static str)]| resolve(path, extra).unwrap_err().to_string();
+        assert_eq!(
+            message(encoded, &[("s3_kms_key_id", "kms")]),
+            "Invalid Input Error: SSE_C_KEY and KMS_KEY_ID cannot be configured together"
+        );
+        assert_eq!(
+            message(&encoded.replace("s3://", "r2://"), &[]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(encoded, &[("s3_endpoint", "https://acct.r2.cloudflarestorage.com")]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(&encoded.replace("s3://", "gs://"), &[]),
+            "Invalid Input Error: SSE_C_KEY is only supported for S3-compatible endpoints"
+        );
+        assert_eq!(
+            message(encoded, &[("s3_endpoint", "http://127.0.0.1:9")]),
+            "Invalid Input Error: SSE_C_KEY requires an HTTPS endpoint"
+        );
+        assert_eq!(
+            message(&format!("{encoded}&s3_secret_access_key="), &[]),
+            "Invalid Input Error: SSE_C_KEY requires both KEY_ID and SECRET for signed S3 requests"
+        );
+        // the three headers, signed, on the requests that ask for them only
+        let params = resolve(encoded, &[]).unwrap();
+        let stamps = Some(("20240101", "20240101T000000Z"));
+        for sse_customer in [true, false] {
+            let headers = create_headers(
+                &params,
+                &Request {
+                    stamps,
+                    sse_customer,
+                    ..Request::new("GET", "127.0.0.1:9", "/b/k", "")
+                },
+            );
+            let expected = if sse_customer {
+                ["AES256", URL_SSE_C_KEY, URL_SSE_C_KEY_MD5]
+            } else {
+                ["", "", ""]
+            };
+            assert_eq!(
+                [
+                    header(&headers, "x-amz-server-side-encryption-customer-algorithm"),
+                    header(&headers, "x-amz-server-side-encryption-customer-key"),
+                    header(&headers, "x-amz-server-side-encryption-customer-key-md5"),
+                ],
+                expected
+            );
+            assert_eq!(
+                header(&headers, "Authorization").contains(
+                    "x-amz-server-side-encryption-customer-algorithm;x-amz-server-side-encryption-customer-key;\
+                     x-amz-server-side-encryption-customer-key-md5"
+                ),
+                sse_customer
+            );
+        }
+    }
 
     #[test]
     fn content_md5_is_base64() {

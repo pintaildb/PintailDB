@@ -4,12 +4,13 @@
 use crate::arrow_io;
 use crate::error;
 use crate::pytypes::PyTypes;
+use crate::writers;
 use crate::{ARROW_BATCH_ROWS, PyConnection, ResultSet, lock};
 use pintail::arrow::datatypes::SchemaRef;
 use pintail::arrow::record_batch::RecordBatch;
-use pintail::{JoinKind, LogicalType, Relation};
+use pintail::{JoinKind, LogicalType, Relation, Value};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3_arrow::{PyRecordBatchReader, PyTable};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -25,6 +26,122 @@ pub fn unnamed() -> String {
     format!("unnamed_relation_{}", UNNAMED.fetch_add(1, Ordering::Relaxed))
 }
 
+/// The values a relation's query is run with: those given to `sql(query, params=...)`, kept from that call and bound
+/// at every read, and those of the relations it was built from.
+#[derive(Clone, Default)]
+pub enum Values {
+    #[default]
+    None,
+    /// by position; `numbered` when the query has a numbered marker (`$1`, `?1`), which can't be renumbered when two
+    /// relations with values combine
+    Positional { values: Vec<Value>, numbered: bool },
+    /// by name, lower case
+    Named(HashMap<String, Value>),
+}
+
+impl Values {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// The values of a relation built from `left` and `right`, whose query has `left`'s query before `right`'s.
+    fn combine(py: Python<'_>, left: &Self, right: &Self) -> PyResult<Self> {
+        let refuse = |message: &str| error::raise(py, "InvalidInputException", message);
+        Ok(match (left, right) {
+            (Self::None, other) | (other, Self::None) => other.clone(),
+            (
+                Self::Positional {
+                    values: a,
+                    numbered: na,
+                },
+                Self::Positional {
+                    values: b,
+                    numbered: nb,
+                },
+            ) => {
+                if *na || *nb {
+                    return Err(refuse(
+                        "Two relations made with params= can't be combined when one has a numbered parameter ($1, ?1); \
+                         use ? or named parameters",
+                    ));
+                }
+                Self::Positional {
+                    values: [a.as_slice(), b.as_slice()].concat(),
+                    numbered: false,
+                }
+            }
+            (Self::Named(a), Self::Named(b)) => {
+                let mut merged = a.clone();
+                for (name, value) in b {
+                    match merged.get(name) {
+                        Some(existing) if existing != value => {
+                            return Err(refuse(&format!(
+                                "The parameter ${name} is given different values by the two relations being combined"
+                            )));
+                        }
+                        _ => {
+                            merged.insert(name.clone(), value.clone());
+                        }
+                    }
+                }
+                Self::Named(merged)
+            }
+            _ => {
+                return Err(refuse(
+                    "A relation with parameters by position can't be combined with one with parameters by name",
+                ));
+            }
+        })
+    }
+
+    /// Runs `sql` with the values.
+    pub fn run(&self, c: &mut pintail::Connection, sql: &str) -> pintail::Result<pintail::QueryResult> {
+        match self {
+            Self::None => c.query(sql),
+            Self::Positional { values, .. } => {
+                let statement = c.prepare(sql)?;
+                c.execute(&statement, values)
+            }
+            Self::Named(values) => {
+                let statement = c.prepare(sql)?;
+                c.execute_named(&statement, values.clone())
+            }
+        }
+    }
+}
+
+/// Whether `sql` has a numbered parameter marker (`$1`, `?1`) outside its strings, quoted names and comments.
+pub fn has_numbered_marker(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'?' | b'$' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 #[pyclass(frozen, module = "pintail", name = "Relation")]
 pub struct PyRelation {
     connection: Py<PyConnection>,
@@ -34,6 +151,8 @@ pub struct PyRelation {
     types: Vec<LogicalType>,
     /// the Python objects (dataframes, ...) the query reads, by lowercase name, kept from when it was bound
     objects: HashMap<String, Py<PyAny>>,
+    /// the values its query is run with
+    values: Values,
     /// the rows `fetchone` / `fetchmany` have not given yet
     result: Mutex<Option<ResultSet>>,
     /// for a join and filters over it: its FROM clause and conditions, so the next step can name the columns of
@@ -69,13 +188,19 @@ pub fn bind(
     relation: Relation,
     alias: String,
     mut objects: HashMap<String, Py<PyAny>>,
+    values: Values,
 ) -> PyResult<PyRelation> {
     let sql = relation.sql().to_owned();
     let (outcome, captured) = connection.get().engine(py, Some(&objects), |c| {
-        let statement = c.prepare(&sql)?;
-        Ok(statement
-            .result_columns()
-            .map(|(names, types)| (names.to_vec(), types.to_vec())))
+        if values.is_none() {
+            let statement = c.prepare(&sql)?;
+            return Ok(statement
+                .result_columns()
+                .map(|(names, types)| (names.to_vec(), types.to_vec())));
+        }
+        // the types of the columns depend on the values: bind them, reading no row
+        let result = values.run(c, &format!("SELECT * FROM ({sql}) AS __params LIMIT 0"))?;
+        Ok(Some((result.names.clone(), result.types.clone())))
     })?;
     let columns = outcome.map_err(|e| error::engine(py, &e, Some(&sql)))?;
     let Some((names, types)) = columns else {
@@ -89,6 +214,7 @@ pub fn bind(
         names,
         types,
         objects,
+        values,
         result: Mutex::new(None),
         join: None,
     })
@@ -139,24 +265,31 @@ fn expressions(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 impl PyRelation {
     /// What a query that names this relation reads in its place ([`crate::arrow_io::ScanState`]): the connection it
     /// was made on, its query, and the Python objects the query reads.
-    pub(crate) fn source(&self) -> (&Py<PyConnection>, &str, &HashMap<String, Py<PyAny>>) {
-        (&self.connection, self.relation.sql(), &self.objects)
+    pub(crate) fn source(&self) -> (&Py<PyConnection>, &str, &HashMap<String, Py<PyAny>>, bool) {
+        (
+            &self.connection,
+            self.relation.sql(),
+            &self.objects,
+            !self.values.is_none(),
+        )
     }
 
     /// A relation over this one's rows, with the same connection and objects.
     fn derive(&self, py: Python<'_>, relation: Relation, objects: Option<&PyRelation>) -> PyResult<PyRelation> {
         let mut all: HashMap<String, Py<PyAny>> =
             self.objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))).collect();
+        let mut values = self.values.clone();
         if let Some(other) = objects {
             all.extend(other.objects.iter().map(|(k, v)| (k.clone(), v.clone_ref(py))));
+            values = Values::combine(py, &self.values, &other.values)?;
         }
-        bind(py, self.connection.bind(py), relation, unnamed(), all)
+        bind(py, self.connection.bind(py), relation, unnamed(), all, values)
     }
 
     /// Runs `sql` (the relation's, or a statement over it) on the connection.
     fn run(&self, py: Python<'_>, sql: &str) -> PyResult<ResultSet> {
         let (outcome, _) = self.connection.get().engine(py, Some(&self.objects), |c| {
-            let result = c.query(sql)?;
+            let result = self.values.run(c, sql)?;
             ResultSet::new(&result, crate::time_zone(c))
         })?;
         outcome.map_err(|e| error::engine(py, &e, Some(sql)))
@@ -199,6 +332,30 @@ impl PyRelation {
     /// Runs a statement over the relation, such as `CREATE TABLE ... AS`, for its side effect.
     fn run_statement(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
         self.run(py, sql).map(drop)
+    }
+
+    /// `COPY (query) TO 'file_name' (options)`. With `overwrite=False` a single file that is there already is refused
+    /// first, which `COPY` would replace.
+    fn copy_to(&self, py: Python<'_>, file_name: &Bound<'_, PyAny>, options: writers::CopyOptions<'_>) -> PyResult<()> {
+        let path: String = py.import("os")?.call_method1("fspath", (file_name,))?.extract()?;
+        let target = writers::string_literal(&path);
+        if options.refuse_existing && options.single_file() {
+            let mut result = self.run(py, &format!("SELECT count(*) FROM glob({target})"))?;
+            let rows = result.fetch(&PyTypes::new(py)?, 1)?;
+            let found: i64 = match rows.first() {
+                Some(row) => row.bind(py).cast::<PyTuple>()?.get_item(0)?.extract()?,
+                None => 0,
+            };
+            if found > 0 {
+                return Err(error::raise(
+                    py,
+                    "IOException",
+                    format!("Cannot write to \"{path}\" - it exists! Pass overwrite=True to overwrite the file"),
+                ));
+            }
+        }
+        let sql = format!("COPY ({}) TO {target} ({})", self.relation.sql(), options.listed());
+        self.run_statement(py, &sql)
     }
 
     /// The first `max_rows` rows as a text table, with the names and types of the columns.
@@ -591,6 +748,13 @@ impl PyRelation {
     #[pyo3(signature = (view_name, replace = true))]
     fn create_view<'py>(slf: &Bound<'py, Self>, view_name: &str, replace: bool) -> PyResult<Bound<'py, Self>> {
         let this = slf.get();
+        if !this.values.is_none() {
+            return Err(error::raise(
+                slf.py(),
+                "InvalidInputException",
+                "A view can't keep the values given with params=; make the view from a query without them",
+            ));
+        }
         let replace = if replace { "OR REPLACE " } else { "" };
         let sql = format!("CREATE {replace}VIEW {} AS {}", quoted(view_name), this.relation.sql());
         this.run_statement(slf.py(), &sql)?;
@@ -601,6 +765,45 @@ impl PyRelation {
     #[pyo3(signature = (view_name, replace = true))]
     fn to_view<'py>(slf: &Bound<'py, Self>, view_name: &str, replace: bool) -> PyResult<Bound<'py, Self>> {
         Self::create_view(slf, view_name, replace)
+    }
+
+    /// Writes the rows to the CSV file `file_name` (`COPY ... TO`); the keyword arguments are `COPY`'s options.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn write_csv(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::csv_options(py, "write_csv", kwargs)?)
+    }
+
+    /// The same as `write_csv`.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn to_csv(&self, py: Python<'_>, file_name: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::csv_options(py, "to_csv", kwargs)?)
+    }
+
+    /// Writes the rows to the Parquet file `file_name` (`COPY ... TO`); the keyword arguments are `COPY`'s options.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn write_parquet(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::parquet_options(py, "write_parquet", kwargs)?)
+    }
+
+    /// The same as `write_parquet`.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn to_parquet(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::parquet_options(py, "to_parquet", kwargs)?)
     }
 
     /// The rows added to the table `table_name`.

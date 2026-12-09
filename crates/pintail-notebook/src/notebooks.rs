@@ -24,6 +24,10 @@ pub struct Notebook {
     /// the database the notebook was last saved with: relative to the notebook's folder, absolute, or `:memory:`
     #[serde(default)]
     pub database: Option<String>,
+    /// whether the page keeps each SQL cell's result in the file (its first rows, as a cell's `output`); left out
+    /// when it doesn't
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub results: bool,
     pub cells: Vec<Cell>,
 }
 
@@ -52,6 +56,10 @@ pub struct Cell {
     /// notebook's input `name`); the rest keep the values saved there. Left out when it gives none
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub args: std::collections::BTreeMap<String, String>,
+    /// a SQL cell's result as the page last showed it (its first rows as Arrow, or its error), kept when the
+    /// notebook keeps `results`: the page's to read, kept as it was written
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// The parts of a cell folded away: its source, its output (a SQL cell's result).
@@ -433,6 +441,7 @@ mod tests {
         Notebook {
             format: FORMAT.into(),
             database: None,
+            results: false,
             cells: vec![Cell {
                 id: "a".into(),
                 kind: CellKind::Sql,
@@ -442,8 +451,26 @@ mod tests {
                 name: None,
                 input: None,
                 args: Default::default(),
+                output: None,
             }],
         }
+    }
+
+    #[test]
+    fn results_and_outputs_are_kept_as_written() {
+        let text = r#"{"format":"pintail-notebook/1","results":true,"cells":[
+            {"id":"a","kind":"sql","source":"SELECT 1","output":{"arrow":"QUJD","rows":1,"done":true,"query":true,"ms":3,"ran":"2026-12-09T06:50:00Z"}},
+            {"id":"b","kind":"sql","source":"SELECT 2"}]}"#;
+        let read = parse(text.as_bytes()).unwrap();
+        assert!(read.results);
+        assert_eq!(read.cells[0].output.as_ref().unwrap()["arrow"], "QUJD");
+        assert!(read.cells[1].output.is_none());
+        let written = serde_json::to_string(&read).unwrap();
+        assert!(written.contains(r#""results":true"#), "{written}");
+        assert!(written.contains(r#""output":{"arrow":"QUJD""#), "{written}");
+        // a notebook that keeps none says nothing of it
+        let plain = serde_json::to_string(&notebook("SELECT 1")).unwrap();
+        assert!(!plain.contains("results") && !plain.contains("output"), "{plain}");
     }
 
     #[test]

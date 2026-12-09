@@ -938,3 +938,620 @@ fn force_download_gets_a_file_whole_with_one_request() {
     assert_eq!(b.gets.load(Ordering::SeqCst), 1);
     assert_eq!(b.body_bytes.load(Ordering::SeqCst), data.len());
 }
+
+#[test]
+fn s3_version_id_pinning_reads_the_version_a_file_was_opened_at() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/v.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path'); \
+             SET s3_version_id_pinning = true; SET enable_http_metadata_cache = true",
+            server.port
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 's3://bucket/v.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // overwritten (the same size, the same ETag): the database's cache keeps version v1, which reads ask for by
+    // `versionId`, signed
+    server.put("bucket/v.csv", b"i\n5\n6\n".to_vec());
+    assert_eq!(text(&mut connection, query), "3");
+    // without pinning, and without the cache, the latest version
+    connection
+        .query("SET s3_version_id_pinning = false; SET enable_http_metadata_cache = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, query), "11");
+}
+
+#[test]
+fn gcs_reads_check_the_generation_they_opened() {
+    let server = TestServer::start();
+    server.put("bucket/g.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let port = server.port;
+    connection
+        .query(&format!(
+            "CREATE SECRET g (TYPE gcs, KEY_ID 'key', SECRET 'secret', ENDPOINT '127.0.0.1:{port}', USE_SSL false, \
+             URL_STYLE 'path'); SET enable_http_metadata_cache = true"
+        ))
+        .unwrap();
+    let query = "SELECT sum(i) FROM 'gs://bucket/g.csv'";
+    assert_eq!(text(&mut connection, query), "3");
+    // overwritten with the same size and ETag: the generation tells, in place of the ETag (HMAC-signed requests do
+    // not ask for it, so the answer is checked)
+    server.put("bucket/g.csv", b"i\n5\n6\n".to_vec());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: GCS generation on reading file \"gs://bucket/g.csv\" was initially 1 and now it returned 2"
+    );
+    // the error dropped the cache's entry
+    assert_eq!(text(&mut connection, query), "11");
+    // with a bearer token, reads ask for the generation, and GCS refuses another
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET g (TYPE gcs, BEARER_TOKEN 'token', ENDPOINT '127.0.0.1:{port}', \
+             USE_SSL false, URL_STYLE 'path')"
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, query), "11");
+    server.put("bucket/g.csv", b"i\n7\n8\n".to_vec());
+    assert_eq!(
+        error(&mut connection, query),
+        "HTTP Error: Object version on reading file \"gs://bucket/g.csv\" changed after it was opened: the server \
+         rejected 2"
+    );
+    let asked = server.behaviour.requests.lock().unwrap().iter().any(|(_, headers)| {
+        headers
+            .iter()
+            .any(|(name, value)| name == "x-goog-if-generation-match" && value == "2")
+    });
+    assert!(asked);
+}
+
+#[test]
+fn url_parameters_override_secrets_and_choose_versions() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/p.csv", b"i\n1\n2\n".to_vec());
+    server.put("bucket/p.csv", b"i\n5\n6\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // the secret's key is wrong: only the URL's signs
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'wrong', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let read = |query: &str| format!("SELECT sum(i) FROM read_csv('s3://bucket/{query}')");
+    // off by default: the query is part of the key, and the error says how to turn them on
+    let message = error(&mut connection, &read("p.csv?s3_secret_access_key=secret"));
+    assert!(
+        message.contains("'s3://bucket/p.csv?s3_secret_access_key=secret'")
+            && message.contains("S3 URL parameters are disabled by default"),
+        "{message}"
+    );
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = true")
+        .unwrap();
+    assert_eq!(text(&mut connection, &read("p.csv?s3_secret_access_key=secret")), "11");
+    // a version chosen in the URL: its HEAD and its GETs ask for it
+    assert_eq!(
+        text(
+            &mut connection,
+            &read("p.csv?s3_secret_access_key=secret&s3_version_id=v1")
+        ),
+        "3"
+    );
+    // a glob passes the parameters on to what it finds
+    assert_eq!(text(&mut connection, &read("p*.csv?s3_secret_access_key=secret")), "11");
+    let message = error(&mut connection, &read("p*.csv?s3_version_id=v1"));
+    assert!(
+        message.contains("The s3_version_id parameter cannot be used with glob patterns"),
+        "{message}"
+    );
+    let message = error(
+        &mut connection,
+        "COPY (SELECT 1 AS i) TO 's3://bucket/w.csv?s3_secret_access_key=secret&s3_version_id=v1'",
+    );
+    assert!(
+        message.contains("s3_version_id is only supported for reading"),
+        "{message}"
+    );
+    let message = error(&mut connection, &read("p.csv?s3_bogus=1"));
+    assert!(message.contains("Invalid query parameters found"), "{message}");
+    // errors show the URL without its parameters
+    let message = error(&mut connection, &read("none.csv?s3_secret_access_key=secret"));
+    assert!(message.contains("'s3://bucket/none.csv'"), "{message}");
+    // false is for good: neither true nor RESET undo it, false again is fine
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = false")
+        .unwrap();
+    for sql in [
+        "SET s3_enable_deprecated_url_parameters = true",
+        "RESET s3_enable_deprecated_url_parameters",
+    ] {
+        assert_eq!(
+            error(&mut connection, sql),
+            "Invalid Input Error: s3_enable_deprecated_url_parameters cannot be changed after being explicitly \
+             disabled"
+        );
+    }
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = false")
+        .unwrap();
+    let message = error(&mut connection, &read("p.csv?s3_secret_access_key=secret"));
+    assert!(
+        message.contains("S3 URL parameters are disabled by default"),
+        "{message}"
+    );
+}
+
+/// SSE-C: an S3 secret's `SSE_C_KEY` (or a URL's `s3_sse_c_key`) is sent, signed, with every request of an object's
+/// contents and with no listing or delete, is never shown or logged, and is checked before any request.
+/// A request the test server saw: its method, path and query, and headers.
+type Request = (String, String, Vec<(String, String)>);
+
+#[test]
+fn sse_c_keys_go_with_object_requests_only() {
+    const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const KEY_MD5: &str = "hRasmdxgYDKV3nvbahU1MA==";
+    const URL_KEY_MD5: &str = "stVppzwFuOlcRX0E+I8krg==";
+    const URL_KEY_ENCODED: &str = "NGC%2BMSAeaf7aoO7ouZl%2FXHwpmf2v5ZMlPNZUr0361xQ%3D";
+    let server = TestServer::start_tls();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let secret = |extra: &str| {
+        format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', URL_STYLE 'path', VERIFY_SSL false{extra})",
+            server.port
+        )
+    };
+    connection.query(&secret(&format!(", SSE_C_KEY '{KEY}'"))).unwrap();
+    // shown redacted, and taken by S3 secrets only
+    let shown = text(
+        &mut connection,
+        "SELECT secret_string FROM pintaildb_secrets() WHERE name = 's'",
+    );
+    assert!(shown.contains("sse_c_key=redacted") && !shown.contains(KEY), "{shown}");
+    for secret_type in ["aws", "r2", "gcs"] {
+        let message = error(
+            &mut connection,
+            &format!("CREATE SECRET bad (TYPE {secret_type}, SSE_C_KEY '{KEY}')"),
+        );
+        assert!(message.to_lowercase().contains("sse_c_key"), "{message}");
+    }
+    assert_eq!(
+        error(&mut connection, &secret(", SSE_C_KEY 'not-a-key'")),
+        "Invalid Input Error: SSE_C_KEY must be a valid base64-encoded 256-bit key"
+    );
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT count(*) FROM pintaildb_settings() WHERE name = 's3_sse_c_key'"
+        ),
+        "0"
+    );
+
+    // reads, a PUT, a multipart upload, a glob and an overwrite, logged without redaction
+    connection
+        .query("CALL enable_logging('HTTP'); SET redact_http_logs = false; SET enable_http_metadata_cache = false")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/t.csv'"), "9");
+    connection
+        .query("COPY (SELECT range AS i FROM range(1000)) TO 's3://bucket/out/small.csv'")
+        .unwrap();
+    connection
+        .query("COPY (SELECT range AS i, 'row number ' || range AS s FROM range(400000)) TO 's3://bucket/out/big.csv'")
+        .unwrap();
+    assert_eq!(server.behaviour.completed_uploads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        text(&mut connection, "SELECT count(*) FROM glob('s3://bucket/out/*')"),
+        "2"
+    );
+    let partitioned = "COPY (SELECT range % 2 AS k, range AS v FROM range(10)) TO 's3://bucket/parts' \
+                       (FORMAT csv, PARTITION_BY (k), OVERWRITE)";
+    connection.query(partitioned).unwrap();
+    connection.query(partitioned).unwrap();
+
+    // which requests carried the key: what each was, from its method and target
+    let take = || {
+        let requests = std::mem::take(&mut *server.behaviour.requests.lock().unwrap());
+        let targets = std::mem::take(&mut *server.behaviour.targets.lock().unwrap());
+        requests
+            .into_iter()
+            .zip(targets)
+            .map(|((method, headers), target)| (method, target, headers))
+            .collect::<Vec<_>>()
+    };
+    let value = |headers: &[(String, String)], name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let check = |requests: &[Request], md5: Option<&str>| {
+        let mut kinds = std::collections::BTreeSet::new();
+        for (method, target, headers) in requests {
+            let kind = match method.as_str() {
+                "GET" if target.contains("list-type=2") => "list",
+                "POST" if target.contains("?delete") => "bulk delete",
+                "DELETE" => "delete",
+                "POST" if target.contains("uploads") => "start upload",
+                "POST" => "complete upload",
+                "PUT" if target.contains("partNumber=") => "part",
+                "PUT" => "put",
+                "HEAD" => "head",
+                _ => "get",
+            };
+            kinds.insert(kind);
+            let carries = if matches!(kind, "list" | "bulk delete" | "delete") {
+                None
+            } else {
+                md5
+            };
+            assert_eq!(
+                value(headers, "x-amz-server-side-encryption-customer-key-md5").as_deref(),
+                carries,
+                "{method} {target}"
+            );
+            let signed = value(headers, "authorization").unwrap_or_default();
+            assert_eq!(
+                (
+                    value(headers, "x-amz-server-side-encryption-customer-algorithm").as_deref(),
+                    signed.contains("x-amz-server-side-encryption-customer-key-md5"),
+                ),
+                (carries.map(|_| "AES256"), carries.is_some()),
+                "{method} {target}"
+            );
+        }
+        kinds
+    };
+    let kinds = check(&take(), Some(KEY_MD5));
+    for kind in ["head", "get", "put", "start upload", "part", "complete upload", "list"] {
+        assert!(kinds.contains(kind), "{kind}: {kinds:?}");
+    }
+    assert!(kinds.contains("delete") || kinds.contains("bulk delete"), "{kinds:?}");
+    // the key is not in the log, even unredacted
+    assert_eq!(
+        text(
+            &mut connection,
+            &format!("SELECT count(*) FROM pintaildb_logs WHERE contains(message, '{KEY}')")
+        ),
+        "0"
+    );
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT count(*) > 0 FROM pintaildb_logs_parsed('HTTP') \
+             WHERE request.headers['x-amz-server-side-encryption-customer-key'] = 'redacted'"
+        ),
+        "true"
+    );
+
+    // C++'s checks, before any request
+    let query = "SELECT sum(i) FROM 's3://bucket/t.csv'";
+    for (extra, expected) in [
+        (
+            format!(", SSE_C_KEY '{KEY}', KMS_KEY_ID 'kms'"),
+            "SSE_C_KEY and KMS_KEY_ID cannot be configured together",
+        ),
+        (
+            format!(", SSE_C_KEY '{KEY}', USE_SSL false"),
+            "SSE_C_KEY requires an HTTPS endpoint",
+        ),
+    ] {
+        connection.query(&secret(&extra)).unwrap();
+        let message = error(&mut connection, query);
+        assert!(message.contains(expected), "{message}");
+    }
+    connection
+        .query(&format!(
+            "CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID '', SECRET '', REGION 'eu-west-1', \
+             ENDPOINT 'https://127.0.0.1:{}', URL_STYLE 'path', VERIFY_SSL false, SSE_C_KEY '{KEY}')",
+            server.port
+        ))
+        .unwrap();
+    let message = error(&mut connection, query);
+    assert!(
+        message.contains("SSE_C_KEY requires both KEY_ID and SECRET"),
+        "{message}"
+    );
+    assert!(take().is_empty());
+
+    // the URL's key, with URL parameters: over a secret without one, over a secret's, and an empty one for none
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = true")
+        .unwrap();
+    connection.query(&secret("")).unwrap();
+    let read = |query: &str| format!("SELECT sum(i) FROM read_csv('s3://bucket/t.csv?{query}')");
+    assert_eq!(
+        text(&mut connection, &read(&format!("s3_sse_c_key={URL_KEY_ENCODED}"))),
+        "9"
+    );
+    check(&take(), Some(URL_KEY_MD5));
+    connection.query(&secret(&format!(", SSE_C_KEY '{KEY}'"))).unwrap();
+    assert_eq!(
+        text(&mut connection, &read(&format!("s3_sse_c_key={URL_KEY_ENCODED}"))),
+        "9"
+    );
+    check(&take(), Some(URL_KEY_MD5));
+    assert_eq!(text(&mut connection, &read("s3_sse_c_key=")), "9");
+    check(&take(), None);
+    let message = error(&mut connection, &read("s3_sse_c_key=not-a-key"));
+    assert!(message.contains("s3_sse_c_key"), "{message}");
+    assert!(take().is_empty());
+}
+
+/// `s3_url_scheme_aliases` (the C++ baseline's `test/sql/secrets/s3_url_scheme_aliases.test` and
+/// `scheme_alias_isolation_test.cpp`): schemes served as plain S3, which need a secret scoped to them and an endpoint.
+#[test]
+fn url_scheme_aliases_are_served_as_s3() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "oss_key".into(),
+        secret: "oss_secret".into(),
+        region: "us-east-1".into(),
+    });
+    server.put("bucket/p1.csv", b"i\n1\n2\n".to_vec());
+    server.put("bucket/p2.csv", b"i\n10\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let not_found = |message: &str| message.contains("No files found") || message.contains("No such file");
+    // without the setting, no file system takes oss://
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    connection.query("SET s3_url_scheme_aliases = ['oss']").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss]"
+    );
+    // the default scope of an S3 secret has no alias in it
+    connection
+        .query("CREATE SECRET default_scope (TYPE s3, KEY_ID 'k', SECRET 's')")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT scope FROM pintaildb_secrets() WHERE name = 'default_scope'"
+        ),
+        "['s3://', 's3n://', 's3a://']"
+    );
+    connection
+        .query(&format!(
+            "CREATE SECRET oss (TYPE s3, KEY_ID 'oss_key', SECRET 'oss_secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path', SCOPE 'oss://')",
+            server.port
+        ))
+        .unwrap();
+    connection
+        .query("CREATE SECRET cos (TYPE s3, KEY_ID 'cos_key', SECRET 'cos_secret', SCOPE 'cos://')")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT name FROM which_secret('oss://bucket/p1.csv', 's3')"
+        ),
+        "oss"
+    );
+    // reads, globs (whose files keep the alias) and writes go to the endpoint, signed with the alias's secret
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p1.csv'"), "3");
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p*.csv'"), "13");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT string_agg(file, ',' ORDER BY file) FROM glob('oss://bucket/*.csv')"
+        ),
+        "oss://bucket/p1.csv,oss://bucket/p2.csv"
+    );
+    connection
+        .query("COPY (SELECT 7 AS i) TO 'oss://bucket/w.csv'")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/w.csv'"), "7");
+    // a bucket-less URL is S3's error now, not the local file system's
+    let message = error(&mut connection, "FROM 'oss:///p1.csv'");
+    assert!(message.contains("URL needs to contain a bucket name"), "{message}");
+    // lower case, trimmed, once each
+    connection
+        .query("SET s3_url_scheme_aliases = ['OSS', 'oss', ' cos ']")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    for (aliases, expected) in [
+        (
+            "['oss://']",
+            "Invalid URL scheme alias 'oss://': provide bare scheme names such as 'oss'",
+        ),
+        ("['oss bucket']", "provide bare scheme names"),
+        ("['']", "provide bare scheme names"),
+        ("['oss', NULL]", "s3_url_scheme_aliases does not accept NULL elements"),
+        (
+            "['s3']",
+            "Scheme 's3' is already handled by a built-in filesystem and cannot be added to 's3_url_scheme_aliases'",
+        ),
+        ("['https']", "already handled by a built-in filesystem"),
+        ("['file']", "already handled by a built-in filesystem"),
+        ("['az']", "already handled by a built-in filesystem"),
+        ("['abfss']", "already handled by a built-in filesystem"),
+        ("['ABFS']", "Scheme 'abfs' is already handled"),
+        ("['hf']", "already handled by a built-in filesystem"),
+    ] {
+        let message = error(&mut connection, &format!("SET s3_url_scheme_aliases = {aliases}"));
+        assert!(message.contains(expected), "{aliases}: {message}");
+    }
+    // a refused value leaves the setting as it was
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    for statement in [
+        "SET SESSION s3_url_scheme_aliases = ['oss']",
+        "RESET SESSION s3_url_scheme_aliases",
+    ] {
+        let message = error(&mut connection, statement);
+        assert!(
+            message.contains("s3_url_scheme_aliases can only be set globally"),
+            "{statement}: {message}"
+        );
+    }
+    // the setting is the database's: another connection routes by it, another database does not
+    let mut other = database.connect().unwrap();
+    assert_eq!(
+        text(&mut other, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    let elsewhere = Database::open_in_memory().unwrap();
+    let mut elsewhere = elsewhere.connect().unwrap();
+    let message = error(&mut elsewhere, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    // an alias is not AWS: no endpoint is an error, not s3.amazonaws.com, and a URL parameter cannot clear it
+    let message = error(&mut connection, "FROM 'cos://bucket/p1.csv'");
+    assert!(
+        message.contains("An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint"),
+        "{message}"
+    );
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = true")
+        .unwrap();
+    connection.query("SET s3_endpoint = 'storage.example.com'").unwrap();
+    for query in ["?s3_endpoint=", "?s3_endpoint=%20"] {
+        let message = error(&mut connection, &format!("FROM 'cos://bucket/p1.csv{query}'"));
+        assert!(
+            message.contains("An aliased URL scheme requires an endpoint"),
+            "{query}: {message}"
+        );
+    }
+    // RESET and an empty list both stop the routing
+    connection.query("RESET s3_url_scheme_aliases").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[]"
+    );
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    connection.query("SET s3_url_scheme_aliases = ['oss']").unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p1.csv'"), "3");
+    connection.query("SET s3_url_scheme_aliases = []").unwrap();
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+}
+
+/// `S3GlobResult`'s strategy: a glob whose first page is dense in its directories lists by directory (`delimiter=/`),
+/// only those the pattern can match and several at once; `s3_list_concurrency` and `s3_allow_recursive_globbing`
+/// keep it flat; a throttled directory is listed once more, alone.
+#[test]
+fn globs_list_by_directory_when_directories_are_dense() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    for directory in ["y=1", "y=2", "y=3"] {
+        for file in 0..60 {
+            server.put(&format!("bucket/data/{directory}/f{file:02}.csv"), b"i\n1\n".to_vec());
+        }
+    }
+    for file in 0..10 {
+        server.put(&format!("bucket/data/z/f{file}.csv"), b"i\n100\n".to_vec());
+    }
+    let b = &server.behaviour;
+    b.list_page_size.store(50, Ordering::SeqCst);
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path')",
+            server.port
+        ))
+        .unwrap();
+    let files = "glob('s3://bucket/data/y=*/*.csv')";
+    let expected: Vec<String> = (1..=3)
+        .flat_map(|y| (0..60).map(move |f| format!("s3://bucket/data/y={y}/f{f:02}.csv")))
+        .collect();
+    let glob = |connection: &mut pintail::Connection| {
+        b.targets.lock().unwrap().clear();
+        b.most_lists_in_flight.store(0, Ordering::SeqCst);
+        let result = connection.query(&format!("SELECT file FROM {files}")).unwrap();
+        let found: Vec<String> = (0..result.row_count())
+            .map(|row| result.value(0, row).try_to_string().unwrap())
+            .collect();
+        assert_eq!(found, expected);
+        let lists: Vec<String> = b
+            .targets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|target| target.contains("list-type=2"))
+            .cloned()
+            .collect();
+        lists
+    };
+    // 50 keys of one directory on a first page of more: dense, so listed again by directory, and `data/z/` is not
+    b.list_delay_ms.store(50, Ordering::SeqCst);
+    let lists = glob(&mut connection);
+    assert!(lists.iter().any(|target| target.contains("delimiter=%2F")), "{lists:?}");
+    for directory in ["y%3D1", "y%3D2", "y%3D3"] {
+        assert!(
+            lists
+                .iter()
+                .any(|target| target.contains(&format!("prefix=data%2F{directory}%2F"))),
+            "{directory}: {lists:?}"
+        );
+    }
+    assert!(
+        !lists.iter().any(|target| target.contains("prefix=data%2Fz%2F")),
+        "{lists:?}"
+    );
+    assert!(b.most_lists_in_flight.load(Ordering::SeqCst) > 1);
+    b.list_delay_ms.store(0, Ordering::SeqCst);
+    // and the rows are those of the files found
+    assert_eq!(
+        text(&mut connection, "SELECT sum(i) FROM 's3://bucket/data/y=*/*.csv'"),
+        "180"
+    );
+    // too few listings at once for a directory of 50 keys to pay: flat
+    connection.query("SET s3_list_concurrency = 4").unwrap();
+    let lists = glob(&mut connection);
+    assert!(!lists.iter().any(|target| target.contains("delimiter")), "{lists:?}");
+    connection.query("RESET s3_list_concurrency").unwrap();
+    connection.query("SET s3_allow_recursive_globbing = false").unwrap();
+    let lists = glob(&mut connection);
+    assert!(!lists.iter().any(|target| target.contains("delimiter")), "{lists:?}");
+    connection.query("RESET s3_allow_recursive_globbing").unwrap();
+    for value in ["0", "NULL"] {
+        let message = error(&mut connection, &format!("SET s3_list_concurrency = {value}"));
+        assert!(message.contains("s3_list_concurrency must be at least 1"), "{message}");
+    }
+    // a directory S3 throttles past its retries is listed once more, alone; twice is the glob's error
+    connection.query("SET http_retries = 0").unwrap();
+    *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 1));
+    glob(&mut connection);
+    *b.throttle_prefix.lock().unwrap() = Some(("data/y=2/".into(), 2));
+    let message = error(&mut connection, &format!("SELECT file FROM {files}"));
+    assert!(message.contains("SlowDown") || message.contains("503"), "{message}");
+}

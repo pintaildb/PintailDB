@@ -78,6 +78,7 @@ mod tests {
                 last_modified: None,
                 etag: String::new(),
                 valid_until: None,
+                object_version: None,
             },
         }
     }

@@ -943,7 +943,7 @@ impl Binder<'_> {
         // a file larger than a buffer is sniffed from its start: a buffer of it, or twice as much, and so on, until
         // what sniffing finds doesn't depend on what comes after (C++'s sniffer reads on into the buffers after the
         // first), short of all of it, which is then what sniffing all of the file finds, or its error
-        let start = match crate::execution::csv::streamed_size(path, &arguments.options) {
+        let start = match crate::execution::csv::try_streamed_size(path, &arguments.options)? {
             Some(file_size) => {
                 let mut size = crate::execution::csv::buffer_size(&arguments.options).max(1);
                 loop {
@@ -3266,6 +3266,23 @@ impl Binder<'_> {
 /// `HivePartitioning::Parse`: the keys of a path, sorted, with their values.
 fn sorted_parts(path: &str) -> std::collections::BTreeMap<String, Option<String>> {
     hive_parts(path).into_iter().collect()
+}
+
+/// [`hive_partition_columns`] for a reader outside of the binder (a table function of an extension): `wanted` is
+/// `hive_partitioning` when the call gives it, and `autocast` is `hive_types_autocast`.
+pub fn reader_hive_columns(
+    files: &[String],
+    wanted: Option<bool>,
+    autocast: bool,
+) -> Result<Vec<(String, LogicalType)>> {
+    hive_partition_columns(
+        files,
+        &HiveOptions {
+            wanted,
+            types: Vec::new(),
+            autocast,
+        },
+    )
 }
 
 /// The hive partition columns of `files` (`AutoDetectHivePartitioning` and `MultiFileReader::BindOptions`), by

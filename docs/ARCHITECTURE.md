@@ -453,6 +453,11 @@ What spills:
   parquet-rs would hash that chunk's plain values back into a dictionary. `SELECT * FROM 'lineitem.parquet'` of
   TPC-H SF1 written by the C++ baseline 2.0.1 takes about 0.68 s of CPU and 850 MB, as the C++ baseline takes
   0.74 s and 1.2–1.5 GB; before, 1.03 s and 1.3 GB.
+- **Virtual columns of a Parquet scan**: the binder offers every virtual column (`filename`, `file_index`,
+  `file_row_number`, `file_row_group_number`), and the scan makes only those its output, filter or pushed fields
+  read (`PhysicalParquetScan::virtual_needed`); the others are constant NULLs. Working them all out for every batch
+  took about 1 s of the 7.8 s of CPU `SELECT *` of TPC-H SF10 lineitem took; it now takes about 6.8 s, as the C++
+  baseline 2.0.1 takes 7.3–7.7 s.
 
 `examples/out_of_core.rs` sorts and groups 10 million rows with and without `memory_limit='100MB'`: the answers are
 the same, and the time is 0.7x to 1.4x. The process takes about 1.5 GB for a sort that takes 2.2 GB without the limit,

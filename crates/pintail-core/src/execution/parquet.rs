@@ -1422,6 +1422,8 @@ pub struct ParquetScanState {
     batch: usize,
     /// the columns of the file read as INT96, which are read from their raw values
     int96: Option<int96::Int96Columns>,
+    /// by virtual column of the scan, whether something reads it ([`PhysicalParquetScan::virtual_needed`])
+    virtual_needed: Option<Vec<bool>>,
     /// by column of the scan, the dictionary its last batch was read with
     dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
 }
@@ -3047,6 +3049,36 @@ impl PhysicalParquetScan {
         Ok(Some(chunk))
     }
 
+    /// By virtual column of the scan, whether the columns it puts out, its filter or a pushed field reads it: the
+    /// binder offers them all, and one nothing reads is NULL rather than worked out for every row.
+    fn virtual_needed(&self) -> Vec<bool> {
+        fn references(expr: &crate::planner::expression::BoundExpr, mark: &mut impl FnMut(usize)) {
+            if let crate::planner::expression::BoundExprKind::Reference(at) = expr.kind {
+                mark(at);
+            }
+            for child in expr.children() {
+                references(child, mark);
+            }
+        }
+        let scan = &self.scan;
+        let Some(output) = &scan.output else {
+            return vec![true; scan.virtual_columns.len()];
+        };
+        let first = scan.output_types().len() - scan.extracts.len() - scan.virtual_columns.len();
+        let mut needed = vec![false; scan.virtual_columns.len()];
+        let mut mark = |at: usize| {
+            if let Some(read) = at.checked_sub(first).and_then(|at| needed.get_mut(at)) {
+                *read = true;
+            }
+        };
+        output.iter().for_each(|&at| mark(at));
+        scan.extracts.iter().for_each(|(base, _)| mark(*base));
+        if let Some(filter) = &self.filter {
+            references(filter, &mut mark);
+        }
+        needed
+    }
+
     /// The columns of a batch of a file, and the virtual ones, before the filter.
     fn batch_columns(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<DataChunk> {
         state.batch_numbers = state.row_map.as_mut().map(|map| map.take(batch.num_rows()));
@@ -3054,15 +3086,20 @@ impl PhysicalParquetScan {
             batch_chunk(&self.scan, state, batch, path)
         })?;
         let own_columns = chunk.column_count();
+        let needed = state.virtual_needed.get_or_insert_with(|| self.virtual_needed());
         let mut chunk = crate::execution::multi_file::append_virtual_columns(
             chunk,
             &self.scan.virtual_columns,
             path,
             state.file,
             &mut state.virtual_rows,
+            Some(needed),
         )?;
         if let Some(numbers) = state.batch_numbers.take() {
             for (at, column) in self.scan.virtual_columns.iter().enumerate() {
+                if !needed[at] {
+                    continue;
+                }
                 match column {
                     crate::execution::multi_file::VirtualColumn::FileRowNumber => {
                         *chunk.column_mut(own_columns + at) = numbers.clone();

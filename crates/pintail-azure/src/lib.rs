@@ -314,6 +314,7 @@ fn remember_listed(opener: &dyn FileOpener, path: &str, properties: &Properties)
                 last_modified: Some(last_modified),
                 etag: properties.etag.clone(),
                 valid_until: None,
+                object_version: None,
             },
         );
     }

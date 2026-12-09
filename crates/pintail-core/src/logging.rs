@@ -1490,6 +1490,31 @@ pub fn log_parquet_prefetch(target: Option<&Arc<LogTarget>>, entry: &ParquetPref
     );
 }
 
+/// The HTTP client's logger of a connection's statements (`HTTPParams::logger`): `HTTP` entries, at `DEBUG`, go to
+/// the logger the connection has when the request is sent.
+#[derive(Debug)]
+pub struct HttpLog {
+    pub target: Arc<LogTarget>,
+    /// `redact_http_logs`, as the statement started with it
+    pub redact: bool,
+}
+
+impl pintail_common::file_system::HttpLogger for HttpLog {
+    fn should_log(&self) -> bool {
+        let logger = self.target.logger.lock().expect("not poisoned");
+        logger.should_log("HTTP", LogLevel::Debug)
+    }
+
+    fn redact(&self) -> bool {
+        self.redact
+    }
+
+    fn log(&self, message: &str) {
+        let logger = self.target.logger.lock().expect("not poisoned").clone();
+        let _ = logger.log(&self.target.manager, "HTTP", LogLevel::Debug, message, false);
+    }
+}
+
 /// `PINTAILDB_LOG(context, <type>, ...)` of a log type whose message is a STRUCT of `fields`, at the type's level, with
 /// the logger of the statement `target` is. Errors of logging do not fail what logs.
 pub fn log_struct(target: Option<&Arc<LogTarget>>, name: &str, fields: Vec<(&str, Value)>) {

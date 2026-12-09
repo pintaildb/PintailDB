@@ -160,7 +160,7 @@ export function reportMarkdown(title: string, cells: ReportCell[], options: Repo
 }
 
 const STYLE = `
-:root { color-scheme: light; --ink: #1d2330; --mute: #6b7385; --line: #e2e5ec; --panel: #f6f7f9; --kw: #3b6fd8; --err: #c0392b; }
+:root { color-scheme: light; --ink: #1b1f1e; --mute: #5a625f; --line: #dde2df; --panel: #f7f8f7; --kw: #0f766e; --err: #b42318; }
 * { box-sizing: border-box; }
 body { margin: 0; font: 15px/1.55 Inter, system-ui, -apple-system, 'Segoe UI', sans-serif; color: var(--ink); background: #fff; }
 header, main { max-width: 900px; margin: 0 auto; padding: 0 24px; }
@@ -182,7 +182,7 @@ section { margin: 18px 0; }
 .input .value { font: 14px ui-monospace, Menlo, monospace; }
 .cell .name { font: 12px ui-monospace, Menlo, monospace; color: var(--mute); margin-bottom: 4px; }
 .sql { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow: auto; white-space: pre-wrap; }
-.error { margin: 8px 0 0; color: var(--err); white-space: pre-wrap; background: #fdf3f2; border-radius: 8px; padding: 10px 12px; }
+.error { margin: 8px 0 0; color: var(--err); white-space: pre-wrap; background: #fdecea; border-radius: 8px; padding: 10px 12px; }
 .note { margin: 8px 0 4px; color: var(--mute); font-size: 13px; }
 .chart { margin: 10px 0; }
 .chart svg { max-width: 100%; height: auto; }

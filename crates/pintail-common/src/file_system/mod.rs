@@ -18,7 +18,7 @@ mod virtual_fs;
 
 pub use download_cache::{Download, DownloadCache};
 pub use local::LocalFileSystem;
-pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode};
+pub use metadata_cache::{CachedMetadata, MetadataCache, MetadataCacheMode, ObjectVersion};
 pub use virtual_fs::VirtualFileSystem;
 
 use crate::value::Value;
@@ -100,6 +100,23 @@ pub trait FileOpener {
     fn download_cache(&self) -> Option<std::sync::Arc<DownloadCache>> {
         None
     }
+
+    /// `HTTPParams::logger`: where the HTTP client logs the requests of this client's statement; `None` for nowhere.
+    fn http_logger(&self) -> Option<std::sync::Arc<dyn HttpLogger>> {
+        None
+    }
+}
+
+/// The logger of a statement as the HTTP client logs to it (`HTTPUtil::LogRequest`): what it lives below cannot name
+/// the log manager, so this is what it is given.
+pub trait HttpLogger: Send + Sync {
+    /// `ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL)`: whether requests are logged at all.
+    fn should_log(&self) -> bool;
+    /// `HTTPParams::ShouldRedactLogs` (`redact_http_logs`): whether header values, user info and query strings are
+    /// left out of what is logged.
+    fn redact(&self) -> bool;
+    /// `WriteLog(HTTPLogType::NAME, HTTPLogType::LEVEL, message)`; failing to log does not fail the request.
+    fn log(&self, message: &str);
 }
 
 /// What a database's remote file systems did: bytes and requests over HTTP(S) and S3, counted as they end.
@@ -145,8 +162,7 @@ pub struct SecretValues {
 
 /// Refreshes the best secrets of `types` for `path` that can be (a `credential_chain` secret with `refresh_info`) and
 /// gives the best secret for the path then, of the first of `types` that has one; `None` if none was refreshed.
-pub type SecretRefresher =
-    std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
+pub type SecretRefresher = std::sync::Arc<dyn Fn(&str, &[&str]) -> crate::Result<Option<SecretValues>> + Send + Sync>;
 
 /// An opener with no client: every setting at its default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -194,6 +210,11 @@ pub trait FileSystem: Send + Sync {
     /// `CanHandleFile`: whether `path` is one of this file system's. The local one takes what no other does, and
     /// says no to every path here.
     fn can_handle(&self, path: &str) -> bool;
+
+    /// What the file system keeps of the database's settings that [`FileSystem::can_handle`] depends on, as C++'s
+    /// `CanHandleFile` reads them from `DBConfig` (`s3_url_scheme_aliases`): given the settings a statement starts
+    /// with, before it routes a path. Nothing by default.
+    fn apply_settings(&self, _opener: &dyn FileOpener) {}
 
     /// `OpenFile`.
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>>;
