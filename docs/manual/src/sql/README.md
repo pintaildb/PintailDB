@@ -507,7 +507,7 @@ The pages on [CSV](../data/csv.md), [JSON](../data/json.md), [Parquet](../data/p
 
 | Page | What it covers |
 |---|---|
-| [Data types](types/README.md) | The types a column or value can have |
+| [Data types](types/index.html) | The types a column or value can have |
 | [Numbers](types/numeric.md) | Integers, decimals and floating-point numbers |
 | [Text and binary](types/text.md) | `VARCHAR`, `BLOB` and bit strings |
 | [Dates and times](types/datetime.md) | `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` and time zones |

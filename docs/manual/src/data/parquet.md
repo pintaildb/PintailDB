@@ -631,4 +631,4 @@ Each SQL type is written as the matching Parquet type, and read back as the same
 Some types have no Parquet equivalent and are written as another type: HUGEINT and UHUGEINT as DOUBLE, and ENUM
 as VARCHAR. Reading converts the other way too: a file's INT96 timestamps are read as TIMESTAMP.
 
-See [Data types](../sql/types/README.md) for the SQL types.
+See [Data types](../sql/types/index.html) for the SQL types.
