@@ -1176,6 +1176,29 @@ impl Pipeline<'_> {
             };
             let profiler = profiler::current();
             loop {
+                // a source that makes several chunks at a time passes each on as it makes it
+                let mut stop = false;
+                let mut started = profiler.as_ref().map(|_| std::time::Instant::now());
+                let pushed = self.source.push_data(&mut state, &mut |chunk| {
+                    if stop {
+                        return Ok(());
+                    }
+                    if let (Some(profiler), Some(started)) = (&profiler, started) {
+                        profiler.record(self.source, started.elapsed(), &chunk, profiler::is_scan(self.source));
+                    }
+                    self.push_into(chunk, 0, &mut operator_states, &mut sink)?;
+                    stop = self.is_finished() || self.unconsumed(&direct);
+                    if started.is_some() {
+                        started = Some(std::time::Instant::now());
+                    }
+                    Ok(())
+                });
+                if let Some(more) = pushed {
+                    if !more? || stop {
+                        break;
+                    }
+                    continue;
+                }
                 let (chunk, time) = profiler::timed(profiler.as_deref(), || self.source.get_data(&mut state));
                 let Some(chunk) = chunk? else { break };
                 if let Some(profiler) = &profiler {
