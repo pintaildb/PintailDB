@@ -11,17 +11,17 @@
 # Getting started
 
 - [Install](getting-started/install.md)
-- [Quick start]()
-- [Tutorial: analyse a dataset]()
+- [Quick start](getting-started/quick-start.md)
+- [Tutorial: analyse a dataset](getting-started/tutorial.md)
 
 # Interfaces
 
-- [The pintail shell]()
-- [Notebook]()
-- [Python]()
-- [Rust]()
-- [C API]()
-- [Server]()
+- [The pintail shell](interfaces/shell.md)
+- [Notebook](interfaces/notebook.md)
+- [Python](interfaces/python.md)
+- [Rust](interfaces/rust.md)
+- [C API](interfaces/c-api.md)
+- [Server](interfaces/server.md)
 
 # Data import and export
 

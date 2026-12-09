@@ -1,0 +1,539 @@
+# Notebook
+
+The notebook is a page in your browser where you write SQL in cells and see each result under its cell, as a table,
+a chart or a query plan. You save the cells to a file and open them again later. The `pintail` shell serves the
+page from your own machine; nothing is sent anywhere else.
+
+## Start it
+
+```bash
+pintail notebook                  # a database in memory
+pintail notebook sales.db         # a database file
+pintail notebook report.pnb       # a notebook, with the database it was saved with
+pintail notebook sales.db q.pnb   # a database and a notebook
+pintail notebook trips.parquet    # a data file: in memory, with views over the file
+```
+
+The command prints a link with a token and opens it in your browser:
+
+```text
+PintailDB Notebook on sales.db
+
+    http://127.0.0.1:8765/?token=...
+
+Press Ctrl+C to stop.
+```
+
+Keep the terminal open while you work. Ctrl+C stops the notebook. When you start it again, it prints a new link
+with a new token. A page still open from before tells you so: paste the new link into it, and it keeps the edits it
+had not saved yet.
+
+When you give a data file (CSV, Parquet or JSON) in place of a database, the notebook opens a database in memory
+with views over the file: one named `file`, and one named after the file. The header says "in memory · views over
+trips.parquet". Tables you create there are gone when the notebook stops.
+
+While the notebook has a database file open, the file is locked. Another process can't open it to write, and can't
+open it at all while the notebook writes to it; it gets the error "Could not set lock on file". To share a file, open
+it read-only (`--read-only`) in both.
+
+Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
+wherever you start it from.
+
+### Options
+
+`pintail notebook --help` lists them.
+
+| Option | What it does |
+|---|---|
+| `--dir DIR` | the folder of notebooks to list and save to (default: the notebook's folder, else the database file's, else the current one) |
+| `--port N` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
+| `--no-browser` | print the link, but don't open a browser |
+| `--read-only` | open the database read-only |
+| `--run` | run the notebook's cells here, with no browser, and stop (see [Run a notebook from the command line](#run-a-notebook-from-the-command-line)) |
+| `--set NAME=VALUE` | with `--run`: the value of input `$NAME` |
+| `--report FILE` | with `--run`: write a report to FILE |
+| `--rows N` | with `--report`: the most rows of each result in the report |
+| `--no-sql` | with `--report`: leave the SQL of each cell out of the report |
+
+## Cells
+
+A notebook is a list of cells of three kinds:
+
+- **SQL** cells, which run;
+- **Markdown** cells, for notes;
+- **Input** cells, values that SQL cells read (see [Inputs](#inputs)).
+
+`+ SQL`, `+ Markdown` and `+ Input` add a cell. A cell's toolbar moves it up or down and runs the cells above it. Its
+**⋯** menu changes its kind, duplicates it, runs it and the cells below it (**Run this and below**), clears its
+output, or deletes it (you can undo that). **SQL** and **Result** in a SQL cell's header fold its SQL (to its first
+line) or its result (to the line with the row count and time). The notebook file keeps the folds.
+
+Every cell runs on the same connection, so what one cell sets up, the next one sees: `SET`, `USE`, temporary tables,
+an open transaction. A cell may hold several statements; it shows the result of the last one.
+
+### Keys
+
+| Keys | What they do |
+|---|---|
+| Shift+Enter | run the cell and go to the next (a new one at the end) |
+| Ctrl/⌘+Enter | run the cell and stay |
+| Alt+Enter | run the cell and add one below |
+| Ctrl/⌘+Shift+Enter | run all cells (stops at the first that fails) |
+| Ctrl/⌘+S | save |
+| Ctrl/⌘+K | commands: run any action by name, open a notebook, go to a heading or named cell |
+| Ctrl/⌘+Shift+F | find and replace in every cell |
+| Shift+Alt+F in a SQL cell | format its SQL |
+| ↑ / ↓ on the first or last line | go to the cell above or below |
+| Ctrl/⌘+Z outside a cell | undo deleting a cell (again for the one before) |
+| Escape | show a Markdown cell you are editing |
+| Enter on a Markdown cell | edit it |
+| ? | list these keys |
+
+`?` in the header lists them too.
+
+### Running
+
+While a query runs, its cell's border pulses blue and the cell shows the time. **Stop** (■) ends the query.
+
+The cells of a page run one at a time, in the order you ran them. A cell waiting for another shows **Queued**; its
+Stop takes it out of the queue without touching the query that is running. **Run all** during a run waits its turn.
+When Run all stops at a cell that fails, it says which and moves to that cell. Closing or reloading the page stops
+its queries.
+
+A Markdown cell that is shown, not being edited, has no border or tint, so it reads as part of the page. It gets them
+back while it is selected or being edited.
+
+### Named cells
+
+**+ name** in a SQL cell's header names its result. Later cells read its rows with `FROM name`, as a table, and the
+editor completes the name and its columns. When the cell runs, its last statement (a query) becomes a temporary view
+of that name, after the statements before it have run, so it may read a table they made. A view runs its query each
+time it is read, so `random()` or `now()` give new values each time.
+
+- Run the named cell before the cells that read it. Run all runs them in order.
+- Renaming the cell, or clearing its name, drops the old view at its next run.
+- A name is letters, digits and `_`, not starting with a digit, and belongs to one cell.
+- The **Tables** panel shows the views under `temp.main`. The notebook file keeps the names.
+
+After a named cell has run, its header offers **Run the N cells that read it**: the cells whose SQL reads the name
+(`FROM name`, `JOIN name`), and the cells that read those, in notebook order. A cell that reads a named cell that has
+not run since the page opened fails with "does not exist". It then says which cell that is, with **Run it, then this
+cell**.
+
+### Out of date results
+
+A result older than what it reads says so on its line: **Out of date**, with the reason and **Run again**. The rows
+under it are dimmed. A result is out of date when:
+
+- its SQL was edited since it ran;
+- a named cell it reads (or one that cell reads) ran with other SQL since;
+- an input it reads (directly or through a named cell) changed since.
+
+Changing an input runs its cells again, so they are out of date only when that run stopped before them. A named cell
+run again with the same SQL leaves its readers as they are. Changes to tables (an `INSERT` in another cell) are not
+tracked. **Run the N cells that are out of date** in Commands (Ctrl/⌘+K) runs them all, in order.
+
+### Inputs
+
+An **Input** cell holds a value that SQL cells read as `$name`, for example `WHERE region = $region`. Its header
+has its name (a new one is `input1`, selected so you can type over it) and its kind:
+
+- **Text**, **Number**, **Date** or **True or false**;
+- **Choice from a query**: the values of the first column of a query you write
+  (`SELECT DISTINCT region FROM sales ORDER BY 1`), at most 1000. **Read** reads them again. The value has the type
+  of that column.
+
+Changing the value (Enter, leaving the field, or picking a choice or a date) runs again the cells that read `$name`,
+and the cells that read their names in turn; the header says how many. An empty number, date or choice is NULL. If
+you change a value while Run all (or another list of cells) is running, its cells run with the new value when that
+ends. **Run the cells that read inputs** in Commands runs every cell that reads an input.
+
+In a SQL cell, typing `$` offers the inputs' names, with their kinds and values. Hovering over `$name` shows its value,
+or that no input has that name. A cell that reads `$name` when there is no input of that name says so, with **Add an
+input $name**.
+
+Each run sets every input as a variable of the connection (`SET VARIABLE "name" = value`), and `$name` reads it as
+`getvariable('name')`. The value goes in as a typed literal, never as SQL text. `$name` inside a string, a quoted
+name or a comment is left as it is. A named cell that reads an input makes a view that reads it too, so the cells
+that read the view follow the input. A plan and an export read the inputs as a run does. The notebook file keeps each
+input's name, kind and value.
+
+### Run another notebook
+
+A **run cell** (**+ Run notebook**, or **Add a cell that runs another notebook** in Commands) runs another notebook
+from the same folder: its SQL cells, in order, on this notebook's connection. What they create stays for the cells
+below: tables, and the views of their named cells. So one notebook that prepares data can be shared by several that
+read it. Pick the notebook in the cell; **Open** opens it in place of this one.
+
+The cell lists the inputs of the notebook it runs:
+
+- an input left empty keeps the value saved in that notebook;
+- an input given a value runs with it;
+- `$name` gives it the value of this notebook's input `name`, and changing that input runs the run cell again.
+
+The run button, Shift+Enter or Ctrl/⌘+Enter runs it, and Run all runs it in its turn. It then says how many cells
+ran and which views the cells below can read; **The cells it ran** lists each with its time. The first cell that
+fails stops the run: the run cell says which cell of which notebook failed, and where, with a button to open that
+notebook. Run all stops there too. **Stop** ends the run.
+
+A run cell in the notebook it runs runs its own notebook in turn, at most 8 deep. A notebook that runs itself, or the
+notebook that runs it, is refused before anything runs.
+
+The other notebook runs on the database open now, whichever database it was saved with. Its inputs are variables of
+the same connection: an input of the same name in both notebooks is one variable, set by whichever ran last.
+
+### Commands, formatting and find
+
+**Commands** (Ctrl/⌘+K, or the notebook's **⋯** menu) lists what the page can do by name, with its keys: run all,
+save, find, a new or renamed notebook, add a cell, run or format the current cell, the sidebar, the theme, the keys.
+It also lists the other notebooks, to open one, and the outline's headings and named cells, to go to one. Type words
+of a name to narrow the list; ↑ and ↓ pick, Enter runs, Escape closes.
+
+**Format SQL** (Shift+Alt+F, or the cell's **⋯** menu) lays out a cell's SQL: keywords in capitals, each clause
+(`SELECT`, `FROM`, `WHERE`, `GROUP BY`, a join, ...) on its own line, a long select list one item per line, long
+conditions one `AND` or `OR` per line, subqueries and CTEs indented, a blank line between statements. Strings, quoted
+names, comments and your names are left as they are; a keyword used as a name or function (`range`, `left(s, 2)`)
+keeps its case. Ctrl/⌘+Z undoes it. SQL it can't lay out without changing its meaning is left alone, and the header
+says so.
+
+**Find and replace** (Ctrl/⌘+Shift+F, or the notebook's **⋯** menu) searches the text of every cell, SQL and
+Markdown, and says how many matches there are in how many cells. Enter goes to the next match (opening a folded SQL
+or Markdown cell to show it), Shift+Enter to the one before; **Aa** matches case. The chevron shows **Replace**, for
+the match shown, and **Replace all**. Ctrl/⌘+Z in a cell undoes the replacements in it. Escape closes the bar.
+
+### Errors
+
+An error underlines its place in the cell and gives the line and column. When the error suggests a name ("Candidate
+bindings", "Did you mean"), a **Use** button puts that name in place of the one it didn't know.
+
+## Results
+
+### The table
+
+The **Table** tab shows the rows, ten at a time to start. Drag the handle under the table to make it taller (or focus
+it and use the arrow keys); double-click the handle to fit the rows. The cell keeps that height when it runs again.
+When columns are out of view, a shadow marks that edge and the line above says "(scroll →)".
+
+On the Table tab, one bar sits over the table: the tabs, then **Filter rows**, then **Columns**, **Copy** and
+**Export** on the right. On the Chart and Plan tabs, the tabs and **Export** have a row of their own.
+
+Each column shows its type, and NULL is shown in italics. DOUBLE and REAL columns show the same number of decimals on
+every row (as many as the values need, rounded to 12 significant digits), with thousands grouped (`3,151,307.81`);
+DECIMAL is grouped too. Hover to see the full value. Other values show as the shell shows them. A small result's
+table is only as wide as its columns. After a run, the cell's header says when it ran.
+
+Only the rows and columns in view are drawn, and more rows are fetched as you scroll, up to 200,000. Past that,
+**Load more** fetches the next ones, so dragging the scrollbar to the end doesn't load millions of rows into the
+browser.
+
+**Filter rows** keeps the rows that contain what you type (case doesn't matter), in any column or in the one you pick
+at the end of the box. NULL never matches. Escape clears the filter. When the page has all the rows of the result, it
+filters them at once. When the result has more rows than the page has read, the query runs again, filtered, so it
+finds every matching row; the line under the table says so. Values are matched as text, as `CAST(x AS VARCHAR)`
+writes them, which can differ from what the grid shows for a few types (the digits of a DOUBLE, for example). The
+result of a statement that is not a query is filtered in the page only.
+
+**Sort**: click a column's name to sort by it, again to reverse, and a third time for the result's own order. NULL is
+last either way. When the page has all the rows, they are sorted in the page and the row numbers stay those of the
+result. Otherwise the query runs again, sorted (and filtered, if there is a filter), and the row numbers are those of
+the sorted rows. Such a result stays this way until you clear the filter and the sort, which runs the query once more
+as it was. Only the cell's last statement runs again, not the ones before it.
+
+**Column widths**: drag the right edge of a column's header to resize it, and double-click it to fit the values.
+
+**Select and copy**: click a value to select it. The arrow keys move, Ctrl/⌘+C copies the value in full, and Enter
+(or a double-click) opens it under the table, with JSON pretty-printed; Escape closes it. Shift+click, or Shift and
+the arrow keys, select a range of cells, which Ctrl/⌘+C copies as tab-separated text that pastes into a spreadsheet as
+cells (a value with a tab, a line break or a quote is quoted; NULL is empty). **Copy** above the table copies every
+row shown, with the column names, as tab-separated text or as a Markdown table (at most 100,000 rows).
+
+**Columns** hides the columns you don't need. A hidden column isn't drawn, copied, filtered on or put in a report,
+and a badge on the button says how many are hidden. With more than five columns, the menu has **Find a column**;
+**Show all** brings them back. The notebook file keeps which columns are hidden, by name.
+
+**Column profile**: the small bars beside a column's name open its profile under the table: the number of rows, NULLs
+and distinct values, the smallest and largest, the mean of numbers, and how the values are spread (a histogram of 20
+bars for numbers with many values, else the most common values with their counts). It is of the rows loaded, or of
+those the filter keeps.
+
+Only one result is open at a time. Running another cell (or its plan, or an export) closes the one before. The rows
+it had loaded stay, and scrolling past them then asks you to run it again.
+
+### Charts
+
+The **Chart** tab draws the rows the cell has loaded:
+
+- **X**: the column across. Dates and times make a time axis; text makes categories.
+- **Y**: one or more number columns. To start, it picks the first number column that isn't a key (`id`, `..._id`).
+- **Split by**: a text column; each of its values gets its own series.
+- **Aggregate**: what to do with rows that share an x: sum, avg, count, min, max, or none (every row a point). It
+  starts as sum when x repeats.
+- **Chart**: column, bar, line, area, scatter or pie; auto picks a line for dates and columns for text. A pie has
+  one Y column and no split.
+- **Stack**: for column, bar and area charts with two or more series: side by side, stacked, or 100% stacked (each x
+  split into its shares of the total).
+
+A series shows at most 5,000 points, evenly sampled, and a category axis its first 200 values; the line under the
+chart says when. When the result isn't all loaded, sums and counts are of the rows loaded so far, and a note above
+the chart says so. **Load all rows** fetches the rest of the result first, up to 1,000,000 rows. For more, aggregate
+in SQL and chart that result.
+
+The notebook file keeps the tab a cell has open (Chart or Plan) and the chart you set up, so the cell shows them again
+when it runs after you open the notebook. If the result no longer has the columns the chart was set up for, the cell
+shows the suggested chart instead.
+
+### Plans
+
+The **Plan** tab shows the plan of the cell's last statement. **Explain** shows the plan; **Explain analyze** runs
+the statement again and shows the time and rows of each step.
+
+### Export
+
+**Export** saves the whole result of the cell's last statement as CSV (with a header), Parquet or JSON lines
+(`.jsonl`). It runs the statement again with `COPY`, so it isn't limited to the rows on screen.
+
+Only a query (`SELECT`, `FROM`, `VALUES`, `WITH`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT`) has rows to export, chart
+or explain analyze. A statement such as `INSERT` shows its row count.
+
+## Data files
+
+Drag a CSV, TSV, Parquet or JSON file from your desktop onto the page. It is copied into the notebook folder, and a
+new cell after the current one queries it (`SELECT * FROM 'sales.csv' LIMIT 100`) and runs. The browser gives the
+page the file's contents, not where it is on disk, so the notebook keeps a copy beside it and finds it wherever the
+notebook is opened.
+
+Dropping the same file again uses the copy that is there; another file with the same name is saved as
+`sales-2.csv`. A file in the folder is never overwritten. The largest file you can drop is 4 GiB. For larger files, or
+to read a file where it is, write its path in a cell.
+
+## Tables and completion
+
+**Tables**, the panel on the right, lists the tables and views with their columns. The table-grid button in the
+header (or **Show the tables** in Commands) shows and hides it, and the browser remembers which. In a window narrower
+than 1100 pixels it is a drawer over the cells; Escape or a click beside it closes it. Type in **Find a table or
+column** to filter by name.
+
+- A table shows its row count as the catalog keeps it (`1.2K rows`; hover for the exact count) and, opened, its
+  comment.
+- Each column shows its type, **PK** when it is part of the primary key, **UQ** when it is part of a unique key, and,
+  when it has them, `not null`, its default and its comment.
+- The bars beside a column profile it: rows, NULLs, about how many distinct values, the smallest and largest, the mean
+  of numbers, and a histogram or the most common values. A table of more than 10 million rows is profiled from a
+  sample of one million rows, and says so.
+- Tables are sorted by name, ignoring case. With more than one schema, each has its own heading.
+- Click a name to put it in the cell you are editing, or **Query** to add a cell that selects the table's first 100
+  rows and runs it.
+- The eye beside a table or view shows its first 10 rows in a box beside the list, without adding a cell. Escape or a
+  click elsewhere closes it.
+- The list is read again after each run, or with **Refresh**. Temporary tables don't show.
+
+Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
+
+As you type, the editor offers table names, column names (after `t.`, the columns of `t`), SQL keywords (in
+capitals), and every function `pintaildb_functions()` lists: scalar, aggregate and window functions, macros, table
+functions such as `read_csv` and `range`, and pragmas.
+
+## Reports
+
+**Export as a report…** in the notebook's **⋯** menu (or in Commands) saves the notebook as one file to read
+elsewhere:
+
+- **HTML**: one file that opens offline in any browser and prints well. It has the Markdown, rendered; each SQL
+  cell's code; the first rows of its result, with the column types; its chart, when its Chart tab is open (drawn in
+  the light theme); and each input's value, also listed under the title. The file holds no script and loads nothing.
+- **Markdown**: the Markdown cells as written, SQL in fenced code blocks, results as Markdown tables; no charts.
+
+The report shows what the cells show now. A cell that has not run says so, and one that failed shows its error.
+**Run all cells first** runs them before the report is made. You choose whether to include each cell's SQL (turn it
+off for readers who only want the results) and how many rows of each result (10 to 1000; the line above each table
+says out of how many). The file is made in the page and downloaded as the notebook's name with `.html` or `.md`.
+
+## Run a notebook from the command line
+
+`--run` runs a notebook's cells in order with no browser, then stops: for a report made on a schedule, or a check in
+CI. It runs them as **Run all** does: inputs are set first, a named cell's view is made for the cells after it, and a
+run cell runs its notebook. It prints a line per cell (its rows, or what a statement did, and how long it took).
+
+Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and three SQL cells, the second one named
+`picked`:
+
+```json
+{
+  "format": "pintail-notebook/1",
+  "database": ":memory:",
+  "cells": [
+    { "id": "a1", "kind": "markdown", "source": "# Sales by region" },
+    { "id": "a2", "kind": "input", "source": "north", "name": "region", "input": { "type": "text" } },
+    { "id": "a3", "kind": "sql", "source": "CREATE TABLE sales AS SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) t(region, amount)" },
+    { "id": "a4", "kind": "sql", "name": "picked", "source": "SELECT region, sum(amount) AS total FROM sales WHERE region = $region GROUP BY region" },
+    { "id": "a5", "kind": "sql", "source": "SELECT total * 2 AS doubled FROM picked" }
+  ]
+}
+```
+
+```bash
+pintail notebook sales.pnb --run
+```
+
+```text
+cell 3: Done · 3 rows changed, 2 ms
+cell 4 (picked): 1 row, 3 ms
+cell 5: 1 row, 5 ms
+Ran 3 cells in 17 ms.
+```
+
+The first cell that fails stops the run, and the exit code is 1; otherwise it is 0. With a typo in the last cell
+(`totl` for `total`):
+
+```text
+cell 3: Done · 3 rows changed, 4 ms
+cell 4 (picked): 1 row, 3 ms
+cell 5: failed: Referenced column "totl" not found in FROM clause!
+Candidate bindings: "total" (line 1, column 8)
+Stopped at cell 5 after 14 ms.
+```
+
+The options that go with `--run`:
+
+| Option | What it does |
+|---|---|
+| `--set NAME=VALUE` | the value of input `$NAME`, in place of the one saved in the notebook; give it once per input |
+| `--report FILE` | write what the cells show, as **Export as a report…** does: HTML (`.html`) or Markdown (`.md`) |
+| `--rows N` | the most rows of each result in the report, 1 to 1000 (default 50) |
+| `--no-sql` | leave each cell's SQL out of the report |
+
+```bash
+pintail notebook sales.pnb --run --set region=south --report sales.md
+```
+
+```text
+cell 3: Done · 3 rows changed, 19 ms
+cell 4 (picked): 1 row, 3 ms
+cell 5: 1 row, 4 ms
+Ran 3 cells in 33 ms.
+Wrote sales.md.
+```
+
+The report is written even when a cell fails: it shows the error, and the cells after it as not run. Each result's
+line says how many rows it had, since the run reads every result to the end. Charts are drawn by the page, so a report
+made with `--run` has none. The database is the one the notebook was saved with, or the one you give on the command
+line, as when you open the notebook in the browser.
+
+## Notebook files
+
+**New** saves a notebook to a `.pnb` file in the notebook folder. A name like `reports/q1` creates the folder too
+(`.pnb` is added).
+
+Edits are saved a second after you stop typing, so the header shows a **Save** button only when a save failed
+(Ctrl/⌘+S saves at any time). Click the title to rename the notebook in place (Enter renames, Escape cancels), or to
+give an Untitled notebook a file. The **⋯** menu has **Save as…** (a copy under a new name, which stays open),
+**Rename…** and **Delete…**. When the notebook has inputs, Save as lists them, so you can give the copy other values
+(a "north" and a "south" copy of one notebook); the copy then runs the cells that read the inputs you changed.
+
+The sidebar lists the folder's notebooks, newest first: each with its name, its folder and how long ago it changed;
+hover for the full path. It reads the folder again when you come back to the page, every half minute, and when you
+click ↻, so notebooks made elsewhere show up.
+
+### The file format
+
+A `.pnb` file is JSON:
+
+```json
+{
+  "format": "pintail-notebook/1",
+  "database": "sales.db",
+  "cells": [
+    { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
+    { "id": "b2", "kind": "sql", "source": "SELECT day, sales FROM t", "name": "daily",
+      "view": { "tab": "chart", "chart": { "x": 0, "y": [1], "aggregate": "sum", "kind": "line", "of": "day\u0000sales" } } },
+    { "id": "c3", "kind": "input", "source": "north", "name": "region",
+      "input": { "type": "choice", "sql": "SELECT DISTINCT region FROM t", "of": "text" } }
+  ]
+}
+```
+
+- `database` is the database the notebook was saved with: a path relative to the notebook's folder, an absolute
+  path, or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has
+  another database open; a banner says so, and **Use this database** changes it to the open one.
+- A cell's `kind` is `sql`, `markdown`, `input` or `run`, and `source` is its text.
+- `collapsed` says what is folded (`source`, `output`); it is left out when nothing is.
+- `view` is the tab and chart the cell shows: columns by their position in the result, `of` the column names they were
+  picked for, and `hidden` the names of hidden columns. It is left out when the cell shows its table as at first.
+- `name` is the name later cells read the result by.
+- An input cell's `source` is its value, `name` the `$name` SQL reads it as, and `input` its kind (`type`: `text`,
+  `number`, `date`, `boolean` or `choice`; for a choice, its `sql` and the type `of` its values).
+- A run cell (`"kind": "run"`) has the path of the notebook it runs, in the folder, as its `source`, and in `args` the
+  values it gives that notebook's inputs, by name (`{"region": "south"}`, or `{"region": "$where"}` for this
+  notebook's `$where`). `args` is left out when it gives none.
+
+### Saved results
+
+Results are not saved in the file, unless you turn on **Save results in the file** in the **⋯** menu (or in
+Commands). Then the file keeps each SQL cell's result as it shows: its first rows (at most 1,000, fewer when they are
+wide: 512 KB per cell, 8 MB per notebook) or its error. The notebook opens with them shown, each saying when it ran
+("saved Dec 9, 2026, 6:50 AM: the first 1,000 of 1,500 rows") until the cell runs again. A run is then a change to
+save, like an edit. A result filtered or sorted by re-running the query isn't kept.
+
+The rows are in the file as they are, so turn this off for a notebook you share whose results others shouldn't see.
+In the file, `"results": true` is set, and each SQL cell's `output` holds the rows as an Arrow IPC stream in base64
+(`arrow`), how many rows the result had (`rows`, `done`), whether it is a query's result, how long it took (`ms`) and
+when it ran (`ran`); or the `error`.
+
+### Changes on disk
+
+If the file changes on disk while it is open (in an editor, say), the next save is refused, and the save state in the
+header changes to **Changed on disk**, with three choices: **Reload it** (take the file's cells), **Keep mine** (your
+cells replace the file's) or **Save mine as…** (your cells go to a new file, and that one is left as it is). It says
+how many cells differ. If the file was deleted, you can save it again or close it.
+
+A save that fails (because the notebook server stopped, say) is tried again, with a banner, and your edits are kept in
+the browser meanwhile. The page asks before you leave a notebook, or close the tab, with edits that aren't saved.
+
+### The Untitled notebook
+
+A notebook not saved to a file yet (Untitled) is kept until you save it (**Save as…** in the header); the sidebar
+lists it as **Untitled (unsaved)**. It is kept in your data folder:
+
+| System | Folder |
+|---|---|
+| macOS | `~/Library/Application Support/pintail/notebook` |
+| Linux | `~/.local/share/pintail/notebook` (or under `$XDG_DATA_HOME`) |
+| Windows | `%APPDATA%\pintail\notebook` |
+
+Set `PINTAIL_NOTEBOOK_DATA` to use another folder. Every notebook you start sees it, whatever its port, and a restart
+doesn't lose it. Only you can read the folder, since the cells may hold what others shouldn't see. Without a home
+folder, it stays in the browser.
+
+The notebook keeps no list of the queries you ran: a notebook's cells are its record. (A `history.json` left in the
+data folder by an earlier version is not read; you can delete it.)
+
+### Outline
+
+The sidebar's **Outline** lists the headings of the Markdown cells (`#` to `###`, not those in code blocks) and the
+named cells, in order. Click one to go to its cell. As you scroll, the one at the top of the view is marked.
+
+## Appearance
+
+The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The browser remembers your choice, and
+charts follow it. Amber marks what needs a look (a result out of date, a link to renew) and red what failed. Every
+text color has a contrast of at least 4.5:1 with its background.
+
+## Security
+
+- The notebook listens on 127.0.0.1 only: other computers can't reach it.
+- Every request needs the token from the printed link. The page keeps it for the browser tab and removes it from the
+  address bar.
+- Requests from other web sites are refused, including through DNS rebinding (the `Host` must be this machine).
+- Markdown is shown with HTML turned off, so HTML in a notebook someone sent you is shown as text and never runs.
+- An export is downloaded once, within two minutes, from a one-time link, and then deleted.
+
+The notebook can read and write whatever the database and SQL can (`COPY`, `ATTACH`, files you query). Open only
+notebooks you trust, as you would run only SQL scripts you trust.
+
+## Limits
+
+- One result is open at a time (see [Results](#results)).
+- The browser keeps the rows it has loaded: a few million rows of a few columns take a few hundred MB.
+- Charts are drawn from rows in the browser, at most 1,000,000 rows.
+- A notebook is for one person at a time. Two browser tabs on one notebook see each other's saves as a change on
+  disk.

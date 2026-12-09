@@ -1,0 +1,418 @@
+# Server
+
+`pintail-server` runs PintailDB as a network service. One process serves its databases to many clients at once,
+over two protocols:
+
+- the **Postgres wire protocol**, so `psql`, Postgres drivers and BI tools can connect;
+- **Arrow Flight SQL**, so data tools (ADBC, pyarrow, Polars) get results as Arrow record batches.
+
+The server adds what a shared service needs: TLS, password and token logins, per-user database access, limits on
+connections, queries, memory and database size, query cancel, health checks, Prometheus metrics, an audit log and
+scheduled backups.
+
+Use the server when several programs or people share one database. When one program owns the data, open it
+in-process instead, from [Rust](rust.md), [C](c-api.md) or Python: there is no network in between.
+
+## Getting the server
+
+Build it from source (see [Install](../getting-started/install.md) for what you need):
+
+```bash
+cargo build --release -p pintail-server
+target/release/pintail-server --help
+```
+
+The binary has four commands:
+
+| Command | What it does |
+|---|---|
+| `serve --config <file>` | Loads the configuration and serves its databases. |
+| `hash-password <name> [--database <db>]...` | Reads a password from standard input and prints a `[[users]]` entry for the configuration file. Without `--database`, the user may open every database. |
+| `healthcheck [--config <file>] [--address <host:port>]` | Asks a running server's `/readyz` whether it takes clients; exits 0 if so, 1 if not. |
+| `help` | Prints the help of a command. |
+
+### Docker
+
+The repository's [`Dockerfile`](https://github.com/pintaildb/pintaildb/blob/main/Dockerfile) builds an image.
+Build it from the repository root:
+
+```bash
+docker build -t pintail-server .
+```
+
+Copy [`docker/pintail-server.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/docker/pintail-server.toml),
+add your users (the image can make the entries), and run the container with your configuration, your TLS
+certificate and key, and a volume for the databases:
+
+```bash
+echo 'the password' | docker run --rm -i pintail-server hash-password alice --database sales
+
+docker run -d --name pintail \
+  -p 5432:5432 -p 127.0.0.1:9187:9187 \
+  -v "$PWD/pintail-server.toml:/etc/pintail/pintail-server.toml:ro" \
+  -v "$PWD/tls:/etc/pintail/tls:ro" \
+  -v pintail-data:/var/lib/pintail \
+  pintail-server
+```
+
+What the image does:
+
+- It runs as user `pintail` (uid 10001), which owns `/var/lib/pintail`. A host folder mounted there must be
+  writable by that uid.
+- It exposes 5432 (Postgres), 9187 (HTTP) and 31337 (Flight SQL). Flight SQL is off until you uncomment `[flight]`
+  in the configuration.
+- Its `HEALTHCHECK` runs `pintail-server healthcheck`, which needs an `[http]` section in the configuration.
+- `docker stop` sends SIGTERM. The server stops taking clients, gives open sessions `shutdown_grace_ms` (5 s by
+  default) to end, interrupts what is left, checkpoints every database and exits. Docker kills after 10 s, so keep
+  the grace period below that, or raise `docker stop --time`.
+- Set `limits.memory_limit` below the container's memory limit. The default is a share of the host's memory, not
+  the container's.
+
+For more, see [`docker/README.md`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/docker/README.md).
+
+## A first run
+
+This starts a server on your own machine, without TLS, and connects to it with `psql`.
+
+1. Make a user. The command prints a `[[users]]` entry; the password itself is never stored:
+
+   ```bash
+   echo 'secret' | pintail-server hash-password alice
+   ```
+
+   ```toml
+   [[users]]
+   name = "alice"
+   salt = "f49ca8cbd84962636f7a63a3e34048e4"
+   salted_password = "8572924fcad9caccea8e1f15a5f61120637c85453df7688142dc6d0b0dcad024"
+   databases = ["*"]
+   ```
+
+2. Write `pintail-server.toml` with that entry:
+
+   ```toml
+   listen = "127.0.0.1:5433"
+   data_dir = "./data"
+   plaintext = true        # no TLS: only for a server that just this machine reaches
+
+   [http]
+   listen = "127.0.0.1:9187"
+
+   [[users]]
+   name = "alice"
+   salt = "f49ca8cbd84962636f7a63a3e34048e4"
+   salted_password = "8572924fcad9caccea8e1f15a5f61120637c85453df7688142dc6d0b0dcad024"
+   databases = ["*"]
+   ```
+
+3. Start the server and connect:
+
+   ```bash
+   mkdir -p data
+   pintail-server serve --config pintail-server.toml
+   ```
+
+   ```bash
+   psql "host=127.0.0.1 port=5433 user=alice dbname=sales sslmode=disable"
+   ```
+
+   ```text
+   sales=> CREATE TABLE t AS SELECT range AS i FROM range(5);
+   SELECT 5
+   sales=> SELECT sum(i) FROM t;
+    sum(i)
+   --------
+        10
+   (1 row)
+   ```
+
+The database `sales` is the file `data/sales.db`. The server made it the first time `alice` used it.
+
+## The configuration file
+
+The server reads one TOML file. The repository's
+[`pintail-server.example.toml`](https://github.com/pintaildb/pintaildb/blob/main/crates/pintail-server/pintail-server.example.toml)
+has every section, with comments. An unknown key is an error, so a typo does not go unnoticed. This section walks
+through it.
+
+### Listening, databases and file access
+
+```toml
+listen = "127.0.0.1:5433"          # where Postgres clients connect; this is the default
+data_dir = "/var/lib/pintail"      # database `sales` is <data_dir>/sales.db
+external_access = false            # may SQL read and write the server's files and URLs?
+plaintext = false                  # may clients connect without TLS?
+shutdown_grace_ms = 5000           # how long sessions get to end on shutdown
+```
+
+- **Databases.** A client names the database it wants when it connects (`dbname` in Postgres; the `database`
+  header in Flight SQL). The server opens `<data_dir>/<name>.db`, making it if it does not exist, and shares it
+  between all the sessions that use it. Without `data_dir`, each database lives in memory and is gone when the
+  server stops. A database name is a file name, so it can't hold a path.
+- **`external_access`.** Off by default: SQL can't read or write files and URLs on the server (`read_csv`,
+  `COPY ... TO`, `ATTACH`), and clients can't change settings that would allow it. Only `search_path`, `schema`,
+  `default_order`, `default_null_order` and `errors_as_json` can then be changed with `SET`. Turn it on only when
+  every user may read the server's files.
+- **`plaintext`.** Off by default. A server without `[tls]` must set it, and then queries and results cross the
+  network readable. Use it only where the network is the machine, or one you trust.
+- **`shutdown_grace_ms`.** On SIGTERM or Ctrl-C the server stops taking clients and waits this long for sessions
+  to end. Then it interrupts their queries, closes them and checkpoints every database. A second signal stops it at
+  once.
+
+To keep a database somewhere other than `data_dir`, give it its own entry. The path may be local, or remote
+(`s3://`, `gs://`, `r2://`, `http(s)://`); a remote database must be read-only, and its blocks are read as queries
+need them:
+
+```toml
+[[databases]]
+name = "sales"
+path = "s3://analytics/sales.pintaildb"
+read_only = true
+```
+
+The `[s3]` section says how the server reaches S3 for such databases (`region`, `endpoint`, `url_style`,
+`use_ssl`). The keys are not in the configuration: they come from `credentials_file`, a TOML file of
+`access_key_id`, `secret_access_key` and optionally `session_token` that only its owner may read (`chmod 600`), or
+else from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`. Users' statements never see these
+keys.
+
+### Users
+
+```toml
+[[users]]
+name = "alice"
+salt = "<from hash-password>"
+salted_password = "<from hash-password>"
+databases = ["sales"]   # or ["*"] for every database
+```
+
+Make each entry with `hash-password`; repeat `--database` for each database the user may open:
+
+```bash
+echo 'the password' | pintail-server hash-password alice --database sales --database staging
+```
+
+Passwords are checked with SCRAM-SHA-256, the method Postgres uses, and only a salted hash is stored.
+
+Send the server SIGHUP (`kill -HUP <pid>`, or `docker kill -s HUP pintail`) to read `[[users]]` again without a
+restart. A session whose user is gone, or may no longer open its database, ends at its next statement. Changes to
+the other sections need a restart.
+
+### TLS
+
+```toml
+[tls]
+cert = "/etc/pintail/server.crt"   # the certificate chain, PEM
+key = "/etc/pintail/server.key"    # the private key, PEM
+```
+
+With `[tls]`, Postgres clients must use TLS (`sslmode=require` or stricter) unless `plaintext = true`, and the
+Flight SQL listener uses the same certificate.
+
+### Limits
+
+Each line shows the default:
+
+```toml
+[limits]
+max_connections = 100           # client sessions at once; one more is refused (SQLSTATE 53300)
+max_running_queries = 8         # queries running at once over all sessions; default: the number of cores
+queue_timeout_ms = 30000        # how long a query waits for its turn before it fails (53000)
+statement_timeout_ms = 0        # how long one statement may run (57014); 0 is no limit
+memory_limit = "4GB"            # per database, before queries spill to disk; default: most of the RAM
+threads = 8                     # per database, the threads one query runs on; default: all cores
+max_failed_logins = 20          # failed logins from one address, over both protocols, before its logins
+failed_login_window_secs = 60   # are refused, until the oldest is this old; 0 refuses none
+allow_remote_paths = true       # false: SQL can't read http(s):// and s3:// files
+```
+
+To give one database (a tenant) its own limits, add a `[tenants.<name>]` section. What it leaves out comes from
+`[limits]`; the server-wide `max_connections` and `max_running_queries` still apply too:
+
+```toml
+[tenants.sales]
+max_connections = 20
+max_running_queries = 4
+statement_timeout_ms = 60000
+memory_limit = "2GB"
+threads = 4
+max_database_size = "10GB"      # file plus WAL; past it, writes are refused (53100). Needs data_dir.
+```
+
+### Health checks and metrics
+
+```toml
+[http]
+listen = "127.0.0.1:9187"
+```
+
+This serves `GET /healthz` (the process answers), `GET /readyz` (it takes clients) and `GET /metrics` (Prometheus
+counters of sessions, queries, rows, bytes and memory). They need no login, so listen on an address only your
+operators' network reaches. Without the section, none of them is served.
+
+### Arrow Flight SQL
+
+```toml
+[flight]
+listen = "127.0.0.1:31337"
+session_idle_secs = 600         # a session unused this long is closed
+max_message_mb = 256            # the largest message a client may send
+compression = "none"            # result buffers: "none", "lz4" or "zstd"
+```
+
+Without the section, the server serves no Flight SQL. Flight SQL uses the certificate of `[tls]`.
+
+### Logs, audit log and backups
+
+```toml
+[log]
+format = "text"                 # or "json", one object per line
+level = "info"                  # error, warn, info or debug
+```
+
+Logs go to standard error: a line per statement (user, database, command, rows, duration, outcome; never the SQL
+or its values), sessions opening and closing, and failed logins.
+
+```toml
+[audit]
+path = "/var/log/pintail/audit.jsonl"
+statements = "all"              # "all", "changes" (all but reads) or "none"
+```
+
+The audit log is a file of JSON lines: one per login (failed and refused ones too), session end and statement,
+with the statement's SQL but never its parameter values. The file is readable by its owner only. To rotate it,
+rename it and send SIGHUP, which opens a new file at the path.
+
+```toml
+[backup]
+dir = "/var/backups/pintail"    # must be outside data_dir
+interval_minutes = 60
+keep = 24
+```
+
+Every `interval_minutes`, each database file changed since its last backup is copied, consistently, to
+`<dir>/<name>/<name>-<UTC time>.db`. A backup is a database file of its own. To restore one, stop the server, copy
+the backup over `<data_dir>/<name>.db`, remove `<name>.db.wal` beside it if there is one, and start the server.
+
+### Token logins (OpenID Connect)
+
+```toml
+[oidc]
+issuer = "https://login.example.com/"
+audience = "pintail"
+jwks_uri = "https://login.example.com/.well-known/jwks.json"   # or jwks_path = "<file>"
+user_claim = "email"            # default "sub"
+leeway_secs = 60
+# databases_claim = "pintail_databases"
+# postgres_auth = "password"    # or "oauthbearer"
+```
+
+With `[oidc]`, a client may log in with a JWT that `issuer` signed for `audience`. The server checks the signature
+against the provider's keys (fetched from `jwks_uri` over HTTPS, or read from `jwks_path`), the issuer, the
+audience and the expiry. Only RS256/384/512 and ES256/384 tokens are accepted. `user_claim` must name one of
+`[[users]]`, which may then have no password; its `databases` still say what it may open.
+
+- **Flight SQL:** send the token in the handshake, or as the bearer token of every call.
+- **Postgres:** a user without a password sends the token as its password. With `postgres_auth = "oauthbearer"`,
+  the user logs in with SASL `OAUTHBEARER` instead, as libpq 18 does with `oauth_issuer` and `oauth_client_id`.
+  Most other drivers can't do that, so keep `"password"` if you use them.
+- **`databases_claim`:** names a claim that lists the databases a token's user may open. With it, a token can log
+  in a user that `[[users]]` lacks, to those databases only.
+
+A session that a token opened ends at its first statement after the token expires.
+
+## Connecting over the Postgres protocol
+
+Any Postgres client can connect. Give the user, the database and the TLS mode:
+
+```bash
+psql "host=db.example.com port=5433 user=alice dbname=sales sslmode=require"
+```
+
+When the client names no database, the server uses the user's name, as Postgres does. A user may open only the
+databases its `databases` list names.
+
+The SQL is PintailDB's, not Postgres's: the server runs your statements as they are. It does answer the catalog
+queries that clients and BI tools send (`pg_catalog`, `information_schema`, `SET` and `SHOW` of client settings),
+so `\dt` and `\d` work in `psql`. Both the simple and the extended query protocol work, so drivers can prepare
+statements and bind parameters, and a cancel request (Ctrl-C in `psql`) stops the running query.
+
+From Python, with psycopg:
+
+```python
+import psycopg
+
+with psycopg.connect("host=127.0.0.1 port=5433 user=alice password=secret dbname=sales sslmode=require") as conn:
+    rows = conn.execute("SELECT name, population FROM cities WHERE population > %s", (1_000_000,)).fetchall()
+    print(rows)
+```
+
+Result types map to Postgres types:
+
+| PintailDB | Postgres |
+|---|---|
+| `BOOLEAN` | `bool` |
+| `TINYINT`, `SMALLINT`, `UTINYINT` | `int2` |
+| `INTEGER`, `USMALLINT` | `int4` |
+| `BIGINT`, `UINTEGER` | `int8` |
+| `UBIGINT`, `HUGEINT`, `UHUGEINT`, `DECIMAL` | `numeric` |
+| `FLOAT`, `DOUBLE` | `float4`, `float8` |
+| `VARCHAR` | `varchar` |
+| `BLOB` | `bytea` |
+| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL` | `date`, `time`, `timestamp`, `timestamptz`, `interval` |
+| `UUID` | `uuid` |
+| anything else (`LIST`, `STRUCT`, `MAP`, `UNION`, ...) | `text` |
+
+## Connecting over Arrow Flight SQL
+
+With `[flight]` in the configuration, Flight SQL clients log in with a `[[users]]` name and password and get results
+as Arrow record batches, with no conversion to rows. A client says which database it wants in a `database` header,
+unless the user may open only one.
+
+With the ADBC Flight SQL driver for Python (`pip install adbc-driver-flightsql pyarrow`):
+
+```python
+import adbc_driver_flightsql
+import adbc_driver_flightsql.dbapi as flightsql
+
+ca = open("server.crt").read()
+with flightsql.connect(
+    "grpc+tls://db.example.com:31337",          # grpc:// for a server with plaintext = true
+    db_kwargs={
+        "username": "alice",
+        "password": "secret",
+        "adbc.flight.sql.rpc.call_header.database": "sales",
+        adbc_driver_flightsql.DatabaseOptions.TLS_ROOT_CERTS.value: ca,
+    },
+    autocommit=True,
+) as conn, conn.cursor() as cur:
+    cur.execute("SELECT country, sum(population) FROM cities GROUP BY country")
+    table = cur.fetch_arrow_table()
+    print(table)
+```
+
+What Flight SQL supports:
+
+- queries, streamed a batch per chunk while they run; a client that stops reading stops the query;
+- updates, which return the number of rows changed;
+- prepared statements with parameters, bound as Arrow values (one row for a query, a row per run for an update);
+- bulk ingest (ADBC's `adbc_ingest`): create, append to or replace a table from an Arrow stream, all or nothing;
+- metadata: catalogs, schemas, tables and their Arrow schemas, table types, primary and foreign keys, type info and
+  SQL info (ADBC's `adbc_get_info`, `adbc_get_objects`, `adbc_get_table_schema`);
+- transactions (begin, commit, rollback), and the current catalog and schema as session options;
+- cancel, and closing a session.
+
+The ADBC driver refuses to send a message over 16 MiB unless you raise
+`adbc_driver_flightsql.DatabaseOptions.WITH_MAX_MSG_SIZE`. To ingest large batches, set it, up to the server's
+`max_message_mb`.
+
+## What is not supported
+
+- **The Postgres SQL dialect.** Statements are PintailDB SQL. Postgres-only syntax and functions that the catalog
+  layer does not cover fail.
+- **`COPY ... FROM STDIN` and `COPY ... TO STDOUT`** over the Postgres protocol. Load data with `INSERT`, a
+  driver's batched inserts, or Flight SQL bulk ingest.
+- **Savepoints**, over either protocol.
+- **Server files and URLs** from SQL, unless `external_access = true`.
+- **Changing server settings** with `SET` while `external_access` is off, apart from the few listed above.
+- **Reloading** anything but `[[users]]` without a restart.

@@ -23,6 +23,11 @@ on all cores, and queries that spill to disk when they outgrow memory.
 - **Benchmarks built in:** TPC-H and TPC-DS data generators, queries and answers
   (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`, `tpch_queries()`, ...).
 
+## Documentation
+
+The user manual is at [pintaildb.github.io/pintaildb](https://pintaildb.github.io/pintaildb/): installing, the shell, the notebook, Python,
+Rust, C and the server, with tested examples. Its source is [`docs/manual/`](docs/manual/).
+
 ## Status
 
 Version 1.0.0. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
@@ -55,7 +60,7 @@ target/release/pintail                  # an in-memory database, interactively
 ### Notebook
 
 `pintail notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
-plans, saved to `.pnb` files ([`docs/NOTEBOOK.md`](docs/NOTEBOOK.md)).
+plans, saved to `.pnb` files ([the manual](https://pintaildb.github.io/pintaildb/interfaces/notebook.html)).
 
 ```bash
 target/release/pintail notebook my.db
@@ -64,7 +69,7 @@ target/release/pintail notebook my.db
 ### Python
 
 A DB API 2.0 connection, with results as Arrow, pandas or Polars, and dataframes you can query by name
-([`docs/PYTHON.md`](docs/PYTHON.md)):
+([the manual](https://pintaildb.github.io/pintaildb/interfaces/python.html)):
 
 ```python
 import pintail

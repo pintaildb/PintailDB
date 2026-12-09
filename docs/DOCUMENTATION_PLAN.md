@@ -1,6 +1,6 @@
 # Plan: user documentation for PintailDB
 
-Status: phase 1 (the skeleton in `docs/manual/` and `.github/workflows/docs.yml`) done on 2026-12-09.
+Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual.
 
 ## Goal
 
