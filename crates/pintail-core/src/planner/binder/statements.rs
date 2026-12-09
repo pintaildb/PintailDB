@@ -1491,7 +1491,19 @@ impl Binder<'_> {
     }
 
     fn bind_select_node(&mut self, node: &SelectNode, modifiers: &[ResultModifier]) -> Result<BoundStatement> {
-        let mut plan = self.bind_table_ref(&node.from_table)?;
+        // a table function that is the only table, unsampled, may leave out what the WHERE filters out
+        let hint = match (&node.from_table.kind, &node.where_clause) {
+            (pintail_parser::ast::TableRefKind::TableFunction { .. }, Some(where_clause))
+                if node.sample.is_none() && node.from_table.sample.is_none() =>
+            {
+                Some((**where_clause).clone())
+            }
+            _ => None,
+        };
+        let outer_hint = std::mem::replace(&mut self.where_hint, hint);
+        let plan = self.bind_table_ref(&node.from_table);
+        self.where_hint = outer_hint;
+        let mut plan = plan?;
         let mut select_list = Vec::new();
         // the columns of a struct UNNEST, whose names are its fields' rather than aliases of the select list
         let mut unnested_fields = Vec::new();

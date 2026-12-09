@@ -42,6 +42,9 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
     crate::unported(format!("{what} in a Parquet file"))
 }
 
+/// The zones of the columns of files, by path and by the position of the column.
+pub type FileZones = Arc<std::collections::HashMap<String, Vec<(usize, crate::catalog::ColumnZone)>>>;
+
 /// What `read_parquet` found and was told.
 #[derive(Debug, Clone)]
 pub struct ParquetScanData {
@@ -70,6 +73,9 @@ pub struct ParquetScanData {
     pub bound: bool,
     /// `column_statistics`: what the caller says of columns, by position, in place of what the files say
     pub explicit_statistics: Vec<(usize, crate::catalog::ColumnStatistics)>,
+    /// what the caller says of the columns of each file (its `column_statistics`), by path and by the position of
+    /// the column: a file a filter can't be true for is left out when the filters are pushed into the scan
+    pub file_zones: FileZones,
     /// by the columns from the files, those the query reads (`column_ids`); the others are NULL
     pub read: Option<Vec<bool>>,
     /// the hive partitions that are also columns of the files, by the position of the column
@@ -1118,7 +1124,7 @@ pub fn check_schema(
     let schema = builder.schema();
     let fields: Vec<&Field> = schema.fields().iter().map(|f| f.as_ref()).collect();
     for column in columns {
-        if let Some(index) = crate::execution::parquet_schema::find_field(&fields, &column.key) {
+        if let Some(index) = crate::execution::parquet_schema::find_column(&fields, column) {
             let file_type = column_type(schema.field(index), &int96, index, binary_as_string, int96_as)?;
             crate::execution::parquet_schema::build_transform(column, schema.field(index), &file_type)?;
         }
@@ -2308,7 +2314,7 @@ fn open_file(
     if let Some(columns) = &scan.schema {
         let fields: Vec<&Field> = schema.fields().iter().map(|f| f.as_ref()).collect();
         for column in columns.iter() {
-            let found = crate::execution::parquet_schema::find_field(&fields, &column.key);
+            let found = crate::execution::parquet_schema::find_column(&fields, column);
             let Some(index) = found else {
                 mapping.push(None);
                 file_types.push(LogicalType::SQLNULL);

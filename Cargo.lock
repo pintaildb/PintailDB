@@ -2275,6 +2275,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-iceberg"
+version = "1.0.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "pintail-avro",
+ "pintail-common",
+ "pintail-core",
+]
+
+[[package]]
 name = "pintail-inet"
 version = "1.0.0"
 dependencies = [
@@ -2299,6 +2310,7 @@ dependencies = [
  "pintail-extension-abi",
  "pintail-fts",
  "pintail-httpfs",
+ "pintail-iceberg",
  "pintail-inet",
  "pintail-parser",
  "pintail-tpcds",
