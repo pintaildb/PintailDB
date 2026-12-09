@@ -24,6 +24,10 @@ pub struct RunConfig {
     pub continue_on_failure: bool,
     /// The engine's `STANDARD_VECTOR_SIZE`, for `require vector_size`.
     pub vector_size: usize,
+    /// The engine runs with forced exchanges (`--force-exchange`), which change plans and the order of rows:
+    /// results that show the plan (EXPLAIN, profiles) are not checked, queries without ORDER BY may give their rows
+    /// in any order, and a LIMIT without ORDER BY any of them.
+    pub any_order: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +108,7 @@ struct Shared {
     stop_reason: Mutex<Option<String>>,
     failure: Mutex<Option<Failure>>,
     continue_on_failure: bool,
+    any_order: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -270,6 +275,12 @@ impl Shared {
                 return self.record_failure(Failure::new(location, format!("Query unexpectedly failed:\n{error}")));
             }
         };
+        let sort_style = match self.any_order.then(|| order_freedom(sql)).flatten() {
+            // the rows are right if the query ran
+            Some(OrderFreedom::Unchecked) => return Flow::Next,
+            Some(OrderFreedom::AnyOrder) if sort_style == SortStyle::NoSort => SortStyle::AnyOrder,
+            _ => sort_style,
+        };
         match self.check_query(&output, column_count, sort_style, label, expected, loops) {
             Ok(()) => Flow::Next,
             Err(message) => self.record_failure(Failure::new(location, message)),
@@ -292,9 +303,14 @@ impl Shared {
         let compare_hash = label.is_some() || (hash_threshold > 0 && total_values > hash_threshold) || result_is_hash;
 
         let mut values = convert_result(output, self.original_sqlite_test);
+        let any_order = sort_style == SortStyle::AnyOrder;
         sort_values(sort_style, &mut values, result_columns)?;
 
         if compare_hash {
+            if any_order && result_is_hash {
+                // the hash is of the rows in the order the test expects, which isn't known here
+                return Ok(());
+            }
             let hash = hash_values(&values);
             if let Some(label) = label {
                 let mut labels = self.labels.lock().unwrap();
@@ -377,6 +393,9 @@ impl Shared {
                 split.extend(parts.into_iter().map(str::to_string));
             }
             comparison = split;
+        }
+        if any_order {
+            sort_values(SortStyle::RowSort, &mut comparison, expected_column_count)?;
         }
         for (i, (actual, wanted)) in values.iter().zip(&comparison).enumerate() {
             let column = i % expected_column_count;
@@ -1306,6 +1325,7 @@ pub fn run_file(config: &RunConfig, engine: &dyn Engine, name: &str, file_index:
             stop_reason: Mutex::new(None),
             failure: Mutex::new(None),
             continue_on_failure: config.continue_on_failure,
+            any_order: config.any_order,
         },
         db: None,
         db_path: None,
@@ -1381,5 +1401,43 @@ mod tests {
         assert!(conditions_hold(&cond(Comparison::Greater, false), &loops, &loc).unwrap());
         assert!(!conditions_hold(&cond(Comparison::Greater, true), &loops, &loc).unwrap());
         assert!(!conditions_hold(&cond(Comparison::Equal, false), &loops, &loc).unwrap());
+    }
+}
+
+/// What forced exchanges leave free in the result of `sql`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderFreedom {
+    /// the order of the rows
+    AnyOrder,
+    /// the rows themselves: the result shows the plan, or a LIMIT keeps any rows
+    Unchecked,
+}
+
+/// What forced exchanges may change in the result of `sql`, or `None` when nothing.
+fn order_freedom(sql: &str) -> Option<OrderFreedom> {
+    let lower = sql.to_ascii_lowercase();
+    const PLAN: &[&str] = &["explain", "profil", "intermediate_rows", "operator_cardinality", "operator_type"];
+    let ordered = lower.contains("order by");
+    if PLAN.iter().any(|word| lower.contains(word)) || (lower.contains("limit") && !ordered) {
+        return Some(OrderFreedom::Unchecked);
+    }
+    (!ordered).then_some(OrderFreedom::AnyOrder)
+}
+
+#[cfg(test)]
+mod order_freedom_tests {
+    use super::{OrderFreedom, order_freedom};
+
+    #[test]
+    fn what_forced_exchanges_leave_free() {
+        assert_eq!(order_freedom("SELECT a, count(*) FROM t GROUP BY a ORDER BY a"), None);
+        assert_eq!(order_freedom("SELECT a, count(*) FROM t GROUP BY a"), Some(OrderFreedom::AnyOrder));
+        assert_eq!(order_freedom("EXPLAIN SELECT 1"), Some(OrderFreedom::Unchecked));
+        assert_eq!(order_freedom("SELECT * FROM t LIMIT 3"), Some(OrderFreedom::Unchecked));
+        assert_eq!(order_freedom("SELECT * FROM t ORDER BY a LIMIT 3"), None);
+        assert_eq!(
+            order_freedom("SELECT sum(value->>'intermediate_rows') FROM read_text('p.json')"),
+            Some(OrderFreedom::Unchecked)
+        );
     }
 }
