@@ -252,6 +252,140 @@ impl Binder<'_> {
     /// `FunctionBinder::BindTableFunction` and `Binder::BindTableFunctionInternal` of a call of a user-defined
     /// table function: its positional parameters choose the overload and are cast to its parameters, its named ones
     /// are cast to their types, and the function's own bind gives the columns.
+    /// The conjuncts of `where_clause` of the form `column op constant` on the call `table_ref` (named `name`):
+    /// comparisons, BETWEEN and IN with constants that fold and aren't NULL. Anything else is left out.
+    fn table_filters(
+        &mut self,
+        where_clause: &pintail_parser::ast::Expr,
+        table_ref: &TableRef,
+        name: &str,
+    ) -> Vec<crate::function::udf::TableUdfFilter> {
+        use crate::function::udf::{TableUdfFilter, TableUdfFilterOp as Op};
+        use pintail_parser::ast::{ComparisonOp, ExprKind, OperatorType};
+        fn conjuncts<'e>(expr: &'e pintail_parser::ast::Expr, out: &mut Vec<&'e pintail_parser::ast::Expr>) {
+            match &expr.kind {
+                ExprKind::Conjunction { and: true, children } => children.iter().for_each(|c| conjuncts(c, out)),
+                _ => out.push(expr),
+            }
+        }
+        // the column of the call a reference names: `c`, or `alias.c` (the function's name without an alias)
+        let column = |expr: &pintail_parser::ast::Expr| -> Option<String> {
+            let ExprKind::ColumnRef(parts) = &expr.kind else {
+                return None;
+            };
+            let qualifier = if table_ref.alias.is_empty() {
+                name
+            } else {
+                table_ref.alias.as_str()
+            };
+            match parts.as_slice() {
+                [column] => Some(column.clone()),
+                [table, column] if table.eq_ignore_ascii_case(qualifier) => Some(column.clone()),
+                _ => None,
+            }
+        };
+        let constant = |binder: &mut Self, expr: &pintail_parser::ast::Expr| -> Option<Value> {
+            let mut plain = true;
+            pintail_parser::transformer::visit_expr_mut(&mut expr.clone(), &mut |e| {
+                plain &= !matches!(
+                    e.kind,
+                    ExprKind::ColumnRef(_)
+                        | ExprKind::Subquery { .. }
+                        | ExprKind::Parameter(_)
+                        | ExprKind::Positional(_)
+                        | ExprKind::Star(_)
+                        | ExprKind::Window(_)
+                        | ExprKind::Lambda { .. }
+                );
+            });
+            if !plain {
+                return None;
+            }
+            let value = binder.constant_argument(expr).ok()?;
+            (!value.is_null()).then_some(value)
+        };
+        let mut found = Vec::new();
+        let mut parts = Vec::new();
+        conjuncts(where_clause, &mut parts);
+        for part in parts {
+            match &part.kind {
+                ExprKind::Comparison { op, left, right } => {
+                    let (column_name, value, flipped) = match (column(left), column(right)) {
+                        (Some(c), None) => (c, right, false),
+                        (None, Some(c)) => (c, left, true),
+                        _ => continue,
+                    };
+                    let op = match (op, flipped) {
+                        (ComparisonOp::Equal | ComparisonOp::NotDistinctFrom, _) => Op::Equal,
+                        (ComparisonOp::LessThan, false) | (ComparisonOp::GreaterThan, true) => Op::Less,
+                        (ComparisonOp::LessThanOrEqual, false) | (ComparisonOp::GreaterThanOrEqual, true) => {
+                            Op::LessOrEqual
+                        }
+                        (ComparisonOp::GreaterThan, false) | (ComparisonOp::LessThan, true) => Op::Greater,
+                        (ComparisonOp::GreaterThanOrEqual, false) | (ComparisonOp::LessThanOrEqual, true) => {
+                            Op::GreaterOrEqual
+                        }
+                        _ => continue,
+                    };
+                    if let Some(value) = constant(self, value) {
+                        found.push(TableUdfFilter {
+                            column: column_name,
+                            op,
+                            values: vec![value],
+                        });
+                    }
+                }
+                ExprKind::Between { input, lower, upper } => {
+                    let Some(column_name) = column(input) else {
+                        continue;
+                    };
+                    if let Some(value) = constant(self, lower) {
+                        found.push(TableUdfFilter {
+                            column: column_name.clone(),
+                            op: Op::GreaterOrEqual,
+                            values: vec![value],
+                        });
+                    }
+                    if let Some(value) = constant(self, upper) {
+                        found.push(TableUdfFilter {
+                            column: column_name,
+                            op: Op::LessOrEqual,
+                            values: vec![value],
+                        });
+                    }
+                }
+                ExprKind::Operator {
+                    op: OperatorType::In,
+                    children,
+                } if children.len() > 1 => {
+                    let Some(column_name) = column(&children[0]) else {
+                        continue;
+                    };
+                    // a NULL in the list matches nothing: the others are what can match
+                    let mut values = Vec::new();
+                    let mut all = true;
+                    for child in &children[1..] {
+                        match constant(self, child) {
+                            Some(value) => values.push(value),
+                            None => {
+                                all &= matches!(&child.kind, ExprKind::Constant(l) if l.kind == pintail_parser::ast::LiteralKind::Null)
+                            }
+                        }
+                    }
+                    if all {
+                        found.push(TableUdfFilter {
+                            column: column_name,
+                            op: Op::In,
+                            values,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     pub(super) fn bind_user_table(
         &mut self,
         call: &FunctionExpr,
@@ -341,6 +475,10 @@ impl Binder<'_> {
             };
             named_parameters.push((option.clone(), value));
         }
+        let filters = match self.where_hint.take() {
+            Some(where_clause) => self.table_filters(&where_clause, table_ref, name),
+            None => Vec::new(),
+        };
         let input = TableUdfBindInput {
             parameters,
             named_parameters,
@@ -348,6 +486,7 @@ impl Binder<'_> {
             expected_names: Vec::new(),
             expected_types: Vec::new(),
             setting: self.setting_lookup(),
+            filters,
         };
         if let Some(replacement) = overload.function.bind_replace(&input)? {
             return self.bind_table_replacement(table_ref, name, replacement);
@@ -584,6 +723,7 @@ impl Binder<'_> {
             expected_names: names,
             expected_types: types.clone(),
             setting: self.setting_lookup(),
+            filters: Vec::new(),
         })?;
         // `FindCopySource`: the stand-in rows give way to the function's scan
         fn replace(

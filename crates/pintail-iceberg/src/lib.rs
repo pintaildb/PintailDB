@@ -11,6 +11,7 @@ mod bounds;
 pub mod manifest;
 pub mod metadata;
 pub mod options;
+mod prune;
 mod puffin;
 mod scan;
 mod tables;

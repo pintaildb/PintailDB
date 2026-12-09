@@ -1242,7 +1242,11 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   leave the file out when the filters are pushed into the scan (`prune_files_by_zones` in
   `optimizer/scan_filters.rs`; EXPLAIN shows `Scanning Files: n/m`). `iceberg_scan` gives each data file the
   bounds and null counts of its manifest entry (not for floating point, binary, or columns a name mapping leaves
-  out). Of the 58 upstream files under
+  out). Where the call is the only table of a SELECT, the binder gives it the WHERE's conjuncts of the form
+  `column op constant` (comparisons, BETWEEN, IN; `TableUdfBindInput::filters`), and `iceberg_scan` leaves out
+  the data manifests whose partition summaries, and the data files whose partition values, they rule out, through
+  the identity, year, month, day, hour, truncate and bucket transforms (`prune.rs`); a constant is used only where
+  casting it to the column's type changes nothing the comparison gives. Of the 58 upstream files under
   `test/sql/local` that need only local data, 39 pass, 4 are skipped by their `require` lines and 15 fail on what
   is listed below. The comparison against the C++ baseline 2.0.1 with the extension
   loaded was not run (installing the extension was not allowed here); the upstream expected results stand in for
@@ -1253,9 +1257,9 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     properties functions, view metadata, the `bucket`/`truncate` scalars
   - [ ] name mapping is applied to data files, not to equality delete files (as in the extension, which has a
     TODO for it)
-  - [ ] pruning is by the data files' bounds and identity partitions: manifests are all read (their partition
-    summaries aren't used, as the filters aren't known when `iceberg_scan` is bound), and the other transforms
-    (day, bucket, truncate, ...) prune only through the bounds of the source column
+  - [ ] manifests and files are left out by partition only for a WHERE of the SELECT whose only table the call
+    is: not in a join, a subquery or view over it, or for filters the optimizer pushes down later; the delete
+    manifests are all read; TIMESTAMPTZ columns, floating point and UUID partition sources are not pruned
   - [ ] the `filename` virtual column of `iceberg_scan` (`equality_deletes.test:71`), and row lineage
     (`_row_id`, `_last_updated_sequence_number`: `row_lineage_stored_columns.test`)
   - [ ] the `ICEBERG_FIXED(n)` type (fixed reads as BLOB: `fixed_type.test`), the 'Iceberg' log type

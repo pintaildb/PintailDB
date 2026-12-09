@@ -277,6 +277,30 @@ pub struct TableUdfBindInput {
     /// `ClientContext::TryGetCurrentSetting`: the current value of a setting of the connection, by name; `None`
     /// where nothing binds the call for a connection
     pub setting: Option<SettingLookupFn>,
+    /// where the call is the only table of a SELECT: the conjuncts of its WHERE of the form `column op constant`,
+    /// which every row of the result passes. A hint for leaving data out; the query still applies the WHERE.
+    pub filters: Vec<TableUdfFilter>,
+}
+
+/// A conjunct of the WHERE a call is filtered by: `column op values`, where the constants are not NULL and the
+/// column is named as written, without the call's alias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableUdfFilter {
+    pub column: String,
+    pub op: TableUdfFilterOp,
+    /// one value, or for `In` those of the list
+    pub values: Vec<Value>,
+}
+
+/// How a [`TableUdfFilter`] compares: `column op value`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableUdfFilterOp {
+    Equal,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    In,
 }
 
 /// The current value of a setting by name; an error for a name that is no setting.

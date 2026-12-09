@@ -297,7 +297,25 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
             parameters: query.parameters,
         });
     };
-    let manifests = manifest::read_all(&path, &metadata, snapshot, &options)?;
+    // the manifests and data files the WHERE rules out by their partitions are left out; the delete manifests are
+    // all read
+    let collated = input
+        .try_setting("default_collation")
+        .is_some_and(|value| !value.is_null() && value.try_to_string().is_ok_and(|text| !text.is_empty()));
+    let pruner = crate::prune::Pruner::new(&input.filters, &schema.fields, &names, collated);
+    let mut manifests = Vec::new();
+    for file in manifest::read_manifest_list(&path, &metadata, snapshot, &options)? {
+        if file.content == manifest::CONTENT_DATA
+            && !pruner.is_empty()
+            && metadata
+                .spec(file.spec_id)
+                .is_some_and(|spec| pruner.skips_manifest(spec, &file.partitions))
+        {
+            continue;
+        }
+        let entries = manifest::read_manifest(&path, &file, &options)?;
+        manifests.push(manifest::Manifest { file, entries });
+    }
     let mut data_files = Vec::new();
     let mut deletes = Vec::new();
     for manifest in &manifests {
@@ -311,6 +329,13 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
             match file.content {
                 DATA_FILE => {
                     if file.file_format.eq_ignore_ascii_case("puffin") {
+                        continue;
+                    }
+                    if !pruner.is_empty()
+                        && metadata
+                            .spec(manifest.file.spec_id)
+                            .is_some_and(|spec| pruner.skips_file(spec, &file.partition))
+                    {
                         continue;
                     }
                     if !file.file_format.eq_ignore_ascii_case("parquet") {
