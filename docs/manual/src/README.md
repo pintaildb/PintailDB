@@ -21,5 +21,3 @@ Postgres clients and Arrow Flight SQL clients connect to.
 - Looking for a function or a statement? Use the search box (press <kbd>S</kbd>) or the sections on the left.
 - Something wrong or missing in these pages? Every page has an edit button at the top right, and issues go to
   [GitHub](https://github.com/pintaildb/pintaildb/issues).
-
-> **This manual is being written.** The entries in grey on the left are planned and not written yet.
