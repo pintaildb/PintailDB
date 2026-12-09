@@ -30,6 +30,7 @@ takes the new link pasted into it, keeping the edits it has not saved yet. Optio
 | `--port N` | the port, on 127.0.0.1 (default 8765; a free one when it is taken) |
 | `--no-browser` | print the link, don't open it |
 | `--read-only` | open the database read-only |
+| `--run` | run the notebook's cells here, with no browser, and stop (see [Running from the shell](#running-from-the-shell)) |
 
 ## Cells
 
@@ -269,6 +270,29 @@ The report is of what the cells show now. A cell not run says so, and one that f
 first** runs them before the report is made. The options are the SQL of each cell (on, or off for readers who only
 want the results) and how many rows of each result (10 to 1000; the line above the table says of how many). The file
 is made in the page and downloaded as the notebook's name with `.html` or `.md`; nothing is sent to the server.
+
+
+### Running from the shell
+
+`--run` runs a notebook's cells in order with no browser, and stops: for a report made on a schedule, or a check in
+CI. It runs them as **Run all** does: the inputs set first, a named cell's view made for the cells after it, a run
+cell's notebook run in its place. It prints a line a cell (its rows, or what a statement did, and how long it took).
+The first cell that fails stops the run, and the exit code is then 1; otherwise it is 0.
+
+```
+pintail notebook sales.pnb --run --set region=south --report sales.html
+```
+
+| Option | |
+|---|---|
+| `--set NAME=VALUE` | the value of input `$NAME`, in place of the one saved in the notebook; once an input |
+| `--report FILE` | write what the cells show, as **Export as a report…** does: HTML (`.html`) or Markdown (`.md`) |
+| `--rows N` | the most rows of each result in the report, 1 to 1000 (default 50) |
+| `--no-sql` | leave each cell's SQL out of the report |
+
+The report is written when a cell failed too: it shows the error, and the cells after it as not run. A result's line
+says how many rows it had, since the run reads each to its end. Charts are drawn in the page, so a report made here has
+none. The database is the one the notebook was saved with, or the one given, as when the notebook opens in the page.
 
 ## Notebook files
 

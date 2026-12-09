@@ -225,7 +225,7 @@ fn run_cells(
 }
 
 /// The engine error, or other failure, of cell `cell` of notebook `path`.
-fn stopped_at(path: &str, cell: usize, failure: CellFailure) -> Stopped {
+pub(crate) fn stopped_at(path: &str, cell: usize, failure: CellFailure) -> Stopped {
     let (message, kind) = match &failure.failure {
         Failure::Sql(e) => {
             let message = match &failure.located {
