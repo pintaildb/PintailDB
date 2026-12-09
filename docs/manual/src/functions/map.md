@@ -11,6 +11,8 @@ Functions on MAP values. The result of each example is shown under it.
 | [`map`](#map) | Creates a map from a set of keys and values |
 | [`map_concat`](#map_concat) | Returns a map created from merging the input maps, on key collision the value is taken from the last map with that key |
 | [`map_contains`](#map_contains) | Checks if a map contains a given key. |
+| [`map_contains_entry`](#map_contains_entry) | Returns `true` if `map` contains an entry with the key `key` and the value `value`. |
+| [`map_contains_value`](#map_contains_value) | Returns `true` if `map` contains `value` as one of its values. |
 | [`map_entries`](#map_entries) | Returns the map entries as a list of keys/values |
 | [`map_extract`](#map_extract) | Returns a list containing the value for a given key or an empty list if the key is not contained in the map. |
 | [`map_extract_value`](#map_extract_value) | Returns the value for a given key or NULL if the key is not contained in the map. |
@@ -81,6 +83,46 @@ SELECT map_contains(MAP {'key1': 10, 'key2': 20, 'key3': 30}, 'key2');
 ```
 
 ```text
+true
+```
+
+## map_contains_entry
+
+```text
+map_contains_entry(map, key, value)
+```
+
+Returns `true` if `map` contains an entry with the key `key` and the value `value`.
+
+```sql
+SELECT map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 2);
+```
+
+```text,no-check
+true
+```
+
+```sql
+SELECT map_contains_entry(MAP {'a': 1, 'b': 2}, 'b', 1);
+```
+
+```text,no-check
+false
+```
+
+## map_contains_value
+
+```text
+map_contains_value(map, value)
+```
+
+Returns `true` if `map` contains `value` as one of its values.
+
+```sql
+SELECT map_contains_value(MAP {'a': 1, 'b': 2}, 2);
+```
+
+```text,no-check
 true
 ```
 

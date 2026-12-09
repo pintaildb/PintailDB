@@ -27,6 +27,7 @@ GROUPS = [
     ('map', 'Map', 'Functions on MAP values.'),
     ('union', 'Union', 'Functions on UNION values.'),
     ('variant', 'Variant', 'Functions on VARIANT values.'),
+    ('json', 'JSON', 'Functions that read, build and change JSON values.'),
     ('blob', 'Blob', 'Functions on binary data (BLOB).'),
     ('bit', 'Bit string', 'Functions on bit strings (BIT).'),
     ('enum', 'Enum', 'Functions on ENUM types and values.'),
@@ -34,6 +35,9 @@ GROUPS = [
     ('aggregate', 'Aggregate', 'Aggregate functions: they combine the values of many rows into one, '
                                'with GROUP BY or as window functions.'),
     ('window', 'Window', 'Functions that only run in a window (`OVER (...)`).'),
+    ('postgres', 'PostgreSQL compatibility', 'Functions that PostgreSQL has, so that PostgreSQL tools and '
+                                              'drivers work with PintailDB. Many return a fixed value, as '
+                                              'PintailDB has no such object.'),
     ('utility', 'Utility', 'Functions about the system, random values, sequences and types, and other utilities.'),
 ]
 UNDESCRIBED = ('undescribed', 'Functions not yet described')
@@ -180,6 +184,9 @@ def main(argv):
     for key, title, intro in GROUPS + [UNDESCRIBED + ('',)]:
         members = sorted(n for n, f in functions.items() if f['group'] == key)
         if not members:
+            if key == UNDESCRIBED[0]:  # SUMMARY.md links it, so it is always there
+                (PAGES / f'{key}.md').write_text(f'# {UNDESCRIBED[1]}\n\nEvery function has a description.\n',
+                                                encoding='utf-8')
             continue
         page = f'{key}.md'
         index.append(f'| [{title}]({page}) | {len(members)} |')

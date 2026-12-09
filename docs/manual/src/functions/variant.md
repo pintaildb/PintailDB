@@ -8,13 +8,16 @@ Functions on VARIANT values. The result of each example is shown under it.
 | Function | Description |
 |---|---|
 | [`variant_array_length`](#variant_array_length) | Returns the number of elements in the array for each specified path in the variant, or `0` if not an array. |
+| [`variant_bytes_to_variant`](#variant_bytes_to_variant) | Decodes `blob`, a value in the binary Parquet Variant encoding (metadata followed by value), into a `VARIANT`. |
 | [`variant_comparator`](#variant_comparator) | Returns a binary sort key that orders `input_variant` according to the logical ordering of VARIANT values (used internally for comparison and ordering). |
 | [`variant_contains`](#variant_contains) | Returns whether the needle is contained in the haystack, recursively checking nested arrays and objects. |
 | [`variant_exists`](#variant_exists) | Returns a boolean for each specified path, indicating whether that path exists in the variant. |
 | [`variant_extract`](#variant_extract) | Returns the entry at `index` from the `input_variant` if it's an ARRAY. |
 | [`variant_extract_string`](#variant_extract_string) | Returns the stringified representation for each `path` from the `input_variant`. |
+| [`variant_group_array`](#variant_group_array) | Collects the values of `x` into a list and returns it as a `VARIANT`. |
 | [`variant_keys`](#variant_keys) | Returns the keys present at the root level of the object. |
 | [`variant_normalize`](#variant_normalize) | Normalizes the `input_variant` to a canonical representation. |
+| [`variant_to_parquet_variant`](#variant_to_parquet_variant) | Encodes `variant` in the binary Parquet Variant encoding, as a struct of `metadata` and `value` blobs. |
 | [`variant_type`](#variant_type) | Returns a list of types for the values at each specified path. |
 | [`variant_typeof`](#variant_typeof) | Returns the internal type of the `input_variant`. |
 
@@ -52,6 +55,30 @@ SELECT variant_array_length(['duck', 'goose']::VARIANT);
 
 ```text
 2
+```
+
+## variant_bytes_to_variant
+
+```text
+variant_bytes_to_variant(blob BLOB) → VARIANT
+```
+
+Decodes `blob`, a value in the binary Parquet Variant encoding (metadata followed by value), into a `VARIANT`.
+
+```sql
+SELECT variant_bytes_to_variant('\x01\x00\x00\x14\x2A\x00\x00\x00'::BLOB);
+```
+
+```text
+42
+```
+
+```sql
+SELECT variant_bytes_to_variant('\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x00\x00\x00'::BLOB);
+```
+
+```text
+{'a': 1}
 ```
 
 ## variant_comparator
@@ -148,6 +175,22 @@ SELECT variant_extract_string({'a': 42, 'b': [1,2,3]::VARIANT, ['a', 'b']);
 SELECT variant_extract_string({'a': 42, 'b': [1,2,3]::VARIANT, 'b');
 ```
 
+## variant_group_array
+
+```text
+variant_group_array(x)
+```
+
+Collects the values of `x` into a list and returns it as a `VARIANT`.
+
+```sql
+SELECT variant_group_array(x) FROM (VALUES (1), (2), (3)) t(x);
+```
+
+```text,no-check
+[1, 2, 3]
+```
+
 ## variant_keys
 
 ```text
@@ -198,6 +241,30 @@ SELECT variant_normalize({'b': [1,2,3], 'a': 42}::VARIANT);
 
 ```text
 {'a': 42, 'b': [1, 2, 3]}
+```
+
+## variant_to_parquet_variant
+
+```text
+variant_to_parquet_variant(variant VARIANT) → ANY
+```
+
+Encodes `variant` in the binary Parquet Variant encoding, as a struct of `metadata` and `value` blobs.
+
+```sql
+SELECT variant_to_parquet_variant(42::VARIANT);
+```
+
+```text
+{'metadata': '\\x01\\x00\\x00', 'value': '\\x14*\\x00\\x00\\x00'}
+```
+
+```sql
+SELECT variant_to_parquet_variant({'a': 1}::VARIANT);
+```
+
+```text
+{'metadata': '\\x01\\x01\\x00\\x01a', 'value': '\\x02\\x01\\x00\\x00\\x05\\x14\\x01\\x00\\x00\\x00'}
 ```
 
 ## variant_type

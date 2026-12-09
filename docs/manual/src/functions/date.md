@@ -8,7 +8,11 @@ Functions on DATE, TIME, TIMESTAMP and INTERVAL values. The result of each examp
 | Function | Description |
 |---|---|
 | [`age`](#age) | Subtract arguments, resulting in the time difference between the two timestamps |
+| [`ago`](#ago) | Returns the current timestamp minus the interval `i`. |
 | [`century`](#century) | Extract the century component from a date or timestamp |
+| [`current_date`](#current_date) | Returns the current date, in the time zone of the session. |
+| [`current_timestamp`](#current_timestamp) | Returns the current timestamp with time zone; the same as `get_current_timestamp()`. |
+| [`date_add`](#date_add) | Adds `interval` to `date`, the same as `date + interval`. |
 | [`date_diff`](#date_diff) | The number of partition boundaries between the timestamps |
 | [`date_part`](#date_part) | Get subfield (equivalent to extract) |
 | [`date_sub`](#date_sub) | The number of complete partitions between the timestamps |
@@ -18,6 +22,7 @@ Functions on DATE, TIME, TIMESTAMP and INTERVAL values. The result of each examp
 | [`dayofmonth`](#dayofmonth) | Extract the dayofmonth component from a date or timestamp |
 | [`dayofweek`](#dayofweek) | Extract the dayofweek component from a date or timestamp |
 | [`dayofyear`](#dayofyear) | Extract the dayofyear component from a date or timestamp |
+| [`days_in_month`](#days_in_month) | Returns the number of days in the month of `date`. |
 | [`decade`](#decade) | Extract the decade component from a date or timestamp |
 | [`epoch`](#epoch) | Extract the epoch component from a temporal type |
 | [`epoch_ms`](#epoch_ms) | Extract the epoch component in milliseconds from a temporal type |
@@ -91,6 +96,30 @@ SELECT age(TIMESTAMP '2001-04-10', TIMESTAMP '1992-09-20');
 8 years 6 months 20 days
 ```
 
+## ago
+
+```text
+ago(i)
+```
+
+Returns the current timestamp minus the interval `i`. A string such as '2 days' is cast to an interval.
+
+```sql
+SELECT ago(INTERVAL '1 hour');
+```
+
+```text,no-check
+2026-12-09 03:15:42.80329+00
+```
+
+```sql
+SELECT ago('2 days');
+```
+
+```text,no-check
+2026-12-07 04:15:42.810844+00
+```
+
 ## century
 
 ```text
@@ -108,6 +137,64 @@ SELECT century(timestamp '2021-08-03 11:59:44.123456');
 
 ```text
 21
+```
+
+## current_date
+
+```text
+current_date() → DATE
+```
+
+Returns the current date, in the time zone of the session. It stays the same for the whole transaction.
+
+Also: `today`.
+
+```sql
+SELECT current_date;
+```
+
+```text,no-check
+2026-12-09
+```
+
+## current_timestamp
+
+```text
+current_timestamp() → TIMESTAMP WITH TIME ZONE
+```
+
+Returns the current timestamp with time zone; the same as `get_current_timestamp()`. It stays the same for the whole transaction.
+
+```sql
+SELECT current_timestamp;
+```
+
+```text,no-check
+2026-12-09 04:15:44.245825+00
+```
+
+## date_add
+
+```text
+date_add(date, interval)
+```
+
+Adds `interval` to `date`, the same as `date + interval`. A `DATE` plus an interval gives a `TIMESTAMP`.
+
+```sql
+SELECT date_add(DATE '1992-03-22', INTERVAL 5 DAY);
+```
+
+```text,no-check
+1992-03-27 00:00:00
+```
+
+```sql
+SELECT date_add(TIMESTAMP '1992-03-22 01:02:03', INTERVAL '1 month');
+```
+
+```text,no-check
+1992-04-22 01:02:03
 ```
 
 ## date_diff
@@ -303,6 +390,30 @@ SELECT dayofyear(timestamp '2021-08-03 11:59:44.123456');
 215
 ```
 
+## days_in_month
+
+```text
+days_in_month(date)
+```
+
+Returns the number of days in the month of `date`.
+
+```sql
+SELECT days_in_month(DATE '2024-02-10');
+```
+
+```text,no-check
+29
+```
+
+```sql
+SELECT days_in_month(TIMESTAMP '2024-04-15 10:00:00');
+```
+
+```text,no-check
+30
+```
+
 ## decade
 
 ```text
@@ -450,7 +561,7 @@ SELECT get_current_timestamp();
 ```
 
 ```text,no-check
-2026-12-09 03:48:36.860382+00
+2026-12-09 04:15:46.785406+00
 ```
 
 ## hour
