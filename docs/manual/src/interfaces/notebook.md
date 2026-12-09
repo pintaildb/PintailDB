@@ -165,7 +165,8 @@ from the same folder: its SQL cells, in order, on this notebook's connection. Wh
 below: tables, and the views of their named cells. So one notebook that prepares data can be shared by several that
 read it. Pick the notebook in the cell; **Open** opens it in place of this one.
 
-The cell lists the inputs of the notebook it runs:
+It is laid out as a SQL cell: the run button at the left, then the notebook it runs and when it last ran. A box below
+lists the inputs of that notebook, if it has any:
 
 - an input left empty keeps the value saved in that notebook;
 - an input given a value runs with it;

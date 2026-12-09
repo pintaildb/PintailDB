@@ -5,6 +5,7 @@
   import { onMount } from 'svelte';
   import { cancel, readNotebook, runNotebook, type NotebookRun } from './api.svelte';
   import { newId, paramsOf } from './notebook';
+  import RunButton from './RunButton.svelte';
 
   interface Props {
     /** the notebook to run, as a path in the folder; '' when none is picked yet */
@@ -32,6 +33,8 @@
   let outcome = $state<NotebookRun | null>(null);
   let failed = $state<string | null>(null);
   let running = $state(false);
+  let ranAt = $state<number | null>(null);
+  const clockTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
   let runId: string | null = null;
 
   export function focus() {
@@ -94,6 +97,7 @@
     } finally {
       runId = null;
       running = false;
+      ranAt = Date.now();
       onrunning(false);
     }
   }
@@ -113,6 +117,7 @@
   export function clear() {
     outcome = null;
     failed = null;
+    ranAt = null;
   }
 
   function keys(e: KeyboardEvent) {
@@ -132,8 +137,12 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="runcell" onfocusin={onfocus} onkeydown={keys}>
   <div class="chead">
-    <svg class="nbicon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><rect x="3" y="1.75" width="10.5" height="12.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" /><path d="M5.75 1.75v12.5M8 5h3.25M8 7.5h3.25" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
-    <span class="kind">Run</span>
+    {#if running}
+      <RunButton busy onclick={stop} label="Stop the notebook" title="Stop" />
+    {:else}
+      <RunButton busy={false} onclick={run} disabled={!path} label="Run the notebook" title={path ? 'Run its cells in order (Shift+Enter)' : 'Pick the notebook to run'} />
+    {/if}
+    <span class="kind">Notebook</span>
     <label class="pick" class:empty={!path}>
       <span class="sr">Notebook to run</span>
       <select bind:this={picker} value={path} onchange={(e) => onpath((e.currentTarget as HTMLSelectElement).value)}>
@@ -147,21 +156,16 @@
         ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M9 2.75h4.25V7M13.25 2.75 7.5 8.5M11.5 9.5v3a.75.75 0 0 1-.75.75h-7.5a.75.75 0 0 1-.75-.75v-7.5a.75.75 0 0 1 .75-.75h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
     {/if}
     {#if running}
-      <span class="spin" aria-hidden="true"></span>
-      <button type="button" class="btn" onclick={stop}>Stop</button>
-    {:else}
-      <button type="button" class="btn run" onclick={run} disabled={!path} title="Run its cells in order (Shift+Enter)"
-        ><svg viewBox="0 0 10 10" width="9" height="9" aria-hidden="true"><path d="M2.5 1.5v7l6-3.5z" fill="currentColor" /></svg>Run</button>
+      <span class="spin" aria-hidden="true"></span><span class="count">Running…</span>
+    {:else if ranAt !== null}
+      <span class="count">Ran {clockTime.format(ranAt)}</span>
     {/if}
   </div>
   {#if path}
     {#if readProblem}
       <p class="note problem" role="alert">{readProblem}</p>
-    {:else if inputs === null}
-      <p class="note mute">Reading {path}…</p>
-    {:else if inputs.length === 0}
-      <p class="note mute">It has no inputs. Its named cells become views the cells below can read.</p>
-    {:else}
+    {:else if inputs && (inputs.length || Object.keys(args).length)}
+      <div class="inputs">
       <table class="args" aria-describedby="args-{uid}">
         <caption class="sr" id="args-{uid}">Its inputs: leave one empty to keep the value saved in it, or write $name for an input of this notebook.</caption>
         <tbody>
@@ -194,11 +198,12 @@
           {/each}
         </tbody>
       </table>
-      <p class="hint">Empty keeps the saved value; <code>$name</code> passes this notebook's input.</p>
+      {#if inputs.length}<p class="hint">Empty keeps the saved value; <code>$name</code> passes this notebook's input.</p>{/if}
+      </div>
     {/if}
   {/if}
   {#if failed}
-    <p class="out problem" role="alert">{failed}</p>
+    <p class="out bad problem" role="alert">{failed}</p>
   {:else if outcome}
     <div class="out" class:bad={!!outcome.error} role="status">
       {#if outcome.error}
@@ -221,7 +226,7 @@
       {/if}
       {#if outcome.steps.length}
         <details>
-          <summary>The cells it ran</summary>
+          <summary><svg class="chev" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>The cells it ran</summary>
           <ol class="steps">
             {#each outcome.steps as s, i (i)}
               <li style:padding-left="{s.depth * 16}px">
@@ -239,24 +244,26 @@
 
 <style>
   .runcell { font-size: 13px; }
-  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--mute); }
-  .nbicon { flex: none; color: var(--mute); }
-  .kind { font: 600 11.5px Inter, system-ui, sans-serif; text-transform: uppercase; letter-spacing: 0.04em; }
+  /* laid out as an SQL cell: the run button, what it runs, a box of its inputs, then what came of it. The right end
+     stays clear of the cell's toolbar */
+  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 100px 6px 10px; color: var(--mute); }
+  @media (max-width: 640px) { .chead { flex-wrap: wrap; padding-right: 10px; } }
+  .kind, .count { flex: none; font-size: 12px; }
+  .kind { padding-left: 6px; }
+  .count { font-variant-numeric: tabular-nums; }
   .pick { min-width: 0; }
-  .pick select { field-sizing: content; font: 12.5px var(--mono); border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink); padding: 3px 10px; max-width: 44ch; cursor: pointer; }
+  .pick select { field-sizing: content; font: 12.5px var(--mono); border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink); padding: 3px 10px; max-width: min(44ch, 100%); text-overflow: ellipsis; cursor: pointer; }
   .pick.empty select { background: var(--bg); color: var(--mute); border-style: dashed; }
-  .icon { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: none; color: var(--mute); cursor: pointer; }
+  .icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border: 0; border-radius: 6px; background: none; color: var(--mute); cursor: pointer; }
   .icon:hover { background: var(--active); color: var(--ink); }
-  select:focus-visible, .argval input:focus-visible, .btn:focus-visible, .link:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
-  .btn { display: inline-flex; align-items: center; gap: 6px; font: 500 12.5px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
-  .btn.run { background: var(--ink); color: var(--bg); border-color: var(--ink); }
-  .btn.run:hover:not(:disabled) { opacity: 0.88; }
-  .btn:disabled { opacity: 0.45; cursor: default; }
-  .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--kw); border-radius: 50%; animation: spin 0.8s linear infinite; }
+  select:focus-visible, .argval input:focus-visible, .link:focus-visible, .icon:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .spin { width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
   .link { border: 0; background: none; color: var(--kw); font: 500 12.5px Inter, system-ui, sans-serif; padding: 2px 4px; cursor: pointer; }
   .link:hover { text-decoration: underline; }
-  .note { margin: 0; padding: 8px 12px; }
+  .note { margin: 0; padding: 0 12px 10px; }
+  .inputs { --line: var(--code-line); margin: 0 10px 10px; background: var(--code); border: 1px solid var(--line); border-radius: 8px; }
   .args { width: 100%; border-collapse: collapse; }
   .args tr + tr th, .args tr + tr td { border-top: 1px solid var(--line); }
   .argname { width: 1%; white-space: nowrap; text-align: left; font: 400 12.5px var(--mono); color: var(--ink); padding: 5px 12px; }
@@ -269,17 +276,21 @@
   .keeps { color: var(--ink); }
   .argtype { font: 11px var(--mono); color: var(--mute); margin-left: 6px; }
   .hint { margin: 0; padding: 4px 12px 8px; color: var(--mute); font-size: 11.5px; }
-  .out { padding: 7px 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; background: var(--result); }
+  .out { --line: var(--result-line); margin: 0; padding: 8px 12px 10px; border-top: 1px solid var(--cell-line); border-radius: 0 0 9px 9px; display: flex; flex-direction: column; gap: 6px; background: var(--result); }
   .out.bad { background: var(--errbg); }
   .out p { margin: 0; }
   .line { display: flex; gap: 8px; align-items: baseline; }
   .mark { flex: none; position: relative; top: 2px; }
   .mark.ok { color: var(--ok); }
-  .problem { color: var(--err); font-size: 12.5px; margin: 0; }
-  .mute { color: var(--mute); font-size: 12.5px; }
+  .problem { color: var(--err); font-size: 12.5px; }
   code { font: 12px var(--mono); background: var(--panel); padding: 0 4px; border-radius: 4px; }
   code.view { background: var(--sel); color: var(--ink); padding: 1px 7px; border-radius: 999px; }
-  summary { cursor: pointer; color: var(--mute); font-size: 12.5px; }
+  summary { display: inline-flex; align-items: center; gap: 4px; list-style: none; cursor: pointer; color: var(--mute); font-size: 12.5px; border-radius: 4px; }
+  summary::-webkit-details-marker { display: none; }
+  summary:hover { color: var(--ink); }
+  summary:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
+  .chev { flex: none; transform: rotate(-90deg); }
+  details[open] .chev { transform: none; }
   .steps { margin: 6px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
   .steps li { display: flex; gap: 10px; }
   .where { font-family: var(--mono); color: var(--ink); min-width: 18ch; }
