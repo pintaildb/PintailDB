@@ -728,7 +728,7 @@
       <span class="first">{firstLine || 'empty'}</span>{#if lineCount > 1}<span class="lines">{lineCount} lines</span>{/if}
     </button>
   {/if}
-  <div hidden={foldSource}>
+  <div class="query" hidden={foldSource}>
     <Editor bind:this={editor} value={source} onchange={(v) => ((text = v), onchange(v))} onrun={runFromKeys} {onfocus} {mark} {autofocus} {onleave} />
   </div>
 
@@ -881,7 +881,10 @@
 </div>
 
 <style>
-  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--mute); }
+  .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; color: var(--mute); }
+  /* the query area: the SQL in a box of its own, a step off the cell */
+  .query, .folded { margin: 0 10px 10px; width: auto; background: var(--code); border: 1px solid var(--code-line); border-radius: 8px; }
+  .query[hidden] { display: none; }
   /* the blue of the selected cell: one accent in the cell */
   .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: var(--on-accent); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
@@ -925,7 +928,7 @@
   .chev { flex: none; transition: transform 0.12s; }
   .chev.shut { transform: rotate(-90deg); }
   @media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
-  .folded { display: flex; gap: 12px; align-items: baseline; width: 100%; border: 0; background: none; text-align: left; padding: 10px 14px; cursor: pointer; color: var(--mute); font: 13px var(--mono); }
+  .folded { display: flex; gap: 12px; align-items: baseline; text-align: left; padding: 8px 12px; cursor: pointer; color: var(--mute); font: 13px var(--mono); }
   .folded .first { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .folded .lines { flex: none; font: 12px Inter, system-ui, sans-serif; }
   .folded:hover .first { color: var(--ink); }
