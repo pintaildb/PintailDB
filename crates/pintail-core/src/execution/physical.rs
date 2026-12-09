@@ -115,6 +115,17 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
             None => Ok(()),
         }
     }
+    /// `GetData` of a source that makes several chunks at a time: the next of them go into `emit` as they are
+    /// made, rather than queued for [`Self::get_data`], so that each is done with before the next is read, and
+    /// the readers' vectors go back into their buffers (C++ scans a vector at a time). `Some(false)` once there
+    /// are no more; `None` where the source gives its chunks by `get_data` only.
+    fn push_data(
+        &self,
+        _state: &mut SourceState,
+        _emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Option<Result<bool>> {
+        None
+    }
 
     // Operator interface: one input chunk becomes one output chunk
     fn execute(&self, _input: DataChunk) -> Result<DataChunk> {
@@ -927,6 +938,39 @@ fn referenced_positions(expr: &BoundExpr) -> Vec<usize> {
 }
 
 impl PhysicalTableScan {
+    /// The chunks of the next row group a filtered scan reads (of those before `rows`, that the zone maps and a
+    /// top N leave), into `emit`; `false` once no group is left.
+    fn next_filtered_group(
+        &self,
+        next_group: &mut usize,
+        starts: &[usize],
+        rows: usize,
+        groups: &[bool],
+        ids: &RowIds,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<bool> {
+        let source = self.table.source().expect("a filtered scan reads a file");
+        let group_rows = self.table.row_group_size();
+        let aligned = group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
+        loop {
+            if *next_group >= source.group_count() {
+                return Ok(false);
+            }
+            let group = *next_group;
+            *next_group += 1;
+            let first_row = starts[group];
+            if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
+                continue;
+            }
+            if aligned && self.top_n_skips(group, rows) {
+                continue;
+            }
+            let group_rows = source.group_rows(group).min(rows - first_row);
+            self.scan_group_filtered(&*source, group, first_row, group_rows, 0..group_rows, ids, emit)?;
+            return Ok(true);
+        }
+    }
+
     /// `TableScanState` with table filters, on a row group of a table in its file: the conjuncts of the
     /// filter one by one (those of one column first), each reading its columns only for the rows the ones
     /// before kept (`ColumnData::Select`), then the columns of the output for the rows left, in chunks.
@@ -1721,6 +1765,27 @@ impl PhysicalOperator for PhysicalTableScan {
         let groups = groups_to_scan(&self.table, &self.column_ids, self.prune.as_ref(), rows);
         (!groups.is_empty()).then(|| (groups.iter().filter(|g| **g).count(), groups.len()))
     }
+    fn push_data(
+        &self,
+        state: &mut SourceState,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Option<Result<bool>> {
+        let TableScanState {
+            ids,
+            remaining,
+            groups,
+            filtered,
+            ..
+        } = state.downcast_mut().expect("table scan state");
+        let (next_group, starts, pending) = filtered.as_mut().filter(|_| self.index_rows.is_none())?;
+        // what `get_data` queued goes first
+        while let Some(chunk) = pending.pop_front() {
+            if let Err(error) = emit(chunk) {
+                return Some(Err(error));
+            }
+        }
+        Some(self.next_filtered_group(next_group, starts, *remaining, groups, ids, emit))
+    }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
         let TableScanState {
             ids,
@@ -1739,40 +1804,17 @@ impl PhysicalOperator for PhysicalTableScan {
             return self.next_index_chunk(rows, next_index_row);
         }
         if let Some((next_group, starts, pending)) = filtered {
-            let source = self.table.source().expect("a filtered scan reads a file");
-            let rows = *remaining;
-            let group_rows = self.table.row_group_size();
-            let aligned =
-                group_rows.is_multiple_of(STANDARD_VECTOR_SIZE) && TableCursor::is_aligned(&*source, group_rows);
             loop {
                 if let Some(chunk) = pending.pop_front() {
                     return Ok(Some(chunk));
                 }
-                if *next_group >= source.group_count() {
+                let more = self.next_filtered_group(next_group, starts, *remaining, groups, ids, &mut |chunk| {
+                    pending.push_back(chunk);
+                    Ok(())
+                })?;
+                if !more {
                     return Ok(None);
                 }
-                let group = *next_group;
-                *next_group += 1;
-                let first_row = starts[group];
-                if first_row >= rows || (aligned && !groups.get(group).is_none_or(|g| *g)) {
-                    continue;
-                }
-                if aligned && self.top_n_skips(group, rows) {
-                    continue;
-                }
-                let group_rows = source.group_rows(group).min(rows - first_row);
-                self.scan_group_filtered(
-                    &*source,
-                    group,
-                    first_row,
-                    group_rows,
-                    0..group_rows,
-                    ids,
-                    &mut |chunk| {
-                        pending.push_back(chunk);
-                        Ok(())
-                    },
-                )?;
             }
         }
         while *remaining > 0 {
