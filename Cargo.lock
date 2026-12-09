@@ -1585,6 +1585,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2190,10 +2200,59 @@ version = "1.0.0"
 dependencies = [
  "flate2",
  "pintail-common",
- "pintail-core",
- "pintail-parser",
+ "pintail-ext-host",
+ "pintail-extension",
  "quick-xml",
  "unicode-normalization",
+]
+
+[[package]]
+name = "pintail-ext-demo"
+version = "1.0.0"
+dependencies = [
+ "pintail-extension",
+]
+
+[[package]]
+name = "pintail-ext-excel"
+version = "1.0.0"
+dependencies = [
+ "pintail-excel",
+ "pintail-extension",
+]
+
+[[package]]
+name = "pintail-ext-host"
+version = "1.0.0"
+dependencies = [
+ "libloading",
+ "parking_lot 0.13.0",
+ "pintail-common",
+ "pintail-core",
+ "pintail-extension",
+ "pintail-extension-abi",
+ "pintail-parser",
+]
+
+[[package]]
+name = "pintail-extension"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-extension-abi",
+]
+
+[[package]]
+name = "pintail-extension-abi"
+version = "1.0.0"
+
+[[package]]
+name = "pintail-fts"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "pintail-parser",
 ]
 
 [[package]]
@@ -2235,6 +2294,10 @@ dependencies = [
  "pintail-core",
  "pintail-encodings",
  "pintail-excel",
+ "pintail-ext-demo",
+ "pintail-ext-host",
+ "pintail-extension-abi",
+ "pintail-fts",
  "pintail-httpfs",
  "pintail-inet",
  "pintail-parser",

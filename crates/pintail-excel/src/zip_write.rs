@@ -7,7 +7,7 @@ use std::io::Write;
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use pintail_common::{Error, ErrorKind, Result};
-use pintail_core::execution::file_system::OutputFile;
+use pintail_extension::OutputFile;
 
 fn io_error(error: impl std::fmt::Display) -> Error {
     Error::new(ErrorKind::Io, format!("XLSX: failed to write the zip archive: {error}"))

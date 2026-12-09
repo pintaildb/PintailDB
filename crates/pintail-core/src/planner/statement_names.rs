@@ -186,20 +186,25 @@ pub fn referenced_names(statement: &mut Statement) -> Vec<pintail_parser::ast::Q
 
 /// The tables and views a trigger body names, other than its transition tables and its own CTEs:
 /// what it depends on.
-pub fn body_dependencies(action: &QueryNode, referencing: &[&str]) -> Vec<String> {
+pub fn body_dependencies(action: &QueryNode, referencing: &[&str]) -> Vec<(String, String)> {
     let Ok(mut statement) = body_statement(action) else {
         return Vec::new();
     };
     let cte_names: Vec<String> = action.cte_map.0.iter().map(|(n, _)| n.to_lowercase()).collect();
-    let mut dependencies: Vec<String> = Vec::new();
+    let mut dependencies: Vec<(String, String)> = Vec::new();
     for name in referenced_names(&mut statement) {
         let shadowed = name.qualification.is_empty()
             && (referencing
                 .iter()
                 .any(|t| !t.is_empty() && t.eq_ignore_ascii_case(&name.name))
                 || cte_names.contains(&name.name.to_lowercase()));
-        if !shadowed && !dependencies.iter().any(|d| d.eq_ignore_ascii_case(&name.name)) {
-            dependencies.push(name.name.clone());
+        let schema = name.qualification.last().cloned().unwrap_or_default();
+        if !shadowed
+            && !dependencies
+                .iter()
+                .any(|(s, d)| s.eq_ignore_ascii_case(&schema) && d.eq_ignore_ascii_case(&name.name))
+        {
+            dependencies.push((schema, name.name.clone()));
         }
     }
     dependencies

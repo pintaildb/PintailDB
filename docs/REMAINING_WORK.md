@@ -1114,24 +1114,40 @@ Each item gives the number of failing files in `test/` that it should fix, where
   order; threads claim the row groups they fill, encode them with no lock held, and place them in the order of
   their rows, so the file is the one a single thread writes. An error is the one a scan of the whole file finds
 
-## Phase 14: Extensions (not started)
+## Phase 14: Extensions (49a–49c done, phase 421)
 
 PintailDB has its own extension system, not compatible with the C++ baseline's (decided 2026-12-08). The design is in
 [`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6, Phase 14: a versioned C ABI of PintailDB's own
 (`pintail-extension-abi`), a Rust SDK for extension authors (`pintail-extension`) and a loader
-(`pintail-ext-host`). Extensions PintailDB ships stay compiled in.
+(`pintail-ext-host`). Extensions PintailDB ships stay compiled in; those built on the SDK (excel) register through
+the same ABI as a loaded one.
 
 - [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
   - [x] `unsafe` is allowed in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only (agreed
     2026-12-08; CLAUDE.md §3)
-  - [ ] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
+  - [x] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
     (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
     `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a
-    wrong ABI or platform is refused; a panic is a query error
-  - [ ] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
-    settings, for every column type including nested ones
-  - [ ] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
-    build
+    wrong ABI or platform is refused; a panic is a query error. Done (phase 421): ABI 1.0 with a generated C header
+    that a test compiles; the 512-byte footer (`pintail-pack` appends it); `LOAD 'path'` (a path, or a name ending
+    in `.pintail_extension`) checks it, needs `allow_unsigned_extensions`, refuses signed files until signatures
+    are checked, and refuses a code name other than the footer's before anything registers. A file loads once per
+    database; a library is never unloaded. `crates/pintail-main/tests/extension_load.rs` covers all of it
+  - [x] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
+    settings, for every column type including nested ones. Done (phase 421): data crosses a chunk at a time as host
+    vectors read and written through typed slices; the demo's copy format round-trips `test_all_types()`. Left:
+    - GEOMETRY's CRS and other type modifiers beyond width, scale, children, enum values and alias do not cross
+    - `PtColumn::sel` is always null in v1 (the host flattens first); the SDK honours it if a later host sets it
+    - a scalar bind has no per-thread local state, and aggregates have no window, order-dependent or DISTINCT-aware
+      callbacks; table functions have no filter pushdown, parallel scans or progress
+    - a failed registration in the middle of an init leaves the earlier ones registered
+    - `allow_unsigned_extensions` can be SET while the database runs (C++ refuses turning it on then); with
+      `lock_configuration` it cannot
+  - [x] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
+    build. Done (phase 421): `pintail-excel` is written on the SDK; `extensions/excel` builds the library, and
+    `pintail-main` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
+    (`ext-src/duckdb-excel/test/sql/excel`) pass both ways: linked in, and with the runner built
+    `--no-default-features` (no excel linked) and `PINTAIL_EXTENSION_DIR` naming where `excel.pintail_extension` is
   - [ ] 49d. `LOAD x` from `~/.pintail/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
@@ -1220,6 +1236,37 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
   - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
     `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
+- [x] 51c. fts (phase 423): `pintail-fts`, compiled in behind the default `fts` feature of `pintail-main` (and in
+  sqllogictest's `require fts`). Ported from the extension at 2266e67: `PRAGMA create_fts_index` with all its options
+  (stemmer, stopwords, ignore, strip_accents, lower, overwrite, tokenizer, incremental, cluster_terms,
+  layered_search), `drop_fts_index` and `create_fts_boolean_query_macros`. Like the extension, these pragmas give SQL
+  built from the extension's own templates (`src/sql`, unchanged): the `fts_<schema>_<table>` schema with its
+  tables, `match_bm25`, the field-scoring, layered and JSON boolean query macros, and the triggers that keep an
+  incremental index up to date. Also ported: `stem` with all 36 of Snowball's languages and their aliases, and
+  `fts_tokenize_opensearch_standard`. The stemmers are libstemmer's generated C, translated to safe Rust by
+  `tools/translate_snowball.py`, and stem byte for byte as the C++ baseline 2.0.1 with fts loaded does in every
+  language. Engine changes:
+  - extensions can register pragma functions (`UserPragma`, `PragmaUdf`, `PragmaContext` in `function/udf.rs`). The
+    statements a pragma gives run as statements of their own, each taking its database's locks and routed to the
+    attached database it names (`pintail-main/src/user_pragma.rs`).
+  - `common_subplan` keeps a `rowid` that an expression asks for in a scan's projection.
+  - DROP SCHEMA `db.schema` drops the schema in an attached database.
+  - DETACH of the database the connection opened checkpoints it and releases its file, so it can be attached again.
+  - trigger dependencies remember their schema, so dropping `s1.t` no longer counts triggers that read `s2.t`.
+  - join ordering keeps each operator's statistics while one `stats` call works them out. The statistics of a join
+    worked out those of its relations a second time, which doubled at every level of nesting: the JSON boolean
+    query macro took 88 s to plan in debug, and now takes 3 s.
+
+  Of the 20 upstream test files, 18 pass. The other 2 (`issue_12330`, `issue_13866`) `require noalternativeverify`,
+  a misspelling the C++ runner also skips. The known-passing files of the optimizer, join, cte, catalog, attach,
+  storage, pragma, index, alter, transaction and trigger directories still pass, except 2 that time out over HTTP.
+  Against 2.0.1 with fts loaded, `match_bm25` scores (with `fields`, `k`, `b` and `conjunctive`) and the dict,
+  docs, terms and stats tables of an index are the same. Left:
+  - [ ] the 2.0.1 build of fts is newer than the source ported (623ee80) and adds a `fts_<schema>_<table>.index_metadata`
+    table; pintail follows the source
+  - [ ] `EXECUTE` of a prepared PRAGMA that an extension registered runs its statements under the lock the EXECUTE
+    holds, and would wait on itself if one of them commits to a database file
+  - [ ] an unqualified table in a trigger body still counts as a dependency in every schema
 
 ## After v1: the C++ scheduler
 

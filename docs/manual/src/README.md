@@ -3,7 +3,7 @@
 PintailDB is an analytical SQL database that runs inside your program. There is no server to install or
 run: a database is a single file, or lives in memory, and queries run on every core of the machine.
 
-```sql
+```sql,no-run
 SELECT city, count(*) AS orders, sum(amount) AS revenue
 FROM 'orders/*.parquet'
 GROUP BY city

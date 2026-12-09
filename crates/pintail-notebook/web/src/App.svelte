@@ -34,7 +34,7 @@
   import SchemaTree from './SchemaTree.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
-  import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
+  import { choosePalette, chooseTheme, palettes, theme, type Palette, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
   type Refs = {
@@ -1065,6 +1065,7 @@
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
+      ...palettes.map((p) => ({ id: `colours-${p}`, label: `Colours: ${paletteName[p]}`, group: 'View', run: () => pickPalette(p) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
       ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
       ...notebooks
@@ -1242,6 +1243,13 @@
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
   const themeIcon = { system: '◐', light: '☀', dark: '☾' };
   const themeName = { system: 'System', light: 'Light', dark: 'Dark' };
+  const paletteName: Record<Palette, string> = { pintail: 'Pintail', paper: 'Paper', slate: 'Slate' };
+  // a dot of each set's accent, on its own page colour, beside its name
+  const paletteDot: Record<Palette, string> = { pintail: '#0f766e', paper: '#2563c9', slate: '#4f46e5' };
+  function pickPalette(palette: Palette) {
+    choosePalette(palette);
+    themeOpen = menuOpen = false;
+  }
   function pickTheme(choice: ThemeChoice) {
     chooseTheme(choice);
     themeOpen = menuOpen = false;
@@ -1385,6 +1393,12 @@
               </button>
             {/each}
             <hr />
+            {#each palettes as p (p)}
+              <button type="button" role="menuitemradio" aria-checked={theme.palette === p} onclick={() => pickPalette(p)}>
+                <span class="tick" aria-hidden="true">{theme.palette === p ? '✓' : ''}</span>Colours: {paletteName[p]}
+              </button>
+            {/each}
+            <hr />
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (paletteOpen = true))}>Commands… <span class="key">Ctrl/⌘+K</span></button>
             <button type="button" role="menuitem" onclick={openFind}>Find and replace… <span class="key">Ctrl/⌘+Shift+F</span></button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'keys' }))}>Keyboard shortcuts</button>
@@ -1408,6 +1422,15 @@
               <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span><span class="glyph" aria-hidden="true">{themeIcon[t]}</span>{themeName[t]}
             </button>
           {/each}
+          <hr />
+          <p class="group" id="colours-label">Colours</p>
+          <div role="group" aria-labelledby="colours-label">
+            {#each palettes as p (p)}
+              <button type="button" role="menuitemradio" aria-checked={theme.palette === p} onclick={() => pickPalette(p)}>
+                <span class="tick" aria-hidden="true">{theme.palette === p ? '✓' : ''}</span><span class="glyph" aria-hidden="true"><span class="dot" style:background={paletteDot[p]}></span></span>{paletteName[p]}
+              </button>
+            {/each}
+          </div>
         </div>
       {/if}
     </div>
@@ -1805,6 +1828,9 @@
   .menu.pop button span { font-size: 12px; color: var(--mute); }
   .menu .tick { display: inline-block; width: 16px; color: var(--kw); }
   .menu .glyph { display: inline-block; width: 20px; }
+  .menu .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: 0; }
+  .menu .group { margin: 2px 10px 2px; font-size: 12px; color: var(--mute); }
+  .menu [role='group'] { display: flex; flex-direction: column; }
   .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; width: auto; }
   .save { font-size: 13px; color: var(--mute); white-space: nowrap; }
   .save.warn { color: var(--err); }

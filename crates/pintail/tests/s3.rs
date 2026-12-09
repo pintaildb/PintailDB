@@ -1303,3 +1303,158 @@ fn sse_c_keys_go_with_object_requests_only() {
     assert!(message.contains("s3_sse_c_key"), "{message}");
     assert!(take().is_empty());
 }
+
+/// `s3_url_scheme_aliases` (the C++ baseline's `test/sql/secrets/s3_url_scheme_aliases.test` and
+/// `scheme_alias_isolation_test.cpp`): schemes served as plain S3, which need a secret scoped to them and an endpoint.
+#[test]
+fn url_scheme_aliases_are_served_as_s3() {
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "oss_key".into(),
+        secret: "oss_secret".into(),
+        region: "us-east-1".into(),
+    });
+    server.put("bucket/p1.csv", b"i\n1\n2\n".to_vec());
+    server.put("bucket/p2.csv", b"i\n10\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    let not_found = |message: &str| message.contains("No files found") || message.contains("No such file");
+    // without the setting, no file system takes oss://
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    connection.query("SET s3_url_scheme_aliases = ['oss']").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss]"
+    );
+    // the default scope of an S3 secret has no alias in it
+    connection
+        .query("CREATE SECRET default_scope (TYPE s3, KEY_ID 'k', SECRET 's')")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT scope FROM pintaildb_secrets() WHERE name = 'default_scope'"
+        ),
+        "['s3://', 's3n://', 's3a://']"
+    );
+    connection
+        .query(&format!(
+            "CREATE SECRET oss (TYPE s3, KEY_ID 'oss_key', SECRET 'oss_secret', REGION 'us-east-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path', SCOPE 'oss://')",
+            server.port
+        ))
+        .unwrap();
+    connection
+        .query("CREATE SECRET cos (TYPE s3, KEY_ID 'cos_key', SECRET 'cos_secret', SCOPE 'cos://')")
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT name FROM which_secret('oss://bucket/p1.csv', 's3')"
+        ),
+        "oss"
+    );
+    // reads, globs (whose files keep the alias) and writes go to the endpoint, signed with the alias's secret
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p1.csv'"), "3");
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p*.csv'"), "13");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT string_agg(file, ',' ORDER BY file) FROM glob('oss://bucket/*.csv')"
+        ),
+        "oss://bucket/p1.csv,oss://bucket/p2.csv"
+    );
+    connection
+        .query("COPY (SELECT 7 AS i) TO 'oss://bucket/w.csv'")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/w.csv'"), "7");
+    // a bucket-less URL is S3's error now, not the local file system's
+    let message = error(&mut connection, "FROM 'oss:///p1.csv'");
+    assert!(message.contains("URL needs to contain a bucket name"), "{message}");
+    // lower case, trimmed, once each
+    connection
+        .query("SET s3_url_scheme_aliases = ['OSS', 'oss', ' cos ']")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    for (aliases, expected) in [
+        (
+            "['oss://']",
+            "Invalid URL scheme alias 'oss://': provide bare scheme names such as 'oss'",
+        ),
+        ("['oss bucket']", "provide bare scheme names"),
+        ("['']", "provide bare scheme names"),
+        ("['oss', NULL]", "s3_url_scheme_aliases does not accept NULL elements"),
+        (
+            "['s3']",
+            "Scheme 's3' is already handled by a built-in filesystem and cannot be added to 's3_url_scheme_aliases'",
+        ),
+        ("['https']", "already handled by a built-in filesystem"),
+        ("['file']", "already handled by a built-in filesystem"),
+        ("['az']", "already handled by a built-in filesystem"),
+        ("['abfss']", "already handled by a built-in filesystem"),
+        ("['ABFS']", "Scheme 'abfs' is already handled"),
+        ("['hf']", "already handled by a built-in filesystem"),
+    ] {
+        let message = error(&mut connection, &format!("SET s3_url_scheme_aliases = {aliases}"));
+        assert!(message.contains(expected), "{aliases}: {message}");
+    }
+    // a refused value leaves the setting as it was
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    for statement in [
+        "SET SESSION s3_url_scheme_aliases = ['oss']",
+        "RESET SESSION s3_url_scheme_aliases",
+    ] {
+        let message = error(&mut connection, statement);
+        assert!(
+            message.contains("s3_url_scheme_aliases can only be set globally"),
+            "{statement}: {message}"
+        );
+    }
+    // the setting is the database's: another connection routes by it, another database does not
+    let mut other = database.connect().unwrap();
+    assert_eq!(
+        text(&mut other, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[oss, cos]"
+    );
+    let elsewhere = Database::open_in_memory().unwrap();
+    let mut elsewhere = elsewhere.connect().unwrap();
+    let message = error(&mut elsewhere, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    // an alias is not AWS: no endpoint is an error, not s3.amazonaws.com, and a URL parameter cannot clear it
+    let message = error(&mut connection, "FROM 'cos://bucket/p1.csv'");
+    assert!(
+        message.contains("An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint"),
+        "{message}"
+    );
+    connection
+        .query("SET s3_enable_deprecated_url_parameters = true")
+        .unwrap();
+    connection.query("SET s3_endpoint = 'storage.example.com'").unwrap();
+    for query in ["?s3_endpoint=", "?s3_endpoint=%20"] {
+        let message = error(&mut connection, &format!("FROM 'cos://bucket/p1.csv{query}'"));
+        assert!(
+            message.contains("An aliased URL scheme requires an endpoint"),
+            "{query}: {message}"
+        );
+    }
+    // RESET and an empty list both stop the routing
+    connection.query("RESET s3_url_scheme_aliases").unwrap();
+    assert_eq!(
+        text(&mut connection, "SELECT current_setting('s3_url_scheme_aliases')"),
+        "[]"
+    );
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+    connection.query("SET s3_url_scheme_aliases = ['oss']").unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 'oss://bucket/p1.csv'"), "3");
+    connection.query("SET s3_url_scheme_aliases = []").unwrap();
+    let message = error(&mut connection, "FROM 'oss://bucket/p1.csv'");
+    assert!(not_found(&message), "{message}");
+}
