@@ -1,12 +1,66 @@
 # pintail-tpcds
 
-`pintail-tpcds` is the TPC-DS benchmark for PintailDB: dsdgen, the TPC-DS data generator, in pure Rust, with the
-schema of its 24 tables, the 99 queries and their expected answers at scale factors 0.01 and 1. It gives the schema
-as data and the rows as `DataChunk`s, and has no SQL side of its own. `pintail-core` and `pintail-main` build on it to
-give SQL users `CALL dsdgen(sf = ...)`, `SELECT * FROM dsdgen(...)`, `PRAGMA tpcds(n)`, `tpcds_queries()` and
-`tpcds_answers()`.
+The TPC-DS benchmark for PintailDB: dsdgen, the TPC-DS data generator, in Rust, with the schema of its 24 tables,
+the 99 queries and their expected answers at scale factors 0.01 and 1. The crate has no SQL side of its own and
+depends only on `pintail-common`: it gives the schema as data (`tpcds_schema`) and the rows as `DataChunk`s
+(`dsdgen`). `pintail-main` uses it for `CALL dsdgen(sf = ...)` and `PRAGMA tpcds(n)`, and `pintail-core` for
+`SELECT * FROM dsdgen(...)`, `tpcds_queries()` and `tpcds_answers()`. The generated tables match the output of the
+reference dsdgen byte for byte, which `tests/oracle.rs` checks at SF 0.01.
+
+## How rows are generated
+
+```
+dsdgen(sf)
+  │  Ctx: parameters, table definitions, one random stream per column, distributions (data/tpcds.idx)
+  ▼
+for each table in table-number order (Table::ALL), skipping returns tables
+  for row in 1..=get_rowcount(table)
+    │  the table's builder (w_<table>.rs) draws values and appends them to AppendInfo;
+    │  a sales builder also appends the returns rows of that sale
+    │  row_stop: advance every stream of the table to its fixed per-row usage
+    ▼
+  AppendInfo: typed column buffers ──► chunks of at most 2048 rows, tagged with their table
+                                     ──► DsdGen (an Iterator of (Table, DataChunk))
+```
+
+The caller pulls chunks; the generator makes one row at a time until a chunk is ready, so memory stays bounded at
+any scale factor. Creating the tables and appending the chunks is the caller's job.
+
+## Design
+
+**All state lives in one `Ctx`.** The parameters, table definitions, random streams, distributions and each
+builder's per-table `State` are fields of `dsdgen_c::Ctx`, which every function takes. There are no globals, so two
+generators are independent and either can run on any thread. A builder takes its `State` out of the context while it
+runs, so it can call the support functions on the context at the same time.
+
+**Generation is deterministic.** Each column has its own Lehmer random stream (`genrand.rs`) with a fixed starting
+seed (`streams.rs`). After every row, `row_stop` draws from each of the table's streams until it has used its fixed
+number of values for the row, so row `n` always sees the same random numbers whatever the rows before it drew. This
+is what makes every table match the reference dsdgen byte for byte.
+
+**Sales and returns are generated together.** A returns row only exists for some sale lines, so the sales builder
+(`w_store_sales.rs`, `w_catalog_sales.rs`, `w_web_sales.rs`) appends it while making the sale. Returns tables have
+no row count of their own, and their chunks come out between those of their sales table.
+
+**Rows go straight into typed buffers.** `append_info.rs` keeps one buffer per column (`i16`, `i32` or `i64` for
+integers and decimals by their width, `Date`, or string bytes with end offsets) plus its validity, and turns them
+into flat vectors when 2048 rows are in. No `Value` is made per row. Fixed-point
+decimals are computed with the generator's own `Decimal` (`decimal.rs`).
+
+**The TPC material is licensed separately.** The generator, the distributions, the queries and the answers are
+covered by the TPC legal notice in `LICENSE-TPC`, and `Cargo.toml` packages that file with them.
+
+## Where to add things
+
+| To add | Start in |
+|---|---|
+| a change to a table's columns | the table's builder `src/dsdgen_c/w_<table>.rs` and its entry in `src/dsdgen_schema.rs` (generated) |
+| answers for another scale factor | `data/answers/sf*/`, included in `src/queries.rs`, listed in `TPCDS_ANSWERS_SCALE_FACTORS` |
+| a check of generated data | `tests/generate.rs` for fast checks, `tests/oracle.rs` for a full comparison |
 
 ## Files
+
+Every file of the crate, with what it holds.
 
 | File | What it does |
 |---|---|
@@ -23,7 +77,7 @@ give SQL users `CALL dsdgen(sf = ...)`, `SELECT * FROM dsdgen(...)`, `PRAGMA tpc
 | `src/dsdgen_c/constants.rs` | the generator's constants |
 | `src/dsdgen_c/date.rs` | `DateT`, `jtodt`, `dttoj`: calendar dates and Julian day numbers |
 | `src/dsdgen_c/decimal.rs` | `Decimal`, `itodec`, `strtodec`, `decimal_t_op`: fixed-point decimals |
-| `src/dsdgen_c/dist.rs` | `Dist`, `find_dist`: the distributions of `tpcds.idx` and weighted picks from them |
+| `src/dsdgen_c/dist.rs` | `Dist`, `find_dist`: the distributions of `tpcds.idx` (embedded) and weighted picks from them |
 | `src/dsdgen_c/genrand.rs` | `Rng`, `initial_streams`: a Lehmer random stream per column, which can be skipped ahead |
 | `src/dsdgen_c/init.rs` | the "already initialized" flags of the generator's functions, cleared in a fresh `Ctx` |
 | `src/dsdgen_c/join.rs` | `mk_join`: picks the row of another table a foreign key refers to |

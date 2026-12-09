@@ -926,8 +926,12 @@ impl ClientContext {
                     )));
                 }
             }
-            if !dependencies.iter().any(|d: &String| d.eq_ignore_ascii_case(&name.name)) {
-                dependencies.push(name.name.clone());
+            let schema = name.qualification.last().cloned().unwrap_or_default();
+            if !dependencies
+                .iter()
+                .any(|(s, d): &(String, String)| s.eq_ignore_ascii_case(&schema) && d.eq_ignore_ascii_case(&name.name))
+            {
+                dependencies.push((schema, name.name.clone()));
             }
         }
         let trigger = TriggerCatalogEntry {
@@ -1009,14 +1013,16 @@ impl ClientContext {
     pub(super) fn drop_trigger_dependents(
         &mut self,
         catalog: &pintail_core::catalog::Catalog,
+        table_schema: &str,
         name: &str,
         kind: &str,
         cascade: bool,
     ) -> Result<()> {
         let mut dependents = Vec::new();
+        let is_schema = |s: &str| catalog.get_schema(s).is_some();
         for schema in catalog.schemas() {
             for trigger in schema.trigger_entries() {
-                if trigger.depends_on(name) {
+                if trigger.depends_on(&schema.name, table_schema, name, is_schema) {
                     dependents.push((schema.clone(), trigger));
                 }
             }
@@ -1065,7 +1071,7 @@ impl ClientContext {
         let renames = matches!(info.kind, AlterKind::RenameTable(_));
         let blocked = catalog.schemas().iter().any(|s| {
             s.trigger_entries().iter().any(|trigger| {
-                trigger.depends_on(name)
+                trigger.depends_on(&s.name, &schema.name, name, |q: &str| catalog.get_schema(q).is_some())
                     || (Arc::ptr_eq(s, &schema)
                         && trigger.table.eq_ignore_ascii_case(name)
                         && (trigger.reads_own_table() || renames))

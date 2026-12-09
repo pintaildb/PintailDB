@@ -9,7 +9,8 @@ What runs, page by page, in order, in a fresh empty folder for each page:
 - A ```sql block runs in the page's pintail session: one shell process that reads the page's SQL blocks
   one after another, so tables, settings and `.mode` carry from one block to the next as they do for a
   reader typing them in. The session opens `:memory:` unless a `<!-- doccheck: db FILE -->` line above
-  the block names a database file (a new `db` line starts a new session).
+  the block names a database file (a new `db` line starts a new session). `<!-- doccheck: sql LINE -->` runs
+  LINE (a statement or a dot command, such as `.mode list`) in the session without showing its output.
 - A ```bash,run block runs with bash, with `pintail` on the PATH. The page's session is closed first, so
   the commands can open its database file; the next SQL block opens it again.
 - A ```text block right after a block that ran (only blank lines between) is that block's expected
@@ -58,7 +59,7 @@ def parse(lines):
         line = lines[i]
         d = DIRECTIVE.match(line)
         if d:
-            items.append(('directive', d.group(1).split(), i))
+            items.append(('directive', d.group(1).split(), i, d.group(1)[len('sql'):].strip()))
             i += 1
             continue
         m = FENCE.match(line)
@@ -152,6 +153,13 @@ def check_page(path, pintail, bless):
                         session.close()
                         session = None
                     db = words[1]
+                elif words[:1] == ['sql'] and len(words) > 1:
+                    # a line of setup the reader doesn't see, run in the page's session
+                    if session is None:
+                        session = Session(pintail, db, folder, env)
+                    output, error = session.run(item[3])
+                    if error or ERROR.search(output):
+                        failures.append((line + 1, error or 'the setup fails:\n' + output.strip()))
                 else:
                     failures.append((line + 1, f'unknown doccheck directive: {" ".join(words)}'))
                 unchecked(last)

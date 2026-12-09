@@ -42,7 +42,25 @@
 
 # Function reference
 
-- [Functions by category]()
+- [Functions](functions/README.md)
+  - [Text](functions/text.md)
+  - [Numeric](functions/numeric.md)
+  - [Date and time](functions/date.md)
+  - [List and array](functions/list.md)
+  - [Struct](functions/struct.md)
+  - [Map](functions/map.md)
+  - [Union](functions/union.md)
+  - [Variant](functions/variant.md)
+  - [JSON](functions/json.md)
+  - [Blob](functions/blob.md)
+  - [Bit string](functions/bit.md)
+  - [Enum](functions/enum.md)
+  - [Geometry](functions/geometry.md)
+  - [Aggregate](functions/aggregate.md)
+  - [Window](functions/window.md)
+  - [PostgreSQL compatibility](functions/postgres.md)
+  - [Utility](functions/utility.md)
+  - [Not yet described](functions/undescribed.md)
 
 # Configuration
 

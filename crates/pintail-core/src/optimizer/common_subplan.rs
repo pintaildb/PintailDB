@@ -445,6 +445,9 @@ impl Bindings {
             else {
                 unreachable!("a scan")
             };
+            // what the scan outputs before: every column without a projection
+            let was_output =
+                |p: usize, projection: &Option<Vec<usize>>| projection.as_ref().is_none_or(|kept| kept.contains(&p));
             let position = match column_ids.iter().position(|&c| c == binding.column_index) {
                 Some(position) => position,
                 None => {
@@ -453,13 +456,21 @@ impl Bindings {
                 }
             };
             // a projection prunes the columns of a scan; it does not reorder them. The binder's
-            // `rowid` stays out of it.
-            *projection = column_ids.contains(&COLUMN_IDENTIFIER_ROW_ID).then(|| {
-                (0..column_ids.len())
-                    .filter(|&p| column_ids[p] != COLUMN_IDENTIFIER_ROW_ID)
-                    .collect()
-            });
-            ColumnBinding::new(*table_index, position)
+            // `rowid` stays out of it, unless the scan output it already or it is the column asked for (a
+            // query that reads `rowid`), so the columns output before keep their places.
+            let kept: Vec<usize> = (0..column_ids.len())
+                .filter(|&p| {
+                    column_ids[p] != COLUMN_IDENTIFIER_ROW_ID
+                        || p == position
+                        || (p < column_ids.len() - 1 && was_output(p, projection))
+                })
+                .collect();
+            let output = kept
+                .iter()
+                .position(|&p| p == position)
+                .expect("the column asked for is kept");
+            *projection = (kept.len() != column_ids.len()).then_some(kept);
+            ColumnBinding::new(*table_index, output)
         } else {
             let source = self
                 .expression_sources

@@ -1,9 +1,10 @@
 # sqllogictest
 
 PintailDB's SQL test runner. It runs `.test` files, which hold SQL statements and queries with their expected
-results and errors, against PintailDB and records which files pass. The files come from a test-suite checkout at
+results and errors, against PintailDB and records which files pass. The files are read from a checkout at
 `../cpp-baseline` (set another path with `--baseline-root`). [`known_passing.txt`](known_passing.txt) is the CI
-regression gate: every file listed there must still pass.
+regression gate: every file listed there must still pass. The runner uses only the public API of `pintail`, behind
+an `Engine` trait of its own, so the same runner can drive a second engine or two engines at once.
 
 ## Running
 
@@ -12,7 +13,90 @@ cargo build --release -p sqllogictest
 ./target/release/sqllogictest test/sql/select -v
 ```
 
+## How a file is run
+
+```
+paths, directories or substrings ── discover ──► .test files (sorted)
+                                                    │  -j threads take the next file
+                                                    │  (--isolate: each in a child process)
+                                                    ▼
+parser::parse_file_as ── whole file into a tree of Records (loops nested, includes read, names translated)
+                                                    │
+                                                    ▼
+runner::run_file ── own scratch directory, opens the database, runs the Records in order
+   statement / query ──► Engine (PintailEngine, or DiffEngine around two engines)
+                                                    │  QueryOutput: every cell as text, a type class per column
+                                                    ▼
+compare ── convert, sort (nosort / rowsort / valuesort), hash or value by value ──► Outcome
+                                                    │
+                                                    ▼
+report ── totals, --status-out table, --passing-out list, --known-passing regressions ──► exit code
+```
+
+## Design
+
+**A file is parsed whole before it runs.** `parser.rs` turns a file into a tree of `Record`s: `statement` and `query`
+with their expected outcome, `loop` / `foreach` / `concurrentloop` bodies as nested records, `include`d files read
+in place, and the settings and control directives (`mode`, `set`, `require`, `load`, `restart`, `reconnect`,
+`hash-threshold`, `halt`, ...). `skipif` / `onlyif` for other systems and `mode skip` are settled while parsing, so
+the runner only sees what applies to it. A file that doesn't parse is reported as an error with its line, not run
+half way.
+
+**Each file runs alone, in its own directory.** `run_file` makes a scratch directory per file (named by the file's
+index, under a directory per process in the system temp folder) and fills the variables tests use for paths
+(`TEST_DIR`, `TEMP_DIR`, `DATA_DIR`, `TEST_UUID`, ...). It opens a fresh database, runs the records, closes every
+connection and removes the directory. The working directory is the checkout root, so the relative data paths
+in tests resolve. Nothing is shared between files except the process.
+
+**Files run in parallel, and a crash costs one file.** `-j N` threads (by default one per core) take the next file
+from a shared counter. With `--isolate` each file runs in a child process of the same binary (`--worker`), killed
+after `--timeout` seconds (300 by default); the child prints its report as one tab-separated line, and a crash, a
+hang or an abort becomes an `ERROR` for that file while the run goes on. Scratch directories of children that were
+killed are swept at the end.
+
+**The engine is a trait, and outputs are text.** `engine.rs` defines `Engine`, `Database` and `Connection`;
+`PintailEngine` wraps `pintail`. A query result comes back as `QueryOutput`: every cell cast to text (or NULL) and a
+coarse type per column (boolean, integer, float, double, decimal with its scale, other). `compare.rs` then works as
+the format asks: booleans as `1`/`0`, empty strings as `(empty)`, integers and decimals compared exactly, floats
+and doubles with a tolerance, expected values written as a regex matched as one. Large results (past
+`hash-threshold`) and labelled queries are compared by an MD5 hash of the values, and every query with the same
+label must give the same hash. An expected result can also be a CSV file (`<FILE>:path`).
+
+**A requirement that isn't met skips the file.** `require` checks a platform, the vector size or a setting the
+runner knows; any other name is loaded as an extension. If it isn't there, the file stops and is reported as
+skipped, not failed. A statement whose error contains `INTERNAL` fails the file even where the test expects an error (a
+test can change that list with `set`).
+
+**Differential runs wrap the engine.** `--diff-against` puts a `DiffEngine` around the engine under test: every
+statement also runs on a second engine and every result is compared, while the test's own expectations still apply
+to the first. Because it is just another `Engine`, loops, `restart`, `concurrentloop` and `require` work unchanged.
+`--diff-against unoptimized` runs PintailDB a second time with `PRAGMA disable_optimizer`, which checks that every
+optimizer pass keeps results the same (the unoptimized side may fail where the optimized one doesn't).
+`--diff-against reference` uses the second engine of the `reference` cargo feature. A database file of the second
+engine gets a `.difftest` suffix so the two never share one. Differences go to standard error or, with
+`--diff-out`, one line each to a file.
+
+**CI fails on regressions, not on failures.** CI runs the whole set with `-j 2 --isolate --timeout 60
+--allow-failures --known-passing tools/sqllogictest/known_passing.txt --status-out STATUS.md`. `--allow-failures`
+lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.
+Only files that ran are checked, so a run of one directory checks only that directory's entries. After a change that
+makes more files pass, regenerate the list with `--passing-out` (the command is in the header of
+`known_passing.txt`).
+
+## Where to add things
+
+| To add | Start in |
+|---|---|
+| a directive | a `Token` in `from_command` and a `Record` variant in `src/parser.rs`, and its handling in `run_record` in `src/runner.rs` |
+| a `require` name | `require` in `src/runner.rs` |
+| a comparison rule | `convert_value` or `values_equal` in `src/compare.rs` |
+| a command-line option | `Args` in `src/bin/sqllogictest.rs`, passed on to the child in `run_isolated` if workers need it |
+| a summary or report file | `src/report.rs` |
+| another engine to run or compare against | an `Engine` implementation in `src/engine.rs` |
+
 ## Files
+
+Every source and test file.
 
 | File | What it does |
 |---|---|
@@ -24,6 +108,6 @@ cargo build --release -p sqllogictest
 | `src/compare.rs` | `convert_result`, `sort_values`, `hash_values`, `values_equal`: renders, sorts and hashes results before comparing them |
 | `src/diff.rs` | `DiffEngine`, `DiffOptions`: runs every statement on two engines (for example with the optimizer off) and records where results differ |
 | `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`: the summary, the per-directory status table and the known-passing check |
-| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function, C API and product names in a test's SQL and expected output to PintailDB's |
+| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |
 | `known_passing.txt` | the sorted list of test files that must pass in CI |

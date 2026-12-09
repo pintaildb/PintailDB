@@ -1,6 +1,6 @@
 # Plan: user documentation for PintailDB
 
-Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, done the same day.
+Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, and phase 5, the function reference generated from `pintaildb_functions()` (412 of 569 functions described), done the same day. Phase 6: every function in the reference described (554, with new JSON and PostgreSQL compatibility pages), 2026-12-09.
 
 ## Goal
 
