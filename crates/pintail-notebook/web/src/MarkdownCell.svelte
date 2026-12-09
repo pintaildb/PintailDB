@@ -107,8 +107,8 @@
   .shown :global(h2) { font-size: 21px; }
   .shown :global(h3) { font-size: 17px; }
   .shown :global(p) { margin: 0.4em 0; }
-  .shown :global(code) { background: var(--panel); padding: 1px 5px; border-radius: 4px; }
-  .shown :global(pre) { background: var(--panel); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
+  .shown :global(code) { background: var(--active); padding: 1px 5px; border-radius: 4px; }
+  .shown :global(pre) { background: var(--active); padding: 10px 12px; border-radius: 8px; overflow-x: auto; }
   .shown :global(pre code) { background: none; padding: 0; }
   .shown :global(a) { color: var(--kw); }
   .shown :global(table) { border-collapse: collapse; }

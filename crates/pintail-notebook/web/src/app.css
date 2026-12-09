@@ -1,7 +1,7 @@
 :root {
   color-scheme: light dark;
-  /* soft gray and blue: white cells on a soft gray page (charcoal at night), one blue for what is picked, run or followed */
-  --page: light-dark(#f4f5f7, #111317);
+  /* soft gray and blue: gray cells on a near-white page (charcoal on near-black at night), one blue for what is picked, run or followed */
+  --page: light-dark(#f8f9fb, #111317);
   --bg: light-dark(#ffffff, #1a1d23);
   --ink: light-dark(#1c2024, #e6e8eb);
   --mute: light-dark(#5f6670, #9aa1ab);
@@ -15,13 +15,13 @@
   /* the selected cell: a blue border, a stronger bar on its left, and a faint tint behind it */
   --cell-on-line: light-dark(#9bb8f2, #3b5c99);
   --cell-on-bar: light-dark(#2f6fed, #5b93ff);
-  --cell-on-tint: light-dark(#fafbff, #1b1f28);
+  --cell-on-tint: light-dark(#e3eaf5, #1b1f28);
   /* a soft accent tint: the picked item in the sidebar and in Commands, a filter box in focus */
   --cell-on-cursor-line: light-dark(#e8effd, #1f2a40);
   /* text on the accent's fill (the run button) */
   --on-accent: light-dark(#ffffff, #0b1530);
   --kw: light-dark(#2459c9, #7fadff);
-  --str: light-dark(#1f7a4d, #7fd1a3);
+  --str: light-dark(#1b7146, #7fd1a3);
   --num: light-dark(#a5490b, #f2a56b);
   --type: light-dark(#7a3e8f, #d4a8e8);
   --err: light-dark(#b42318, #ff8a80);
@@ -31,14 +31,18 @@
   --warn-dot: light-dark(#d18b00, #ffb02e);
   --warnbg: light-dark(#fff6e5, #2a2112);
   --warnline: light-dark(#f0d29a, #5a4520);
-  --ok: light-dark(#1f7a4d, #4cc38a);
+  --ok: light-dark(#1b7146, #4cc38a);
   /* a link on the toast, whose background is the ink */
   --toast-link: light-dark(#9cc2ff, #1d4fb8);
+  /* a cell: the same before and after it runs. Its steps, query then result, go darker at night and lighter by day */
+  --cell: light-dark(#e8ecf1, #1a1d23);
+  --cell-line: light-dark(#cfd6df, #2a2e36);
   /* the query area: a box a step off the cell, the SQL in it */
-  --code: light-dark(#f6f8fa, #14171c);
-  --code-line: light-dark(#e6e9ee, #262a31);
+  --code: light-dark(#f4f6f9, #14171c);
+  --code-line: light-dark(#d5dbe3, #262a31);
   /* a result: white by day, near-black at night */
   --result: light-dark(#ffffff, #0d0d0d);
+  --result-line: light-dark(#e3e6ea, #2a2e36);
   /* the cells' faint shadow, none at night */
   --shadow: light-dark(rgb(16 24 40 / 0.07), transparent);
   --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;
