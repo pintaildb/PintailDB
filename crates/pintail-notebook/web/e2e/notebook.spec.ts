@@ -1629,3 +1629,23 @@ test('text picked with Shift and an arrow shows, and the cursor line has no band
   await expect(picked).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   await expect(cell(page, 0).locator('.cm-activeLine')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });
+
+test('a cell keeps its background when it runs, and its result has another, light and dark', async ({ page }) => {
+  for (const [scheme, own, result] of [
+    ['light', 'rgb(232, 236, 241)', 'rgb(255, 255, 255)'],
+    ['dark', 'rgb(26, 29, 35)', 'rgb(13, 13, 13)'],
+  ] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await open(page);
+    await page.locator('.add.end').getByRole('button', { name: '+ SQL' }).click();
+    // the first cell is not the one picked now
+    const first = page.locator('section.cell').first();
+    await expect(first).not.toHaveClass(/(^| )on( |$)/);
+    await expect(first).toHaveCSS('background-color', own);
+    await runIn(cell(page, 0), 'SELECT 42 AS answer');
+    await expect(meta(cell(page, 0))).toContainText('1 row');
+    await page.locator('section.cell').last().locator('.cm-content').click();
+    await expect(first).toHaveCSS('background-color', own);
+    await expect(first.locator('.result')).toHaveCSS('background-color', result);
+  }
+});

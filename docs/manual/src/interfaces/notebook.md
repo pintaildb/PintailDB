@@ -517,8 +517,9 @@ named cells, in order. Click one to go to its cell. As you scroll, the one at th
 The header's theme button (◐ / ☀ / ☾) opens a menu: System, Light or Dark. The browser remembers the choice, and charts
 follow it.
 
-Cells are white cards on a soft gray page, charcoal on a darker page at night. Each query sits in a box of its own, a
-step off the cell, and its result below it, on white (near-black at night). One blue marks what is picked, run or followed: the run buttons, Run all, the selected cell,
+A cell is gray on a near-white page, or charcoal on a darker page at night, and looks the same before and after it
+runs. Each query sits in a box of its own, a step off the cell, and its result opens below on white (near-black at
+night). One blue marks what is picked, run or followed: the run buttons, Run all, the selected cell,
 keywords, links and a chart's first series. Amber marks what needs a look (a result out of date, a link to renew) and
 red what failed. Every text colour has a contrast of at least 4.5:1 with its background.
 
