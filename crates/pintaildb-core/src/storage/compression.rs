@@ -188,9 +188,7 @@ pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -
     let mut entry = 0;
     while remaining > 0 {
         if entry >= entries {
-            return Err(corrupted(
-                "Corrupted RLE segment: run counts do not cover the segment row count",
-            ));
+            return Err(uncovered_rows());
         }
         let run = bytes(segment, counts_at + entry * 2, 2, "an RLE run count")?;
         let run = usize::from(u16::from_le_bytes(run.try_into().expect("2 bytes")));
@@ -271,71 +269,113 @@ impl RleSegment {
     /// How many rows run `entry` has.
     fn run(&self, entry: usize) -> Result<usize> {
         if entry >= self.entries {
-            return Err(corrupted(
-                "Corrupted RLE segment: run counts do not cover the segment row count",
-            ));
+            return Err(uncovered_rows());
         }
         let at = self.offset + self.counts_at + entry * 2;
         Ok(usize::from(u16::from_le_bytes([self.block[at], self.block[at + 1]])))
     }
 
-    /// Moves to the run that has row `row`.
-    fn seek(&mut self, row: usize) -> Result<()> {
-        if row >= self.count {
-            return Err(corrupt("rows past the rows of an RLE segment"));
-        }
-        if row < self.start {
-            (self.entry, self.start, self.end) = (0, 0, self.run(0)?);
-        }
-        while row >= self.end {
-            let run = self.run(self.entry + 1)?;
-            self.entry += 1;
-            self.start = self.end;
-            self.end += run;
-        }
-        if self.end > self.count {
-            return Err(corrupt("an RLE run exceeds the rows of the segment"));
-        }
-        Ok(())
-    }
-
-    /// The value of the run the segment is at.
-    fn value(&self) -> &[u8] {
-        let at = self.offset + RLE_HEADER_SIZE + self.entry * self.width;
-        &self.block[at..at + self.width]
-    }
-
     /// Rows `rows` into `out`.
     pub fn scan(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
-        let (mut row, width) = (rows.start, self.width);
-        while row < rows.end {
-            self.seek(row)?;
-            let end = self.end.min(rows.end);
-            fill_value(
-                &mut out[(row - rows.start) * width..(end - rows.start) * width],
-                self.value(),
-            );
-            row = end;
+        match self.width {
+            1 => self.scan_of::<1>(rows, out),
+            2 => self.scan_of::<2>(rows, out),
+            4 => self.scan_of::<4>(rows, out),
+            8 => self.scan_of::<8>(rows, out),
+            _ => self.scan_of::<16>(rows, out),
         }
-        Ok(())
     }
 
     /// Rows `rows` (ascending; `delta` added, wrapping) into `out`.
     pub fn select(&mut self, rows: &[u32], delta: u32, out: &mut [u8]) -> Result<()> {
-        let at = |row: u32| row.wrapping_add(delta) as usize;
-        let mut from = 0;
-        while from < rows.len() {
-            self.seek(at(rows[from]))?;
-            // a run has few of the rows more often than many
-            let mut to = from + 1;
-            while to < rows.len() && at(rows[to]) < self.end {
-                to += 1;
-            }
-            fill_value(&mut out[from * self.width..to * self.width], self.value());
-            from = to;
+        match self.width {
+            1 => self.select_of::<1>(rows, delta, out),
+            2 => self.select_of::<2>(rows, delta, out),
+            4 => self.select_of::<4>(rows, delta, out),
+            8 => self.select_of::<8>(rows, delta, out),
+            _ => self.select_of::<16>(rows, delta, out),
+        }
+    }
+
+    /// The rows up to `last` from `first` on are read next: they are the segment's, and the run it is at isn't past
+    /// them.
+    fn read_from(&mut self, first: usize, last: usize) -> Result<()> {
+        if last >= self.count {
+            return Err(corrupt("rows past the rows of an RLE segment"));
+        }
+        if first < self.start {
+            (self.entry, self.start, self.end) = (0, 0, self.run(0)?);
         }
         Ok(())
     }
+
+    /// The values of the runs and how many rows each has.
+    fn runs<const W: usize>(&self) -> (&[[u8; W]], &[[u8; 2]]) {
+        let segment = &self.block[self.offset..];
+        let values = segment[RLE_HEADER_SIZE..self.counts_at].as_chunks::<W>().0;
+        let counts = segment[self.counts_at..].as_chunks::<2>().0;
+        (&values[..self.entries], &counts[..self.entries])
+    }
+
+    /// Keeps the run the rows read ended in, which is within the segment's rows.
+    fn stay_at(&mut self, (entry, start, end): (usize, usize, usize)) -> Result<()> {
+        if end > self.count {
+            return Err(corrupt("an RLE run exceeds the rows of the segment"));
+        }
+        (self.entry, self.start, self.end) = (entry, start, end);
+        Ok(())
+    }
+
+    fn scan_of<const W: usize>(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.read_from(rows.start, rows.end - 1)?;
+        let (values, counts) = self.runs::<W>();
+        let slots = &mut out.as_chunks_mut::<W>().0[..rows.len()];
+        let (mut entry, mut start, mut end) = (self.entry, self.start, self.end);
+        let mut row = rows.start;
+        loop {
+            let to = end.min(rows.end);
+            if row < to {
+                slots[row - rows.start..to - rows.start].fill(values[entry]);
+                row = to;
+            }
+            if row == rows.end {
+                break;
+            }
+            entry += 1;
+            let &run = counts.get(entry).ok_or_else(uncovered_rows)?;
+            start = end;
+            end += usize::from(u16::from_le_bytes(run));
+        }
+        self.stay_at((entry, start, end))
+    }
+
+    fn select_of<const W: usize>(&mut self, rows: &[u32], delta: u32, out: &mut [u8]) -> Result<()> {
+        let at = |row: u32| row.wrapping_add(delta) as usize;
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return Ok(());
+        };
+        self.read_from(at(first), at(last))?;
+        let (values, counts) = self.runs::<W>();
+        let slots = &mut out.as_chunks_mut::<W>().0[..rows.len()];
+        let (mut entry, mut start, mut end) = (self.entry, self.start, self.end);
+        for (slot, &row) in slots.iter_mut().zip(rows) {
+            while at(row) >= end {
+                entry += 1;
+                let &run = counts.get(entry).ok_or_else(uncovered_rows)?;
+                start = end;
+                end += usize::from(u16::from_le_bytes(run));
+            }
+            *slot = values[entry];
+        }
+        self.stay_at((entry, start, end))
+    }
+}
+
+fn uncovered_rows() -> Error {
+    corrupted("Corrupted RLE segment: run counts do not cover the segment row count")
 }
 
 /// The `width`-bit value at bit `position`. The packed layouts are one stream of bits, least
