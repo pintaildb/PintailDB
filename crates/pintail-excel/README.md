@@ -4,13 +4,16 @@
 copy format `xlsx` (`COPY ... TO 'file.xlsx' (FORMAT xlsx)` with `MODE 'append'` and `'replace'`, and
 `COPY t FROM 'file.xlsx'`), a replacement scan so `SELECT * FROM 'file.xlsx'` works, and the scalar functions `text`
 and `excel_text`, which format a number with an Excel number format. It reads and writes the zip container and its
-XML itself. `pintail-main` registers it on every new database when its `excel` feature is on.
+XML itself. It is written as an extension on the SDK (`pintail-extension`), which gives it casts, files and the
+keyword list from the host, and is used two ways: `pintail-main` links it in and registers it on every new database
+through the extension ABI when its `excel` feature is on, and `extensions/excel` builds it as
+`excel.pintail_extension`, which `LOAD` takes.
 
 ## Files
 
 | File | What it does |
 |---|---|
-| `src/lib.rs` | `register`, `read_xlsx_function`, `copy_function`, `replacement_scan`: the functions this crate adds to a database |
+| `src/lib.rs` | `init`, `entry`, `read_xlsx_function`: what the extension registers (`read_xlsx`, the copy format, `text`, the `.xlsx` replacement scan) and its entry point for linking it in |
 | `src/read.rs` | `ReadXlsx`: the bind of `read_xlsx` (options, sheet lookup, header and type sniffing, COPY FROM column check) and its scan; serial numbers to dates and times |
 | `src/sheet.rs` | `SheetEvents`, `sniff_range`, `sniff_header`: streams the rows and cells of a sheet and detects its range and header |
 | `src/parsers.rs` | `workbook_sheets`, `relations`, `cell_styles`, `StringTable`: reads the workbook's sheets, relationships, styles and shared strings |

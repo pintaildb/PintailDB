@@ -2,14 +2,13 @@
 // src/excel/include/xlsx/parsers/worksheet_parser.hpp @ 253b166: the table function read_xlsx.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::vector::{DataChunk, Vector};
+use pintail_common::vector::Vector;
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
-use pintail_core::function::cast::{CastMode, cast_value, cast_vector};
-use pintail_core::function::udf::{TableUdf, TableUdfBindInput, TableUdfBinding, TableUdfRun, TableUdfScan};
+use pintail_extension::{
+    ChunkMut, TableBindInput, TableBinding, TableFunction, TableRun, TableScan, cast_value, cast_vector,
+};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::parsers::{StringTable, cell_styles, leading_integer, relations, search_shared_strings, workbook_sheets};
@@ -70,8 +69,8 @@ fn normalize_column_name(name: &str) -> String {
         return "_".to_string();
     }
     let cleaned = cleaned.to_lowercase();
-    use pintail_parser::keywords::{categories, category};
-    let keyword = categories(&cleaned);
+    use pintail_extension::abi::keyword as category;
+    let keyword = pintail_extension::keyword_categories(&cleaned);
     let reserved_or_function = keyword & category::RESERVED != 0
         || (keyword & category::TYPE_FUNC != 0 && keyword & category::UNRESERVED == 0);
     if reserved_or_function || cleaned.starts_with(|c: char| c.is_ascii_digit()) {
@@ -350,10 +349,10 @@ fn resolve_column_names(archive: &ZipArchive, header: &mut [Cell]) -> Result<()>
 }
 
 /// `Bind`
-pub(crate) fn bind(input: TableUdfBindInput) -> Result<TableUdfBinding> {
+pub(crate) fn bind(input: &TableBindInput) -> Result<TableBinding> {
     let path = input.parameters.first().map(string_value).unwrap_or_default();
     // globbed so that a remote file system is found; only the first file is read
-    let files = pintail_core::execution::file_system::try_glob(&path)?;
+    let files = pintail_extension::glob(&path)?;
     let Some(file_path) = files.into_iter().next() else {
         return Err(Error::new(
             ErrorKind::Io,
@@ -454,11 +453,11 @@ pub(crate) fn bind(input: TableUdfBindInput) -> Result<TableUdfBinding> {
         return_types = input.expected_types.clone();
         names = input.expected_names.clone();
     }
-    Ok(TableUdfBinding {
+    Ok(TableBinding {
         names,
         types: return_types.clone(),
         cardinality: None,
-        scan: Arc::new(ReadData {
+        scan: Box::new(ReadData {
             file_path,
             sheet_path,
             options,
@@ -475,15 +474,15 @@ pub(crate) fn bind(input: TableUdfBindInput) -> Result<TableUdfBinding> {
 /// The table function itself.
 pub struct ReadXlsx;
 
-impl TableUdf for ReadXlsx {
-    fn bind(&self, input: TableUdfBindInput) -> Result<TableUdfBinding> {
+impl TableFunction for ReadXlsx {
+    fn bind(&self, input: &TableBindInput) -> Result<TableBinding> {
         bind(input)
     }
 }
 
-impl TableUdfScan for ReadData {
+impl TableScan for ReadData {
     /// `InitGlobal`: the shared strings, and the sheet opened for reading.
-    fn init(&self, _column_ids: &[usize]) -> Result<Box<dyn TableUdfRun>> {
+    fn init(&self, _column_ids: &[usize]) -> Result<Box<dyn TableRun>> {
         let archive = ZipArchive::open(&self.file_path)?;
         let strings = match open_xml(&archive, "xl/sharedStrings.xml")? {
             Some(mut xml) => StringTable::parse(&mut xml)?,
@@ -657,9 +656,7 @@ impl ReadRun {
         col: usize,
         rows: &[u64],
     ) -> Result<Vector> {
-        let mut result = Vector::new(ty.clone(), count.max(1));
-        cast_vector(source, &mut result, count, CastMode::Try)?;
-        result.flatten(count);
+        let result = cast_vector(source, count, ty, true)?;
         if self.options.ignore_errors {
             return Ok(result);
         }
@@ -744,9 +741,9 @@ fn serials_to(doubles: &Vector, ty: &LogicalType, count: usize) -> Vector {
     result
 }
 
-impl TableUdfRun for ReadRun {
+impl TableRun for ReadRun {
     /// `Execute`
-    fn next(&mut self, output: &mut DataChunk) -> Result<()> {
+    fn next(&mut self, output: &mut ChunkMut<'_>) -> Result<()> {
         let width = self.return_types.len();
         let mut columns: Vec<Vector> = (0..width)
             .map(|_| Vector::new(LogicalType::VARCHAR, STANDARD_VECTOR_SIZE))
@@ -772,7 +769,7 @@ impl TableUdfRun for ReadRun {
             } else {
                 self.cast_strings(&source, ty, count, col, &rows)?
             };
-            *output.column_mut(col) = target;
+            output.column_mut(col).write_vector(&target, count)?;
         }
         output.set_len(count);
         Ok(())
@@ -785,6 +782,8 @@ mod tests {
 
     #[test]
     fn names() {
+        // the keyword list comes from the host
+        pintail_extension::host::set_host(pintail_ext_host::host_api());
         assert_eq!(normalize_column_name("  Café  Name "), "cafe_name");
         assert_eq!(normalize_column_name("1st"), "_1st");
         assert_eq!(normalize_column_name("select"), "_select");

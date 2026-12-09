@@ -3,7 +3,8 @@
 The client layer of PintailDB: database instances and client contexts that run SQL text statement by statement
 through the parser, binder, planner and executor. Besides running queries it owns the settings, secrets,
 EXPLAIN output, triggers, `EXPORT` / `IMPORT DATABASE`, logging and the TPC data generator statements. It uses
-`pintail-common`, `pintail-parser` and `pintail-core` (plus the optional extension crates behind features);
+`pintail-common`, `pintail-parser`, `pintail-core` and `pintail-ext-host` (for `LOAD 'file.pintail_extension'`,
+and to register the linked-in extensions built on the SDK), plus the optional extension crates behind features;
 the public `pintail` crate is built on it.
 
 ## Files
@@ -35,3 +36,4 @@ the public `pintail` crate is built on it.
 | `src/secret/aws_secrets.rs` | The `credential_chain` and `none` providers and the `aws_default` storage `LOAD aws` adds (feature `aws`). |
 | `src/secret/azure_secrets.rs` | The `azure` secret type and its providers (feature `azure`). |
 | `src/secret/statements.rs` | `CREATE SECRET`, `DROP SECRET` and the rows the secret table functions read (`BoundCreateSecret`, `SecretView`). |
+| `tests/extension_load.rs` | Loads the demo extension (`extensions/demo`) from a `.pintail_extension` file and calls each kind of function it adds; checks that bad files are refused before any of their code runs and that a panic is a query error. |
