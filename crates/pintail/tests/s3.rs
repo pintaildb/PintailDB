@@ -1555,3 +1555,146 @@ fn globs_list_by_directory_when_directories_are_dense() {
     let message = error(&mut connection, &format!("SELECT file FROM {files}"));
     assert!(message.contains("SlowDown") || message.contains("503"), "{message}");
 }
+
+/// A `config` secret's refresh (`S3SecretBuilder::SetRefresh` and `SetRefreshInfo`, `TryRefreshS3Secret`), after
+/// C++'s `secret_refresh.test` and `secret_refresh_persistent.test`: when S3 refuses the secret's key, the secret is
+/// made again from `REFRESH_INFO`, or from the options it was made with, and the request sent once more.
+#[test]
+fn config_secrets_refresh_when_s3_refuses_their_key() {
+    let server = TestServer::start();
+    server.put("bucket/a.csv", b"i\n1\n2\n".to_vec());
+    server.put("bucket/b.csv", b"i\n3\n".to_vec());
+    *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "us-east-1".into(),
+    });
+    let directory = std::env::temp_dir().join(format!("pintail-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let open = || {
+        let database = Database::open_in_memory().unwrap();
+        let mut connection = database.connect().unwrap();
+        connection
+            .query(&format!(
+                "SET secret_directory = '{}'; SET s3_endpoint = '127.0.0.1:{}'; SET s3_use_ssl = false; \
+                 SET s3_url_style = 'path'; SET s3_region = 'us-east-1'; SET enable_logging = true; \
+                 SET allow_unredacted_secrets = true",
+                directory.display(),
+                server.port
+            ))
+            .unwrap();
+        (database, connection)
+    };
+    let (_database, mut connection) = open();
+    let refreshed = "SELECT count(*) FROM pintaildb_logs() WHERE message LIKE '%Successfully refreshed secret%'";
+    let create =
+        |options: &str| format!("CREATE OR REPLACE SECRET s1 (TYPE s3, KEY_ID 'BOGUS', SECRET 'ALSO BOGUS'{options})");
+    let refresh_info = ", REFRESH_INFO MAP {'KEY_ID': 'key', 'SECRET': 'secret'}";
+
+    // wrong at first, right once refreshed: the read succeeds, the secret holds the new key, and the refresh is logged
+    connection.query(&create(refresh_info)).unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), "3");
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT message[0:46] FROM pintaildb_logs() WHERE message LIKE '%Successfully refreshed secret%'"
+        ),
+        "Successfully refreshed secret: \"s1\", new key_i"
+    );
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT secret_string LIKE '%key_id=key;%' FROM pintaildb_secrets(redact=false) WHERE name = 's1'"
+        ),
+        "true"
+    );
+    connection.query("CALL truncate_pintaildb_logs()").unwrap();
+
+    // REFRESH (any value) keeps the options it was made with, which S3 refuses again: its error, nothing logged
+    connection.query(&create(", REFRESH 1")).unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT secret_string LIKE '%refresh=auto;refresh_info={''key_id'': BOGUS, ''secret'': ALSO BOGUS, \
+             ''refresh'': 1}%' FROM pintaildb_secrets(redact=false) WHERE name = 's1'"
+        ),
+        "true"
+    );
+    let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
+    assert!(message.contains("403"), "{message}");
+    assert_eq!(text(&mut connection, refreshed), "0");
+
+    // REFRESH_INFO the provider refuses: the refresh's error
+    connection
+        .query(&create(", REFRESH_INFO MAP {'THIS_KEY_DOES_NOT_EXIST': 'BOGUS'}"))
+        .unwrap();
+    let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
+    assert!(
+        message.contains(
+            "Exception thrown while trying to refresh secret \"s1\". To fix this, please recreate or remove the \
+             secret and try again. Error: 'Invalid Input Error: Unknown named parameter passed to \
+             CreateSecretFunctionInternal: this_key_does_not_exist'"
+        ),
+        "{message}"
+    );
+
+    // not both; and a refresh_info with SSE_C_KEY in it is redacted
+    let message = error(
+        &mut connection,
+        "CREATE SECRET conflict (TYPE S3, KEY_ID '123', SECRET 'secret', REFRESH AUTO, \
+         REFRESH_INFO MAP {'KEY_ID': '456', 'SECRET': 'new_secret'})",
+    );
+    assert_eq!(
+        message,
+        "Invalid Input Error: Can not set `refresh` and `refresh_info` at the same time"
+    );
+    connection
+        .query(
+            "CREATE SECRET sse (TYPE S3, SCOPE 's3://elsewhere', REFRESH 'auto', \
+             SSE_C_KEY 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=')",
+        )
+        .unwrap();
+    assert_eq!(
+        text(
+            &mut connection,
+            "SELECT secret_string LIKE '%refresh_info=redacted%' FROM pintaildb_secrets() WHERE name = 'sse'"
+        ),
+        "true"
+    );
+
+    // S3 answers 400 with an error code that says the token is stale: refreshed, for a read and for a glob's listing
+    *server.behaviour.stale_key_code.lock().unwrap() = Some("ExpiredToken".into());
+    connection.query(&create(refresh_info)).unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), "3");
+    *server.behaviour.stale_key_code.lock().unwrap() = Some("InvalidToken".into());
+    connection.query(&create(refresh_info)).unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/*.csv'"), "6");
+    // any other 400 is not
+    *server.behaviour.stale_key_code.lock().unwrap() = Some("InvalidRequest".into());
+    connection.query(&create(refresh_info)).unwrap();
+    let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
+    assert!(message.contains("400"), "{message}");
+    *server.behaviour.stale_key_code.lock().unwrap() = None;
+
+    // a persistent secret is refreshed where it is stored, and stays so
+    connection.query("DROP SECRET s1").unwrap();
+    connection
+        .query("CREATE PERSISTENT SECRET p1 (TYPE s3, KEY_ID 'BOGUS', SECRET 'ALSO BOGUS', REFRESH_INFO MAP {'KEY_ID': 'key', 'SECRET': 'secret'})")
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), "3");
+    let stored = "SELECT name, persistent, storage, secret_string LIKE '%key_id=key;%' FROM pintaildb_secrets(redact=false) \
+                  WHERE name = 'p1'";
+    let row = |connection: &mut pintail::Connection| {
+        let result = connection.query(stored).unwrap();
+        assert_eq!(result.row_count(), 1);
+        (0..4)
+            .map(|column| result.value(column, 0).try_to_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row(&mut connection), ["p1", "true", "local_file", "true"]);
+    drop(connection);
+    let (_database, mut connection) = open();
+    assert_eq!(row(&mut connection), ["p1", "true", "local_file", "true"]);
+    connection.query("DROP SECRET p1").unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+}

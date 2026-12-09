@@ -22,8 +22,7 @@
 //!
 //! A glob lists as [`glob`] says: flat, or by directory, several at once, where the first page is dense.
 //!
-//! Differences from C++, for now: credential refresh only for secrets that can refresh; S3's retryable error codes in
-//! 4xx answers are not retried.
+//! Differences from C++, for now: S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
 pub mod endpoint;
@@ -170,6 +169,21 @@ struct Requester {
     refresh: Option<Refresh>,
     /// `s3_version_id_pinning`
     pinning: bool,
+}
+
+/// `IsAuthRefreshStatus`: S3 refused the credentials (401 or 403), or answered 400 with an error code that says the
+/// session token is stale (`IsAuthRefreshErrorBody`).
+fn is_auth_refresh_status(response: &client::Response) -> bool {
+    match response.status {
+        401 | 403 => true,
+        400 => xml::parse_error(&String::from_utf8_lossy(&response.body)).is_some_and(|error| {
+            matches!(
+                error.code.as_str(),
+                "ExpiredToken" | "InvalidToken" | "TokenRefreshRequired"
+            )
+        }),
+        _ => false,
+    }
 }
 
 /// `TryRefreshS3AuthMaterial`: what refreshes the secret of a requester's path, and the settings the path was resolved
@@ -380,7 +394,7 @@ impl Requester {
                 corrected = true;
                 continue;
             }
-            if (response.status == 401 || response.status == 403)
+            if is_auth_refresh_status(&response)
                 && !refreshed
                 && let Some(params) = self.refreshed_params(url, &params, corrected)?
             {

@@ -4,8 +4,9 @@
 //
 //! The secret types of httpfs's S3 file system, which is compiled in (feature `httpfs`): `s3`, `r2`, `gcs` and `aws`,
 //! each with the `config` provider, whose options become the secret's keys. An R2 secret's `ACCOUNT_ID` names its
-//! endpoint. An S3 secret's `SSE_C_KEY` is checked when the secret is made, and redacted. Differences from C++:
-//! `REFRESH` and `REFRESH_INFO` are refused (secrets are not refreshed).
+//! endpoint. An S3 secret's `SSE_C_KEY` is checked when the secret is made, and redacted. `REFRESH` keeps the options
+//! the secret was made with, and `REFRESH_INFO` others, as its `refresh_info`: when S3 refuses the secret's
+//! credentials, it is made again from them (`SecretManager::refresh_secret`).
 
 use super::default_secrets::{CreateSecretFunction, CreateSecretInput, SecretType};
 use super::key_value::KeyValueSecret;
@@ -103,6 +104,8 @@ fn create_secret_from_config(input: &CreateSecretInput) -> Result<KeyValueSecret
         input.scope.clone()
     };
     let mut secret = KeyValueSecret::new(scope, &input.secret_type, &input.provider, &input.name);
+    // whether `refresh` or `refresh_info` set the secret's refresh
+    let mut refresh = false;
     secret.redact_keys = ["secret", "session_token"].iter().map(|key| key.to_string()).collect();
     // `ApplySecretDefaults`: an R2 account's endpoint, path-style
     if input.secret_type == "r2"
@@ -144,11 +147,38 @@ fn create_secret_from_config(input: &CreateSecretInput) -> Result<KeyValueSecret
                 }
                 secret.set(&name, value.clone());
             }
-            "refresh" | "refresh_info" => {
-                return Err(Error::new(
-                    ErrorKind::NotImplemented,
-                    format!("The secret option '{name}' is not supported: secrets are not refreshed"),
-                ));
+            "refresh" => {
+                // `SetRefresh`: any value keeps the options, though only `auto` counts against `refresh_info`
+                if refresh {
+                    return Err(refresh_conflict());
+                }
+                refresh = value.try_to_string()?.to_lowercase() == "auto";
+                secret.set("refresh", Value::varchar("auto"));
+                let fields = input
+                    .options
+                    .iter()
+                    .map(|(name, value)| (name.to_lowercase(), value.clone()))
+                    .collect();
+                if input
+                    .options
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("sse_c_key"))
+                {
+                    secret.redact_keys.insert("refresh_info".to_string());
+                }
+                secret.set("refresh_info", Value::struct_value(fields));
+            }
+            "refresh_info" => {
+                // `SetRefreshInfo`
+                if refresh {
+                    return Err(refresh_conflict());
+                }
+                refresh = true;
+                let fields = map_to_struct(value)?;
+                if fields.iter().any(|(name, _)| name.eq_ignore_ascii_case("sse_c_key")) {
+                    secret.redact_keys.insert("refresh_info".to_string());
+                }
+                secret.set("refresh_info", Value::struct_value(fields));
             }
             "sse_c_key" if input.secret_type == "s3" => {
                 // `S3SecretConfig::TryApplySecretOption`
@@ -170,4 +200,23 @@ fn create_secret_from_config(input: &CreateSecretInput) -> Result<KeyValueSecret
         }
     }
     Ok(secret)
+}
+
+fn refresh_conflict() -> Error {
+    invalid("Can not set `refresh` and `refresh_info` at the same time")
+}
+
+/// `MapToStruct`: the entries of the map `map`, by name as given.
+fn map_to_struct(map: &Value) -> Result<Vec<(String, Value)>> {
+    use pintail_common::value::ValueData;
+    let ValueData::List(entries) = map.data() else {
+        return Err(invalid("Invalid input passed to refresh_info"));
+    };
+    entries
+        .iter()
+        .map(|entry| match entry.data() {
+            ValueData::Struct(pair) if pair.len() == 2 => Ok((pair[0].try_to_string()?, pair[1].clone())),
+            _ => Err(invalid("Invalid input passed to refresh_info")),
+        })
+        .collect()
 }

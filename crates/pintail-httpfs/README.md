@@ -54,7 +54,8 @@ with secrets redacted (`log.rs`).
 the `AWS_*` environment) and signs with AWS Signature Version 4, or a bearer token for GCS. `s3/endpoint.rs`
 normalizes the endpoint once so routing and signing agree, and `s3/url.rs` builds virtual-hosted URLs
 (`bucket.host/key`) by default, or path-style (`host/bucket/key`) with `s3_url_style = 'path'` or for a dotted bucket
-over TLS. A 301 or 400 naming another region is sent once more to that region; a 401 or 403 refreshes a secret that
+over TLS. A 301 or 400 naming another region is sent once more to that region; a 401 or 403, or a 400 whose
+error code says the token is stale (`ExpiredToken`, `InvalidToken`, `TokenRefreshRequired`), refreshes a secret that
 can refresh (`httpfs_enable_credential_refresh`) and tries again.
 
 **Writes are uploads.** An S3 file opened for writing (`s3/upload.rs`) fills a buffered part; the first full part
