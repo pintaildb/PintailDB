@@ -54,17 +54,27 @@ mod map {
     /// its peak resident memory fell from about 5 GB to 3.5 GB.
     pub const KEPT_BYTES: usize = 128 << 20;
 
-    /// The mappings kept, as their addresses and lengths: at most [`KEPT_BYTES`] of them.
+    /// The bytes of kept mappings whose pages are not marked reusable: marking a mapping's pages reusable when it is
+    /// kept and in use again when it is given out are two system calls, which a group table that grows, or a
+    /// collection that is built and dropped, pays for each block it takes. Up to this many bytes are kept as they are,
+    /// counting in the footprint, for blocks freed and taken again at once: at threads=1, TPC-H SF1 Q13 took 5.6%
+    /// fewer cycles with no mapping marked at all, Q9 4.5%, Q18 4.2%, but Q18's peak footprint grew from 165 to 221 MB.
+    pub const HOT_BYTES: usize = 32 << 20;
+
+    /// The mappings kept, as their addresses, lengths and whether they are hot (not marked reusable): at most
+    /// [`KEPT_BYTES`] of them, at most [`HOT_BYTES`] hot.
     struct Kept {
-        mappings: [(usize, usize); 512],
+        mappings: [(usize, usize, bool); 512],
         count: usize,
         bytes: usize,
+        hot: usize,
     }
 
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
-        mappings: [(0, 0); 512],
+        mappings: [(0, 0, false); 512],
         count: 0,
         bytes: 0,
+        hot: 0,
     });
 
     fn kept() -> std::sync::MutexGuard<'static, Kept> {
@@ -76,11 +86,20 @@ mod map {
         let length = length(size);
         let mut kept = kept();
         let count = kept.count;
-        let at = kept.mappings[..count].iter().position(|&(_, l)| l == length)?;
-        let (address, _) = kept.mappings[at];
+        // a hot one first: it needs no system call
+        let mappings = &kept.mappings[..count];
+        let at = mappings
+            .iter()
+            .position(|&(_, l, hot)| l == length && hot)
+            .or_else(|| mappings.iter().position(|&(_, l, _)| l == length))?;
+        let (address, _, hot) = kept.mappings[at];
         kept.mappings[at] = kept.mappings[count - 1];
         kept.count -= 1;
         kept.bytes -= length;
+        if hot {
+            kept.hot -= length;
+            return Some(address as *mut u8);
+        }
         drop(kept);
         // SAFETY: a kept mapping of `length` bytes that nothing uses, marked reusable when it was kept: its pages
         // count in the footprint again as they are written.
@@ -138,10 +157,15 @@ mod map {
             let mut kept = kept();
             let count = kept.count;
             if count < kept.mappings.len() && kept.bytes + length <= KEPT_BYTES {
-                // SAFETY: by the caller, a live mapping of `length` bytes that nothing uses any more: its pages stop
-                // counting in the footprint, and the system may take them back, until it is given out again.
-                unsafe { libc::madvise(p.cast(), length, libc::MADV_FREE_REUSABLE) };
-                kept.mappings[count] = (p as usize, length);
+                let hot = kept.hot + length <= HOT_BYTES;
+                if hot {
+                    kept.hot += length;
+                } else {
+                    // SAFETY: by the caller, a live mapping of `length` bytes that nothing uses any more: its pages
+                    // stop counting in the footprint, and the system may take them back, until it is given out again.
+                    unsafe { libc::madvise(p.cast(), length, libc::MADV_FREE_REUSABLE) };
+                }
+                kept.mappings[count] = (p as usize, length, hot);
                 kept.count += 1;
                 kept.bytes += length;
                 return;
@@ -303,6 +327,37 @@ mod tests {
                 let p = a.alloc(layout);
                 assert_eq!(p as usize % align, 0);
                 a.dealloc(p, layout);
+            }
+        }
+    }
+
+    #[test]
+    fn blocks_kept_past_the_hot_ones_are_given_out_again_whole() {
+        let a = PintailAllocator;
+        // more bytes than are kept hot, freed together: the first are kept as they are, the rest marked reusable
+        let layout = Layout::from_size_align(2 << 20, 16).unwrap();
+        let blocks = 40;
+        for round in 0..2u8 {
+            // SAFETY: blocks of a non-zero layout, written within their size and freed with it.
+            unsafe {
+                let taken: Vec<*mut u8> = (0..blocks)
+                    .map(|i| {
+                        let p = if i % 2 == 0 {
+                            a.alloc_zeroed(layout)
+                        } else {
+                            a.alloc(layout)
+                        };
+                        assert!(!p.is_null());
+                        if i % 2 == 0 {
+                            assert!(std::slice::from_raw_parts(p, layout.size()).iter().all(|&b| b == 0));
+                        }
+                        fill(p, layout.size(), round + 1);
+                        p
+                    })
+                    .collect();
+                for p in taken {
+                    a.dealloc(p, layout);
+                }
             }
         }
     }
