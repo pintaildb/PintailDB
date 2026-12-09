@@ -336,8 +336,15 @@ A `.pnb` file is JSON:
 
 The `database` is the one the notebook was saved with: a path relative to the notebook's folder, an absolute path,
 or `:memory:`. Opening the notebook alone opens that database. Saving keeps it, even when the session has another
-database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved; run
-the notebook again (Run all) to see them. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
+database open; a banner says so, and **Use this database** changes it to the open one. Results are not saved, unless
+**Save results in the file** in the **⋯** menu (or Commands) is on: then the file keeps each SQL cell's result as it
+shows, its first rows (at most 1,000, fewer when they are wide: 512 KB a cell, 8 MB a notebook) or its error, and the
+notebook opens with them shown, each saying when it ran ("saved Dec 9, 2026, 6:50 AM: the first 1,000 of 1,500 rows")
+until the cell runs again. A run is then a change to save, as an edit is. A result filtered or sorted on the server
+isn't kept. The rows are in the file as they are, so turn it off for a notebook you share and whose results you
+shouldn't. Otherwise run the notebook again (Run all) to see them. The file says `"results": true`, and a SQL cell's
+`output` holds the rows as an Arrow IPC stream in base64 (`arrow`), how many rows the result had (`rows`, `done`),
+whether it is a query's, how long it took (`ms`) and when it ran (`ran`); or the `error`. A cell's `collapsed` says what is folded (`source`, `output`); it is left out when nothing
 is, and older files without it open unfolded. A cell's `view` is the tab and chart it shows (see Results): columns by
 their place in the result, and `of` the column names they were picked for, and `hidden`, the names of the columns
 hidden in the table. It is left out when the cell shows its table as it does at first. A cell's `name` is the name later cells read its result by. An input cell's `source` is
