@@ -1,0 +1,55 @@
+# The PintailDB manual
+
+The user manual, published at https://pintaildb.github.io/pintaildb/ by `.github/workflows/docs.yml` on every
+push to `main` that changes it. It is an [mdBook](https://rust-lang.github.io/mdBook/) (0.5): the pages are in
+`src/`, their order and titles in `src/SUMMARY.md`. What it covers, and what is still to come, is in
+[`docs/DOCUMENTATION_PLAN.md`](../DOCUMENTATION_PLAN.md).
+
+## Build and preview
+
+```bash
+cargo install mdbook --version 0.5.2 --locked
+mdbook serve docs/manual --open
+```
+
+## Examples are tested
+
+`tools/doccheck.py` runs the examples and compares their output with the page; CI runs it on every pull
+request (the `sqllogictest` job), so an engine change that alters an example's result fails there.
+
+```bash
+cargo build --release -p pintail-cli
+python3 tools/doccheck.py --pintail target/release/pintail                # every page
+python3 tools/doccheck.py --pintail target/release/pintail --page shell   # pages whose path contains "shell"
+python3 tools/doccheck.py --pintail target/release/pintail --bless        # write the actual output into the pages
+```
+
+When you write a page:
+
+| Write | And it |
+|---|---|
+| ` ```sql ` | runs in the page's session: one shell for the whole page, so tables and `.mode` carry over |
+| ` ```text ` right after a block that ran | is compared with that block's output |
+| `<!-- doccheck: db shop.db -->` | makes the SQL blocks after it run on that database file, in the page's own empty folder |
+| ` ```bash,run ` | runs with bash, `pintail` on the PATH (for files the page reads, and shell commands) |
+| ` ```sql,no-run ` | is shown, not run (a query on files the reader has and the page doesn't make) |
+| ` ```text,no-check ` | is shown, not compared (timings, anything that changes from run to run) |
+| `<!-- doccheck: skip -->` | turns the page off |
+
+A block that runs with no ` ```text ` after it must still not print an error. Other blocks (` ```bash ` without
+`run`, Python, Rust, C) are not run yet. Paste output from a real run, and keep it short with `LIMIT`.
+
+## The function reference
+
+`src/functions/` is generated; don't edit it by hand. The descriptions and examples are in
+`crates/pintail-core/src/function/descriptions.json`, which `pintaildb_functions()` also shows. To add or
+change one, edit that file (a function that is new goes at the end), then:
+
+```bash
+python3 tools/function_docs.py rust                                    # the engine's table
+cargo build --release -p pintail-cli
+python3 tools/function_docs.py pages --pintail target/release/pintail  # the pages, with each example's result
+```
+
+Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it
+is built.

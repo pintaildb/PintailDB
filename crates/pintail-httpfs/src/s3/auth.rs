@@ -8,7 +8,8 @@
 
 use super::endpoint::Endpoint;
 use pintail_common::file_system::{FileOpener, SecretValues};
-use pintail_common::value::Value;
+use pintail_common::types::LogicalType;
+use pintail_common::value::{Value, ValueData};
 use pintail_common::{Error, ErrorKind, Result};
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -82,10 +83,13 @@ pub const SECRET_TYPES: [&str; 4] = ["s3", "r2", "gcs", "aws"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
     pub provider: Provider,
-    pub prefix: &'static str,
+    /// the scheme, lower case, as `s3://`
+    pub prefix: String,
+    /// `IsAlias`: the scheme is one of `s3_url_scheme_aliases`, served as plain S3
+    pub alias: bool,
 }
 
-/// `S3UrlScheme::TryMatch`.
+/// `S3UrlScheme::TryMatch`: the built-in schemes.
 pub fn match_scheme(url: &str) -> Option<Route> {
     let lower = url.get(..6).unwrap_or(url).to_ascii_lowercase();
     SCHEMES
@@ -93,8 +97,121 @@ pub fn match_scheme(url: &str) -> Option<Route> {
         .find(|(prefix, _)| lower.starts_with(prefix))
         .map(|(prefix, provider)| Route {
             provider: *provider,
-            prefix,
+            prefix: prefix.to_string(),
+            alias: false,
         })
+}
+
+/// `S3UrlScheme::TryMatch` with `alias_prefixes` (from [`alias_prefixes`]): the built-in schemes, then the aliases,
+/// which plain S3 serves.
+pub fn match_scheme_with_aliases(url: &str, alias_prefixes: &[String]) -> Option<Route> {
+    if let Some(route) = match_scheme(url) {
+        return Some(route);
+    }
+    let lower = url.to_ascii_lowercase();
+    alias_prefixes
+        .iter()
+        .find(|prefix| lower.starts_with(prefix.as_str()))
+        .map(|prefix| Route {
+            provider: Provider::S3,
+            prefix: prefix.clone(),
+            alias: true,
+        })
+}
+
+/// `S3UrlScheme::MatchRoutedUrl`: the route of a URL the S3 file system took, so a scheme that is not built in is an
+/// alias.
+fn match_routed_url(url: &str) -> Result<Route> {
+    if let Some(route) = match_scheme(url) {
+        return Ok(route);
+    }
+    let Some(scheme_end) = url.find("://") else {
+        let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
+        return Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "URL needs to start with {} (or a scheme listed in the 's3_url_scheme_aliases' setting)",
+                prefixes.join(", ")
+            ),
+        ));
+    };
+    Ok(Route {
+        provider: Provider::S3,
+        prefix: url[..scheme_end + 3].to_ascii_lowercase(),
+        alias: true,
+    })
+}
+
+/// `EXTENSION_FILE_PREFIXES` of the C++ baseline: the schemes another file system (or extension) serves.
+const EXTENSION_FILE_PREFIXES: [&str; 12] = [
+    "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://", "abfss://",
+    "hf://",
+];
+
+/// `SchemeIsReserved`: a scheme an alias may not take, as its own file system serves it.
+fn scheme_is_reserved(scheme: &str) -> bool {
+    let prefix = format!("{scheme}://");
+    SCHEMES.iter().any(|(builtin, _)| *builtin == prefix)
+        || EXTENSION_FILE_PREFIXES.contains(&prefix.as_str())
+        // the local file system's, and the `abfs` the azure file system serves beside `abfss`
+        || scheme == "file"
+        || scheme == "abfs"
+}
+
+/// `SchemeSyntaxIsValid`: RFC 3986's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+fn scheme_syntax_is_valid(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+/// `S3UrlScheme::NormalizeAliases`, what `SET s3_url_scheme_aliases` stores: the schemes lower case, trimmed and
+/// without repeats, each checked.
+pub fn normalize_aliases(aliases: &Value) -> Result<Value> {
+    let mut normalized: Vec<String> = Vec::new();
+    if let ValueData::List(elements) = aliases.data() {
+        for element in elements {
+            if element.is_null() {
+                return Err(invalid("s3_url_scheme_aliases does not accept NULL elements"));
+            }
+            let text = element.try_to_string()?;
+            let alias = text.to_lowercase().trim().to_string();
+            if !scheme_syntax_is_valid(&alias) {
+                return Err(invalid(format!(
+                    "Invalid URL scheme alias '{text}': provide bare scheme names such as 'oss'"
+                )));
+            }
+            if scheme_is_reserved(&alias) {
+                return Err(invalid(format!(
+                    "Scheme '{alias}' is already handled by a built-in filesystem and cannot be added to \
+                     's3_url_scheme_aliases'"
+                )));
+            }
+            if !normalized.contains(&alias) {
+                normalized.push(alias);
+            }
+        }
+    }
+    Value::list(
+        LogicalType::VARCHAR,
+        normalized.into_iter().map(Value::varchar).collect(),
+    )
+}
+
+/// `S3UrlScheme::GetAliasPrefixes`: the prefixes (`oss://`) of the aliases `s3_url_scheme_aliases` holds. A value
+/// that was not normalised is filtered, not trusted: a reserved scheme would take the file system that serves it.
+pub fn alias_prefixes(aliases: Option<&Value>) -> Vec<String> {
+    let Some(ValueData::List(elements)) = aliases.map(Value::data) else {
+        return Vec::new();
+    };
+    elements
+        .iter()
+        .filter(|element| !element.is_null())
+        .filter_map(|element| element.try_to_string().ok())
+        .map(|alias| alias.to_lowercase())
+        .filter(|alias| scheme_syntax_is_valid(alias) && !scheme_is_reserved(alias))
+        .map(|alias| alias + "://")
+        .collect()
 }
 
 /// `S3URLStyle`.
@@ -351,16 +468,7 @@ impl AuthParams {
 
     /// [`AuthParams::resolve`] with `secret` in place of the opener's, if given (the secret a refresh made).
     pub fn resolve_with_secret(path: &str, secret: Option<SecretValues>, opener: &dyn FileOpener) -> Result<Self> {
-        let route = match_scheme(path).ok_or_else(|| {
-            let prefixes: Vec<&str> = SCHEMES.iter().map(|(prefix, _)| *prefix).collect();
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "URL needs to start with {} (or a scheme listed in the 's3_url_scheme_aliases' setting)",
-                    prefixes.join(", ")
-                ),
-            )
-        })?;
+        let route = match_routed_url(path)?;
         let secret = match secret {
             Some(secret) => Some(secret),
             None => opener.secret(path, &SECRET_TYPES)?,
@@ -378,7 +486,13 @@ impl AuthParams {
         {
             read_query_parameters(query, &mut config)?;
         }
-        Self::finish(config)
+        // `GetLegacyURLParameterHint`: what an error says of a `?` in a URL whose parameters are not read
+        let hint = if !config.url_parameters && !config.compatibility_mode && path.contains('?') {
+            legacy_url_hint()
+        } else {
+            ""
+        };
+        Self::finish(config, hint)
     }
 
     /// `S3AuthResolver::ReadConfig`.
@@ -449,7 +563,7 @@ impl AuthParams {
 
     /// The resolving half of `S3AuthResolver::Resolve`: the GCS defaults, the R2 endpoint, and for AWS the region's
     /// endpoint.
-    fn finish(mut config: Config) -> Result<Self> {
+    fn finish(mut config: Config, hint: &str) -> Result<Self> {
         if config.route.provider == Provider::Gcs {
             if config.endpoint.trim().is_empty() {
                 config.endpoint = "storage.googleapis.com".into();
@@ -467,19 +581,25 @@ impl AuthParams {
         }
         let style = parse_url_style(&config.url_style)?;
         if config.route.provider == Provider::Gcs && config.requester_pays && config.user_project.is_empty() {
-            return Err(invalid(
+            return Err(invalid(format!(
                 "GCS Requester Pays requires a billing project; set USER_PROJECT in the GCS secret, or set \
-                 gcs_user_project.",
-            ));
+                 gcs_user_project.{hint}"
+            )));
         }
-        if config.route.provider == Provider::R2 && config.endpoint.trim().is_empty() {
-            return Err(Error::new(
-                ErrorKind::Io,
-                "R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret",
-            ));
+        // an aliased scheme is not AWS: no endpoint is an error, not `s3.amazonaws.com`
+        if (config.route.alias || config.route.provider == Provider::R2) && config.endpoint.trim().is_empty() {
+            let message = if config.route.provider == Provider::R2 {
+                format!("R2 requires an endpoint; set ACCOUNT_ID or ENDPOINT in the R2 secret{hint}")
+            } else {
+                format!(
+                    "An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint{hint}"
+                )
+            };
+            return Err(Error::new(ErrorKind::Io, message));
         }
         let mut endpoint = Endpoint::parse(&config.endpoint, config.use_ssl)?;
         if config.route.provider == Provider::S3
+            && !config.route.alias
             && endpoint.host() == "s3.amazonaws.com"
             && endpoint.base_path().is_empty()
             && endpoint.is_default_port()
@@ -969,6 +1089,81 @@ mod tests {
     use super::tests_support::Settings;
     use super::*;
     use pintail_common::file_system::NoOpener;
+
+    #[test]
+    fn scheme_aliases_are_checked_matched_and_need_an_endpoint() {
+        let list = |items: &[Option<&str>]| {
+            Value::list(
+                LogicalType::VARCHAR,
+                items
+                    .iter()
+                    .map(|item| item.map_or_else(|| Value::null(LogicalType::VARCHAR), Value::varchar))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            normalize_aliases(&list(&[Some("OSS"), Some(" oss "), Some("c-o.s+3")])).unwrap(),
+            list(&[Some("oss"), Some("c-o.s+3")])
+        );
+        assert_eq!(
+            normalize_aliases(&Value::null(LogicalType::list(LogicalType::VARCHAR))).unwrap(),
+            list(&[])
+        );
+        for bad in [
+            "3oss", "oss://", "o ss", "", "s3a", "gs", "r2", "http", "azure", "hf", "file", "abfs",
+        ] {
+            assert!(normalize_aliases(&list(&[Some(bad)])).is_err(), "{bad}");
+        }
+        // a stored value that was not normalised is filtered, not trusted
+        let prefixes = alias_prefixes(Some(&list(&[
+            Some("OSS"),
+            None,
+            Some("s3"),
+            Some("bad scheme"),
+            Some("cos"),
+        ])));
+        assert_eq!(prefixes, ["oss://", "cos://"]);
+        assert!(alias_prefixes(None).is_empty());
+        // built-in schemes first; an alias is plain S3
+        let route = match_scheme_with_aliases("OSS://b/k", &prefixes).unwrap();
+        assert_eq!(
+            (route.provider, route.prefix.as_str(), route.alias),
+            (Provider::S3, "oss://", true)
+        );
+        assert!(!match_scheme_with_aliases("gs://b/k", &prefixes).unwrap().alias);
+        assert!(match_scheme_with_aliases("ftp://b/k", &prefixes).is_none());
+        assert!(match_scheme_with_aliases("oss-x://b/k", &prefixes).is_none());
+        // a routed URL of a scheme that is not built in is an alias, and needs an endpoint
+        let resolve =
+            |path: &str, pairs: Vec<(&'static str, &'static str)>| AuthParams::resolve(path, &Settings(pairs));
+        let message = resolve("oss://b/k", vec![]).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "IO Error: An aliased URL scheme requires an endpoint; provide ENDPOINT in the secret, set s3_endpoint"
+        );
+        let message = resolve("oss://b/k?x", vec![]).unwrap_err().to_string();
+        assert!(
+            message.contains("S3 URL parameters are disabled by default"),
+            "{message}"
+        );
+        let params = resolve(
+            "oss://b/k",
+            vec![("s3_endpoint", "s3.amazonaws.com"), ("s3_region", "")],
+        )
+        .unwrap();
+        // not taken for AWS's own endpoint, which would pick the region's
+        assert_eq!(params.endpoint.authority(), "s3.amazonaws.com");
+        assert!(params.route.alias);
+        let url = super::super::url::ParsedUrl::parse("OSS://b/k", &params).unwrap();
+        assert_eq!(url.prefix, "oss://");
+        assert!(
+            resolve("no-scheme", vec![])
+                .unwrap_err()
+                .to_string()
+                .contains("s3_url_scheme_aliases")
+        );
+    }
 
     #[test]
     fn url_parameters_override_the_settings_when_enabled() {

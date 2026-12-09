@@ -1,0 +1,84 @@
+# Summary
+
+[PintailDB](README.md)
+
+# Introduction
+
+- [What is PintailDB](introduction/what-is-pintaildb.md)
+- [Features at a glance](introduction/features.md)
+- [Status and compatibility](introduction/status.md)
+
+# Getting started
+
+- [Install](getting-started/install.md)
+- [Quick start](getting-started/quick-start.md)
+- [Tutorial: analyse a dataset](getting-started/tutorial.md)
+
+# Interfaces
+
+- [The pintail shell](interfaces/shell.md)
+- [Notebook](interfaces/notebook.md)
+- [Python](interfaces/python.md)
+- [Rust](interfaces/rust.md)
+- [C API](interfaces/c-api.md)
+- [Server](interfaces/server.md)
+
+# Data import and export
+
+- [CSV]()
+- [JSON]()
+- [Parquet]()
+- [Excel and Avro]()
+- [Remote files and secrets]()
+- [COPY, EXPORT and IMPORT DATABASE]()
+
+# SQL reference
+
+- [Introduction to the dialect]()
+- [Data types]()
+- [Expressions and NULL]()
+- [Statements]()
+- [Query features]()
+
+# Function reference
+
+- [Functions](functions/README.md)
+  - [Text](functions/text.md)
+  - [Numeric](functions/numeric.md)
+  - [Date and time](functions/date.md)
+  - [List and array](functions/list.md)
+  - [Struct](functions/struct.md)
+  - [Map](functions/map.md)
+  - [Union](functions/union.md)
+  - [Variant](functions/variant.md)
+  - [Blob](functions/blob.md)
+  - [Bit string](functions/bit.md)
+  - [Enum](functions/enum.md)
+  - [Geometry](functions/geometry.md)
+  - [Aggregate](functions/aggregate.md)
+  - [Window](functions/window.md)
+  - [Utility](functions/utility.md)
+  - [Not yet described](functions/undescribed.md)
+
+# Configuration
+
+- [Settings]()
+- [PRAGMA statements]()
+- [Memory, threads and temporary files]()
+
+# Storage and performance
+
+- [The database file]()
+- [Compression]()
+- [Performance tips]()
+
+# Extensions
+
+- [Built-in extensions]()
+- [Writing an extension]()
+
+# More
+
+- [Benchmarks]()
+- [Release notes](more/release-notes.md)
+- [Internals for contributors](more/internals.md)

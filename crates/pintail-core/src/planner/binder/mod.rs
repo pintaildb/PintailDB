@@ -39,6 +39,7 @@ mod table_constraints;
 mod table_functions;
 pub mod tpc;
 mod user_functions;
+pub use user_functions::current_setting as user_function_setting;
 pub(crate) use user_functions::user_cast_expression;
 mod extract_names;
 pub use extract_names::ExtractNames;

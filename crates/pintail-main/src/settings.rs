@@ -1053,8 +1053,10 @@ pub struct ExtensionOption {
     pub default_value: Value,
     /// The scope a SET without one uses (`default_scope`): anything but `Global` means the session
     pub default_scope: SetScope,
-    /// `set_function`: what checks a value SET gives it, after the cast, and the value it stores instead
-    pub on_set: Option<fn(&Value) -> Result<Value>>,
+    /// `set_function`: what checks a value SET gives it, after the cast, and the value it stores instead. It is
+    /// given the scope the statement named (`Automatic` if none); RESET calls it too, with the default and the scope
+    /// it resolves to.
+    pub on_set: Option<fn(SetScope, &Value) -> Result<Value>>,
 }
 
 /// Where a current value comes from (`SettingLookupResult::GetScope`).
@@ -1196,7 +1198,7 @@ pub fn set_variable(
             _ => error,
         })?;
         let value = match option.on_set {
-            Some(on_set) => on_set(&value)?,
+            Some(on_set) => on_set(scope, &value)?,
             None => value,
         };
         check_disabled_for_good(&option.name, index, &value, global)?;
@@ -1321,8 +1323,12 @@ pub fn reset_variable(
         // as the session's value
         let (index, option) = find_extension_option(name, global).ok_or_else(|| unrecognized(name))?;
         let default = option.default_value.clone();
+        let is_global = extension_scope(option, scope);
+        if let Some(on_set) = option.on_set {
+            on_set(if is_global { SetScope::Global } else { SetScope::Session }, &default)?;
+        }
         check_disabled_for_good(&option.name, index, &default, global)?;
-        if extension_scope(option, scope) {
+        if is_global {
             if default.is_null() {
                 global.0.remove(&index);
             } else {

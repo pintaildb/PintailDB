@@ -23,6 +23,11 @@ on all cores, and queries that spill to disk when they outgrow memory.
 - **Benchmarks built in:** TPC-H and TPC-DS data generators, queries and answers
   (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`, `tpch_queries()`, ...).
 
+## Documentation
+
+The user manual is at [pintaildb.github.io/pintaildb](https://pintaildb.github.io/pintaildb/): installing, the shell, the notebook, Python,
+Rust, C and the server, with tested examples. Its source is [`docs/manual/`](docs/manual/).
+
 ## Performance
 
 TPC-H, all 22 queries, at scale factors 1 and 10 (1 GB and 10 GB of data), against DuckDB 2.0.1 on the same
@@ -92,7 +97,7 @@ target/release/pintail                  # an in-memory database, interactively
 ### Notebook
 
 `pintail notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
-plans, saved to `.pnb` files ([`docs/NOTEBOOK.md`](docs/NOTEBOOK.md)).
+plans, saved to `.pnb` files ([the manual](https://pintaildb.github.io/pintaildb/interfaces/notebook.html)).
 
 ```bash
 target/release/pintail notebook my.db
@@ -101,7 +106,7 @@ target/release/pintail notebook my.db
 ### Python
 
 A DB API 2.0 connection, with results as Arrow, pandas or Polars, and dataframes you can query by name
-([`docs/PYTHON.md`](docs/PYTHON.md)):
+([the manual](https://pintaildb.github.io/pintaildb/interfaces/python.html)):
 
 ```python
 import pintail
@@ -190,7 +195,8 @@ clients of the same engine, and they all run it in their own process.
                                  │
            storage: one database file, buffer pool, write-ahead log, temporary files
                                  │
-    extensions: httpfs (HTTP, S3, GCS), Azure, AWS, Excel, Avro, INET, encodings, TPC-H, TPC-DS
+    extensions: built in (httpfs, Azure, AWS, Excel, Avro, INET, encodings, TPC-H, TPC-DS),
+                or loaded at run time from a .pintail_extension file through the extension ABI
 ```
 
 A few ideas shape all of it:
@@ -221,7 +227,7 @@ Each crate's README explains its part in detail:
 | [`pintail-common`](crates/pintail-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
 | [`pintail-parser`](crates/pintail-parser/) | the SQL grammar and the syntax tree |
 | [`pintail-core`](crates/pintail-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
-| [`pintail-main`](crates/pintail-main/) | databases, connections, settings, extensions loading: the client API the others build on |
+| [`pintail-main`](crates/pintail-main/) | databases, connections, settings, loading extensions: the client API the others build on |
 | [`pintail`](crates/pintail/) | the Rust API |
 | [`pintail-cli`](crates/pintail-cli/) | the `pintail` shell |
 | [`pintail-notebook`](crates/pintail-notebook/) | the browser notebook |
@@ -231,6 +237,7 @@ Each crate's README explains its part in detail:
 | [`pintail-httpfs`](crates/pintail-httpfs/), [`pintail-aws`](crates/pintail-aws/), [`pintail-azure`](crates/pintail-azure/) | remote files and their credentials |
 | [`pintail-excel`](crates/pintail-excel/), [`pintail-avro`](crates/pintail-avro/), [`pintail-inet`](crates/pintail-inet/), [`pintail-encodings`](crates/pintail-encodings/) | Excel (.xlsx) and Avro files, the INET type, text encodings for CSV |
 | [`pintail-tpch`](crates/pintail-tpch/), [`pintail-tpcds`](crates/pintail-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
+| [`pintail-extension`](crates/pintail-extension/), [`pintail-extension-abi`](crates/pintail-extension-abi/), [`pintail-ext-host`](crates/pintail-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |
 | [`tools/sqllogictest`](tools/sqllogictest/) | the SQL test runner and the CI gate |
 
 ## Building from source and contributing

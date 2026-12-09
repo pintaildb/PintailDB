@@ -5,7 +5,7 @@ statement by statement: it parses the text, decides which database and which tra
 hands it to the engine to bind, plan and execute, and gives back the result. Around that it keeps the settings,
 transactions, ATTACH, secrets, prepared statements, EXPLAIN output, triggers, `EXPORT` / `IMPORT DATABASE`,
 logging and profiling. It uses `pintail-common`, `pintail-parser`, `pintail-core`, `pintail-tpch` and
-`pintail-tpcds`, plus the extension crates behind cargo features (`httpfs`, `excel`, `aws`, `azure`, `encodings`,
+`pintail-tpcds`, `pintail-ext-host` (for `LOAD` of `.pintail_extension` files and the linked-in SDK extensions), plus the extension crates behind cargo features (`httpfs`, `excel`, `aws`, `azure`, `encodings`,
 `inet`, `avro`, all on by default). The public `pintail` crate is built on it, and nothing else uses it directly.
 
 ## How a statement runs
@@ -60,12 +60,15 @@ failed statement invalidates the transaction until `ROLLBACK`, unless
 and a few more). A connection that goes away rolls back what it did not commit. A commit that makes the log large
 enough checkpoints the file, and a database checkpoints when it is dropped unless that was turned off.
 
-**Extensions are compiled in, not loaded.** The extension crates are optional dependencies behind cargo
+**Extensions are compiled in, or loaded from a file.** The extension crates are optional dependencies behind cargo
 features. A new database registers their functions into its function registry (`new_user_functions`) and their
-file readers as replacement scans (`.xlsx`, `.avro`). `LOAD` of a compiled-in name succeeds; for `httpfs`, `aws`,
+file readers as replacement scans (`.xlsx`, `.avro`); those written on the extension SDK (excel) go through the same
+host as a loaded one, with `pintail_ext_host::load_static`. `LOAD 'file.pintail_extension'` hands the file to
+`pintail-ext-host`, which checks its footer before any of its code runs (an unsigned file needs
+`allow_unsigned_extensions`), opens the library once per process and registers what it adds into the database;
+`loaded_extensions` lists them. `LOAD` of a compiled-in name succeeds; for `httpfs`, `aws`,
 `azure` and `icu` it also adds that extension's settings to the database once (and for `aws` its default secret
-storage). With external access off, `LOAD` of any other name is refused. This crate loads no libraries at run
-time.
+storage). With external access off, `LOAD` of any other name is refused.
 
 **What a client registers belongs to the database.** Scalar, aggregate, table, cast and copy functions and types
 registered through `pintail` go into the home database's `UserFunctions` registry, so every connection to it sees
@@ -133,4 +136,6 @@ Every source file, by module.
 | `src/secret/azure_secrets.rs` | The `azure` secret type and its providers (feature `azure`). |
 | `src/secret/statements.rs` | `CREATE SECRET`, `DROP SECRET` and the rows the secret table functions read (`BoundCreateSecret`, `SecretView`). |
 
-The integration tests are in `tests/`.
+The integration tests are in `tests/`; `tests/extension_load.rs` loads the demo extension (`extensions/demo`) from a
+`.pintail_extension` file, calls each kind of function it adds, and checks that bad files are refused before any of
+their code runs and that a panic is a query error.

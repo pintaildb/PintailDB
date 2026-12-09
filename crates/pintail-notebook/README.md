@@ -7,7 +7,8 @@ in one folder. The same code runs a notebook with no browser (`--run`) for sched
 server uses `pintail` for the database, `pintail-parser`'s tokenizer for formatting SQL and reading `$name` inputs,
 and `pintail-common` for display widths; the page is Svelte 5 with CodeMirror 6, Apache Arrow and the FacetViz chart
 library. `pintail-cli` uses this crate for its `notebook` subcommand, and the `pintail-notebook` binary does the
-same on its own. The user's guide is `docs/NOTEBOOK.md`.
+same on its own. The user's guide is the notebook page of the manual
+(`https://pintaildb.github.io/pintaildb/interfaces/notebook.html`).
 
 ## How it works
 
@@ -164,10 +165,10 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/report.ts` | `reportHtml` and `reportMarkdown`: the notebook as one offline HTML file or Markdown, from what the cells show. |
 | `web/src/markdown.ts` | `renderMarkdown`: Markdown to HTML with raw HTML and script links refused. |
 | `web/src/copy.ts` | `tsv` and `markdownTable`: a result's values as text to paste. |
-| `web/src/theme.svelte.ts` | `theme` and `chooseTheme`: light, dark or the system's. |
+| `web/src/theme.svelte.ts` | `theme`, `chooseTheme` and `choosePalette`: light, dark or the system's, and the colour set (Pintail, Paper, Slate). |
 | `web/src/turns.ts` | `inTurn` and `busy`: runs, plans and downloads go to the connection one at a time, in order. |
 | `web/src/untitled.ts` | `loadUntitled` and `keepUntitled`: the cells of the Untitled notebook, kept by the server or the browser. |
-| `web/src/app.css` | The page's styles, as `light-dark()` colour pairs. |
+| `web/src/app.css` | The page's styles, and the colours as `light-dark()` pairs: Pintail on `:root`, Paper and Slate under `data-palette` (the chart's own are in `chartOptions.ts`). |
 
 ### Web build and browser tests (`web/`)
 

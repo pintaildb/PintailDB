@@ -24,7 +24,7 @@ rel = con.table("t").filter("i > 2").aggregate("i % 2 AS odd, count(*) AS n", "i
 rel.show()
 ```
 
-The full guide is [docs/PYTHON.md](https://github.com/pintaildb/pintaildb/blob/main/docs/PYTHON.md).
+The full guide is [the Python page of the manual](https://pintaildb.github.io/pintaildb/interfaces/python.html).
 
 ## How it works
 

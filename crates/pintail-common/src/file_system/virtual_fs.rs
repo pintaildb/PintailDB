@@ -107,6 +107,12 @@ impl FileSystem for VirtualFileSystem {
         false
     }
 
+    fn apply_settings(&self, opener: &dyn FileOpener) {
+        for file_system in self.sub_systems.read().iter() {
+            file_system.apply_settings(opener);
+        }
+    }
+
     fn open(&self, path: &str, flags: OpenFlags, opener: &dyn FileOpener) -> Result<Box<dyn FileHandle>> {
         self.find(path)?.open(path, flags, opener)
     }

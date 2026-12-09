@@ -151,6 +151,8 @@ pub struct Shell {
     pub last_changes: i64,
     pub total_changes: i64,
     pub safe_mode: bool,
+    /// `-unsigned`: LOAD takes extension files that are not signed
+    pub allow_unsigned: bool,
     pub stdin_is_interactive: bool,
     pub stdout_is_console: bool,
     /// the last result, which `.last` renders and the `_` replacement scan reads (`ShellScanLastResult`)
@@ -256,6 +258,7 @@ impl Shell {
             last_changes: 0,
             total_changes: 0,
             safe_mode: false,
+            allow_unsigned: false,
             stdin_is_interactive: std::io::stdin().is_terminal(),
             stdout_is_console: std::io::stdout().is_terminal(),
             last_result: Arc::new(Mutex::new(None)),
@@ -379,6 +382,9 @@ impl Shell {
                     }),
             )
         });
+        if self.allow_unsigned {
+            let _ = conn.query("SET allow_unsigned_extensions=true");
+        }
         if self.safe_mode {
             let _ = conn.query("SET enable_external_access=false");
             let _ = conn.query("SET lock_configuration=true");
@@ -1505,6 +1511,7 @@ fn run() -> i32 {
             "no-init" => run_init = false,
             "readonly" => shell.read_only = true,
             "safe" => shell.safe_mode = true,
+            "unsigned" => shell.allow_unsigned = true,
             // `SetStorageVersion`
             "storage-version" => {
                 let version = &arguments[1];

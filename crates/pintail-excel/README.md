@@ -6,8 +6,10 @@ format `xlsx` (`COPY ... TO 'f.xlsx' (FORMAT xlsx)` with `HEADER`, `SHEET`, `SHE
 `'append'` or `'replace'`, and `COPY t FROM 'f.xlsx'`), a replacement scan so `SELECT * FROM 'f.xlsx'` works, and
 the scalar functions `text(DOUBLE, VARCHAR)` and its alias `excel_text`, which format a number with an Excel number
 format. It reads and writes the zip container itself and pulls the XML through `quick-xml`. Files are opened through
-the engine's file system (`pintail-core`'s `FileReader`), so remote paths work as local ones do. `pintail-main`
-registers it on every new database when its `excel` feature is on.
+the host's file system, so remote paths work as local ones do. It is written as an extension on the SDK
+(`pintail-extension`), which gives it casts, files and the keyword list from the host, and is used two ways:
+`pintail-main` links it in and registers it on every new database through the extension ABI when its `excel` feature
+is on, and `extensions/excel` builds it as `excel.pintail_extension`, which `LOAD` takes.
 
 ## How it works
 
@@ -36,7 +38,7 @@ scan then streams the sheet once more.
 
 **Cells are cast a vector at a time.** The scan writes the text of each cell into a VARCHAR vector (shared strings
 are looked up in the `StringTable`), and at the end of each chunk casts each column to its type with one vector
-cast. A cell that does not cast is an error naming the cell, or NULL with `ignore_errors`. Writing goes the same
+cast, which the host does (`cast_vector`). A cell that does not cast is an error naming the cell, or NULL with `ignore_errors`. Writing goes the same
 way in reverse: `column_text` turns each column into text with one cast per chunk before the rows are written out.
 
 **The XML is pulled, not pushed.** `xml.rs` wraps `quick-xml` as a pull reader, so a reader that has what it needs
@@ -68,7 +70,7 @@ Every source file, with what it holds.
 
 | File | What it does |
 |---|---|
-| `src/lib.rs` | `register`, `read_xlsx_function`, `copy_function`, `replacement_scan`: the functions this crate adds to a database |
+| `src/lib.rs` | `init`, `entry`, `read_xlsx_function`: what the extension registers (`read_xlsx`, the copy format, `text`, the `.xlsx` replacement scan) and its entry point for linking it in |
 | `src/read.rs` | `ReadXlsx`: the bind of `read_xlsx` (options, sheet lookup, header and type sniffing, COPY FROM column check) and its scan; serial numbers to dates and times |
 | `src/sheet.rs` | `SheetEvents`, `sniff_range`, `sniff_header`: streams the rows and cells of a sheet and detects its range and header |
 | `src/parsers.rs` | `workbook_sheets`, `relations`, `cell_styles`, `StringTable`: reads the workbook's sheets, relationships, styles and shared strings |

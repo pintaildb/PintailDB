@@ -1114,24 +1114,40 @@ Each item gives the number of failing files in `test/` that it should fix, where
   order; threads claim the row groups they fill, encode them with no lock held, and place them in the order of
   their rows, so the file is the one a single thread writes. An error is the one a scan of the whole file finds
 
-## Phase 14: Extensions (not started)
+## Phase 14: Extensions (49a–49c done, phase 421)
 
 PintailDB has its own extension system, not compatible with the C++ baseline's (decided 2026-12-08). The design is in
 [`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6, Phase 14: a versioned C ABI of PintailDB's own
 (`pintail-extension-abi`), a Rust SDK for extension authors (`pintail-extension`) and a loader
-(`pintail-ext-host`). Extensions PintailDB ships stay compiled in.
+(`pintail-ext-host`). Extensions PintailDB ships stay compiled in; those built on the SDK (excel) register through
+the same ABI as a loaded one.
 
 - [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
   - [x] `unsafe` is allowed in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only (agreed
     2026-12-08; CLAUDE.md §3)
-  - [ ] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
+  - [x] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
     (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
     `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a
-    wrong ABI or platform is refused; a panic is a query error
-  - [ ] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
-    settings, for every column type including nested ones
-  - [ ] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
-    build
+    wrong ABI or platform is refused; a panic is a query error. Done (phase 421): ABI 1.0 with a generated C header
+    that a test compiles; the 512-byte footer (`pintail-pack` appends it); `LOAD 'path'` (a path, or a name ending
+    in `.pintail_extension`) checks it, needs `allow_unsigned_extensions`, refuses signed files until signatures
+    are checked, and refuses a code name other than the footer's before anything registers. A file loads once per
+    database; a library is never unloaded. `crates/pintail-main/tests/extension_load.rs` covers all of it
+  - [x] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
+    settings, for every column type including nested ones. Done (phase 421): data crosses a chunk at a time as host
+    vectors read and written through typed slices; the demo's copy format round-trips `test_all_types()`. Left:
+    - GEOMETRY's CRS and other type modifiers beyond width, scale, children, enum values and alias do not cross
+    - `PtColumn::sel` is always null in v1 (the host flattens first); the SDK honours it if a later host sets it
+    - a scalar bind has no per-thread local state, and aggregates have no window, order-dependent or DISTINCT-aware
+      callbacks; table functions have no filter pushdown, parallel scans or progress
+    - a failed registration in the middle of an init leaves the earlier ones registered
+    - `allow_unsigned_extensions` can be SET while the database runs (C++ refuses turning it on then); with
+      `lock_configuration` it cannot
+  - [x] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
+    build. Done (phase 421): `pintail-excel` is written on the SDK; `extensions/excel` builds the library, and
+    `pintail-main` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
+    (`ext-src/duckdb-excel/test/sql/excel`) pass both ways: linked in, and with the runner built
+    `--no-default-features` (no excel linked) and `PINTAIL_EXTENSION_DIR` naming where `excel.pintail_extension` is
   - [ ] 49d. `LOAD x` from `~/.pintail/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
