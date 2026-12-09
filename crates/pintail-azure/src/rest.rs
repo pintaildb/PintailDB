@@ -309,6 +309,7 @@ mod tests {
             body: Bytes::new(),
             url: String::new(),
             reason: "The specified blob does not exist.".into(),
+            throttled_retries: 0,
         };
         let error = storage_error(&response);
         assert_eq!(error.code, "BlobNotFound");
