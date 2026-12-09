@@ -1532,3 +1532,75 @@ test('a result older than what it reads says it is out of date, and runs again f
   await expect(echo.locator('.row .td').first()).toHaveText('x!');
   await expect(page.locator('.outdated')).toHaveCount(0);
 });
+
+test('a result the page has not all of filters and sorts on the server, all its rows', async ({ page }) => {
+  await open(page);
+  const first = cell(page, 0);
+  await runIn(first, 'SELECT range AS i FROM range(1000000)');
+  await expect(meta(first)).toContainText('rows so far');
+  const status = first.locator('.more[role=status]');
+  // the query runs again, filtered: every row of the result with the text, not only those loaded
+  await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('99999');
+  await expect(status).toContainText('19 rows of the result have “99999”: the query ran again, filtered and sorted.');
+  await expect(first.locator('.row .td').first()).toHaveText('99999');
+  // and sorted, down
+  await first.locator('.sortby').first().click();
+  await first.locator('.sortby').first().click();
+  await expect(status).toContainText('sorted by i ↓');
+  await expect(first.locator('.row .td').first()).toHaveText('999999');
+  // the filter cleared: all the rows, still sorted on the server
+  await status.getByRole('button', { name: 'Clear filter' }).click();
+  await expect(status).toContainText('All the rows of the result, sorted by i ↓');
+  await expect(first.locator('.row .td').first()).toHaveText('999999');
+  // the sort cleared too: the result as it ran
+  await status.getByRole('button', { name: 'Clear sort' }).click();
+  await expect(first.locator('.row .td').first()).toHaveText('0');
+  await expect(status).toHaveCount(0);
+  // a result read to its end filters in the page, as before
+  await runIn(first, 'SELECT range AS i FROM range(50)');
+  await first.getByRole('searchbox', { name: 'Filter the rows loaded' }).fill('4');
+  await expect(first.locator('.more[role=status]')).toContainText('of the 50 rows have “4”');
+});
+
+test('a notebook that saves its results opens with them shown, until a cell runs again', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'New', exact: true }).click();
+  await page.locator('#notebook-name').fill('e2e-kept');
+  await page.locator('#notebook-name').press('Enter');
+  await expect(page.locator('.title')).toHaveText('e2e-kept.pnb');
+  await runIn(cell(page, 0), "SELECT range AS n, 'v' || range AS s FROM range(1500)");
+  await expect(meta(cell(page, 0))).toContainText('1,500 rows');
+  await page.getByRole('button', { name: '+ SQL' }).last().click();
+  await runIn(cell(page, 1), 'SELECT nope');
+  await expect(meta(cell(page, 1))).toContainText('Error');
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const path = `${process.env.NOTEBOOK_DIR}/e2e-kept.pnb`;
+  const file = JSON.parse(readFileSync(path, 'utf8'));
+  expect(file.results).toBe(true);
+  expect(file.cells[0].output.rows).toBe(1500);
+  expect(file.cells[0].output.done).toBe(true);
+  expect(typeof file.cells[0].output.arrow).toBe('string');
+  expect(file.cells[1].output.error.message).toContain('nope');
+
+  // opened again: the rows kept (the first 1,000), and the error, without running anything
+  await page.reload();
+  await expect(page.locator('.title')).toHaveText('e2e-kept.pnb');
+  await expect(meta(cell(page, 0))).toContainText('saved');
+  await expect(meta(cell(page, 0))).toContainText('the first 1,000 of 1,500 rows');
+  await expect(cell(page, 0).locator('.row .td').first()).toHaveText('0');
+  await expect(meta(cell(page, 1))).toContainText('saved');
+  // run: the rows now, no longer the kept ones
+  await cell(page, 0).getByRole('button', { name: 'Run cell' }).click();
+  await expect(meta(cell(page, 0))).not.toContainText('saved');
+  await expect(meta(cell(page, 0))).toContainText('1,500 rows');
+
+  // turned off: the file keeps none
+  await page.getByRole('button', { name: 'Notebook menu' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'Save results in the file' }).click();
+  await expect(page.locator('.save')).toHaveText('Saved');
+  const plain = JSON.parse(readFileSync(path, 'utf8'));
+  expect(plain.results).toBeUndefined();
+  expect(plain.cells[0].output).toBeUndefined();
+});

@@ -423,6 +423,7 @@ pub fn router(app: Arc<App>, address: SocketAddr) -> Router {
         .route("/values", post(values))
         .route("/profile", get(column_profile))
         .route("/explain", post(explain))
+        .route("/refine", post(refine))
         .route("/format", post(format_sql))
         .route("/export", post(export))
         .route("/untitled", get(read_untitled).put(keep_untitled))
@@ -937,6 +938,48 @@ async fn explain(State(app): State<Arc<App>>, Json(request): Json<ExplainRequest
         Ok(Ok(plan)) => Json(serde_json::json!({ "plan": plan })).into_response(),
         // the error is of the SQL wrapped around the statement, not of the cell as written: no place to mark
         other => failure_response(other.map(|r| r.map(|_| ())), None),
+    }
+}
+
+#[derive(Deserialize)]
+struct RefineRequest {
+    /// the SQL that made the result
+    sql: String,
+    #[serde(default)]
+    params: Vec<params::Param>,
+    #[serde(flatten)]
+    refine: explore::Refine,
+    rows: Option<usize>,
+    /// the page's name for this run, to stop it by (`/api/cancel`)
+    run: Option<String>,
+}
+
+/// `POST /api/refine` with `{"sql", "params", "filter": {"text", "columns"}, "sort": {"column", "descending"},
+/// "rows", "run"}`: the cell's last statement, a query, run again filtered and sorted ([`explore::refined`]), for a
+/// result with more rows than the page has read. Answers as `/api/run` does; the result it makes is the open one.
+async fn refine(State(app): State<Arc<App>>, Json(request): Json<RefineRequest>) -> Response {
+    let rows = request.rows.unwrap_or(PAGE_ROWS);
+    let worker = app.clone();
+    let ran = tokio::task::spawn_blocking(move || -> Result<Page, Failure> {
+        let sql = with_inputs(&worker.kernel, &request.sql, &request.params)?;
+        let statement = explore::last_statement(&worker.database, &sql).map_err(Failure::Sql)?;
+        if let Some(refused) = explore::refuse_refine(&statement) {
+            return Err(refused);
+        }
+        let refined = explore::refined(&statement, &request.refine);
+        worker.kernel.run_as(&refined, rows, request.run.as_deref())
+    })
+    .await;
+    match ran {
+        Ok(Ok(page)) => {
+            let mut response = arrow_response(&page);
+            response
+                .headers_mut()
+                .insert("x-query", HeaderValue::from_static("true"));
+            response
+        }
+        Ok(Err(failure)) => failure_response(Ok(Err(failure)), None),
+        Err(e) => failure_response(Err(e), None),
     }
 }
 

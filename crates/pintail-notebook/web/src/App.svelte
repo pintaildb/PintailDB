@@ -20,11 +20,12 @@
     type Info,
     type Listed,
     type NotebookCell,
+    type SavedOutput,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, sourcesOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -48,6 +49,7 @@
     revealText?: (from: number, to: number) => Promise<void>;
     replaceText?: (from: number, to: number, text: string) => void;
     report?: () => Shown;
+    saved?: () => SavedOutput | null;
   };
   type Dialog =
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string; inputs?: { id: string; name: string; value: string; type: string }[] }
@@ -129,7 +131,30 @@
     changedAt = {};
     viewSql = {};
   });
+  // Whether the file keeps each SQL cell's result; then a run is a change to save, as an edit is.
+  let keepResults = $state(false);
+  /** Each SQL cell's result as the file keeps it, by cell id; past SAVED_TOTAL_BYTES the later ones are left out. */
+  function outputs(): Record<string, SavedOutput | null> {
+    const out: Record<string, SavedOutput | null> = {};
+    let total = 0;
+    for (const c of cells) {
+      if (c.kind !== 'sql') continue;
+      const o = refs[c.id]?.saved?.() ?? null;
+      const size = o ? ('arrow' in o ? o.arrow.length : o.error.message.length) : 0;
+      if (!o || total + size > SAVED_TOTAL_BYTES) continue;
+      total += size;
+      out[c.id] = o;
+    }
+    return out;
+  }
+  function toggleResults() {
+    menuOpen = false;
+    keepResults = !keepResults;
+    changed();
+    showToast(keepResults ? 'The file keeps the results now, as they show.' : 'The file keeps no results now.');
+  }
   function cellResult(id: string, result: { sql: string; view: boolean } | null) {
+    if (keepResults && path) changed();
     if (!result) {
       ranWith[id] = null;
       return;
@@ -409,6 +434,7 @@
     try {
       const read = await readNotebook(target);
       cells = read?.notebook.cells.length ? read.notebook.cells : [newCell()];
+      keepResults = !!read?.notebook.results;
       version = read?.version ?? null;
       recordedDb = read?.notebook.database ?? null;
       otherDb = read?.other_database ?? null;
@@ -490,7 +516,7 @@
     const target = path;
     saveState = 'saving';
     try {
-      const saved = await saveNotebook(target, toFile(cells, recordedDb), base);
+      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null), base);
       if (path !== target) return;
       version = saved;
       retryMs = 2000;
@@ -645,7 +671,9 @@
     }
     const database = kind === 'new' ? null : recordedDb;
     try {
-      const saved = await saveNotebook(target, toFile(content, database), null);
+      // a copy keeps the results as this notebook does; a new notebook has none
+      const keep = kind !== 'new' && keepResults;
+      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null), null);
       if (kind === 'save-as' && !path) {
         untitledCells = null;
         keepUntitled(null);
@@ -1015,6 +1043,7 @@
       { id: 'export', label: 'Export as a report (HTML or Markdown)…', group: 'Notebook', run: exportDialog },
       { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
+      ...(path ? [{ id: 'keep-results', label: keepResults ? 'Stop saving results in the file' : 'Save results in the file', group: 'Notebook', run: toggleResults }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
@@ -1342,6 +1371,9 @@
           <button type="button" role="menuitem" onclick={() => nameDialog('save-as')}>Save as…</button>
           <button type="button" role="menuitem" onclick={exportDialog}>Export as a report…</button>
           {#if path}
+            <button type="button" role="menuitemcheckbox" aria-checked={keepResults} onclick={toggleResults} title="Keep each cell's first rows (up to 1,000) in the notebook file, so it opens with them shown">
+              <span class="tick" aria-hidden="true">{keepResults ? '✓' : ''}</span>Save results in the file
+            </button>
             <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
@@ -1508,6 +1540,7 @@
               onrunnamed={(n) => runNamedThen(n, cell.id)}
               onaddinput={(n) => addInputFor(n, cell.id)}
               stale={staleWhy(cell)}
+              output={cell.output}
               onstart={() => (started[cell.id] = ++clock)}
               onresult={(r) => cellResult(cell.id, r)}
               onrunning={(r) => {
