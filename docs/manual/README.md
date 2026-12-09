@@ -53,8 +53,11 @@ python3 tools/function_docs.py pages --pintail target/release/pintail  # the pag
 
 ## The settings page
 
-`src/config/settings.md` is generated from `pintaildb_settings()` too. After adding or changing a setting,
-run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
+`src/config/settings.md` is generated from `pintaildb_settings()` too. The descriptions of the core settings
+are in `tools/setting_descriptions.json`, which `tools/generate_settings.py` writes into
+`crates/pintail-main/src/settings_table.rs`; those of the Parquet and Azure settings are in
+`crates/pintail-main/src/settings.rs` and `crates/pintail-azure/src/lib.rs`. After adding or changing a
+setting, run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
 depend on the machine (shown as a note instead of a value), are kept in that script.
 
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it

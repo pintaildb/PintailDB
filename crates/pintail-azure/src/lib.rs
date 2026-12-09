@@ -56,129 +56,109 @@ pub const SETTINGS: &[Setting] = &[
         name: "azure_storage_connection_string",
         ty: "VARCHAR",
         default: None,
-        description: "Azure connection string, used for authenticating and configuring azure requests",
+        description: "A connection string for an Azure storage account, with the account name and key or SAS token to sign requests with.",
     },
     Setting {
         name: "azure_account_name",
         ty: "VARCHAR",
         default: None,
-        description: "Azure account name, when set, the extension will attempt to automatically detect credentials",
+        description: "The storage account that `az://` and `azure://` paths read from when no connection string is given; credentials then come from the providers in `azure_credential_chain`.",
     },
     Setting {
         name: "azure_credential_chain",
         ty: "VARCHAR",
         default: None,
-        description: "Ordered list of Azure credential providers, in string format separated by ';'. E.g. \
-                      'cli;workload_identity;managed_identity;env'",
+        description: "Where to look for Azure credentials, as provider names separated by `;` and tried in that order, for example `'cli;managed_identity;env'`.",
     },
     Setting {
         name: "azure_endpoint",
         ty: "VARCHAR",
         default: Some("blob.core.windows.net"),
-        description: "Override the azure endpoint for when the Azure credential providers are used.",
+        description: "The host name that follows the account name in request URLs; change it for sovereign clouds or a local emulator.",
     },
     Setting {
         name: "azure_http_stats",
         ty: "BOOLEAN",
         default: Some("false"),
-        description: "Include http info from the Azure Storage in the explain analyze statement.",
+        description: "Accepted for compatibility; has no effect.",
     },
     Setting {
         name: "azure_http_logging",
         ty: "BOOLEAN",
         default: Some("true"),
-        description: "Enable Azure HTTP request logging into the PintailDB HTTP log. When true (default), logging \
-                      follows PintailDB's HTTP log settings (see enable_logging('HTTP')). Set to false to disable \
-                      Azure HTTP logging.",
+        description: "Accepted for compatibility; has no effect. Requests to Azure appear in the HTTP log like any others when HTTP logging is on.",
     },
     Setting {
         name: "azure_http_logging_redact_query_params",
         ty: "VARCHAR",
         default: Some("sig"),
-        description: "Semicolon-separated list of URL query parameter names to redact in HTTP logs. Defaults to \
-                      'sig'.",
+        description: "URL parameters whose values are hidden when Azure requests are logged, as names separated by `;`.",
     },
     Setting {
         name: "azure_http_logging_redact_headers",
         ty: "VARCHAR",
         default: Some("Authorization"),
-        description: "Semicolon-separated list of header names to redact in HTTP logs (both request and response). \
-                      Defaults to 'Authorization'.",
+        description: "HTTP headers whose values are hidden when Azure requests and responses are logged, as names separated by `;`.",
     },
     Setting {
         name: "azure_context_caching",
         ty: "BOOLEAN",
         default: Some("true"),
-        description: "Enable/disable the caching of some context when performing queries. This cache is by default \
-                      enable, and will for a given connection keep a local context when performing a query. If you \
-                      suspect that the caching is causing some side effect you can try to disable it by setting this \
-                      option to false.",
+        description: "Accepted for compatibility; has no effect.",
     },
     Setting {
         name: "azure_transport_option_type",
         ty: "VARCHAR",
         default: Some("default"),
-        description: "Underlying adapter to use with the Azure SDK. Read more about the adapter at \
-                      https://github.com/Azure/azure-sdk-for-cpp/blob/main/doc/HttpTransportAdapter.md. Valid values \
-                      are: default, curl",
+        description: "The HTTP transport for Azure requests: `'default'` or `'curl'`. Both use PintailDB's own HTTP client; any other value is an error.",
     },
     Setting {
         name: "azure_read_transfer_concurrency",
         ty: "INTEGER",
         default: Some("5"),
-        description: "Maximum number of threads the Azure client can use for a single parallel read. If \
-                      azure_read_transfer_chunk_size is less than azure_read_buffer_size then setting this > 1 will \
-                      allow the Azure client to do concurrent requests to fill the buffer.",
+        description: "How many requests may run at once to read one Azure blob.",
     },
     Setting {
         name: "azure_read_transfer_chunk_size",
         ty: "BIGINT",
         default: Some("8388608"),
-        description: "Maximum size in bytes that the Azure client will read in a single request. It is recommended \
-                      that this is a factor of azure_read_buffer_size.",
+        description: "The most bytes read from an Azure blob in one request.",
     },
     Setting {
         name: "azure_read_buffer_size",
         ty: "UBIGINT",
         default: Some("8388608"),
-        description: "Size of the read buffer. It is recommended that this is evenly divisible by \
-                      azure_read_transfer_chunk_size.",
+        description: "Accepted for compatibility; has no effect.",
     },
     Setting {
         name: "azure_write_block_size",
         ty: "UBIGINT",
         default: Some("8388608"),
-        description: "Size in bytes of each block for Blob/DFS writes. 0 restores the default (8 MiB). Max 4000 MiB \
-                      (Azure per-request limit). Azure hard-limits a blob to 50,000 blocks; increase this to write \
-                      files larger than 50,000 × azure_write_block_size bytes.",
+        description: "The size in bytes of each block written to Azure. A blob holds at most 50,000 blocks, so raise this to write larger files; at most 4000 MiB, and 0 means the default of 8 MiB.",
     },
     Setting {
         name: "azure_write_staged_blocks_per_commit",
         ty: "UBIGINT",
         default: Some("0"),
-        description: "Number of blocks staged before an intermediate CommitBlockList. 0 (default) disables \
-                      intermediate commits; the full block list is committed on close. Non-zero values make partial \
-                      writes visible sooner at the cost of extra commit RPCs. Does not affect the 50,000-block blob \
-                      limit; increase azure_write_block_size for that.",
+        description: "After how many written blocks the blob is committed while a file is still being written, so readers see the data sooner. 0 commits only when the file is closed.",
     },
     Setting {
         name: "azure_http_proxy",
         ty: "VARCHAR",
         default: None,
-        description: "Proxy to use when login & performing request to azure. By default it will use the HTTP_PROXY \
-                      environment variable if set.",
+        description: "An HTTP proxy for Azure requests, which starts from the `HTTP_PROXY` environment variable. Requests through a proxy are not supported yet, so setting one makes Azure requests fail.",
     },
     Setting {
         name: "azure_proxy_user_name",
         ty: "VARCHAR",
         default: None,
-        description: "Http proxy user name if needed.",
+        description: "The user name for `azure_http_proxy`.",
     },
     Setting {
         name: "azure_proxy_password",
         ty: "VARCHAR",
         default: None,
-        description: "Http proxy password if needed.",
+        description: "The password for `azure_http_proxy`.",
     },
 ];
 

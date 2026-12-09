@@ -68,55 +68,55 @@ const UNHONORED: &[&str] = &[
 ];
 
 /// `config.AddExtensionOption` of the Parquet extension, which is compiled in.
-/// The descriptions are those of `ParquetExtension::Load`.
+/// The descriptions are PintailDB's own.
 static EXTENSION_SETTINGS: [SettingDefinition; 8] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
         Some("false"),
-        "In Parquet files, interpret binary data as a string.",
+        "Read Parquet `BINARY` columns that carry no string annotation as `VARCHAR` rather than `BLOB`.",
     ),
     extension_setting(
         "disable_parquet_prefetching",
         "BOOLEAN",
         Some("false"),
-        "Disable the prefetching mechanism in Parquet",
+        "Turn off reading ahead the byte ranges a Parquet scan is about to need.",
     ),
     extension_setting(
         "prefetch_all_parquet_files",
         "BOOLEAN",
         Some("false"),
-        "(deprecated) Parquet files are now always prefetched, this setting has no effect",
+        "Accepted for compatibility; has no effect.",
     ),
     extension_setting(
         "parquet_prefetch_column_gap",
         "UBIGINT",
         None,
-        "Byte gap under which Parquet prefetch I/O ranges are coalesced (NULL lets the cost model adapt it)",
+        "When reading ahead, byte ranges of a Parquet file closer than this many bytes are fetched in one request. `NULL` lets PintailDB choose.",
     ),
     extension_setting(
         "parquet_metadata_cache",
         "BOOLEAN",
         Some("false"),
-        "Cache Parquet metadata - useful when reading the same files multiple times",
+        "Keep the metadata of Parquet files in memory, so reading the same files again skips parsing their footers.",
     ),
     extension_setting(
         "parquet_can_have_nan",
         "BOOLEAN",
         Some("false"),
-        "In Parquet files without a nan_count, assume FLOAT/DOUBLE columns can hold NaN outside their min/max. The default for the can_have_nan option of Parquet scans.",
+        "Treat `FLOAT` and `DOUBLE` columns of Parquet files that do not record a NaN count as possibly holding NaN, so their min/max statistics are not used to skip row groups. The default of the `can_have_nan` option of Parquet scans.",
     ),
     extension_setting(
         "parquet_use_page_index",
         "BOOLEAN",
         Some("true"),
-        "Use the page index (ColumnIndex and OffsetIndex) of Parquet files to skip the pages that cannot contain rows matching the filters",
+        "Use the page index of Parquet files, when they have one, to skip pages that cannot hold rows matching a query's filters.",
     ),
     extension_setting(
         "enable_geoparquet_conversion",
         "BOOLEAN",
         Some("true"),
-        "Attempt to decode/encode geometry data in/as GeoParquet files if the spatial extension is present.",
+        "Read and write geometry columns of Parquet files with GeoParquet metadata as `GEOMETRY`.",
     ),
 ];
 
