@@ -25,8 +25,10 @@ use std::sync::{Arc, OnceLock};
 /// The environment variable that turns the mode on, with the number of partitions.
 pub const FORCE_EXCHANGE_VARIABLE: &str = "PINTAIL_FORCE_EXCHANGE";
 
-/// What a forced exchange holds before its producer pauses: small, so that the corpus exercises backpressure.
-pub const FORCED_BYTE_CAP: usize = 64 << 10;
+/// What a forced exchange holds before its producer pauses: small, so that the corpus exercises backpressure, but
+/// not so small that pausing dominates: at 64 KiB a join of 100 million rows (pg_lateral.test) took 20 times as long
+/// as without exchanges, as the producer's workers paused and resumed every few morsels.
+pub const FORCED_BYTE_CAP: usize = 1 << 20;
 
 thread_local! {
     /// what a test sets in place of the environment variable

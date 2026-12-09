@@ -398,8 +398,23 @@ impl Shared {
             // values compare more loosely than their text sorts (`-10.0` is `-10`): each expected row is paired with
             // an equal row of the result, whatever their order
             let width = expected_column_count;
-            let mut unused: Vec<&[String]> = values.chunks(width).collect();
+            // rows equal as text pair off at once; only the rest are searched with the looser comparison
+            let mut unpaired: HashMap<&[String], usize> = HashMap::new();
+            for row in values.chunks(width) {
+                *unpaired.entry(row).or_default() += 1;
+            }
+            let mut wanted_rest = Vec::new();
             for (row, wanted) in comparison.chunks(width).enumerate() {
+                match unpaired.get_mut(wanted) {
+                    Some(count) if *count > 0 => *count -= 1,
+                    _ => wanted_rest.push((row, wanted)),
+                }
+            }
+            let mut unused: Vec<&[String]> = unpaired
+                .into_iter()
+                .flat_map(|(row, count)| std::iter::repeat_n(row, count))
+                .collect();
+            for (row, wanted) in wanted_rest {
                 let equal = |actual: &&[String]| {
                     actual.iter().zip(wanted).enumerate().all(|(column, (actual, wanted))| {
                         values_equal(actual, wanted, output.types[column], |s| self.replace_keywords(s))
