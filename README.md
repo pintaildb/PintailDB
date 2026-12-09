@@ -195,7 +195,7 @@ clients of the same engine, and they all run it in their own process.
                                  │
            storage: one database file, buffer pool, write-ahead log, temporary files
                                  │
-    extensions: built in (httpfs, Azure, AWS, Excel, Avro, INET, encodings, TPC-H, TPC-DS),
+    extensions: built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS),
                 or loaded at run time from a .pintail_extension file through the extension ABI
 ```
 

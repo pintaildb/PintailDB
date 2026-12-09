@@ -12,7 +12,8 @@
 
 ## Files and remote storage
 
-- Read and write Parquet, CSV and JSON; read Excel and Avro.
+- Read and write Parquet, CSV, JSON, Excel and Avro files.
+- Read [Apache Iceberg tables](../data/iceberg.md), with time travel.
 - Query files in place, with globs: `SELECT * FROM 'data/*.parquet'`.
 - Remote files over HTTP(S), Amazon S3 (and S3-compatible stores), Google Cloud Storage and Azure Blob Storage,
   with credentials kept as secrets.
@@ -38,6 +39,6 @@
 
 - TPC-H and TPC-DS data generators, queries and answers: `CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`
   (see [Benchmarks](../more/benchmarks.md)).
-- Built-in extensions for remote storage, Excel, Avro, network addresses (`INET`), text encodings and
+- Built-in extensions for remote storage, Excel, Avro, Iceberg, network addresses (`INET`), text encodings and
   full-text search, and an SDK to [write your own](../extensions/writing.md) (see
   [Built-in extensions](../extensions/built-in.md)).
