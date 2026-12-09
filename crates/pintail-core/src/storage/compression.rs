@@ -1002,6 +1002,8 @@ pub fn select_bitpacking_rows(
                             .get(width * 2..)
                             .ok_or_else(|| out_of_bounds("a bitpacking group"))?;
                         bytes(packed, 0, packed_size(group_rows, packed_width), "a bitpacking group")?;
+                        // on to the segment's end: the last run of a group is read with the bytes after it
+                        let packed = &segment[groups.entry(index)?.0 + width * 2..];
                         select_narrow(packed, packed_width, frame, local, local_delta, width, target);
                         continue;
                     }
@@ -1023,6 +1025,34 @@ pub fn select_bitpacking_rows(
         }
     }
     Ok(())
+}
+
+/// Puts the value of each of `rows` (`delta` added), all within a group and each past the one before, in `out`. Where most rows of
+/// those they span are there, eight in a row are often next to each other, and are copied together.
+#[inline]
+fn gather_rows<T: Copy>(values: &[T; METADATA_GROUP_SIZE], rows: &[u32], delta: u32, out: &mut [T]) {
+    debug_assert!(rows.is_sorted_by(|a, b| a.wrapping_add(delta) < b.wrapping_add(delta)));
+    let at = |row: u32| row.wrapping_add(delta) as usize % METADATA_GROUP_SIZE;
+    let out = &mut out[..rows.len()];
+    let span = match (rows.first(), rows.last()) {
+        (Some(&first), Some(&last)) => last.wrapping_sub(first) as usize + 1,
+        _ => return,
+    };
+    let mut done = 0;
+    if rows.len() * 8 >= span * 7 {
+        let (eights, _) = rows.as_chunks::<8>();
+        let (slots, _) = out.as_chunks_mut::<8>();
+        for (slots, rows) in slots.iter_mut().zip(eights) {
+            match values[at(rows[0])..].first_chunk::<8>() {
+                Some(values) if rows[7].wrapping_sub(rows[0]) == 7 => *slots = *values,
+                _ => *slots = rows.map(|row| values[at(row)]),
+            }
+        }
+        done = eights.len() * 8;
+    }
+    for (slot, &row) in out[done..].iter_mut().zip(&rows[done..]) {
+        *slot = values[at(row)];
+    }
 }
 
 /// Rows that are at least one in this many of those from the first to the last are dense: see [`select_narrow`].
@@ -1069,10 +1099,7 @@ fn select_narrow(
                         let values: &[[u8; $size]; METADATA_GROUP_SIZE] = values[..METADATA_GROUP_SIZE]
                             .try_into()
                             .expect("the values of a group");
-                        let (slots, _) = out.as_chunks_mut::<$size>();
-                        for (slot, &row) in slots.iter_mut().zip(rows) {
-                            *slot = values[row.wrapping_add(delta) as usize % METADATA_GROUP_SIZE];
-                        }
+                        gather_rows(values, rows, delta, out.as_chunks_mut::<$size>().0);
                     }};
                 }
                 match width {
@@ -2772,6 +2799,11 @@ impl DictFsstSegment {
             }
             _ => {
                 self.unpack_indices(rows)?;
+                if let Ok(indices) = <&[u32; METADATA_GROUP_SIZE]>::try_from(self.indices.as_slice()) {
+                    let mut kept = vec![0; keep.len()];
+                    gather_rows(indices, keep, 0, &mut kept);
+                    return Ok(kept);
+                }
                 return Ok(keep.iter().map(|&i| self.indices[i as usize]).collect());
             }
         };
@@ -2847,6 +2879,31 @@ impl DictFsstSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_gathered_together_are_those_one_by_one() {
+        let values: [u64; METADATA_GROUP_SIZE] = std::array::from_fn(|row| row as u64 * 3 + 1);
+        let base = 5 * METADATA_GROUP_SIZE as u32;
+        // every row, all but one of some, every other, the rows of an end, and few
+        let skips: [&dyn Fn(u32) -> bool; 6] = [
+            &|_| false,
+            &|row| row % 50 == 49,
+            &|row| row % 9 == 0,
+            &|row| row % 2 == 0,
+            &|row| row < 2037,
+            &|row| row % 100 != 3,
+        ];
+        for skip in skips {
+            let rows: Vec<u32> = (0..METADATA_GROUP_SIZE as u32)
+                .filter(|&row| !skip(row))
+                .map(|row| base + row)
+                .collect();
+            let mut out = vec![0; rows.len()];
+            gather_rows(&values, &rows, base.wrapping_neg(), &mut out);
+            let expected: Vec<u64> = rows.iter().map(|&row| values[(row - base) as usize]).collect();
+            assert_eq!(out, expected);
+        }
+    }
 
     #[test]
     fn groups_unpack_as_bits_read_one_by_one() {

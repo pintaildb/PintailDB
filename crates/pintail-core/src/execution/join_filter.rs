@@ -630,27 +630,70 @@ impl Keys {
 }
 
 /// Adds the rows of the bits of `mask`, from row `first` on, to `kept`.
-#[inline]
-fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
+#[inline(always)]
+pub(super) fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
     match mask.count_ones() {
         0 => {}
-        // most of the rows: each is written, and counted if it passed
-        17.. => {
-            let mut rows = [0u32; 64];
-            let mut passed = 0;
-            for i in 0..64 {
-                rows[passed % 64] = first + i;
-                passed += ((mask >> i) & 1) as usize;
-            }
-            kept.extend_from_slice(&rows[..passed]);
-        }
-        _ => {
+        // few rows: each found in turn
+        1..=8 => {
             while mask != 0 {
                 kept.push(first + mask.trailing_zeros());
                 mask &= mask - 1;
             }
         }
+        _ => push_many_rows(mask, first, kept),
     }
+}
+
+/// [`push_rows`] of many bits, apart from it so that those of few stay small where they are used: eight rows at a
+/// time, those of a byte's bits written together before the count moves past them.
+#[inline(never)]
+fn push_many_rows(mask: u64, first: u32, kept: &mut Vec<u32>) {
+    if mask == u64::MAX {
+        kept.extend(first..first + 64);
+        return;
+    }
+    let mut rows = [0u32; 64];
+    let mut at = 0;
+    for (n, byte) in mask.to_le_bytes().into_iter().enumerate() {
+        let base = first + n as u32 * 8;
+        // at most 8 for each byte before this one
+        let slots = &mut rows[at..at + 8];
+        for (slot, &bit) in slots.iter_mut().zip(&SET_BITS[usize::from(byte)]) {
+            *slot = base + u32::from(bit);
+        }
+        at += byte.count_ones() as usize;
+    }
+    kept.extend_from_slice(&rows[..at]);
+}
+
+/// The positions of the bits set in each byte, lowest first; those past them are not used.
+static SET_BITS: [[u8; 8]; 256] = {
+    let mut table = [[0; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let (mut bit, mut at) = (0, 0);
+        while bit < 8 {
+            if byte >> bit & 1 == 1 {
+                table[byte][at] = bit as u8;
+                at += 1;
+            }
+            bit += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// A bit for each of 64 rows, set where `pass` is.
+#[inline]
+pub(super) fn mask_of(pass: &[bool; 64]) -> u64 {
+    let (eights, _) = pass.as_chunks::<8>();
+    eights.iter().enumerate().fold(0, |mask, (n, eight)| {
+        // each byte 0 or 1: the product has the byte `i`'s at bit `56 + i`
+        let bytes = u64::from_le_bytes(eight.map(u8::from));
+        mask | ((bytes.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (n * 8))
+    })
 }
 
 /// Calls `f` with each value of an integer vector of a supported type that is not NULL, and gives whether one is.
@@ -1681,6 +1724,32 @@ mod tests {
             let passed = kept.binary_search(&(row as u32)).is_ok();
             assert!(passed || !keys.contains(value));
             assert!(!exact || passed == keys.contains(value));
+        }
+    }
+
+    #[test]
+    fn rows_of_a_mask_are_those_of_its_bits() {
+        let mut state = 1u64;
+        let mut masks = vec![0, 1, 1 << 63, u64::MAX, u64::MAX - 1, u64::MAX >> 1];
+        for _ in 0..1000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let other = state.rotate_left(29);
+            masks.extend([
+                state,
+                state & other,
+                state | other,
+                state & other & state.rotate_left(11),
+            ]);
+        }
+        for mask in masks {
+            let pass: [bool; 64] = std::array::from_fn(|bit| mask >> bit & 1 == 1);
+            assert_eq!(mask_of(&pass), mask);
+            let mut rows = vec![7];
+            push_rows(mask, 128, &mut rows);
+            let expected: Vec<u32> = (0..64).filter(|&bit| pass[bit as usize]).map(|bit| 128 + bit).collect();
+            assert_eq!((rows[0], &rows[1..]), (7, expected.as_slice()));
         }
     }
 
