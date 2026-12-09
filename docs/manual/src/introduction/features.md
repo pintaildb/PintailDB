@@ -36,5 +36,8 @@
 
 ## Built in
 
-- TPC-H and TPC-DS data generators, queries and answers: `CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`.
-- Extensions for remote storage, Excel, Avro, network addresses (`INET`) and text encodings.
+- TPC-H and TPC-DS data generators, queries and answers: `CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`
+  (see [Benchmarks](../more/benchmarks.md)).
+- Built-in extensions for remote storage, Excel, Avro, network addresses (`INET`), text encodings and
+  full-text search, and an SDK to [write your own](../extensions/writing.md) (see
+  [Built-in extensions](../extensions/built-in.md)).

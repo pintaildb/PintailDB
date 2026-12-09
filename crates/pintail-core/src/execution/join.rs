@@ -49,13 +49,13 @@ use pintail_common::memory_tag::MemoryTag;
 use pintail_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorType};
+use pintail_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use pintail_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintail_parser::ast::ComparisonOp;
 use pintail_parser::ast::JoinType;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// A chunk without rows, for when an operator has nothing to output this time.
 fn empty_chunk() -> DataChunk {
@@ -1146,8 +1146,6 @@ struct FinishedBuild {
     /// of at most [`FEW_KEYS`] keys, all [`JoinKey::Word`]s (integers or short strings), those words in order, which a
     /// probe key is compared with rather than hashed
     few: Option<Vec<u64>>,
-    /// of each VARCHAR column of `data`, the hashes of its rows, which the rows it gives share
-    hashes: Vec<Option<Arc<DictionaryHashes>>>,
 }
 
 /// The groups of a build side's [`JoinKey::Word`] keys by their value, from the least on (as C++'s perfect hash
@@ -1289,12 +1287,16 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
-    /// Rows `rows` of the build side, its VARCHAR columns as dictionaries that share the hashes of their rows.
+    /// Rows `rows` of the build side. Its VARCHAR columns are gathered into vectors of their own
+    /// (`TupleDataCollection::Gather`), so that what reads the strings above, such as a grouping that hashes,
+    /// matches and copies them, reads them in order rather than all over the build side; the other columns stay
+    /// dictionaries of the build columns, which cost less where they are read as they are.
     fn build_rows(&self, rows: Vec<u32>) -> DataChunk {
         let mut chunk = PhysicalJoin::rows_of(&self.data, rows);
-        for (column, hashes) in chunk.columns_mut().iter_mut().zip(&self.hashes) {
-            if let Some(hashes) = hashes {
-                column.set_dictionary_hashes(hashes.clone());
+        let count = chunk.len();
+        for column in chunk.columns_mut() {
+            if column.physical_type() == PhysicalType::Varchar {
+                column.flatten(count);
             }
         }
         chunk
@@ -1967,17 +1969,8 @@ impl PhysicalJoin {
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
         let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
-        let hashes = data
-            .columns()
-            .iter()
-            .map(|column| {
-                (column.physical_type() == PhysicalType::Varchar && column.vector_type() == VectorType::Flat)
-                    .then(|| DictionaryHashes::new(count))
-            })
-            .collect();
         FinishedBuild {
             data,
-            hashes,
             count,
             partitions,
             cached: keys <= CACHED_KEYS,

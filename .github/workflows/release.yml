@@ -1,10 +1,15 @@
 name: Release
 
-# A tag like v1.0.0 builds the shell (with the notebook's web app in it) and the C library for Linux and macOS and attaches them to a
-# GitHub release of that tag, with the release notes of its section of CHANGELOG.md.
+# Builds the shell `pintail` (with the notebook's web app in it) and the C library for Linux, macOS and Windows.
+# A tag like v1.0.0 attaches the archives to a GitHub release of that tag, with the release notes of its section of
+# CHANGELOG.md. Run by hand (workflow_dispatch), it only builds them and keeps them as artifacts of the run.
+#
+# The macOS and Windows binaries are not signed with a developer certificate: macOS binaries carry the linker's
+# ad-hoc signature, and the notes say how to open them past Gatekeeper and SmartScreen.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,21 +20,34 @@ env:
   PINTAIL_NOTEBOOK_REQUIRE_WEB: "1"
   # The C++ baseline commit whose C API header the C library implements (as in ci.yml).
   CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
+  # make_header.py reads and writes UTF-8 on Windows too
+  PYTHONUTF8: "1"
 
 permissions:
   contents: write
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
+    name: build ${{ matrix.target }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # 22.04: binaries built on a glibc run on that one and later, so the oldest supported runner reaches the most systems
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            lib: libpintail_capi.so
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-            lib: libpintail_capi.dylib
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +62,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build FacetViz next to the checkout
         run: |
           git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
@@ -57,28 +78,52 @@ jobs:
           npm ci --ignore-scripts
           npm run build
       - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p pintail-cli -p pintail-capi
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p pintail-cli -p pintail-capi
       - name: Package
         run: |
+          out="target/${{ matrix.target }}/release"
           name="pintail-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$name/bin" "$name/lib" "$name/include"
-          cp target/release/pintail "$name/bin/"
-          cp "target/release/${{ matrix.lib }}" target/release/libpintail_capi.a "$name/lib/"
-          python3 third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
+          case "${{ matrix.target }}" in
+            *windows*)
+              cp "$out/pintail.exe" "$out/pintail_capi.dll" "$name/bin/"
+              # pintail_capi.dll.lib links against the DLL, pintail_capi.lib is the static library
+              cp "$out/pintail_capi.dll.lib" "$out/pintail_capi.lib" "$name/lib/" ;;
+            *apple*)
+              cp "$out/pintail" "$name/bin/"
+              cp "$out/libpintail_capi.dylib" "$out/libpintail_capi.a" "$name/lib/" ;;
+            *)
+              cp "$out/pintail" "$name/bin/"
+              cp "$out/libpintail_capi.so" "$out/libpintail_capi.a" "$name/lib/" ;;
+          esac
+          python third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
           cp README.md CHANGELOG.md LICENSE "$name/"
-          mkdir -p "$name/third_party/cpp-baseline" && cp third_party/cpp-baseline/LICENSE "$name/third_party/cpp-baseline/"
           mkdir -p "$name/licenses"
           cp crates/pintail-tpch/LICENSE "$name/licenses/TPC-H-EULA"
           cp crates/pintail-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
-          tar czf "$name.tar.gz" "$name"
-          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          case "${{ matrix.target }}" in
+            *windows*) archive="$name.zip"; 7z a -tzip -bso0 "$archive" "$name" ;;
+            *)         archive="$name.tar.gz"; tar czf "$archive" "$name" ;;
+          esac
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - name: Smoke test the packaged shell
+        run: |
+          shell="pintail-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintail"
+          result=$(echo "SELECT 40 + 2 AS answer;" | "$shell" -csv)
+          echo "$result"
+          echo "$result" | tr -d '\r' | grep -qx 42
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
           path: ${{ env.ARCHIVE }}
 
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -92,7 +137,18 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v heading="## ${version}" '$0 == heading {on = 1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section ## ${version}"; exit 1; }
+          cat >> notes.md <<'NOTES'
+
+          ### Installing the binaries
+
+          Unpack the archive for your system and put `bin/` on your `PATH`. The macOS and Windows binaries are not
+          signed with a developer certificate yet, so the system warns the first time:
+
+          - **macOS**: remove the quarantine flag the browser set before you run it:
+            `xattr -dr com.apple.quarantine pintail-*-apple-darwin`
+          - **Windows**: if SmartScreen stops `pintail.exe`, choose *More info*, then *Run anyway*.
+          NOTES
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

@@ -778,7 +778,7 @@ fn markdown_table(columns: &[Column], rows: &[Vec<Option<String>>]) -> String {
 
 /// The report's style: the same as the page's report (`web/src/report.ts`).
 const STYLE: &str = r#"
-:root { color-scheme: light; --ink: #1b1f1e; --mute: #5a625f; --line: #dde2df; --panel: #f7f8f7; --kw: #0f766e; --err: #b42318; }
+:root { color-scheme: light; --ink: #1c2024; --mute: #5f6670; --line: #e3e6ea; --panel: #f7f8fa; --kw: #2459c9; --err: #b42318; }
 * { box-sizing: border-box; }
 body { margin: 0; font: 15px/1.55 Inter, system-ui, -apple-system, 'Segoe UI', sans-serif; color: var(--ink); background: #fff; }
 header, main { max-width: 900px; margin: 0 auto; padding: 0 24px; }

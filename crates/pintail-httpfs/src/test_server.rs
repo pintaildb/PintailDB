@@ -77,6 +77,8 @@ pub type Upload = (String, BTreeMap<u64, Vec<u8>>);
 pub struct Behaviour {
     /// requests must be signed with these
     pub credentials: Mutex<Option<S3Credentials>>,
+    /// a request signed with another key gets 400 with this S3 error code (`ExpiredToken`, ...), not 403
+    pub stale_key_code: Mutex<Option<String>>,
     /// a listing has at most this many keys a page; 0 for all
     pub list_page_size: AtomicUsize,
     /// the listings asked for
@@ -373,6 +375,9 @@ impl TestServer {
         let signature = parts.next()?.strip_prefix("Signature=")?;
         let scope: Vec<&str> = credential.split('/').collect();
         if scope.len() != 5 || scope[0] != credentials.key_id {
+            if let Some(code) = self.behaviour.stale_key_code.lock().unwrap().as_deref() {
+                return Some(Self::s3_error("400 Bad Request", code, "", ""));
+            }
             return Some(Self::s3_error("403 Forbidden", "InvalidAccessKeyId", "", ""));
         }
         if scope[2] != credentials.region {

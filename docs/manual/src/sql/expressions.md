@@ -2,7 +2,7 @@
 
 This page describes the expressions you can write in a query: operators, `CASE`, casts, pattern matching,
 subqueries and lambdas. The last section explains how NULL behaves in each of them. Functions are described
-in the [function reference](../functions/README.md).
+in the [function reference](../functions/index.html).
 
 The examples use this table:
 

@@ -1,16 +1,26 @@
 # The PintailDB manual
 
 The user manual, published at https://pintaildb.github.io/pintaildb/ by `.github/workflows/docs.yml` on every
-push to `main` that changes it. It is an [mdBook](https://rust-lang.github.io/mdBook/) (0.5): the pages are in
-`src/`, their order and titles in `src/SUMMARY.md`. What it covers, and what is still to come, is in
-[`docs/DOCUMENTATION_PLAN.md`](../DOCUMENTATION_PLAN.md).
+push to `main` that changes it. The pages are Markdown in `src/`, their order and titles in `src/SUMMARY.md`
+(the sidebar, and the previous and next links). The site around them, with its home page, layout and search,
+is a SvelteKit app in [`docs/site`](../site); to add a page, write it here and add a line to `SUMMARY.md`.
+What the manual covers, and what is still to come, is in [`docs/DOCUMENTATION_PLAN.md`](../DOCUMENTATION_PLAN.md).
 
 ## Build and preview
 
+You need Node 20 or later.
+
 ```bash
-cargo install mdbook --version 0.5.2 --locked
-mdbook serve docs/manual --open
+cd docs/site
+npm ci
+npm run dev                          # http://localhost:5173, reloads as you edit; no search
+npm run build && npm run preview     # the site as published, with search
 ```
+
+The build fails on a link to a page or a heading that doesn't exist. Link to other pages by their file
+(`../data/csv.md#options`); the site turns that into the page's address. Code blocks are highlighted for
+`sql`, `bash`, `rust`, `toml`, `python`, `c` and `json`; a ` ```text ` block is shown as the output of the
+block above it.
 
 ## Examples are tested
 
@@ -53,8 +63,11 @@ python3 tools/function_docs.py pages --pintail target/release/pintail  # the pag
 
 ## The settings page
 
-`src/config/settings.md` is generated from `pintaildb_settings()` too. After adding or changing a setting,
-run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
+`src/config/settings.md` is generated from `pintaildb_settings()` too. The descriptions of the core settings
+are in `tools/setting_descriptions.json`, which `tools/generate_settings.py` writes into
+`crates/pintail-main/src/settings_table.rs`; those of the Parquet and Azure settings are in
+`crates/pintail-main/src/settings.rs` and `crates/pintail-azure/src/lib.rs`. After adding or changing a
+setting, run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
 depend on the machine (shown as a note instead of a value), are kept in that script.
 
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it

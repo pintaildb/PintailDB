@@ -254,6 +254,5 @@ The SQL test suite runs with [`tools/sqllogictest`](tools/sqllogictest/); its RE
 
 ## License
 
-MIT ([`LICENSE`](LICENSE)); third-party notices are in
-[`third_party/cpp-baseline/LICENSE`](third_party/cpp-baseline/LICENSE). The TPC-H and TPC-DS generators come
-under the TPC's licenses.
+MIT ([`LICENSE`](LICENSE)), which also carries the copyright notice of the code it is ported from. The
+TPC-H and TPC-DS generators come under the TPC's licenses.

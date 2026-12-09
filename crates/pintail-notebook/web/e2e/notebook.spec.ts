@@ -235,30 +235,22 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   await expect(page.getByRole('menuitemradio', { name: 'System' })).toHaveAttribute('aria-checked', 'true');
   await page.getByRole('menuitemradio', { name: 'Light' }).click();
   await expect(html).toHaveCSS('color-scheme', 'light');
+  // a result has a background of its own, in both
+  await expect(first.locator('.result')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
   await page.getByRole('button', { name: 'Theme: Light' }).click();
   await page.getByRole('menuitemradio', { name: 'Dark' }).click();
   await expect(html).toHaveCSS('color-scheme', 'dark');
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(26, 29, 35)');
+  await expect(first.locator('.result')).toHaveCSS('background-color', 'rgb(13, 13, 13)');
   // the choice stays over a reload
   await page.reload();
   await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();
 
-  // the colour set, beside the side: Pintail at first, then Paper and Slate, each kept over a reload
+  // one set of colours: the menu offers the side only, and the SQL sits in a box of its own
   await page.getByRole('button', { name: 'Theme: Dark' }).click();
-  await expect(page.getByRole('menuitemradio', { name: 'Pintail' })).toHaveAttribute('aria-checked', 'true');
-  await page.getByRole('menuitemradio', { name: 'Paper' }).click();
-  await expect(html).toHaveAttribute('data-palette', 'paper');
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(30, 29, 26)');
-  await page.reload();
-  await expect(html).toHaveAttribute('data-palette', 'paper');
-  await expect(html).toHaveCSS('color-scheme', 'dark');
-  await page.getByRole('button', { name: 'Theme: Dark' }).click();
-  await page.getByRole('menuitemradio', { name: 'Slate' }).click();
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(18, 26, 43)');
-  await page.getByRole('button', { name: 'Theme: Dark' }).click();
-  await page.getByRole('menuitemradio', { name: 'Pintail' }).click();
-  await expect(html).not.toHaveAttribute('data-palette', /./);
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
+  await expect(page.getByRole('menuitemradio')).toHaveCount(3);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.query').first()).toHaveCSS('background-color', 'rgb(20, 23, 28)');
 });
 
 test('a Markdown cell is edited and shown, and its HTML never runs', async ({ page }) => {
@@ -1620,4 +1612,20 @@ test('a notebook that saves its results opens with them shown, until a cell runs
   const plain = JSON.parse(readFileSync(path, 'utf8'));
   expect(plain.results).toBeUndefined();
   expect(plain.cells[0].output).toBeUndefined();
+});
+
+test('text picked with Shift and an arrow shows, and the cursor line has no band over it', async ({ page }) => {
+  await open(page);
+  const editor = cell(page, 0).locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('SELECT 42 AS answer');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  const picked = cell(page, 0).locator('.cm-selectionBackground').first();
+  await expect(picked).toBeVisible();
+  await expect(picked).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(cell(page, 0).locator('.cm-activeLine')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });

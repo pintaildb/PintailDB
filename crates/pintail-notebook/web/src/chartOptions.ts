@@ -3,13 +3,12 @@
 
 import type { Table } from 'apache-arrow';
 import { FacetViz, type ChartOptions, type ThemeInput } from 'facetviz/core';
-import type { Palette } from './theme.svelte';
 import 'facetviz/series/line';
 import 'facetviz/series/column';
 import 'facetviz/series/area';
 import 'facetviz/series/scatter';
 import 'facetviz/series/pie';
-import { seriesColours, columnsOf, plot, stackable, suggest, type ChartSpec, type Plotted, type Stack } from './chart';
+import { PALETTE, columnsOf, plot, stackable, suggest, type ChartSpec, type Plotted, type Stack } from './chart';
 
 const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 });
 
@@ -21,25 +20,13 @@ export function stackWhy(plotted: Plotted | { error: string }): string {
   return '';
 }
 
-// The chart's own colours, the page's (app.css) in hex, for each colour set and side: the chart sits on the cell like
-// the rest of it.
-type Ink = { bg: string; ink: string; mute: string; axis: string; grid: string; hidden: string; tip: string; tipLine: string };
-const INKS: Record<Palette, [Ink, Ink]> = {
-  pintail: [
-    { bg: '#ffffff', ink: '#1b1f1e', mute: '#5a625f', axis: '#c9d0cc', grid: '#e8ece9', hidden: '#b5bcb8', tip: '#ffffff', tipLine: '#dde2df' },
-    { bg: '#181d1c', ink: '#e6ebe8', mute: '#99a49f', axis: '#3a4442', grid: '#262e2c', hidden: '#5b6662', tip: '#1e2422', tipLine: '#2b3331' },
-  ],
-  paper: [
-    { bg: '#fbfaf6', ink: '#24211c', mute: '#665f53', axis: '#d6cfc1', grid: '#ebe6dc', hidden: '#bdb6a8', tip: '#fbfaf6', tipLine: '#e3ddd1' },
-    { bg: '#1e1d1a', ink: '#ece7dd', mute: '#a39d90', axis: '#3d3a35', grid: '#2b2925', hidden: '#625d54', tip: '#252320', tipLine: '#2f2d29' },
-  ],
-  slate: [
-    { bg: '#ffffff', ink: '#0f172a', mute: '#556072', axis: '#c8d0dc', grid: '#e7ebf1', hidden: '#b2bac7', tip: '#ffffff', tipLine: '#dbe1ea' },
-    { bg: '#121a2b', ink: '#e5e9f2', mute: '#94a0b8', axis: '#33405c', grid: '#1f2940', hidden: '#56627c', tip: '#18223a', tipLine: '#243049' },
-  ],
+// The chart's own colours, the page's (app.css) in hex: the chart sits on the result like the rest of it.
+const INK = {
+  light: { bg: '#ffffff', ink: '#1c2024', mute: '#5f6670', axis: '#cdd2d9', grid: '#eceef1', hidden: '#b3b9c1', tip: '#ffffff', tipLine: '#e3e6ea' },
+  dark: { bg: '#0d0d0d', ink: '#e6e8eb', mute: '#9aa1ab', axis: '#3a3f48', grid: '#262a31', hidden: '#5c636d', tip: '#1e2128', tipLine: '#2a2e36' },
 };
-function chartTheme(palette: Palette, dark: boolean): ThemeInput {
-  const c = INKS[palette][dark ? 1 : 0];
+function chartTheme(dark: boolean): ThemeInput {
+  const c = dark ? INK.dark : INK.light;
   return {
     base: dark ? 'dark' : 'light',
     backgroundColor: c.bg,
@@ -51,7 +38,7 @@ function chartTheme(palette: Palette, dark: boolean): ThemeInput {
 }
 
 /** The options to draw `spec` (or the chart suggested) of `table` with; null when there is nothing to draw. */
-export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean, height = 360, palette: Palette = 'pintail'): ChartOptions | null {
+export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean, height = 360): ChartOptions | null {
   const columns = columnsOf(table);
   const current = suggest(table, columns, spec);
   if (!current) return null;
@@ -64,9 +51,9 @@ export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean
   const yTitle = p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '';
   return {
     chart: { type: p.type, height, animation: false },
-    theme: chartTheme(palette, dark),
+    theme: chartTheme(dark),
     // one set of series colours for both sides, so a series keeps its colour between light and dark
-    colors: seriesColours(palette),
+    colors: PALETTE,
     xAxis:
       p.axis === 'text'
         ? { type: 'category', categories: p.categories, title: { text: x } }

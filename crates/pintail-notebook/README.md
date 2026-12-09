@@ -165,10 +165,10 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/report.ts` | `reportHtml` and `reportMarkdown`: the notebook as one offline HTML file or Markdown, from what the cells show. |
 | `web/src/markdown.ts` | `renderMarkdown`: Markdown to HTML with raw HTML and script links refused. |
 | `web/src/copy.ts` | `tsv` and `markdownTable`: a result's values as text to paste. |
-| `web/src/theme.svelte.ts` | `theme`, `chooseTheme` and `choosePalette`: light, dark or the system's, and the colour set (Pintail, Paper, Slate). |
+| `web/src/theme.svelte.ts` | `theme` and `chooseTheme`: light, dark or the system's. |
 | `web/src/turns.ts` | `inTurn` and `busy`: runs, plans and downloads go to the connection one at a time, in order. |
 | `web/src/untitled.ts` | `loadUntitled` and `keepUntitled`: the cells of the Untitled notebook, kept by the server or the browser. |
-| `web/src/app.css` | The page's styles, and the colours as `light-dark()` pairs: Pintail on `:root`, Paper and Slate under `data-palette` (the chart's own are in `chartOptions.ts`). |
+| `web/src/app.css` | The page's styles, and its colours as `light-dark()` pairs (the chart's own are in `chartOptions.ts`). |
 
 ### Web build and browser tests (`web/`)
 

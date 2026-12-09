@@ -1,6 +1,6 @@
 # Plan: user documentation for PintailDB
 
-Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, and phase 5, the function reference generated from `pintaildb_functions()` (412 of 569 functions described), done the same day. Phase 6: every function in the reference described (554, with new JSON and PostgreSQL compatibility pages), 2026-12-09. Phase 7: the SQL reference, 17 pages (the dialect, data types, expressions, queries, joins, window functions, PIVOT, DML, DDL, databases and transactions, other statements), every example tested, 2026-12-09. Phase 8: data import and export (CSV, JSON, Parquet, Excel and Avro, remote files and secrets, COPY), configuration (a generated settings page, PRAGMA, resources) and storage (the file, compression, performance), 2026-12-09.
+Status: phases 1–3 done on 2026-12-09: the skeleton and Pages workflow, getting started (install, quick start, tutorial), and the interface pages (shell, notebook, Python, Rust, C API, server). `docs/PYTHON.md` and `docs/NOTEBOOK.md` now point into the manual. Phase 4, `tools/doccheck.py` in CI, and phase 5, the function reference generated from `pintaildb_functions()` (412 of 569 functions described), done the same day. Phase 6: every function in the reference described (554, with new JSON and PostgreSQL compatibility pages), 2026-12-09. Phase 7: the SQL reference, 17 pages (the dialect, data types, expressions, queries, joins, window functions, PIVOT, DML, DDL, databases and transactions, other statements), every example tested, 2026-12-09. Phase 8: data import and export (CSV, JSON, Parquet, Excel and Avro, remote files and secrets, COPY), configuration (a generated settings page, PRAGMA, resources) and storage (the file, compression, performance), 2026-12-09. Phase 9: built-in extensions (with full-text search, INET and text encodings), writing an extension with the SDK, and benchmarks (TPC-H and TPC-DS, timing queries), 2026-12-09; every entry of the manual is now written. Function and setting descriptions and the function examples rewritten in PintailDB's own words (they had been imported from the baseline), 2026-12-09. Phase 452: the site rebuilt with SvelteKit (`docs/site`): a home page, a three-column layout with an outline of the page, light and dark themes, copy buttons, Pagefind search, and redirects from the mdBook addresses, 2026-12-09.
 
 ## Goal
 
@@ -24,10 +24,10 @@ There is no SQL reference and no function reference. `pintaildb_functions()` has
 
 ## Decisions
 
-1. **Tool: mdBook** (already installed with `mdbook-mermaid`). Rust-native, one binary in CI, built-in
-   search, no Node toolchain. The pages are plain Markdown in their own folder, so a later move to a
-   bigger site generator (Starlight, Docusaurus) only means copying them and swapping the config.
-2. **Location: `docs/manual/`** in the main repository (`book.toml`, `src/SUMMARY.md`, `src/**.md`).
+1. **Tool: SvelteKit** (since phase 452; mdBook before). `docs/site` renders the Markdown pages of
+   `docs/manual/src` into a static site with its own home page, layout and Pagefind search. The pages stayed
+   plain Markdown, so the move needed no change to them, and `doccheck` reads them as before.
+2. **Location: `docs/manual/`** in the main repository (`src/SUMMARY.md`, `src/**.md`); the site in `docs/site/`.
    Docs change in the same PR as the feature they describe.
 3. **Generated reference, written guides.** The function and settings reference are generated from the
    engine itself, so they cannot drift. Guides and the SQL statement pages are written by hand.
@@ -113,7 +113,7 @@ could be compiled as tests).
 
 - `.github/workflows/docs.yml`: on push to `main` that touches `docs/manual/**` (or the generated
   inputs), build `pintail`, run `doccheck`, regenerate the reference and fail if it differs,
-  `mdbook build`, then deploy with `actions/upload-pages-artifact` + `actions/deploy-pages`.
+  build `docs/site` (`npm run build`), then deploy with `actions/upload-pages-artifact` + `actions/deploy-pages`.
 - On PRs: build and check only, no deploy.
 - Repository settings: Pages source "GitHub Actions" (a one-time click by the owner).
 - Versioned docs: later. Until 2.0, the site documents `main`; each release tag adds a note at the
@@ -132,7 +132,7 @@ could be compiled as tests).
 | 7 | SQL reference: data types and statements | large, can be split |
 | 8 | Data import/export, configuration (generated settings), storage and performance | medium |
 | 9 | Extensions and writing an extension, benchmarks | medium |
-| 10 | Custom domain, home page, search tuning | small, later |
+| 10 | Custom domain, home page, search tuning | home page and search done in phase 452 (the SvelteKit site); the domain later |
 
 Phases 1–4 give a useful public site quickly; 5–9 can run in parallel sessions once the skeleton is on
 `main` (they touch separate folders). Each phase gets its own branch.
