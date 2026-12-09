@@ -2,7 +2,7 @@
 
 `pintail-httpfs` holds the remote file systems of PintailDB and the HTTP client they share. `HttpFileSystem` reads
 `http://` and `https://` files, and `S3FileSystem` reads and writes `s3://`, `s3a://`, `s3n://`, `gcs://`, `gs://`
-and `r2://` objects, so any reader takes a URL (`SELECT * FROM 'https://.../t.parquet'`, `read_csv('s3://...')`,
+and `r2://` objects (and those of the schemes `s3_url_scheme_aliases` names, as plain S3), so any reader takes a URL (`SELECT * FROM 'https://.../t.parquet'`, `read_csv('s3://...')`,
 globs over buckets), `COPY ... TO 's3://...'` uploads, and `ATTACH 's3://...'` opens a database file read-only. It
 also defines the `http_*`, `s3_*` and related settings and resolves credentials from `s3`, `r2`, `gcs` and `aws`
 secrets. `pintail-main` registers both file systems in every new database, and `pintail-azure` and `pintail-aws`

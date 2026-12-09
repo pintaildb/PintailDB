@@ -475,7 +475,7 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
             .register(Arc::new(pintail_httpfs::HttpFileSystem))
             .expect("a new file system has no HTTP file system yet");
         file_system
-            .register(Arc::new(pintail_httpfs::S3FileSystem))
+            .register(Arc::new(pintail_httpfs::S3FileSystem::default()))
             .expect("a new file system has no S3 file system yet");
     }
     #[cfg(feature = "azure")]
@@ -2670,11 +2670,12 @@ impl ClientContext {
                 "FLOAT" => LogicalType::FLOAT,
                 "BOOLEAN" => LogicalType::BOOLEAN,
                 "MAP(VARCHAR, VARCHAR)" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
+                "VARCHAR[]" => LogicalType::list(LogicalType::VARCHAR),
                 _ => LogicalType::VARCHAR,
             };
             let default_value = match default {
-                // a map starts empty (`extra_http_headers`)
-                None if setting.ty.starts_with("MAP") => {
+                // a map or a list starts empty (`extra_http_headers`, `s3_url_scheme_aliases`)
+                None if setting.ty.starts_with("MAP") || setting.ty.ends_with("[]") => {
                     Value::new(ty.clone(), pintail_common::value::ValueData::List(Vec::new()))?
                 }
                 None => Value::null(ty.clone()),
@@ -2685,16 +2686,16 @@ impl ClientContext {
                     _ => Value::varchar(text),
                 },
             };
-            let on_set: Option<fn(&Value) -> Result<Value>> = match setting.name {
+            let on_set: Option<fn(pintail_parser::ast::SetScope, &Value) -> Result<Value>> = match setting.name {
                 // `SetS3URLStyle`: a style C++ does not know is refused when it is set
-                "s3_url_style" => Some(|value| {
+                "s3_url_style" => Some(|_, value| {
                     if !value.is_null() {
                         pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
                     }
                     Ok(value.clone())
                 }),
                 // `SetCACertFile`: not NULL, and a path is made absolute
-                "ca_cert_file" => Some(|value| {
+                "ca_cert_file" => Some(|_, value| {
                     if value.is_null() {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -2711,7 +2712,7 @@ impl ClientContext {
                     Ok(Value::varchar(absolute.to_string_lossy()))
                 }),
                 // `SetExtraHTTPHeaders`: not NULL, nor any header's value
-                "extra_http_headers" => Some(|value| {
+                "extra_http_headers" => Some(|_, value| {
                     use pintail_common::value::ValueData;
                     if value.is_null() {
                         return Err(Error::new(
@@ -2737,6 +2738,17 @@ impl ClientContext {
                     }
                     Ok(value.clone())
                 }),
+                // the scheme aliases are the database's, and checked (the routing reads what is stored)
+                "s3_url_scheme_aliases" => Some(|scope, value| {
+                    use pintail_parser::ast::SetScope;
+                    if matches!(scope, SetScope::Session | SetScope::Local) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "s3_url_scheme_aliases can only be set globally",
+                        ));
+                    }
+                    pintail_httpfs::s3::auth::normalize_aliases(value)
+                }),
                 _ => None,
             };
             self.add_extension_option(settings::ExtensionOption {
@@ -2748,7 +2760,7 @@ impl ClientContext {
                 // (`SetScope::GLOBAL`)
                 default_scope: if matches!(
                     setting.name,
-                    "extra_http_headers" | "s3_enable_deprecated_url_parameters"
+                    "extra_http_headers" | "s3_enable_deprecated_url_parameters" | "s3_url_scheme_aliases"
                 ) {
                     pintail_parser::ast::SetScope::Global
                 } else {
@@ -2838,7 +2850,10 @@ impl ClientContext {
         if self.icu_loaded() {
             return Ok(());
         }
-        let option = |name: &str, description: &str, default: String, on_set: fn(&Value) -> Result<Value>| {
+        let option = |name: &str,
+                      description: &str,
+                      default: String,
+                      on_set: fn(pintail_parser::ast::SetScope, &Value) -> Result<Value>| {
             settings::ExtensionOption {
                 name: name.to_string(),
                 description: description.to_string(),
@@ -2849,7 +2864,7 @@ impl ClientContext {
             }
         };
         // `SetICUTimeZone` and `SetICUCalendar`: the name of a zone or calendar, as it is known
-        fn set_time_zone(value: &Value) -> Result<Value> {
+        fn set_time_zone(_: pintail_parser::ast::SetScope, value: &Value) -> Result<Value> {
             if value.is_null() {
                 return Err(Error::new(ErrorKind::InvalidInput, "TimeZone setting cannot be NULL"));
             }
@@ -2859,7 +2874,7 @@ impl ClientContext {
                     .clone(),
             ))
         }
-        fn set_calendar(value: &Value) -> Result<Value> {
+        fn set_calendar(_: pintail_parser::ast::SetScope, value: &Value) -> Result<Value> {
             if value.is_null() {
                 return Err(Error::new(ErrorKind::InvalidInput, "Calendar setting cannot be NULL"));
             }
@@ -4702,10 +4717,13 @@ impl ClientContext {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string),
         );
+        // what the file systems route by (`s3_url_scheme_aliases`), as the database's settings say now
+        let opener = Arc::new(self.file_opener());
+        pintail_common::file_system::FileSystem::apply_settings(&*self.db.file_system, &*opener);
         pintail_core::execution::file_system::set_file_system(Some(
             pintail_core::execution::file_system::StatementFiles {
                 file_system: self.db.file_system.clone(),
-                opener: Arc::new(self.file_opener()),
+                opener,
             },
         ));
         // secrets live in the secret manager of the database, not in a catalog
