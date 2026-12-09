@@ -227,6 +227,8 @@ pub struct Response {
     pub url: String,
     /// The reason phrase of the status line, as the server sent it (Azure's errors quote it)
     pub reason: String,
+    /// `RetryBudget::ThrottledRetries`: the tries before this answer that the server throttled (429 or 503)
+    pub throttled_retries: u32,
 }
 
 impl Response {
@@ -250,6 +252,11 @@ pub fn is_retryable_status(status: u16) -> bool {
         501 | 505 | 511 => false,
         status => (500..600).contains(&status),
     }
+}
+
+/// `S3RequestUtil::IsThrottledError`: the statuses of a server that asks for fewer requests.
+pub fn is_throttled_status(status: u16) -> bool {
+    matches!(status, 429 | 503)
 }
 
 /// `S3RequestUtil::IsRequestTimeout`, which `HTTPFSUtil::ShouldRetry` adds to core's statuses: S3 says a request
@@ -659,6 +666,7 @@ async fn request_with_retries(
     params: HttpParams,
 ) -> Result<Response, RequestError> {
     let mut tries = 0u64;
+    let mut throttled_retries = 0u32;
     let logger = params.logger.0.clone().filter(|logger| logger.should_log());
     loop {
         // `SendRequestOnce`: an attempt is timed and logged where requests are
@@ -691,7 +699,13 @@ async fn request_with_retries(
                 };
                 stats.count(status, read, body.len() as u64, tries);
             }
-            return result;
+            return result.map(|response| Response {
+                throttled_retries,
+                ..response
+            });
+        }
+        if matches!(&result, Ok(response) if is_throttled_status(response.status)) {
+            throttled_retries += 1;
         }
         // `HTTPUtil::Request`: wait `retry_wait_ms * retry_backoff ^ (tries - 1)` before the next try
         let wait = params.retry_wait_ms as f64 * params.retry_backoff.powi(i32::try_from(tries).unwrap_or(i32::MAX));
@@ -738,6 +752,7 @@ async fn follow_redirects(
                     body,
                     url,
                     reason,
+                    throttled_retries: 0,
                 });
             }
         }
@@ -796,6 +811,7 @@ mod tests {
             body: Bytes::from(body.to_string()),
             url: String::new(),
             reason: String::new(),
+            throttled_retries: 0,
         };
         let timeout = "<Error><Code>RequestTimeout</Code><Message>m</Message></Error>";
         assert!(is_s3_request_timeout(&response(400, timeout)));
