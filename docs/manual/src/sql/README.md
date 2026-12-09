@@ -500,7 +500,8 @@ SELECT region, item FROM 'sales.csv' LIMIT 2;
 ```
 
 The reader functions, such as `read_csv` and `read_parquet`, take options for when the defaults do not fit.
-The data import and export chapter of this manual describes them.
+The pages on [CSV](../data/csv.md), [JSON](../data/json.md), [Parquet](../data/parquet.md) and
+[Excel and Avro](../data/excel-avro.md) describe them.
 
 ## The SQL reference
 

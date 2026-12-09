@@ -337,7 +337,7 @@ SET SESSION threads = 2;
 Catalog Error: option threads cannot be set locally
 ```
 
-The settings are described in the configuration chapter.
+Every setting is listed in [Settings](../config/settings.md).
 
 ### Variables
 
@@ -401,7 +401,7 @@ SELECT name, type FROM pragma_table_info('products') WHERE pk;
 ```
 
 Other pragmas include `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA database_size` and
-`PRAGMA version`.
+`PRAGMA version`. [PRAGMA statements](../config/pragmas.md) lists them all.
 
 ## CALL
 
@@ -557,8 +557,8 @@ The types and their options are described in the chapter on remote files.
 ## COPY
 
 `COPY ... TO` writes a table or the result of a query to a file; `COPY ... FROM` reads a file into an existing
-table. The format follows from the file's extension, or is given with `FORMAT`. The data import and export
-chapter covers the formats and their options.
+table. The format follows from the file's extension, or is given with `FORMAT`. [COPY, EXPORT and IMPORT
+DATABASE](../data/copy.md) covers it in full, and each format has its own page.
 
 ```sql
 COPY products TO 'products.csv' (HEADER);
