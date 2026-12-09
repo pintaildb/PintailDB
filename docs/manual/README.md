@@ -28,10 +28,10 @@ block above it.
 request (the `sqllogictest` job), so an engine change that alters an example's result fails there.
 
 ```bash
-cargo build --release -p pintail-cli
-python3 tools/doccheck.py --pintail target/release/pintail                # every page
-python3 tools/doccheck.py --pintail target/release/pintail --page shell   # pages whose path contains "shell"
-python3 tools/doccheck.py --pintail target/release/pintail --bless        # write the actual output into the pages
+cargo build --release -p pintaildb-cli
+python3 tools/doccheck.py --pintail target/release/pintaildb                # every page
+python3 tools/doccheck.py --pintail target/release/pintaildb --page shell   # pages whose path contains "shell"
+python3 tools/doccheck.py --pintail target/release/pintaildb --bless        # write the actual output into the pages
 ```
 
 When you write a page:
@@ -41,7 +41,7 @@ When you write a page:
 | ` ```sql ` | runs in the page's session: one shell for the whole page, so tables and `.mode` carry over |
 | ` ```text ` right after a block that ran | is compared with that block's output |
 | `<!-- doccheck: db shop.db -->` | makes the SQL blocks after it run on that database file, in the page's own empty folder |
-| ` ```bash,run ` | runs with bash, `pintail` on the PATH (for files the page reads, and shell commands) |
+| ` ```bash,run ` | runs with bash, `pintaildb` on the PATH (for files the page reads, and shell commands) |
 | ` ```sql,no-run ` | is shown, not run (a query on files the reader has and the page doesn't make) |
 | ` ```text,no-check ` | is shown, not compared (timings, anything that changes from run to run) |
 | `<!-- doccheck: skip -->` | turns the page off |
@@ -52,22 +52,22 @@ A block that runs with no ` ```text ` after it must still not print an error. Ot
 ## The function reference
 
 `src/functions/` is generated; don't edit it by hand. The descriptions and examples are in
-`crates/pintail-core/src/function/descriptions.json`, which `pintaildb_functions()` also shows. To add or
+`crates/pintaildb-core/src/function/descriptions.json`, which `pintaildb_functions()` also shows. To add or
 change one, edit that file (a function that is new goes at the end), then:
 
 ```bash
 python3 tools/function_docs.py rust                                    # the engine's table
-cargo build --release -p pintail-cli
-python3 tools/function_docs.py pages --pintail target/release/pintail  # the pages, with each example's result
+cargo build --release -p pintaildb-cli
+python3 tools/function_docs.py pages --pintail target/release/pintaildb  # the pages, with each example's result
 ```
 
 ## The settings page
 
 `src/config/settings.md` is generated from `pintaildb_settings()` too. The descriptions of the core settings
 are in `tools/setting_descriptions.json`, which `tools/generate_settings.py` writes into
-`crates/pintail-main/src/settings_table.rs`; those of the Parquet and Azure settings are in
-`crates/pintail-main/src/settings.rs` and `crates/pintail-azure/src/lib.rs`. After adding or changing a
-setting, run `python3 tools/settings_page.py --pintail target/release/pintail`. The groups, and the defaults that
+`crates/pintaildb-main/src/settings_table.rs`; those of the Parquet and Azure settings are in
+`crates/pintaildb-main/src/settings.rs` and `crates/pintaildb-azure/src/lib.rs`. After adding or changing a
+setting, run `python3 tools/settings_page.py --pintail target/release/pintaildb`. The groups, and the defaults that
 depend on the machine (shown as a note instead of a value), are kept in that script.
 
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it

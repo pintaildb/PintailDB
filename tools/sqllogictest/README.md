@@ -3,7 +3,7 @@
 PintailDB's SQL test runner. It runs `.test` files, which hold SQL statements and queries with their expected
 results and errors, against PintailDB and records which files pass. The files are read from a checkout at
 `../cpp-baseline` (set another path with `--baseline-root`). [`known_passing.txt`](known_passing.txt) is the CI
-regression gate: every file listed there must still pass. The runner uses only the public API of `pintail`, behind
+regression gate: every file listed there must still pass. The runner uses only the public API of `pintaildb`, behind
 an `Engine` trait of its own, so the same runner can drive a second engine or two engines at once.
 
 ## Running
@@ -55,7 +55,7 @@ hang or an abort becomes an `ERROR` for that file while the run goes on. Scratch
 killed are swept at the end.
 
 **The engine is a trait, and outputs are text.** `engine.rs` defines `Engine`, `Database` and `Connection`;
-`PintailEngine` wraps `pintail`. A query result comes back as `QueryOutput`: every cell cast to text (or NULL) and a
+`PintailEngine` wraps `pintaildb`. A query result comes back as `QueryOutput`: every cell cast to text (or NULL) and a
 coarse type per column (boolean, integer, float, double, decimal with its scale, other). `compare.rs` then works as
 the format asks: booleans as `1`/`0`, empty strings as `(empty)`, integers and decimals compared exactly, floats
 and doubles with a tolerance, expected values written as a regex matched as one. Large results (past

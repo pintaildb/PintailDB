@@ -62,8 +62,8 @@ To keep the data, generate it into a database file. Then each later session open
 are there:
 
 ```bash
-pintail tpch_sf1.db -c "CALL dbgen(sf = 1)"
-pintail tpch_sf1.db
+pintaildb tpch_sf1.db -c "CALL dbgen(sf = 1)"
+pintaildb tpch_sf1.db
 ```
 
 ### Run the queries
@@ -198,7 +198,7 @@ This loop times all 22 TPC-H queries five times each on one thread and prints th
 for q in $(seq 1 22); do
   for run in 1 2 3 4 5; do
     printf "Q%s run %s: " "$q" "$run"
-    pintail tpch_sf1.db -c "SET threads = 1" -c ".timer on" -c "PRAGMA tpch($q)" | grep 'Run Time'
+    pintaildb tpch_sf1.db -c "SET threads = 1" -c ".timer on" -c "PRAGMA tpch($q)" | grep 'Run Time'
   done
 done
 ```

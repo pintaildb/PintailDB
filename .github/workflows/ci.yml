@@ -53,28 +53,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: Swatinem/rust-cache@v2
       - name: Build the web app and check its types
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: |
           npm ci --ignore-scripts
           npm run check
           npm run build
-      - run: cargo build -p pintail-notebook
+      - run: cargo build -p pintaildb-notebook
       - name: Install Chromium
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: npx playwright install --with-deps chromium
       - name: End-to-end tests
-        working-directory: crates/pintail-notebook/web
+        working-directory: crates/pintaildb-notebook/web
         run: npm run e2e
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: notebook-e2e-report
           path: |
-            crates/pintail-notebook/web/playwright-report
-            crates/pintail-notebook/web/test-results
+            crates/pintaildb-notebook/web/playwright-report
+            crates/pintaildb-notebook/web/test-results
 
   miri:
-    # Checks the unsafe code in pintail-common (string_t, vector buffers) for undefined behavior.
+    # Checks the unsafe code in pintaildb-common (string_t, vector buffers) for undefined behavior.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +82,7 @@ jobs:
         with:
           components: miri
       # `+nightly`: rust-toolchain.toml pins the stable toolchain, which has no Miri
-      - run: cargo +nightly miri test -p pintail-common
+      - run: cargo +nightly miri test -p pintaildb-common
         env:
           PROPTEST_CASES: "8"
           MIRIFLAGS: -Zmiri-disable-isolation
@@ -122,11 +122,11 @@ jobs:
           df -h
           sudo dmesg | grep -i -E 'killed process|out of memory' | tail -20 || true
       - name: Parse and transform the corpus (parse rate >= 99.9%, every transformed SELECT round trips)
-        run: cargo run --release -q -p pintail-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
+        run: cargo run --release -q -p pintaildb-parser --example corpus -- cpp-baseline --min-parse 99.9 --min-transform 99.99 --min-reject 88
       - name: Run the user manual's examples (docs/manual; tools/doccheck.py)
         run: |
-          cargo build --release -p pintail-cli
-          python3 tools/doccheck.py --pintail target/release/pintail
+          cargo build --release -p pintaildb-cli
+          python3 tools/doccheck.py --pintail target/release/pintaildb
       - uses: actions/upload-artifact@v4
         with:
           name: sqllogictest-status

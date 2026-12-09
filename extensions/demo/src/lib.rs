@@ -1,4 +1,4 @@
-//! A demo extension of PintailDB, built on `pintail-extension` with no `unsafe` of its own. It shows each kind of
+//! A demo extension of PintailDB, built on `pintaildb-extension` with no `unsafe` of its own. It shows each kind of
 //! thing an extension can add, and the extension system's tests load it:
 //!
 //! - scalar functions: `demo_hello(name)` (whose bind reads the setting `demo_greeting`), `demo_add(a, b)`, and
@@ -12,15 +12,15 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use pintail_extension::types::{type_from_bytes, type_to_bytes};
-use pintail_extension::{
+use pintaildb_extension::types::{type_from_bytes, type_to_bytes};
+use pintaildb_extension::{
     Aggregate, AggregateFunction, Chunk, ChunkMut, Column, ColumnMut, Copy, CopyTo, CopyToBindInput, CopyToBound,
     CopyToSink, Error, ErrorKind, Extension, InputFile, Interval, ListEntry, LogicalType, OutputFile, PhysicalType,
     Replacement, Result, STANDARD_VECTOR_SIZE, Scalar, Setting, Table, TableBindInput, TableBinding, TableFunction,
     TableRun, TableScan, Value, current_setting,
 };
 
-pintail_extension::export_extension!(name: "demo", version: env!("CARGO_PKG_VERSION"), init: init);
+pintaildb_extension::export_extension!(name: "demo", version: env!("CARGO_PKG_VERSION"), init: init);
 
 /// Registers what the extension adds.
 pub fn init(ext: &mut Extension) -> Result<()> {
