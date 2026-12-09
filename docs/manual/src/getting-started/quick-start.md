@@ -28,7 +28,7 @@ pintail ducks.db
 
 You can also run one command and exit with `-c`, which is handy in scripts:
 
-```bash
+```bash,run
 pintail -c "SELECT 42 AS answer"
 ```
 
@@ -45,6 +45,7 @@ The rest of this page assumes you opened `pintail ducks.db`.
 
 ## Create a table and insert rows
 
+<!-- doccheck: db ducks.db -->
 ```sql
 CREATE TABLE ducks (id INTEGER, name VARCHAR, weight DOUBLE);
 INSERT INTO ducks VALUES (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35), (4, 'Eider', 2.2);
@@ -101,7 +102,7 @@ SELECT count(*) AS ducks, round(avg(weight), 2) AS avg_weight FROM ducks;
 
 The table is stored in `ducks.db`. Quit, open the file again, and it is still there:
 
-```bash
+```bash,run
 pintail ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
 ```
 
@@ -118,7 +119,7 @@ pintail ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
 
 Create a small CSV file in the directory where you started the shell:
 
-```bash
+```bash,run
 cat > sightings.csv <<'EOF'
 date,place,species,count
 2026-03-01,North Lake,Pintail,12

@@ -41,7 +41,7 @@ Invalid Input Error: Cannot execute statement of type "INSERT" on database "shop
 `-c` runs one command and exits. You can give `-c` more than once; the commands run in order. `-s` does the same as
 `-c`.
 
-```bash
+```bash,run
 pintail shop.db -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
                 -c "INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
 pintail shop.db -c "SELECT * FROM items"
@@ -60,7 +60,7 @@ pintail shop.db -c "SELECT * FROM items"
 
 A second argument after the database name is run as a command too:
 
-```bash
+```bash,run
 pintail shop.db "SELECT max(price) FROM items"
 ```
 
@@ -75,7 +75,7 @@ pintail shop.db "SELECT max(price) FROM items"
 
 `-f FILE` runs the SQL and dot commands in a file and exits:
 
-```bash
+```bash,run
 echo "SELECT name, price FROM items ORDER BY price;" > report.sql
 pintail shop.db -f report.sql
 ```
@@ -93,7 +93,7 @@ pintail shop.db -f report.sql
 
 When the input is not a terminal, the shell reads SQL from it, so you can pipe SQL in or redirect a file:
 
-```bash
+```bash,run
 echo "SELECT count(*) AS n FROM items;" | pintail shop.db
 pintail shop.db < report.sql
 ```
@@ -105,6 +105,14 @@ pintail shop.db < report.sql
 ├───────┤
 │     3 │
 └───────┘
+┌──────────┬──────────────┐
+│   name   │    price     │
+│ varchar  │ decimal(6,2) │
+├──────────┼──────────────┤
+│ pen      │         1.50 │
+│ notebook │         4.25 │
+│ bag      │        19.99 │
+└──────────┴──────────────┘
 ```
 
 ### Errors and the exit code
@@ -112,7 +120,7 @@ pintail shop.db < report.sql
 The exit code is 1 when a statement failed, and 0 otherwise. With `-f` (and `.read`) the shell stops at the first
 error. When it reads from a pipe it reports the error and goes on with the next statement, unless you give `-bail`:
 
-```bash
+```bash,run
 printf "SELECT 1 AS a;\nSELEC 2;\nSELECT 3 AS c;\n" > bad.sql
 pintail < bad.sql
 ```
@@ -243,11 +251,12 @@ version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.h
 
 ### Load a file into a table
 
-```bash
+```bash,run
 printf "city,population\nOslo,709000\nBergen,291000\n" > cities.csv
 pintail shop.db
 ```
 
+<!-- doccheck: db shop.db -->
 ```sql
 .import cities.csv cities
 .tables
@@ -310,7 +319,7 @@ result. `.mode` with no match lists the modes:
 
 Some examples:
 
-```bash
+```bash,run
 pintail -csv shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
@@ -320,7 +329,7 @@ id,name,price
 2,notebook,4.25
 ```
 
-```bash
+```bash,run
 pintail -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
@@ -331,7 +340,7 @@ pintail -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 | 2  | notebook | 4.25  |
 ```
 
-```bash
+```bash,run
 pintail -line shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
 ```
 
@@ -352,6 +361,7 @@ In the shell:
 SELECT id, name FROM items WHERE id <= 2;
 .mode insert items_copy
 SELECT * FROM items WHERE id = 1;
+.mode duckbox
 ```
 
 ```text
@@ -359,6 +369,8 @@ SELECT * FROM items WHERE id = 1;
 {"id":2,"name":"notebook"}
 INSERT INTO items_copy(id,name,price) VALUES(1,'pen',1.50);
 ```
+
+`.mode duckbox` goes back to the default table.
 
 In the default table, `.thousand_sep` groups digits, and `.large_number_rendering all` writes large numbers in words:
 
@@ -384,9 +396,10 @@ SELECT 1234567.891 AS x, 9876543210 AS y;
 ```sql
 .timer on
 SELECT sum(range) AS total FROM range(10000000);
+.timer off
 ```
 
-```text
+```text,no-check
 ┌────────────────┐
 │     total      │
 │     int128     │
@@ -395,6 +408,8 @@ SELECT sum(range) AS total FROM range(10000000);
 └────────────────┘
 Run Time (s): real 0.019 user 0.016261 sys 0.001403
 ```
+
+`.timer off` stops it.
 
 ## Run a file: `.read`
 
@@ -449,15 +464,11 @@ file.
 ## The init file
 
 When the shell starts, it first runs `~/.pintaildbrc`, if the file exists. Put the dot commands and SQL you want in
-every session there, for example:
+every session there. `-init FILE` runs another file in its place, which is a handy way to try one out:
 
-```text
-.mode markdown
-.nullvalue (null)
-```
-
-```bash
-pintail -c "SELECT 1 AS a, NULL::VARCHAR AS b"
+```bash,run
+printf '.mode markdown\n.nullvalue (null)\n' > settings.sql
+pintail -init settings.sql -c "SELECT 1 AS a, NULL::VARCHAR AS b"
 ```
 
 ```text
@@ -466,7 +477,7 @@ pintail -c "SELECT 1 AS a, NULL::VARCHAR AS b"
 | 1 | (null) |
 ```
 
-`-init FILE` runs another file in its place, and `-no-init` runs none. Options on the command line, such as `-csv`,
+`-no-init` runs no init file at all. Options on the command line, such as `-csv`,
 apply after the init file, so they win over it. When a statement in the init file fails, the shell stops there and
 exits.
 
@@ -476,7 +487,7 @@ exits.
 `.read`, `.import`, `.output`, `.once`, `.excel`, `.cd` and `.log`, and SQL can't read or write files. Safe mode can't
 be turned off in the session.
 
-```bash
+```bash,run
 pintail -safe -c "SELECT * FROM 'cities.csv'"
 ```
 
