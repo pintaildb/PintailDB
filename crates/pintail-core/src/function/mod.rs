@@ -12,6 +12,7 @@ pub mod cast;
 pub mod cast_rules;
 pub mod combine_types;
 pub(crate) mod dates;
+pub mod description;
 pub use dates::date_part_call_of;
 pub mod extras;
 pub mod generic;

@@ -39,5 +39,17 @@ When you write a page:
 A block that runs with no ` ```text ` after it must still not print an error. Other blocks (` ```bash ` without
 `run`, Python, Rust, C) are not run yet. Paste output from a real run, and keep it short with `LIMIT`.
 
+## The function reference
+
+`src/functions/` is generated; don't edit it by hand. The descriptions and examples are in
+`crates/pintail-core/src/function/descriptions.json`, which `pintaildb_functions()` also shows. To add or
+change one, edit that file (a function that is new goes at the end), then:
+
+```bash
+python3 tools/function_docs.py rust                                    # the engine's table
+cargo build --release -p pintail-cli
+python3 tools/function_docs.py pages --pintail target/release/pintail  # the pages, with each example's result
+```
+
 Write for people who use PintailDB, not for people who work on it: what it does and how to use it, not how it
 is built.
