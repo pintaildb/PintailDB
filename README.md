@@ -1,10 +1,10 @@
 # PintailDB
 
-PintailDB is an analytical SQL database engine written in Rust. It is a port of
+PintailDB is an analytical SQL database engine written in Rust. It is a Rust port of
 [DuckDB](https://duckdb.org) ([source](https://github.com/duckdb/duckdb)), the in-process analytical database
-by DuckDB Labs and its contributors, from C++ to Rust: its SQL dialect, database file format, C API and test
-suite come from DuckDB, and the C++ code it was ported from is DuckDB's, under DuckDB's MIT licence.
-PintailDB is not affiliated with or endorsed by DuckDB Labs or the DuckDB Foundation.
+by DuckDB Labs and its contributors, and keeps DuckDB's SQL dialect, file format and C API; DuckDB's code is
+used under its MIT licence. PintailDB is not affiliated with or endorsed by DuckDB Labs or the DuckDB
+Foundation.
 
 It runs in your process, like SQLite, but is built for analytics: columnar storage, vectorized execution
 on all cores, and queries that spill to disk when they outgrow memory.
@@ -153,6 +153,6 @@ The SQL test suite runs with [`tools/sqllogictest`](tools/sqllogictest/); its RE
 
 ## License
 
-MIT ([`LICENSE`](LICENSE)). The copyright and licence notice of the C++ code PintailDB was ported from is in
+MIT ([`LICENSE`](LICENSE)); third-party notices are in
 [`third_party/cpp-baseline/LICENSE`](third_party/cpp-baseline/LICENSE). The TPC-H and TPC-DS generators come
 under the TPC's licenses.
