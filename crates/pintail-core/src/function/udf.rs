@@ -475,6 +475,59 @@ impl fmt::Debug for UserCopyFunction {
 }
 
 // --------------------------------------------------------------------------------------------------------------
+// Pragmas
+// --------------------------------------------------------------------------------------------------------------
+
+/// A column of a table, as a pragma function sees it.
+#[derive(Debug, Clone)]
+pub struct PragmaColumn {
+    pub name: String,
+    pub ty: LogicalType,
+    /// NOT NULL, or in the primary key
+    pub not_null: bool,
+}
+
+/// What a pragma function asks of the connection that runs it (its `ClientContext`). A catalog of "" is the
+/// default database.
+pub trait PragmaContext {
+    /// `CatalogSearchPath::GetDefaultSchema`: the schema of `catalog` that names without one are looked up in.
+    fn default_schema(&self, catalog: &str) -> Option<String>;
+    /// `Catalog::GetEntry<TableCatalogEntry>`: the columns of the table, if there is one. With `must_exist`, a table
+    /// that is not there is the catalog's error.
+    fn table(&self, catalog: &str, schema: &str, name: &str, must_exist: bool) -> Result<Option<Vec<PragmaColumn>>>;
+    /// `Catalog::GetSchema` with `RETURN_NULL`: whether `catalog` has the schema.
+    fn schema_exists(&self, catalog: &str, schema: &str) -> bool;
+    /// Whether the database `catalog` can keep triggers: in memory, or stored in storage version v2.0.0 or later.
+    fn supports_triggers(&self, catalog: &str) -> bool;
+    /// `ExtensionManager::ExtensionIsLoaded`
+    fn extension_loaded(&self, name: &str) -> bool;
+}
+
+/// `PragmaFunction::PragmaCall` with a query function: what a PRAGMA with the function's name runs.
+pub trait PragmaUdf: Send + Sync {
+    /// The SQL the pragma runs (one or more statements), from its arguments, each of them cast to the type of its
+    /// parameter, and its named parameters, cast to theirs.
+    fn query(&self, context: &dyn PragmaContext, parameters: &[Value], named: &[(String, Value)]) -> Result<String>;
+}
+
+/// A pragma function that a database's extensions registered.
+#[derive(Clone)]
+pub struct UserPragma {
+    pub name: String,
+    pub arguments: Vec<LogicalType>,
+    /// the type of any number of arguments after `arguments`
+    pub varargs: Option<LogicalType>,
+    pub named_parameters: Vec<(String, LogicalType)>,
+    pub function: Arc<dyn PragmaUdf>,
+}
+
+impl fmt::Debug for UserPragma {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "UserPragma({})", self.name)
+    }
+}
+
+// --------------------------------------------------------------------------------------------------------------
 // Casts
 // --------------------------------------------------------------------------------------------------------------
 
@@ -570,6 +623,7 @@ pub struct UserFunctions {
     table: RwLock<HashMap<String, Arc<TableUdfSet>>>,
     casts: RwLock<Vec<UserCast>>,
     copy: RwLock<HashMap<String, Arc<UserCopyFunction>>>,
+    pragma: RwLock<HashMap<String, Arc<UserPragma>>>,
     /// by lower-case name: the name as registered, and the type (with that name as its alias)
     types: RwLock<HashMap<String, (String, LogicalType)>>,
 }
@@ -582,6 +636,7 @@ impl fmt::Debug for UserFunctions {
             .field("table", &self.table.read().keys().collect::<Vec<_>>())
             .field("casts", &*self.casts.read())
             .field("copy", &self.copy.read().keys().collect::<Vec<_>>())
+            .field("pragma", &self.pragma.read().keys().collect::<Vec<_>>())
             .field("types", &self.types.read().keys().collect::<Vec<_>>())
             .finish()
     }
@@ -711,6 +766,18 @@ impl UserFunctions {
     /// The copy function `name` (a FORMAT of COPY), if a client registered one.
     pub fn copy(&self, name: &str) -> Option<Arc<UserCopyFunction>> {
         self.copy.read().get(&name.to_ascii_lowercase()).cloned()
+    }
+
+    /// `ExtensionLoader::RegisterFunction` of a `PragmaFunction`: the pragma takes the place of one with its name.
+    pub fn register_pragma(&self, pragma: UserPragma) {
+        self.pragma
+            .write()
+            .insert(pragma.name.to_ascii_lowercase(), Arc::new(pragma));
+    }
+
+    /// The pragma function `name`, if an extension registered one.
+    pub fn pragma(&self, name: &str) -> Option<Arc<UserPragma>> {
+        self.pragma.read().get(&name.to_ascii_lowercase()).cloned()
     }
 
     /// `CastFunctionSet::RegisterCastFunction`: a cast from `source` to `target`. As C++'s map insert, a pair that

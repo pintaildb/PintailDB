@@ -102,9 +102,10 @@ pub struct TriggerCatalogEntry {
     /// The INSERT, UPDATE, DELETE or MERGE INTO that the trigger runs.
     pub action: QueryNode,
     pub temporary: bool,
-    /// The tables and views the body reads or writes, by name: they can't be dropped, or altered,
-    /// while the trigger is there (its own table can be dropped, and takes the trigger along).
-    pub dependencies: Vec<String>,
+    /// The tables and views the body reads or writes, as (schema, name), the schema being the last
+    /// qualifier the body wrote, or empty for none: they can't be dropped, or altered, while the
+    /// trigger is there (its own table can be dropped, and takes the trigger along).
+    pub dependencies: Vec<(String, String)>,
     pub comment: Option<String>,
 }
 
@@ -116,12 +117,20 @@ impl TriggerCatalogEntry {
 
     /// Whether the body reads its own table, which blocks altering it.
     pub fn reads_own_table(&self) -> bool {
-        self.dependencies.iter().any(|d| d.eq_ignore_ascii_case(&self.table))
+        self.dependencies
+            .iter()
+            .any(|(_, d)| d.eq_ignore_ascii_case(&self.table))
     }
 
-    /// Whether `name` is something else the body depends on.
-    pub fn depends_on(&self, name: &str) -> bool {
-        !name.eq_ignore_ascii_case(&self.table) && self.dependencies.iter().any(|d| d.eq_ignore_ascii_case(name))
+    /// Whether `name` in `schema` is something else the body of this trigger, in `own_schema`,
+    /// depends on. A dependency the body named without a schema, or with a qualifier that
+    /// `is_schema` says is no schema (a database name), may be in any schema.
+    pub fn depends_on(&self, own_schema: &str, schema: &str, name: &str, is_schema: impl Fn(&str) -> bool) -> bool {
+        let own_table = schema.eq_ignore_ascii_case(own_schema) && name.eq_ignore_ascii_case(&self.table);
+        !own_table
+            && self.dependencies.iter().any(|(s, d)| {
+                d.eq_ignore_ascii_case(name) && (s.is_empty() || s.eq_ignore_ascii_case(schema) || !is_schema(s))
+            })
     }
 
     /// `TriggerCatalogEntry::ToSQL`.

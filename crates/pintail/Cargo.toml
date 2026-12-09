@@ -18,6 +18,7 @@ pintail-main = { path = "../pintail-main", default-features = false, features = 
     "inet",
     "avro",
     "iceberg",
+    "fts",
 ] }
 arrow.workspace = true
 

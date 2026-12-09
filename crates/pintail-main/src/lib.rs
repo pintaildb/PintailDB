@@ -18,6 +18,7 @@ mod statement_type;
 pub use statement_type::{StatementProperties, StatementReturnType, StatementType};
 mod settings_table;
 mod tpc;
+mod user_pragma;
 
 use parking_lot::{Mutex, RwLock};
 use pintail_common::column_data::ColumnDataCollection;
@@ -493,7 +494,8 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
 /// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
 /// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, with the `avro`
-/// feature `read_avro`, and with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions.
+/// feature `read_avro`, with the `iceberg` feature `iceberg_scan` and the Iceberg metadata functions, and with
+/// the `fts` feature `stem` and the PRAGMAs of full-text search indexes.
 ///
 /// The extensions built on the extension SDK (excel) register through the extension ABI, as a loaded one does; the
 /// replacement scans they add come back with the functions.
@@ -529,6 +531,8 @@ fn new_user_functions() -> (
     pintail_avro::register(&functions).expect("a new database has no read_avro yet");
     #[cfg(feature = "iceberg")]
     pintail_iceberg::register(&functions).expect("a new database has no iceberg_scan yet");
+    #[cfg(feature = "fts")]
+    pintail_fts::register(&functions).expect("a new database has no stem yet");
     let scans = std::mem::take(&mut *scans.lock());
     (functions, scans)
 }
@@ -2243,8 +2247,8 @@ pub struct ClientContext {
     /// `ConnectionSecretStorage`: the secrets `CREATE SECRET ... IN connection` made, which only
     /// this connection sees
     connection_secrets: secret::ConnectionSecrets,
-    /// an internal connection an external resource callback runs on, within a statement of another connection:
-    /// that statement holds the locks of the database already
+    /// an internal connection an external resource callback runs on, within a statement of another connection,
+    /// or the statements an extension's PRAGMA runs: that statement holds the locks of the database already
     nested: bool,
     /// where a streaming call wants the result of its last statement (`ClientContext::PendingQuery` with
     /// `allow_stream_result`), until that statement starts
@@ -3963,6 +3967,7 @@ impl ClientContext {
     fn prepare_statement(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {
         // `PragmaHandler::HandlePragmaStatements`: a PRAGMA is expanded, its function looked up, while preparing
         if let Statement::Pragma(PragmaInfo { name, .. }) = &statement
+            && self.home.user_functions.pragma(name).is_none()
             && let Some(error) = unknown_pragma(name)
         {
             return Err(error);
@@ -4750,6 +4755,16 @@ impl ClientContext {
         ));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
+            // a pragma function an extension registered is the statements it gives
+            // (`PragmaHandler::HandlePragmaStatements`), which run as statements of their own, each taking the locks
+            // of its database
+            Statement::Pragma(PragmaInfo {
+                name,
+                parameters,
+                named_parameters,
+            }) if let Some(pragma) = self.home.user_functions.pragma(name) => {
+                return self.run_user_pragma(&pragma, parameters, named_parameters, false);
+            }
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
                 if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
                     return Err(Error::new(ErrorKind::Transaction, INVALIDATED_TRANSACTION));
@@ -5787,7 +5802,11 @@ impl ClientContext {
         // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment
         if !in_memory {
             let canonical = std::fs::canonicalize(&path).ok();
-            let mut databases = vec![self.home.clone()];
+            // a detached database the connection was made to has let go of its file
+            let mut databases: Vec<Arc<DatabaseInstance>> = (!self.home.is_detached())
+                .then(|| self.home.clone())
+                .into_iter()
+                .collect();
             databases.extend(self.home.attached.read().values().cloned());
             for existing in databases {
                 let Some(file) = &existing.file else { continue };
@@ -5919,12 +5938,22 @@ impl ClientContext {
                 ),
             ));
         }
-        // the database the connection was made to keeps what is attached: it is only gone by name
+        // the database the connection was made to keeps what is attached: it is only gone by name, and closed
+        // (`AttachedDatabase::Close`), so that its file can be attached again
         if name.eq_ignore_ascii_case(&self.home.name)
             && !self.home.attached.read().contains_key(&name.to_lowercase())
             && !self.home.detached.swap(true, AtomicOrdering::SeqCst)
         {
-            return Ok(());
+            let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
+            return self.home.close_checkpoint(&abort).map_err(|error| {
+                Error::new(
+                    error.kind,
+                    format!(
+                        "Detached database '{}', but CHECKPOINT during DETACH failed. \n{}",
+                        self.home.name, error.message
+                    ),
+                )
+            });
         }
         let removed = self.home.attached.write().remove(&name.to_lowercase());
         let Some(database) = removed else {
@@ -6961,6 +6990,15 @@ impl ClientContext {
             }) if let Some(benchmark) = tpc::query_pragma(statement) => {
                 return self.run_query_pragma(benchmark, parameters, named_parameters);
             }
+            // a pragma function an extension registered (`PragmaFunction::PragmaCall`)
+            Statement::Pragma(PragmaInfo {
+                name,
+                parameters,
+                named_parameters,
+            }) if let Some(pragma) = self.home.user_functions.pragma(name) => {
+                // as the statement of a prepared statement, which holds the locks of the database already
+                return self.run_user_pragma(&pragma, parameters, named_parameters, true);
+            }
             Statement::Pragma(PragmaInfo {
                 name,
                 parameters,
@@ -7292,6 +7330,7 @@ impl ClientContext {
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
                     .chain(cfg!(feature = "inet").then_some(&"inet"))
                     .chain(cfg!(feature = "avro").then_some(&"avro"))
+                    .chain(cfg!(feature = "fts").then_some(&"fts"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
@@ -8084,7 +8123,7 @@ impl ClientContext {
                 let dropped = match catalog.schema_for(schema.as_deref()) {
                     Ok(schema) => {
                         if schema.get_entry(&info.name.name).is_some() {
-                            self.drop_trigger_dependents(&catalog, &info.name.name, kind, info.cascade)?;
+                            self.drop_trigger_dependents(&catalog, &schema.name, &info.name.name, kind, info.cascade)?;
                             drop_view_dependents(&catalog, &schema.ident(), &info.name.name, kind, info.cascade)?;
                             drop_macro_dependents(
                                 &catalog,
@@ -8220,10 +8259,18 @@ impl ClientContext {
                 if let Some(first) = path.first()
                     && (path.len() > 1 || catalog.get_schema(first).is_none())
                 {
-                    if catalog_qualifier_only(&path[..1]) {
+                    if catalog_qualifier_only(&path[..1]) || first.eq_ignore_ascii_case(&self.db.name) {
                         path.remove(0);
-                    } else if !first.eq_ignore_ascii_case(&self.db.name) && self.find_database(first).is_some() {
-                        return Err(pintail_core::unported("DROP SCHEMA of another catalog"));
+                    } else if let Some(database) = self.find_database(first) {
+                        // `db.schema`: the schema of another database, dropped there
+                        let mut routed = info.clone();
+                        routed.name.qualification.remove(0);
+                        let previous = std::mem::replace(&mut self.db, database);
+                        let was_routed = self.routed_from.replace(previous.name.clone());
+                        let result = self.run_statement(&Statement::Drop(Box::new(routed)));
+                        self.routed_from = was_routed;
+                        self.db = previous;
+                        return result.map(|_| ());
                     }
                 }
                 path.push(info.name.name.clone());
