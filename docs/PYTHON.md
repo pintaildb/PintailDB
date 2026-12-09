@@ -181,9 +181,20 @@ rel.explain()                 # its plan
 | Start from | |
 |---|---|
 | `con.table(name)`, `con.view(name)` | a table or view |
-| `con.sql(query, alias="name")` | a query (`None` for a statement without rows, which it runs); `alias` names it |
+| `con.sql(query, alias="name", params=...)` | a query (`None` for a statement without rows, which it runs); `alias` names it, `params` gives values for its markers |
 | `con.from_arrow(obj)`, `con.from_df(df)` | a Python object |
 | `con.read_csv(path, **options)`, `con.read_parquet(...)`, `con.read_json(...)` | files; options as in the SQL functions, for example `header=True` |
+
+`params` takes a sequence (`?`, `$1`) or a mapping (`$name`), as `execute` does. The values are converted at the call and
+bound each time the relation's rows are read, so a read sees the table as it is then; the column types come from the
+values. Relations made from it keep its values, and two relations with values combine (`cross`, `union`, `join`, ...)
+when both use `?` or both use names that don't clash. A view can't be made from one, and a query can't name one yet.
+
+```python
+recent = con.sql("SELECT * FROM trips WHERE fare > ?", params=[20.0])
+recent.filter("city = 'Pune'").fetchall()
+pintail.query_df(frame, "f", "SELECT count(*) FROM f")       # a DataFrame named `f` in the query
+```
 
 The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`, `distinct`, `join` (`how` is
 `inner`, `left`, `right`, `outer`, `semi` or `anti`; the condition is SQL, or a list of column names for `USING`),
@@ -307,7 +318,7 @@ except pintail.CatalogException as e:      # a ProgrammingError
 Code written for `pintaildb` mostly runs with the import changed. These are the differences:
 
 - `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. The module-level functions take the same
-  `connection=` keyword; `sql(params=...)`, `query_df`, the type functions (`list_type`, ...) and the
+  `connection=` keyword; the type functions (`list_type`, ...) and the
   appender are not there yet.
 - Bulk inserts use `con.append(table, data)`, not an appender object. There is no `remove_function`.
 - There is no progress bar. pandas input goes through pyarrow.

@@ -232,13 +232,27 @@ def create_function(
 # Relations
 
 
-def sql(query: str, *, alias: str = "", connection: Optional[Connection] = None) -> Optional[Relation]:
-    """A relation for a query; any other statement runs at once, and gives `None`."""
-    return _connection(connection).sql(query, alias=alias)
+def sql(
+    query: str, *, alias: str = "", params: Any = None, connection: Optional[Connection] = None
+) -> Optional[Relation]:
+    """A relation for a query; any other statement runs at once, and gives `None`. `params` are values for the
+    query's parameter markers, bound each time its rows are read."""
+    return _connection(connection).sql(query, alias=alias, params=params)
 
 
 query = sql
 from_query = sql
+
+
+def query_df(
+    df: Any, virtual_table_name: str, sql_query: str, *, connection: Optional[Connection] = None
+) -> Optional[Relation]:
+    """A relation for `sql_query`, in which `df` is named `virtual_table_name`."""
+    con = _connection(connection)
+    # a query finds a Python object by name in the frame that calls `sql`: this one's names are only the frame's
+    scope = {"__connection": con, "__query": sql_query, virtual_table_name: df}
+    result: Optional[Relation] = eval("__connection.sql(__query)", {}, scope)  # noqa: S307
+    return result
 
 
 def table(table_name: str, *, connection: Optional[Connection] = None) -> Relation:
@@ -396,4 +410,5 @@ __all__ = [
     "order",
     "distinct",
     "write_csv",
+    "query_df",
 ]

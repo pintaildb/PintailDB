@@ -295,7 +295,8 @@ Each phase is its own branch, with the next free phase number.
   (phase 360). Its README has the counts and the failures by cause. The first run (2026-12-08) passed 1,961 of
   7,266 tests; after phases 369 (a relation named in its own connection's query) and 383 (ICU loaded, so `TimeZone`;
   `to_arrow_table` / `to_arrow_reader`), 4,009 of 8,179; after phase 394 (the module-level default connection), 4,112
-  of 8,329; after phase 400 (file writers on relations), 4,336 of 8,325. The biggest gaps left are Python objects the
-  scan can't read, more relation and connection methods, `sql(params=...)`, and the expression API.
+  of 8,329; after phase 400 (file writers on relations), 4,336 of 8,325; after phase 415 (`sql(params=...)`), 4,424. The
+  biggest gaps left are Python objects the scan can't read, more relation and connection methods, the
+  `duckdb_tables()` names, and the expression API.
 - `cargo clippy --workspace --all-targets -- -D warnings` covers the Rust side; `ruff` and `mypy`
   (against the stubs) cover the Python layer.
