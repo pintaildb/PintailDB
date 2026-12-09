@@ -570,6 +570,44 @@ pub fn binary_str<R: NativeType>(
     nulls.into_iter().for_each(|i| result.set_null(i, true));
 }
 
+/// `=` of each string of `input` with `constant` (`<>` where `equal` is false), into a BOOLEAN `result`, NULL where
+/// the string is (`string_t::operator==`): of a constant short enough to be inlined, a string's length and inlined
+/// words decide it; of a longer one, its bytes are read only where its length and first four bytes match.
+pub fn equals_str(input: &Vector, constant: &[u8], result: &mut Vector, count: usize, equal: bool) {
+    let u = input.to_unified(count);
+    result.prepare_flat(count);
+    let strings = u.data::<StringT>();
+    let length = constant.len();
+    {
+        let out = result.data_mut::<bool>();
+        match (length <= StringT::INLINE_LENGTH)
+            .then(|| StringT::inlined(constant).inlined_words())
+            .flatten()
+        {
+            Some(words) => {
+                for (i, slot) in out[..count].iter_mut().enumerate() {
+                    let string = &strings[u.sel.get(i)];
+                    *slot = (string.len() == length && string.inlined_words() == Some(words)) == equal;
+                }
+            }
+            None => {
+                let prefix = [constant[0], constant[1], constant[2], constant[3]];
+                for (i, slot) in out[..count].iter_mut().enumerate() {
+                    let string = &strings[u.sel.get(i)];
+                    let same =
+                        string.len() == length && string.prefix() == prefix && u.is_valid(i) && u.str_at(i) == constant;
+                    *slot = same == equal;
+                }
+            }
+        }
+    }
+    if !u.validity.all_valid() {
+        (0..count)
+            .filter(|&i| !u.is_valid(i))
+            .for_each(|i| result.set_null(i, true));
+    }
+}
+
 /// [`binary_str`] for an `f` that can fail: the first error stops it and is returned.
 pub fn binary_str_fallible<R: NativeType>(
     left: &Vector,
