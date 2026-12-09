@@ -1,0 +1,17 @@
+[package]
+name = "pintaildb-iceberg"
+description = "iceberg_scan and the Iceberg metadata functions for PintailDB: a port of the C++ baseline's iceberg extension"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-avro.workspace = true
+flate2.workspace = true
+crc32fast = "1.5"
+
+[lints]
+workspace = true

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// What pintail says about SQL it does not run yet (`pintail_core::unported`).
-const UNPORTED_MARKER: &str = "is not yet ported to pintail";
+/// What pintail says about SQL it does not run yet (`pintaildb_core::unported`).
+const UNPORTED_MARKER: &str = "is not yet ported to pintaildb";
 
 /// Settings shared by every file in a run.
 #[derive(Debug, Clone)]

@@ -1,0 +1,23 @@
+[package]
+name = "pintaildb-ext-host"
+description = "The loader of PintailDB's extensions: checks a .pintaildb_extension file, opens it, and registers what it adds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pintaildb-pack"
+path = "src/bin/pack.rs"
+
+[dependencies]
+pintaildb-common.workspace = true
+pintaildb-core.workspace = true
+pintaildb-parser.workspace = true
+pintaildb-extension.workspace = true
+pintaildb-extension-abi.workspace = true
+parking_lot.workspace = true
+libloading.workspace = true
+
+[lints]
+workspace = true

@@ -18,7 +18,7 @@ on all cores, and queries that spill to disk when they outgrow memory.
   and read Excel files. Remote files over HTTP(S), S3, Google Cloud Storage and Azure Blob Storage.
 - **Storage:** a single-file database with a write-ahead log, checkpoints and compression (RLE, bit-packing,
   dictionaries, FSST and more), or an in-memory database.
-- **Interfaces:** the `pintail` shell, a notebook in the browser, Rust, Python, a C API, and a server that
+- **Interfaces:** the `pintaildb` shell, a notebook in the browser, Rust, Python, a C API, and a server that
   speaks the Postgres wire protocol and Arrow Flight SQL.
 - **Benchmarks built in:** TPC-H and TPC-DS data generators, queries and answers
   (`CALL dbgen(sf = 1)`, `CALL dsdgen(sf = 1)`, `tpch_queries()`, ...).
@@ -67,7 +67,7 @@ Q10, Q12 and Q16 (about 0.75×) and Q7 (0.8×). To run the queries yourself: `CA
 
 ## Status
 
-Version 1.0.0. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
+Version 0.1.0. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -76,10 +76,10 @@ directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 Build from source with Rust 1.95 or later (`rust-toolchain.toml` selects it):
 
 ```bash
-cargo build --release -p pintail-cli
+cargo build --release -p pintaildb-cli
 ```
 
-The shell is then `target/release/pintail`. For Python:
+The shell is then `target/release/pintaildb`. For Python:
 
 ```bash
 pip install pintaildb
@@ -90,17 +90,17 @@ pip install pintaildb
 ### Shell
 
 ```bash
-target/release/pintail my.db "CREATE TABLE t AS SELECT range AS i FROM range(10); SELECT sum(i) FROM t"
-target/release/pintail                  # an in-memory database, interactively
+target/release/pintaildb my.db "CREATE TABLE t AS SELECT range AS i FROM range(10); SELECT sum(i) FROM t"
+target/release/pintaildb                  # an in-memory database, interactively
 ```
 
 ### Notebook
 
-`pintail notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
+`pintaildb notebook` opens a notebook in the browser: SQL in cells, results as tables, charts and query
 plans, saved to `.pnb` files ([the manual](https://pintaildb.github.io/pintaildb/interfaces/notebook.html)).
 
 ```bash
-target/release/pintail notebook my.db
+target/release/pintaildb notebook my.db
 ```
 
 ### Python
@@ -109,26 +109,26 @@ A DB API 2.0 connection, with results as Arrow, pandas or Polars, and dataframes
 ([the manual](https://pintaildb.github.io/pintaildb/interfaces/python.html)):
 
 ```python
-import pintail
+import pintaildb
 
-con = pintail.connect("my.db")
+con = pintaildb.connect("my.db")
 con.execute("SELECT sum(i) FROM range(10) t(i)").fetchone()
 ```
 
 ### Rust
 
-Add the `pintail` crate (by path or git for now):
+Add the `pintaildb` crate (by path or git for now):
 
 ```rust
-let db = pintail::Database::open_in_memory()?;
+let db = pintaildb::Database::open_in_memory()?;
 let mut connection = db.connect()?;
 let result = connection.query("SELECT 42 AS answer")?;
-assert_eq!(result.value(0, 0), pintail::Value::integer(42));
+assert_eq!(result.value(0, 0), pintaildb::Value::integer(42));
 ```
 
 ### C
 
-Build `cargo build --release -p pintail-capi`, include `pintaildb.h` and link `-lpintail_capi`:
+Build `cargo build --release -p pintaildb-capi`, include `pintaildb.h` and link `-lpintaildb_capi`:
 
 ```c
 pintaildb_database db;
@@ -146,15 +146,15 @@ pintaildb_close(&db);
 
 ### Server
 
-`pintail-server` serves databases to many clients over the Postgres wire protocol (so `psql` and Postgres
+`pintaildb-server` serves databases to many clients over the Postgres wire protocol (so `psql` and Postgres
 drivers can connect) and Arrow Flight SQL. Copy
-[`pintail-server.example.toml`](crates/pintail-server/pintail-server.example.toml), set its users and listeners,
+[`pintaildb-server.example.toml`](crates/pintaildb-server/pintaildb-server.example.toml), set its users and listeners,
 and run:
 
 ```bash
-cargo build --release -p pintail-server
-echo 'a password' | target/release/pintail-server hash-password alice   # prints a [[users]] entry for the file
-target/release/pintail-server serve --config pintail-server.toml
+cargo build --release -p pintaildb-server
+echo 'a password' | target/release/pintaildb-server hash-password alice   # prints a [[users]] entry for the file
+target/release/pintaildb-server serve --config pintaildb-server.toml
 ```
 
 ## Using it
@@ -186,17 +186,17 @@ PintailDB is a library first. The shell, the notebook, the server and the Python
 clients of the same engine, and they all run it in their own process.
 
 ```
- pintail shell   notebook   pintail-server   Python   C API   Rust
+ pintaildb shell   notebook   pintaildb-server   Python   C API   Rust
         └───────────┴────────────┴───────────┴────────┴───────┘
                                  │
-                pintail-main  (databases, connections, settings, transactions)
+                pintaildb-main  (databases, connections, settings, transactions)
                                  │
-   SQL text ─► pintail-parser ─► pintail-core: bind ─► optimize ─► pipelines on all cores ─► result
+   SQL text ─► pintaildb-parser ─► pintaildb-core: bind ─► optimize ─► pipelines on all cores ─► result
                                  │
            storage: one database file, buffer pool, write-ahead log, temporary files
                                  │
     extensions: built in (httpfs, Azure, AWS, Excel, Avro, Iceberg, INET, encodings, TPC-H, TPC-DS),
-                or loaded at run time from a .pintail_extension file through the extension ABI
+                or loaded at run time from a .pintaildb_extension file through the extension ABI
 ```
 
 A few ideas shape all of it:
@@ -224,20 +224,20 @@ Each crate's README explains its part in detail:
 
 | Crate | What it is |
 |---|---|
-| [`pintail-common`](crates/pintail-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
-| [`pintail-parser`](crates/pintail-parser/) | the SQL grammar and the syntax tree |
-| [`pintail-core`](crates/pintail-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
-| [`pintail-main`](crates/pintail-main/) | databases, connections, settings, loading extensions: the client API the others build on |
-| [`pintail`](crates/pintail/) | the Rust API |
-| [`pintail-cli`](crates/pintail-cli/) | the `pintail` shell |
-| [`pintail-notebook`](crates/pintail-notebook/) | the browser notebook |
-| [`pintail-server`](crates/pintail-server/) | the Postgres-wire and Flight SQL server |
-| [`pintail-python`](crates/pintail-python/) | the Python package |
-| [`pintail-capi`](crates/pintail-capi/) | the C API (`pintaildb.h`) |
-| [`pintail-httpfs`](crates/pintail-httpfs/), [`pintail-aws`](crates/pintail-aws/), [`pintail-azure`](crates/pintail-azure/) | remote files and their credentials |
-| [`pintail-excel`](crates/pintail-excel/), [`pintail-avro`](crates/pintail-avro/), [`pintail-inet`](crates/pintail-inet/), [`pintail-encodings`](crates/pintail-encodings/) | Excel (.xlsx) and Avro files, the INET type, text encodings for CSV |
-| [`pintail-tpch`](crates/pintail-tpch/), [`pintail-tpcds`](crates/pintail-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
-| [`pintail-extension`](crates/pintail-extension/), [`pintail-extension-abi`](crates/pintail-extension-abi/), [`pintail-ext-host`](crates/pintail-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |
+| [`pintaildb-common`](crates/pintaildb-common/) | vectors, data chunks, types, the row format, sort keys, the file system layer |
+| [`pintaildb-parser`](crates/pintaildb-parser/) | the SQL grammar and the syntax tree |
+| [`pintaildb-core`](crates/pintaildb-core/) | the engine: catalog, functions, binder, optimizer, execution, storage |
+| [`pintaildb-main`](crates/pintaildb-main/) | databases, connections, settings, loading extensions: the client API the others build on |
+| [`pintaildb`](crates/pintaildb/) | the Rust API |
+| [`pintaildb-cli`](crates/pintaildb-cli/) | the `pintaildb` shell |
+| [`pintaildb-notebook`](crates/pintaildb-notebook/) | the browser notebook |
+| [`pintaildb-server`](crates/pintaildb-server/) | the Postgres-wire and Flight SQL server |
+| [`pintaildb-python`](crates/pintaildb-python/) | the Python package |
+| [`pintaildb-capi`](crates/pintaildb-capi/) | the C API (`pintaildb.h`) |
+| [`pintaildb-httpfs`](crates/pintaildb-httpfs/), [`pintaildb-aws`](crates/pintaildb-aws/), [`pintaildb-azure`](crates/pintaildb-azure/) | remote files and their credentials |
+| [`pintaildb-excel`](crates/pintaildb-excel/), [`pintaildb-avro`](crates/pintaildb-avro/), [`pintaildb-inet`](crates/pintaildb-inet/), [`pintaildb-encodings`](crates/pintaildb-encodings/) | Excel (.xlsx) and Avro files, the INET type, text encodings for CSV |
+| [`pintaildb-tpch`](crates/pintaildb-tpch/), [`pintaildb-tpcds`](crates/pintaildb-tpcds/) | the TPC-H and TPC-DS generators, queries and answers |
+| [`pintaildb-extension`](crates/pintaildb-extension/), [`pintaildb-extension-abi`](crates/pintaildb-extension-abi/), [`pintaildb-ext-host`](crates/pintaildb-ext-host/) | the SDK extensions are written with, the binary interface they use, and the loader behind `LOAD` |
 | [`tools/sqllogictest`](tools/sqllogictest/) | the SQL test runner and the CI gate |
 
 ## Building from source and contributing

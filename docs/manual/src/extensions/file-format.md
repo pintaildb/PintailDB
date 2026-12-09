@@ -9,7 +9,7 @@ The format is [LTSV](http://ltsv.org/), *labeled tab-separated values*, which so
 in. Each line is a row, and each field has its name in front of it. A field can be missing from a line.
 
 Read [Writing an extension](writing.md) first, at least up to [Load it](writing.md#load-it): it covers the tools
-this page uses, `cargo`, `pintail-pack` and `LOAD`.
+this page uses, `cargo`, `pintaildb-pack` and `LOAD`.
 
 ## Create the project
 
@@ -30,7 +30,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-pintail-extension = { git = "https://github.com/pintaildb/pintaildb" }
+pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }
 ```
 
 You also need a file to read. This command writes a small log, `access.ltsv`, with three requests:
@@ -54,7 +54,7 @@ Replace `src/lib.rs` with this:
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
-use pintail_extension::{
+use pintaildb_extension::{
     ChunkMut, Error, ErrorKind, Extension, InputFile, LogicalType, OwnedColumn, Result, Table, TableBindInput,
     TableBinding, TableFunction, TableRun, TableScan, cast_into,
 };
@@ -64,7 +64,7 @@ fn init(ext: &mut Extension) -> Result<()> {
     Ok(())
 }
 
-pintail_extension::export_extension!(name: "ltsv", version: "0.1.0", init: init);
+pintaildb_extension::export_extension!(name: "ltsv", version: "0.1.0", init: init);
 
 fn read_ltsv() -> Table {
     Table::new("read_ltsv", vec![LogicalType::VARCHAR], ReadLtsv)
@@ -184,14 +184,14 @@ Build the extension, pack it and start a shell:
 
 ```bash
 cargo build --release
-pintail-pack target/release/libltsv.dylib ltsv.pintail_extension ltsv 0.1.0
-pintail -unsigned
+pintaildb-pack target/release/libltsv.dylib ltsv.pintaildb_extension ltsv 0.1.0
+pintaildb -unsigned
 ```
 
 On Linux the library is `target/release/libltsv.so`, on Windows `target/release/ltsv.dll`.
 
 ```sql,no-run
-LOAD 'ltsv.pintail_extension';
+LOAD 'ltsv.pintaildb_extension';
 SELECT * FROM read_ltsv('access.ltsv');
 ```
 
@@ -214,7 +214,7 @@ first.
 A *replacement scan* lets a file name stand for a table. PintailDB calls it with each table name it does not
 know, and it answers with the table function to use instead, or `None` for a name that is not its own.
 
-Add `Replacement` and `Value` to the `use pintail_extension::{...}` list, and this function at the end of the
+Add `Replacement` and `Value` to the `use pintaildb_extension::{...}` list, and this function at the end of the
 file:
 
 ```rust
@@ -238,7 +238,7 @@ fn init(ext: &mut Extension) -> Result<()> {
 Now the file name is enough:
 
 ```sql,no-run
-LOAD 'ltsv.pintail_extension';
+LOAD 'ltsv.pintaildb_extension';
 SELECT path, ms::INTEGER AS ms FROM 'access.ltsv' WHERE status = '500';
 ```
 
@@ -270,7 +270,7 @@ For a `COPY`, the bind gets the columns of the table in `expected_names` and `ex
 label, and `cast_into` turns the text into the column's type.
 
 ```sql,no-run
-LOAD 'ltsv.pintail_extension';
+LOAD 'ltsv.pintaildb_extension';
 CREATE TABLE requests (time TIMESTAMP, host VARCHAR, path VARCHAR, status INTEGER, ms INTEGER, "user" VARCHAR);
 COPY requests FROM 'access.ltsv' (FORMAT ltsv);
 SELECT host, count(*) AS requests, max(ms) AS slowest FROM requests GROUP BY host ORDER BY host;
@@ -377,7 +377,7 @@ fn init(ext: &mut Extension) -> Result<()> {
 ```
 
 ```sql,no-run
-LOAD 'ltsv.pintail_extension';
+LOAD 'ltsv.pintaildb_extension';
 CREATE TABLE requests (time TIMESTAMP, host VARCHAR, path VARCHAR, status INTEGER, ms INTEGER, "user" VARCHAR);
 COPY requests FROM 'access.ltsv' (FORMAT ltsv);
 COPY (SELECT time, path, ms FROM requests WHERE status <> 200) TO 'problems.ltsv' (FORMAT ltsv);
@@ -399,7 +399,7 @@ That is a complete file format in about 170 lines.
 ## A real example: Excel
 
 PintailDB's [Excel support](../data/excel-avro.md#excel) is an extension written with the same SDK. Its code is
-in [`crates/pintail-excel`](https://github.com/pintaildb/pintaildb/tree/main/crates/pintail-excel), and its `init`,
+in [`crates/pintaildb-excel`](https://github.com/pintaildb/pintaildb/tree/main/crates/pintaildb-excel), and its `init`,
 in `src/lib.rs`, registers the same three things, and the function `text` besides:
 
 | In this tutorial | In the Excel extension | File |
@@ -420,7 +420,7 @@ from the small crate [`extensions/excel`](https://github.com/pintaildb/pintaildb
 that, in a checkout of the repository:
 
 ```bash
-cargo build --release -p pintail-ext-excel
-pintail-pack target/release/libpintail_ext_excel.dylib excel.pintail_extension excel 1.0.0
-pintail -unsigned -c "LOAD 'excel.pintail_extension'"
+cargo build --release -p pintaildb-ext-excel
+pintaildb-pack target/release/libpintaildb_ext_excel.dylib excel.pintaildb_extension excel 0.1.0
+pintaildb -unsigned -c "LOAD 'excel.pintaildb_extension'"
 ```

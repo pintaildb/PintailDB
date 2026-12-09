@@ -1,17 +1,17 @@
 # Notebook
 
 The notebook is a page in your browser where you write SQL in cells and see each result under its cell, as a table,
-a chart or a query plan. You save the cells to a file and open them again later. The `pintail` shell serves the
+a chart or a query plan. You save the cells to a file and open them again later. The `pintaildb` shell serves the
 page from your own machine; nothing is sent anywhere else.
 
 ## Start it
 
 ```bash
-pintail notebook                  # a database in memory
-pintail notebook sales.db         # a database file
-pintail notebook report.pnb       # a notebook, with the database it was saved with
-pintail notebook sales.db q.pnb   # a database and a notebook
-pintail notebook trips.parquet    # a data file: in memory, with views over the file
+pintaildb notebook                  # a database in memory
+pintaildb notebook sales.db         # a database file
+pintaildb notebook report.pnb       # a notebook, with the database it was saved with
+pintaildb notebook sales.db q.pnb   # a database and a notebook
+pintaildb notebook trips.parquet    # a data file: in memory, with views over the file
 ```
 
 The command prints a link with a token and opens it in your browser:
@@ -41,7 +41,7 @@ wherever you start it from.
 
 ### Options
 
-`pintail notebook --help` lists them.
+`pintaildb notebook --help` lists them.
 
 | Option | What it does |
 |---|---|
@@ -165,7 +165,8 @@ from the same folder: its SQL cells, in order, on this notebook's connection. Wh
 below: tables, and the views of their named cells. So one notebook that prepares data can be shared by several that
 read it. Pick the notebook in the cell; **Open** opens it in place of this one.
 
-The cell lists the inputs of the notebook it runs:
+It is laid out as a SQL cell: the run button at the left, then the notebook it runs and when it last ran. A box below
+lists the inputs of that notebook, if it has any:
 
 - an input left empty keeps the value saved in that notebook;
 - an input given a value runs with it;
@@ -359,7 +360,7 @@ Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and t
 
 ```json
 {
-  "format": "pintail-notebook/1",
+  "format": "pintaildb-notebook/1",
   "database": ":memory:",
   "cells": [
     { "id": "a1", "kind": "markdown", "source": "# Sales by region" },
@@ -372,7 +373,7 @@ Take this notebook, `sales.pnb`, with a Markdown cell, an input `$region`, and t
 ```
 
 ```bash
-pintail notebook sales.pnb --run
+pintaildb notebook sales.pnb --run
 ```
 
 ```text
@@ -403,7 +404,7 @@ The options that go with `--run`:
 | `--no-sql` | leave each cell's SQL out of the report |
 
 ```bash
-pintail notebook sales.pnb --run --set region=south --report sales.md
+pintaildb notebook sales.pnb --run --set region=south --report sales.md
 ```
 
 ```text
@@ -440,7 +441,7 @@ A `.pnb` file is JSON:
 
 ```json
 {
-  "format": "pintail-notebook/1",
+  "format": "pintaildb-notebook/1",
   "database": "sales.db",
   "cells": [
     { "id": "a1", "kind": "sql", "source": "SELECT 42", "collapsed": { "output": true } },
@@ -496,11 +497,13 @@ lists it as **Untitled (unsaved)**. It is kept in your data folder:
 
 | System | Folder |
 |---|---|
-| macOS | `~/Library/Application Support/pintail/notebook` |
-| Linux | `~/.local/share/pintail/notebook` (or under `$XDG_DATA_HOME`) |
-| Windows | `%APPDATA%\pintail\notebook` |
+| macOS | `~/Library/Application Support/pintaildb/notebook` |
+| Linux | `~/.local/share/pintaildb/notebook` (or under `$XDG_DATA_HOME`) |
+| Windows | `%APPDATA%\pintaildb\notebook` |
 
-Set `PINTAIL_NOTEBOOK_DATA` to use another folder. Every notebook you start sees it, whatever its port, and a restart
+If only a `pintail/notebook` folder from an earlier version is there, the notebook goes on using that one.
+
+Set `PINTAILDB_NOTEBOOK_DATA` to use another folder. Every notebook you start sees it, whatever its port, and a restart
 doesn't lose it. Only you can read the folder, since the cells may hold what others shouldn't see. Without a home
 folder, it stays in the browser.
 

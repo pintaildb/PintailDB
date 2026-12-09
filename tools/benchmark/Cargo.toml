@@ -1,6 +1,6 @@
 [package]
 name = "benchmark"
-description = "Runs the C++ baseline's .benchmark files against pintail or the C++ reference engine"
+description = "Runs the C++ baseline's .benchmark files against PintailDB or the C++ reference engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

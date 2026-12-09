@@ -54,7 +54,7 @@ Functions about the system, random values, sequences and types, and other utilit
 | [`uuid_extract_version`](#uuid_extract_version) | The version number stored in `uuid`. |
 | [`uuidv4`](#uuidv4) | Generates a new random version 4 `UUID`. |
 | [`uuidv7`](#uuidv7) | Generates a new version 7 `UUID`: it starts with the current time in milliseconds, so values created later sort after earlier ones. |
-| [`version`](#version) | The version string of the running PintailDB build, for example `v1.0.0`. |
+| [`version`](#version) | The version string of the running PintailDB build, for example `v0.1.0`. |
 | [`write_log`](#write_log) | Sends `string` to the logger and returns `NULL`. |
 
 ## alias
@@ -828,14 +828,14 @@ SELECT uuidv7();
 version() → VARCHAR
 ```
 
-The version string of the running PintailDB build, for example `v1.0.0`.
+The version string of the running PintailDB build, for example `v0.1.0`.
 
 ```sql
 SELECT version();
 ```
 
 ```text
-v1.0.0
+v0.1.0
 ```
 
 ## write_log

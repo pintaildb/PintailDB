@@ -1,18 +1,18 @@
 # Quick start
 
-This page takes you from nothing to query results in about five minutes. You need the `pintail` shell; see
+This page takes you from nothing to query results in about five minutes. You need the `pintaildb` shell; see
 [Install](install.md) if you do not have it yet.
 
 ## Open the shell
 
-Run `pintail` with no arguments to open a database in memory:
+Run `pintaildb` with no arguments to open a database in memory:
 
 ```bash
-pintail
+pintaildb
 ```
 
 ```text
-v1.0.0 (pintail)
+v0.1.0 (pintaildb)
 Enter ".help" for usage hints.
 D
 ```
@@ -23,13 +23,13 @@ in memory is gone when you quit.
 To keep your data, give the shell a file name. The file is created if it does not exist:
 
 ```bash
-pintail ducks.db
+pintaildb ducks.db
 ```
 
 You can also run one command and exit with `-c`, which is handy in scripts:
 
 ```bash,run
-pintail -c "SELECT 42 AS answer"
+pintaildb -c "SELECT 42 AS answer"
 ```
 
 ```text
@@ -41,7 +41,7 @@ pintail -c "SELECT 42 AS answer"
 └────────┘
 ```
 
-The rest of this page assumes you opened `pintail ducks.db`.
+The rest of this page assumes you opened `pintaildb ducks.db`.
 
 ## Create a table and insert rows
 
@@ -103,7 +103,7 @@ SELECT count(*) AS ducks, round(avg(weight), 2) AS avg_weight FROM ducks;
 The table is stored in `ducks.db`. Quit, open the file again, and it is still there:
 
 ```bash,run
-pintail ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
+pintaildb ducks.db -c "SELECT count(*) AS ducks FROM ducks;"
 ```
 
 ```text
@@ -260,7 +260,7 @@ Parquet files keep the column types, so nothing has to be guessed when you read 
 
 ## Next steps
 
-- [The pintail shell](../interfaces/shell.md): dot commands, output modes and options.
+- [The pintaildb shell](../interfaces/shell.md): dot commands, output modes and options.
 - [Python](../interfaces/python.md): the same SQL from Python, with pandas, Polars and pyarrow.
 - [Tutorial: analyse a dataset](tutorial.md): a longer walk through joins, window functions and exports on a
   generated dataset.

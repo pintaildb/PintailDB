@@ -566,7 +566,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     subquery plan or a recursive CTE in the plan, nor when the CTE's output is a reader's (`readers_visible_in_output`)
   - [x] table indexes stay unique after the CTE filter pushdown: the filter pushdown it runs on a CTE's definition
     numbers the projections it adds from the whole plan (`binder.GenerateTableIndex()`), not from the highest index
-    of the definition, which a reader of the CTE could have; checked by `crates/pintail/tests/table_indexes.rs`. A
+    of the definition, which a reader of the CTE could have; checked by `crates/pintaildb/tests/table_indexes.rs`. A
     survey of the optimizer, CTE, subquery, join, TPC-H, aggregate and window tests, checking after every pass, found
     no other pass that makes a duplicate
   - [ ] the binder gives a recursive CTE with a nested `WITH` in its recursive part (`recursive_cte_limit`, issue
@@ -637,7 +637,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 19. TPC-H 22/22 and TPC-DS 99/99 correct
   - [x] with `third_party/cpp-baseline/tpch` and `third_party/cpp-baseline/tpcds` building dbgen and dsdgen from the C++ checkout, the examples get
     TPC-H 22/22 at SF 0.01 and 0.1, TPC-DS 99/99 at SF 0.01
-  - [x] `dbgen` / `dsdgen` in pintail: the crates `pintail-tpch` and `pintail-tpcds` port the generators (their
+  - [x] `dbgen` / `dsdgen` in pintail: the crates `pintaildb-tpch` and `pintaildb-tpcds` port the generators (their
     output matches C++'s byte for byte: TPC-H at SF 0.01 and 0.1, TPC-DS at SF 0.01), with `CALL dbgen` /
     `CALL dsdgen`, `PRAGMA tpch` / `tpcds`, `tpch_queries` / `tpch_answers` / `tpcds_queries` / `tpcds_answers`;
     C++'s parallel generation is not ported, and `dbgen` / `dsdgen` in a FROM clause are not
@@ -887,12 +887,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] row groups of local storage, memory metrics, secure views
   - [ ] the `query_tree` text output, `pintaildb_available_metrics()`, `enable_profiling()` / `disable_profiling()`
     as table functions, the profiler log entries
-- [ ] 41. **C API** (`pintail-capi`): implement `pintaildb.h`, then pass `test/api/capi/*`
+- [ ] 41. **C API** (`pintaildb-capi`): implement `pintaildb.h`, then pass `test/api/capi/*`
   - [x] v1 core (2026-11-26): 319 of the 548 functions of `pintaildb.h` (database, connection, config, query results and
     `pintaildb_value_*`, data chunks and vectors, logical types, prepared statements and binding, extracted statements,
     appender, `pintaildb_value`, date/time helpers, pending results, error data); `unsafe` only at the FFI boundary
     (`src/ffi.rs`), struct layouts checked against `pintaildb.h` (`tests/layout.rs`)
-  - [x] `third_party/cpp-baseline/capi_tests/run.sh` builds the C++ baseline's Catch2 C API tests against `libpintail_capi` (missing functions are
+  - [x] `third_party/cpp-baseline/capi_tests/run.sh` builds the C++ baseline's Catch2 C API tests against `libpintaildb_capi` (missing functions are
     weak stubs that fail only the cases calling them): 101 of 115 test cases of the 11 core files pass; 6 cases that
     read C++ internals are excluded (`third_party/cpp-baseline/capi_tests/excluded.txt`)
   - [x] parameter types before binding: while preparing, a parameter is a `BoundExprKind::Parameter` that the first
@@ -906,7 +906,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     combine / finalize / destructor, sets, extra info, errors), `pintaildb_*_table_function*` with the bind, init and
     function interfaces (parameters, named parameters cast to their types, result columns, cardinality, bind /
     init / local init data, errors), plus `pintaildb_client_context` (connection id) and `pintaildb_expression`
-    (return type, foldable, fold). The engine side is `pintail_core::function::udf`: the traits `ScalarUdf`,
+    (return type, foldable, fold). The engine side is `pintaildb_core::function::udf`: the traits `ScalarUdf`,
     `AggregateUdf` and `TableUdf` that the C API implements, and the `UserFunctions` registry of a database
     instance, which the binder reads through `SessionValues::user_functions` (not the catalog, as C++'s system
     catalog has them). The capi_scalar/aggregate/table_functions.cpp files: 18 of 18 cases
@@ -987,7 +987,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `pintaildb_vector_reference_vector` sharing its buffer, and preparing `CREATE TABLE ... AS SELECT ?` in a
     v1.5 database (the tuple storage version gate)
   - [ ] then v2 (`src/main/capi/v2`)
-- [ ] 42. **CLI shell** (`crates/pintail-cli`, the `pintail` binary). Against `tools/shell/tests` it passes
+- [ ] 42. **CLI shell** (`crates/pintaildb-cli`, the `pintaildb` binary). Against `tools/shell/tests` it passes
   150 of `test_shell_basics` (C++ 1.5.6: 141), all of `test_dump`, `test_errors`, `test_import`,
   `test_table_metadata_rendering` and `test_shell_rendering`
   - [x] batch and interactive input (rustyline, history in `~/.pintaildb_history`, highlighting as you type),
@@ -1011,7 +1011,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     linenoise cycles through tied completions in place, rustyline lists them on a second Tab
   - [ ] engine gaps the tests reach (`SET TimeZone` works since item 50): `integer_division`,
     `preserve_identifier_case`, `lock_configuration`, CSV cardinality estimates for pipes
-- [ ] 43. **Rust API** (`crates/pintail`)
+- [ ] 43. **Rust API** (`crates/pintaildb`)
   - [x] `Appender` (rows into a table, flushed as an INSERT: constraints, triggers and the WAL as for any INSERT)
   - [x] Arrow `RecordBatch` export with C++'s default types (`Connection::query_arrow`, `record_batches`)
   - [x] `Relation`: table, values, filter, project, aggregate, order, limit, distinct, joins, set operations, as SQL
@@ -1024,7 +1024,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 - [x] 45. Benchmarks: `tools/benchmark` (`benchmark_runner`) ports the C++ baseline's runner and reads its
   `.benchmark` files (templates, includes, arguments, caches, `result`/`result_query`/`assert`); the
-  Criterion benches `pintail-common/benches/executor.rs` (vector kernels) and `pintail/benches/kernels.rs`
+  Criterion benches `pintaildb-common/benches/executor.rs` (vector kernels) and `pintaildb/benches/kernels.rs`
   (scan, filter, aggregates, join, sort, top-N, window, casts on a million rows)
 - [ ] 46. Nightly runs against C++ baseline: `.github/workflows/benchmarks.yml` times TPC-H SF1, TPC-DS SF1 and
   micro benchmarks on both engines (`--engine=both`, the `reference` feature); `CALL dbgen` / `CALL dsdgen`
@@ -1118,21 +1118,21 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 PintailDB has its own extension system, not compatible with the C++ baseline's (decided 2026-12-08). The design is in
 [`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6, Phase 14: a versioned C ABI of PintailDB's own
-(`pintail-extension-abi`), a Rust SDK for extension authors (`pintail-extension`) and a loader
-(`pintail-ext-host`). Extensions PintailDB ships stay compiled in; those built on the SDK (excel) register through
+(`pintaildb-extension-abi`), a Rust SDK for extension authors (`pintaildb-extension`) and a loader
+(`pintaildb-ext-host`). Extensions PintailDB ships stay compiled in; those built on the SDK (excel) register through
 the same ABI as a loaded one.
 
-- [ ] 49. Loadable extensions, so `LOAD` works with `.pintail_extension` files
-  - [x] `unsafe` is allowed in `pintail-ext-host` and `pintail-extension`, at the FFI boundary only (agreed
+- [ ] 49. Loadable extensions, so `LOAD` works with `.pintaildb_extension` files
+  - [x] `unsafe` is allowed in `pintaildb-ext-host` and `pintaildb-extension`, at the FFI boundary only (agreed
     2026-12-08; CLAUDE.md §3)
   - [x] 49a. scalar functions end to end: ABI v1, the SDK and its `export_extension!` macro, the host, the file footer
     (magic, ABI version, name, version, platform) checked before any code loads, `LOAD 'path'` with
     `allow_unsigned_extensions` / `-unsigned`, a demo extension in `extensions/demo`. Tests: load and call it; a
     wrong ABI or platform is refused; a panic is a query error. Done (phase 421): ABI 1.0 with a generated C header
-    that a test compiles; the 512-byte footer (`pintail-pack` appends it); `LOAD 'path'` (a path, or a name ending
-    in `.pintail_extension`) checks it, needs `allow_unsigned_extensions`, refuses signed files until signatures
+    that a test compiles; the 512-byte footer (`pintaildb-pack` appends it); `LOAD 'path'` (a path, or a name ending
+    in `.pintaildb_extension`) checks it, needs `allow_unsigned_extensions`, refuses signed files until signatures
     are checked, and refuses a code name other than the footer's before anything registers. A file loads once per
-    database; a library is never unloaded. `crates/pintail-main/tests/extension_load.rs` covers all of it
+    database; a library is never unloaded. `crates/pintaildb-main/tests/extension_load.rs` covers all of it
   - [x] 49b. table functions (named parameters, projection pushdown), aggregates, copy functions, replacement scans and
     settings, for every column type including nested ones. Done (phase 421): data crosses a chunk at a time as host
     vectors read and written through typed slices; the demo's copy format round-trips `test_all_types()`. Left:
@@ -1143,12 +1143,12 @@ the same ABI as a loaded one.
     - a failed registration in the middle of an init leaves the earlier ones registered
     - `allow_unsigned_extensions` can be SET while the database runs (C++ refuses turning it on then); with
       `lock_configuration` it cannot
-  - [x] 49c. `pintail-excel` built as a `.pintail_extension` too, with its upstream tests passing against the loaded
-    build. Done (phase 421): `pintail-excel` is written on the SDK; `extensions/excel` builds the library, and
-    `pintail-main` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
+  - [x] 49c. `pintaildb-excel` built as a `.pintaildb_extension` too, with its upstream tests passing against the loaded
+    build. Done (phase 421): `pintaildb-excel` is written on the SDK; `extensions/excel` builds the library, and
+    `pintaildb-main` links the same code in (feature `excel`) through `load_static`. The 36 upstream files
     (`ext-src/duckdb-excel/test/sql/excel`) pass both ways: linked in, and with the runner built
-    `--no-default-features` (no excel linked) and `PINTAIL_EXTENSION_DIR` naming where `excel.pintail_extension` is
-  - [ ] 49d. `LOAD x` from `~/.pintail/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
+    `--no-default-features` (no excel linked) and `PINTAILDB_EXTENSION_DIR` naming where `excel.pintaildb_extension` is
+  - [ ] 49d. `LOAD x` from `~/.pintaildb/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
     PintailDB key
@@ -1175,16 +1175,16 @@ the same ABI as a loaded one.
     `test_value_functions` (`user`), `set_statement` (quoting in the option error), `set_scoped_time_zone_schema`
     (`SET LOCAL SCHEMA`), the slow `pintaildb_functions()` test (parameter names `col0`); `autoloading_types`,
     `install_and_load` and `prepared_time_zone_remote_catalog` need other extensions
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), aws (the `credential_chain` secret
-  provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintaildb-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintaildb-excel` (phase 342), aws (the `credential_chain` secret
+  provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintaildb-aws`
   (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), azure (`az://`,
-  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintail-azure` (phase 376; what differs from the
+  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintaildb-azure` (phase 376; what differs from the
   C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6), and inet (the INET type, its casts,
   `host`, `family`, `netmask`, `network`, `broadcast`, `+`/`-`, `<<=`/`>>=`, `html_escape`/`html_unescape`) as
-  `pintail-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
+  `pintaildb-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
   `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
-  (`pintail_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
+  (`pintaildb_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
   overloads of the built-in operators that a call with an INET argument binds among. All 12 upstream test files
   pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
   that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
@@ -1194,8 +1194,8 @@ the same ABI as a loaded one.
   - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
     (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
   - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
-- [x] 51a. encodings (phase 378): `pintail-encodings`, compiled in behind the default `encodings` feature of
-  `pintail-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
+- [x] 51a. encodings (phase 378): `pintaildb-encodings`, compiled in behind the default `encodings` feature of
+  `pintaildb-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
   Python's codec names as aliases, in any case), and `pintaildb_encodings()` lists them with the reader's own
   three. The tables are data read out of the extension's generated maps by `tools/generate.py`
   (`data/tables.zst`, 260 KB); a table is unpacked the first time a file is read in it. The CSV reader takes
@@ -1213,7 +1213,7 @@ the same ABI as a loaded one.
   - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
     where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
     "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
-- [x] 51b. avro (phase 379): `pintail-avro`, compiled in behind the default `avro` feature of `pintail-main`.
+- [x] 51b. avro (phase 379): `pintaildb-avro`, compiled in behind the default `avro` feature of `pintaildb-main`.
   `read_avro(path or list, ...)` with the multi-file options (globs, lists of paths or of file structs, `filename`,
   `union_by_name`, hive partitions), `read_single_avro_file`, `avro_metadata`, COPY TO avro (`CODEC` null, deflate,
   snappy, zstandard or bzip2, `ROOT_NAME`, `FIELD_IDS`, `METADATA`, `SANITIZE_FIELD_NAMES`) and COPY FROM avro, and a
@@ -1236,7 +1236,7 @@ the same ABI as a loaded one.
     baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
   - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
     `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
-- [x] 51c. fts (phase 423): `pintail-fts`, compiled in behind the default `fts` feature of `pintail-main` (and in
+- [x] 51c. fts (phase 423): `pintaildb-fts`, compiled in behind the default `fts` feature of `pintaildb-main` (and in
   sqllogictest's `require fts`). Ported from the extension at 2266e67: `PRAGMA create_fts_index` with all its options
   (stemmer, stopwords, ignore, strip_accents, lower, overwrite, tokenizer, incremental, cluster_terms,
   layered_search), `drop_fts_index` and `create_fts_boolean_query_macros`. Like the extension, these pragmas give SQL
@@ -1248,7 +1248,7 @@ the same ABI as a loaded one.
   language. Engine changes:
   - extensions can register pragma functions (`UserPragma`, `PragmaUdf`, `PragmaContext` in `function/udf.rs`). The
     statements a pragma gives run as statements of their own, each taking its database's locks and routed to the
-    attached database it names (`pintail-main/src/user_pragma.rs`).
+    attached database it names (`pintaildb-main/src/user_pragma.rs`).
   - `common_subplan` keeps a `rowid` that an expression asks for in a scan's projection.
   - DROP SCHEMA `db.schema` drops the schema in an attached database.
   - DETACH of the database the connection opened checkpoints it and releases its file, so it can be attached again.
@@ -1268,13 +1268,13 @@ the same ABI as a loaded one.
     holds, and would wait on itself if one of them commits to a database file
   - [ ] an unqualified table in a trigger body still counts as a dependency in every schema
 
-- [x] 51d. iceberg (phase 422): `pintail-iceberg`, compiled in behind the default `iceberg` feature of
-  `pintail-main` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
+- [x] 51d. iceberg (phase 422): `pintaildb-iceberg`, compiled in behind the default `iceberg` feature of
+  `pintaildb-main` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
   at 4c0c087 (`third_party/cpp-baseline/LINKS.md`): `iceberg_scan`, `iceberg_metadata`, `iceberg_snapshots`, `iceberg_history`,
   `iceberg_refs`, `iceberg_partition_specs`, `iceberg_manifests` and `iceberg_files`, with `version`,
   `version_name_format`, `metadata_compression_codec`, `allow_moved_paths`, `snapshot_from_id` and
   `snapshot_from_timestamp`, version-hint and guessed versions (`unsafe_enable_version_guessing`), format
-  versions 1 to 3. Manifest lists and manifests are read with `pintail_avro::AvroReader`; sequence numbers and
+  versions 1 to 3. Manifest lists and manifests are read with `pintaildb_avro::AvroReader`; sequence numbers and
   first row ids are inherited as the spec says. `iceberg_scan` becomes a query over `read_parquet` with a `schema`
   keyed by field id, so schema evolution (renames, added columns with their initial defaults, type promotion) is
   the parquet reader's; identity-partition columns come from the manifest when the files lack them; positional

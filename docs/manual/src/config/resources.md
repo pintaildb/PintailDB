@@ -256,4 +256,4 @@ for queries with a LIMIT. Use ORDER BY when the order matters.
 - For data larger than memory, make sure `temp_directory` is on a disk with room, and set `max_temp_directory_size` if
   that disk is shared.
 - To set these for every session of the shell, put the `SET` statements in `~/.pintaildbrc` (see
-  [The pintail shell](../interfaces/shell.md)).
+  [The pintaildb shell](../interfaces/shell.md)).

@@ -5,7 +5,7 @@ a query result to a file, `COPY ... FROM` loads a file into a table, and `EXPORT
 `IMPORT DATABASE` write and read a whole database as a folder of files. The options of each file format are on
 the format's own page: [CSV](csv.md), [JSON](json.md), [Parquet](parquet.md) and [Excel and Avro](excel-avro.md).
 
-The examples run in a database file, `shop.db` (opened with `pintail shop.db`), and use this table:
+The examples run in a database file, `shop.db` (opened with `pintaildb shop.db`), and use this table:
 
 <!-- doccheck: db shop.db -->
 
@@ -424,7 +424,7 @@ SELECT * FROM big_orders;
 From the command line, the same makes a database file from an export:
 
 ```bash,run
-pintail restored.db -c "IMPORT DATABASE 'backup'" -c "SELECT count(*) AS n FROM items"
+pintaildb restored.db -c "IMPORT DATABASE 'backup'" -c "SELECT count(*) AS n FROM items"
 ```
 
 ```text

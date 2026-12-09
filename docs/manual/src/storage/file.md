@@ -10,14 +10,14 @@ A database lives either in memory or in one file on disk. The shell opens a data
 started without a file name. Everything in it is lost when the shell exits:
 
 ```bash
-pintail
+pintaildb
 ```
 
 With a file name, the shell opens that file, and creates it if it does not exist. Tables written to it stay
 there after the shell exits:
 
 ```bash
-pintail shop.db
+pintaildb shop.db
 ```
 
 A running session can open more databases with [ATTACH](../sql/databases.md#attach), files and databases in
@@ -317,11 +317,11 @@ Between processes, PintailDB locks the file when it opens it:
   the same file, for reading or for writing, gets an IO Error, `Could not set lock on file "shop.db":
   Conflicting lock is held by another process`.
 - Processes that open a file read-only share it: any number of them can read it at once. Open it with
-  `ATTACH 'shop.db' (READ_ONLY)` or `pintail -readonly shop.db`. While they have it open, no process can
+  `ATTACH 'shop.db' (READ_ONLY)` or `pintaildb -readonly shop.db`. While they have it open, no process can
   open it for writing.
 
 ```bash
-pintail -readonly shop.db
+pintaildb -readonly shop.db
 ```
 
 To have several programs write to one database, let one process own the file and have the others send it

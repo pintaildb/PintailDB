@@ -22,7 +22,7 @@ const INSTALL = {
 	python: { label: 'Python', code: 'pip install pintaildb', lang: 'bash' },
 	shell: {
 		label: 'Shell',
-		code: 'tar xzf pintail-v1.0.0-aarch64-apple-darwin.tar.gz\n./pintail-v1.0.0-aarch64-apple-darwin/bin/pintail',
+		code: 'tar xzf pintaildb-v0.1.0-aarch64-apple-darwin.tar.gz\n./pintaildb-v0.1.0-aarch64-apple-darwin/bin/pintaildb',
 		lang: 'bash'
 	},
 	rust: { label: 'Rust', code: '[dependencies]\npintail = { git = "https://github.com/pintaildb/pintaildb" }', lang: 'toml' }
