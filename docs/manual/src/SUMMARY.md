@@ -90,6 +90,7 @@
 
 - [Built-in extensions](extensions/built-in.md)
 - [Writing an extension](extensions/writing.md)
+- [Tutorial: a file format extension](extensions/file-format.md)
 
 # More
 

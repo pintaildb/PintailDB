@@ -78,6 +78,7 @@ Storage and performance
 Extensions
   Built-in extensions (httpfs, aws, azure, excel, avro, inet, encodings, tpch, tpcds)
   Writing an extension       — the PintailDB C ABI and SDK
+  Tutorial: a file format extension — LTSV step by step, and Excel as the real example
 Benchmarks                   — dbgen/dsdgen, tpch_queries(), how to reproduce timings
 Release notes                — CHANGELOG.md
 Internals (for contributors) — links to docs/ARCHITECTURE.md and the other developer docs
