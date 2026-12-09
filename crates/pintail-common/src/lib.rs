@@ -42,10 +42,15 @@ pub const SPILL_FILE_PREFIX: &str = "pintail_temp_storage_";
 /// Asks for the memory of `value` to be brought into the cache, without waiting for it (a prefetch never faults).
 #[inline(always)]
 pub fn prefetch<T: ?Sized>(value: &T) {
-    let address = std::ptr::from_ref(value).cast::<u8>();
+    prefetch_at(std::ptr::from_ref(value).cast::<u8>());
+}
+
+/// [`prefetch`] of what is at `address`, which may be any address.
+#[inline(always)]
+pub(crate) fn prefetch_at(address: *const u8) {
     // (Miri runs no inline assembly or prefetch intrinsics, and a prefetch changes nothing it checks)
     #[cfg(all(target_arch = "aarch64", not(miri)))]
-    // SAFETY: `prfm` only hints at a read of a valid address; it reads no register and writes no memory
+    // SAFETY: `prfm` only hints at a read, which never faults; it reads no register and writes no memory
     unsafe {
         std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) address, options(nostack, readonly, preserves_flags));
     }

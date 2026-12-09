@@ -60,7 +60,9 @@ impl RowMatcher {
             unsafe { match_column(layout, nested, col, predicate, &column, rows, sel) };
         }
         // the rows that missed, in the order they came in, whichever column they missed on
-        if let (Some(no_match), Some(input)) = (no_match, input) {
+        if let (Some(no_match), Some(input)) = (no_match, input)
+            && sel.len() < input.len()
+        {
             let mut kept = sel.iter().peekable();
             for idx in input {
                 if kept.peek() == Some(&&idx) {
@@ -71,6 +73,19 @@ impl RowMatcher {
             }
         }
     }
+}
+
+/// Keeps the rows of `sel` that `matches`, in order: each is written where the next one kept goes, so that no branch
+/// depends on whether it matches.
+#[inline(always)]
+fn keep(sel: &mut Vec<u32>, matches: impl Fn(usize) -> bool) {
+    let mut kept = 0;
+    for at in 0..sel.len() {
+        let row = sel[at];
+        sel[kept] = row;
+        kept += usize::from(matches(row as usize));
+    }
+    sel.truncate(kept);
 }
 
 /// Keeps in `sel` the rows `i` whose value of an LHS column matches column `col` of `rows[i]`: a loop over the
@@ -101,9 +116,25 @@ unsafe fn match_column(
     // whether a pair with a NULL matches: for `IS NOT DISTINCT FROM`, when both are
     let null_match =
         |lhs_null: bool, rhs_null: bool| predicate == ComparisonType::NotDistinctFrom && lhs_null == rhs_null;
+    // without NULLs in the chunk, a row matches when the other has a value too and they are equal
+    let equal_values = equality && u.validity.all_valid();
     macro_rules! typed {
         ($t:ty) => {{
             let data = u.data::<$t>();
+            if equal_values {
+                keep(sel, |i| {
+                    // SAFETY: the caller guarantees the row is alive and laid out with `layout`; the column stores $t
+                    // values, and the bytes of a NULL are the zeros the row was made with, a $t too.
+                    let (valid, rhs): (bool, $t) = unsafe {
+                        (
+                            !can_have_null || row_is_valid(rows[i].as_ptr(), col),
+                            load(layout, rows[i], col),
+                        )
+                    };
+                    valid & data[u.sel.get(i)].duck_eq(&rhs)
+                });
+                return;
+            }
             sel.retain(|&idx| {
                 let i = idx as usize;
                 let lhs_idx = u.sel.get(i);

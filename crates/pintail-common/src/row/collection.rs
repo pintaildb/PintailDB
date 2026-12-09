@@ -43,6 +43,12 @@ impl RowPtr {
         self.0.as_ptr()
     }
 
+    /// Asks for the start of the row to be brought into the cache, without waiting for it or reading it.
+    #[inline(always)]
+    pub fn prefetch(self) {
+        crate::prefetch_at(self.0.as_ptr());
+    }
+
     /// The aggregate state `i` of this row.
     ///
     /// # Safety
@@ -427,14 +433,21 @@ unsafe fn scatter(
         PhysicalType::Interval => write!(Interval),
         PhysicalType::Varchar => {
             // the long strings copied into the collection's own buffer under one lock of it, not one per string
-            let valid = (0..rows.len()).filter(|&i| u.is_valid(i));
-            let mut added = strings.add_all(valid.map(|i| u.str_at(i))).into_iter();
+            let mut writer = strings.writer();
+            let data = u.data::<StringT>();
             for (i, row) in rows.iter().enumerate() {
-                // SAFETY: as above.
+                let idx = u.sel.get(i);
+                // SAFETY: as above; an inlined string has its bytes in itself, and any other is copied into `strings`,
+                // which lives as long as the rows.
                 unsafe {
-                    if u.is_valid(i) {
-                        let s = added.next().expect("a string for each valid row");
-                        row.as_ptr().add(offset).cast::<StringT>().write_unaligned(s);
+                    if u.validity.is_valid(idx) {
+                        let string = data[idx];
+                        let string = if string.is_inlined() {
+                            string
+                        } else {
+                            writer.add(u.str_at(i))
+                        };
+                        row.as_ptr().add(offset).cast::<StringT>().write_unaligned(string);
                     } else {
                         set_invalid(row.as_ptr(), column);
                     }

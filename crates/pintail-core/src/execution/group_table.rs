@@ -11,7 +11,7 @@
 use pintail_common::Result;
 use pintail_common::column_data::ColumnDataCollection;
 use pintail_common::comparison::ComparisonType;
-use pintail_common::hash::{combine_hash, hash_vector};
+use pintail_common::hash::{NULL_HASH, combine_hash, hash_vector};
 use pintail_common::row::{RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
 use pintail_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintail_common::vector::{DataChunk, SelectionVector};
@@ -42,6 +42,10 @@ pub struct GroupTable {
     hashes: Vec<u64>,
     entries: Vec<u64>,
     matcher: RowMatcher,
+    /// Whether two values of the groups with one hash are one value: the groups are one column of integers of at most
+    /// 64 bits, whose hash (`murmur64`, steps that can each be undone) differs for every value. Only a NULL has the
+    /// hash of a value, [`NULL_HASH`]. A lookup then compares hashes, and reads no row.
+    hash_is_key: bool,
     /// what [`Self::find_or_create`] works in, kept so that a chunk allocates none of it
     scratch: Scratch,
     /// for groups of small integer ranges, the groups by the slot their values make
@@ -185,12 +189,23 @@ impl GroupTable {
     pub fn new(types: Vec<LogicalType>) -> Result<Self> {
         let layout = TupleDataLayout::new(types, Vec::new(), RowValidity::CanHaveNull);
         let matcher = RowMatcher::new(&layout, vec![ComparisonType::NotDistinctFrom; layout.column_count()])?;
+        let hash_is_key = match layout.types() {
+            [ty] => {
+                use PhysicalType::*;
+                matches!(
+                    ty.physical_type(),
+                    Bool | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
+                )
+            }
+            _ => false,
+        };
         Ok(Self {
             data: TupleDataCollection::new(layout)?,
             rows: Vec::new(),
             hashes: Vec::new(),
             entries: vec![0; INITIAL_CAPACITY],
             matcher,
+            hash_is_key,
             scratch: Scratch::default(),
             direct: None,
             unindexed: true,
@@ -420,6 +435,11 @@ impl GroupTable {
         self.hashes.reserve(count);
         let mut ids = vec![0usize; count];
         let mut new_rows: Vec<u32> = Vec::with_capacity(count);
+        if self.hash_is_key && !hashes.contains(&NULL_HASH) {
+            self.find_or_create_by_hash(hashes, &mut ids, &mut new_rows);
+            self.append_rows(groups, &new_rows);
+            return Ok((ids, new_rows));
+        }
         let mut scratch = std::mem::take(&mut self.scratch);
         let Scratch {
             slots,
@@ -472,17 +492,7 @@ impl GroupTable {
                 slots[r] = slot;
             }
             // the rows of the new groups, once
-            if new_rows.len() > first_new {
-                let added = &new_rows[first_new..];
-                if added.len() == count {
-                    // every row of the chunk, in its order: the chunk as it is
-                    self.rows.extend(self.data.append(groups));
-                } else {
-                    let mut values = groups.clone();
-                    values.slice(&SelectionVector::from_vec(added.to_vec()), added.len());
-                    self.rows.extend(self.data.append(&values));
-                }
-            }
+            self.append_rows(groups, &new_rows[first_new..]);
             if compare.is_empty() {
                 break;
             }
@@ -490,6 +500,7 @@ impl GroupTable {
                 candidates.resize(count, self.rows[0]);
             }
             for &(row, id) in compare_ids.iter() {
+                self.rows[id].prefetch();
                 candidates[row as usize] = self.rows[id];
                 candidate_ids[row as usize] = id;
             }
@@ -510,6 +521,50 @@ impl GroupTable {
         }
         self.scratch = scratch;
         Ok((ids, new_rows))
+    }
+
+    /// Rows `added` of `groups`, in ascending order, as the rows of the next groups.
+    fn append_rows(&mut self, groups: &DataChunk, added: &[u32]) {
+        if added.is_empty() {
+            return;
+        }
+        if added.len() == groups.len() {
+            // every row of the chunk, in its order: the chunk as it is
+            self.rows.extend(self.data.append(groups));
+        } else {
+            let mut values = groups.clone();
+            values.slice(&SelectionVector::from_vec(added.to_vec()), added.len());
+            self.rows.extend(self.data.append(&values));
+        }
+    }
+
+    /// The lookups of [`Self::find_or_create`] where the hash of a row tells its group (`hash_is_key`), none of them
+    /// [`NULL_HASH`]: the group of each row into `ids`, and the rows that made one into `new_rows`. The table has room
+    /// for every row to make one.
+    fn find_or_create_by_hash(&mut self, hashes: &[u64], ids: &mut [usize], new_rows: &mut Vec<u32>) {
+        let mask = self.mask();
+        for (row, (&hash, id)) in hashes.iter().zip(ids).enumerate() {
+            if let Some(&ahead) = hashes.get(row + PREFETCH_DISTANCE) {
+                super::prefetch(&self.entries[ahead as usize & mask]);
+            }
+            let salt = Self::salt(hash);
+            let mut slot = hash as usize & mask;
+            *id = loop {
+                let entry = self.entries[slot];
+                if entry == 0 {
+                    let id = self.hashes.len();
+                    self.entries[slot] = (salt << SALT_SHIFT) | (id as u64 + 1);
+                    self.hashes.push(hash);
+                    new_rows.push(row as u32);
+                    break id;
+                }
+                let id = (entry & ID_MASK) as usize - 1;
+                if entry >> SALT_SHIFT == salt && self.hashes[id] == hash {
+                    break id;
+                }
+                slot = (slot + 1) & mask;
+            };
+        }
     }
 
     /// [`Self::find_or_create`] of rows not hashed yet, looking up only the first row of each run of rows with the
