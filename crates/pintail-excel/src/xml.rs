@@ -6,18 +6,19 @@ use std::borrow::Cow;
 use std::io::BufReader;
 
 use pintail_common::{Error, ErrorKind, Result};
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart, Event};
 
 use crate::zip::EntryReader;
 
-/// An event of the document, with entity and character references resolved in text.
-pub enum XmlEvent {
+/// An event of the document, with entity and character references resolved in text. It borrows from the reader's
+/// buffer: a sheet has several events for each cell, so none of them is copied.
+pub enum XmlEvent<'a> {
     /// an element starts (an empty element is a start and an end)
-    Start(BytesStart<'static>),
+    Start(BytesStart<'a>),
     /// an element ends: its name, with its prefix
-    End(Vec<u8>),
-    /// character data
-    Text(Vec<u8>),
+    End(BytesEnd<'a>),
+    /// character data (none, for what a reader has no use for)
+    Text(Cow<'a, [u8]>),
     /// the document ended
     Eof,
 }
@@ -44,49 +45,42 @@ impl XmlReader {
         }
     }
 
-    /// The next event that matters to a reader: elements and their text (comments, declarations and processing
-    /// instructions are skipped).
-    pub fn next(&mut self) -> Result<XmlEvent> {
-        loop {
-            self.buf.clear();
-            let event = self
-                .reader
-                .read_event_into(&mut self.buf)
-                .map_err(|e| parse_error(self.reader.error_position(), e))?;
-            let position = self.reader.buffer_position();
-            return Ok(match event {
-                Event::Start(start) => XmlEvent::Start(start.into_owned()),
-                Event::End(end) => XmlEvent::End(end.name().as_ref().to_vec()),
-                Event::Text(text) => {
-                    let content = text.xml_content().map_err(|e| parse_error(position, e))?;
-                    XmlEvent::Text(match content {
-                        Cow::Borrowed(s) => s.as_bytes().to_vec(),
-                        Cow::Owned(s) => s.into_bytes(),
-                    })
-                }
-                Event::CData(data) => XmlEvent::Text(data.into_inner().into_owned()),
-                Event::GeneralRef(reference) => {
-                    if reference.is_char_ref() {
-                        let c = reference
-                            .resolve_char_ref()
-                            .map_err(|e| parse_error(position, e))?
-                            .ok_or_else(|| parse_error(position, "a character reference to no character"))?;
-                        let mut utf8 = [0u8; 4];
-                        XmlEvent::Text(c.encode_utf8(&mut utf8).as_bytes().to_vec())
-                    } else {
-                        let name = reference.decode().map_err(|e| parse_error(position, e))?;
-                        match quick_xml::escape::resolve_predefined_entity(&name) {
-                            Some(resolved) => XmlEvent::Text(resolved.as_bytes().to_vec()),
-                            None => {
-                                return Err(parse_error(position, format!("undefined entity &{name};")));
-                            }
-                        }
+    /// The next event: an element or text. Comments, declarations and processing instructions are empty text.
+    pub fn next(&mut self) -> Result<XmlEvent<'_>> {
+        self.buf.clear();
+        let event = match self.reader.read_event_into(&mut self.buf) {
+            Ok(event) => event,
+            Err(error) => return Err(parse_error(self.reader.error_position(), error)),
+        };
+        let position = self.reader.buffer_position();
+        Ok(match event {
+            Event::Start(start) => XmlEvent::Start(start),
+            Event::End(end) => XmlEvent::End(end),
+            Event::Text(text) => XmlEvent::Text(match text.xml_content().map_err(|e| parse_error(position, e))? {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            }),
+            Event::CData(data) => XmlEvent::Text(data.into_inner()),
+            Event::GeneralRef(reference) => {
+                if reference.is_char_ref() {
+                    let c = reference
+                        .resolve_char_ref()
+                        .map_err(|e| parse_error(position, e))?
+                        .ok_or_else(|| parse_error(position, "a character reference to no character"))?;
+                    XmlEvent::Text(Cow::Owned(c.to_string().into_bytes()))
+                } else {
+                    let name = reference.decode().map_err(|e| parse_error(position, e))?;
+                    match quick_xml::escape::resolve_predefined_entity(&name) {
+                        Some(resolved) => XmlEvent::Text(Cow::Borrowed(resolved.as_bytes())),
+                        None => return Err(parse_error(position, format!("undefined entity &{name};"))),
                     }
                 }
-                Event::Eof => XmlEvent::Eof,
-                Event::Empty(_) | Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => continue,
-            });
-        }
+            }
+            Event::Eof => XmlEvent::Eof,
+            Event::Empty(_) | Event::Comment(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) => {
+                XmlEvent::Text(Cow::Borrowed(&[]))
+            }
+        })
     }
 }
 
