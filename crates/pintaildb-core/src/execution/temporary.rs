@@ -391,6 +391,12 @@ impl OperatorMemory {
     /// The operator is about to hold `bytes` more: true if it may, and they are taken from the pool; false if it
     /// should spill instead (over its reservation, or no room in the pool).
     pub fn try_grow(&self, bytes: usize) -> bool {
+        self.try_grow_ahead(bytes, 0).is_some()
+    }
+
+    /// [`Self::try_grow`] that also takes `ahead` bytes for what comes next where there is room for them, so that the
+    /// threads of an operator don't each wait for the others at every chunk: what it took, `bytes + ahead` or `bytes`.
+    pub fn try_grow_ahead(&self, bytes: usize, ahead: usize) -> Option<usize> {
         let memory = current();
         let pool = memory.pool();
         let context = pool.temporary_memory_context(memory.threads());
@@ -399,20 +405,24 @@ impl OperatorMemory {
         let state = inner
             .state
             .get_or_insert_with(|| pool.temporary_memory().register(&context));
-        inner.seen = inner.seen.saturating_add(bytes);
-        let wanted = inner.held.saturating_add(bytes);
-        // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
-        if wanted > state.reservation() {
-            state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
+        let seen = inner.seen;
+        let both = bytes.saturating_add(ahead);
+        for take in [both, bytes] {
+            inner.seen = seen.saturating_add(take);
+            let wanted = inner.held.saturating_add(take);
+            // `SetRemainingSizeAndUpdateReservation` when the reservation no longer covers it
             if wanted > state.reservation() {
-                return false;
+                state.set_remaining_size_and_update_reservation(&context, inner.seen.max(wanted));
+            }
+            if wanted <= state.reservation() && memory.try_reserve(self.tag, take) {
+                inner.held = wanted;
+                return Some(take);
+            }
+            if ahead == 0 {
+                break;
             }
         }
-        if !memory.try_reserve(self.tag, bytes) {
-            return false;
-        }
-        inner.held = wanted;
-        true
+        None
     }
 
     /// The operator is about to hold `bytes` more that it cannot spill: they are taken from the pool, past its part
@@ -894,6 +904,25 @@ mod tests {
                 assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 1000 << 10);
             }
             assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 900 << 10);
+            operator.finish();
+        });
+        assert_eq!(memory.pool().used_memory(), 0);
+    }
+
+    #[test]
+    fn memory_taken_ahead_is_only_what_there_is_room_for() {
+        let memory = QueryMemory::new(BufferPool::new(1 << 20), None, None);
+        with_memory(memory.clone(), || {
+            let operator = OperatorMemory::new(MemoryTag::HashTable);
+            assert_eq!(operator.try_grow_ahead(100 << 10, 200 << 10), Some(300 << 10));
+            assert_eq!(operator.held(), 300 << 10);
+            // no room for both: what it needs now
+            assert_eq!(operator.try_grow_ahead(100 << 10, 1 << 20), Some(100 << 10));
+            assert_eq!(operator.held(), 400 << 10);
+            // no room for that either: nothing is taken
+            assert_eq!(operator.try_grow_ahead(1 << 20, 1 << 10), None);
+            assert_eq!(operator.held(), 400 << 10);
+            assert_eq!(memory.pool().used_by(MemoryTag::HashTable), 400 << 10);
             operator.finish();
         });
         assert_eq!(memory.pool().used_memory(), 0);

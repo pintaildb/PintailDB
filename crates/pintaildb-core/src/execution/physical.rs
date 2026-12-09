@@ -4333,6 +4333,9 @@ const MIN_MERGE_TASK_GROUPS: usize = 8192;
 /// How many partitions the rows of an aggregate past the memory limit go into.
 const AGGREGATE_PARTITIONS: usize = 64;
 
+/// The most bytes the state of a thread takes of the memory limit before it needs them.
+const RESERVE_AHEAD: usize = 1 << 20;
+
 /// How many times a partition that is still too large is partitioned again.
 const MAX_AGGREGATE_SPILL_LEVEL: u32 = 3;
 
@@ -4756,19 +4759,28 @@ impl PhysicalAggregate {
         if more == 0 {
             return Ok(());
         }
-        match &self.spill {
-            Some(spill) if may_spill => {
-                if !spill.memory.try_grow(more) {
+        // as much again as it has, up to a step, so that a state that grows with every chunk asks now and then
+        let ahead = state.reserved.min(RESERVE_AHEAD);
+        let taken = match &self.spill {
+            Some(spill) => match spill.memory.try_grow_ahead(more, ahead) {
+                Some(taken) => taken,
+                None if may_spill => {
                     state.full = true;
                     return Ok(());
                 }
+                None => {
+                    spill.memory.hold(more)?;
+                    more
+                }
+            },
+            None => {
+                temporary::current().reserve(MemoryTag::HashTable, more)?;
+                more
             }
-            Some(spill) => spill.memory.grow(more)?,
-            None => temporary::current().reserve(MemoryTag::HashTable, more)?,
-        }
-        state.reserved += more;
+        };
+        state.reserved += taken;
         if let Some(spill) = &self.spill {
-            spill.reserved.fetch_add(more, Ordering::Relaxed);
+            spill.reserved.fetch_add(taken, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -5190,8 +5202,11 @@ impl PhysicalAggregate {
             dictionaries.push((sel, entries));
         }
         // the combination of each row, and the first row of each combination
-        let mut codes = vec![0u32; count];
-        for (sel, entries) in &dictionaries {
+        let few = (combinations <= FewCodes::MAX)
+            .then(|| FewCodes::new(&dictionaries, count))
+            .flatten();
+        let mut codes = vec![0u32; if few.is_some() { 0 } else { count }];
+        for (sel, entries) in dictionaries.iter().filter(|_| few.is_none()) {
             let entries = *entries as u32;
             match sel.indices() {
                 // the indices read as a slice, not matched on the kind of selection row by row
@@ -5207,14 +5222,24 @@ impl PhysicalAggregate {
                 }
             }
         }
-        let mut first_row = vec![u32::MAX; combinations];
-        let mut representatives = Vec::new();
-        for (row, &code) in codes.iter().enumerate() {
-            if first_row[code as usize] == u32::MAX {
-                first_row[code as usize] = row as u32;
-                representatives.push(row as u32);
+        let representatives = match &few {
+            Some(few) => few.first_rows(),
+            None => {
+                let mut first_row = vec![u32::MAX; combinations];
+                let mut representatives = Vec::new();
+                for (row, &code) in codes.iter().enumerate() {
+                    if first_row[code as usize] == u32::MAX {
+                        first_row[code as usize] = row as u32;
+                        representatives.push(row as u32);
+                    }
+                }
+                representatives
             }
-        }
+        };
+        let code_of = |row: u32| match &few {
+            Some(few) => usize::from(few.codes[row as usize]),
+            None => codes[row as usize] as usize,
+        };
         // the groups of the combinations, as the rows that have them find theirs
         let mut sliced: Vec<Vector> = columns.iter().map(|c| (*c).clone()).collect();
         let selection = SelectionVector::from_vec(representatives.clone());
@@ -5230,7 +5255,7 @@ impl PhysicalAggregate {
             let (ids, new) = table.find_or_create(&groups, &hashes)?;
             state.group_count = table.len();
             for (&row, id) in representatives.iter().zip(ids) {
-                group_of[codes[row as usize] as usize] = id;
+                group_of[code_of(row)] = id;
             }
             new_rows.extend(new.into_iter().map(|index| representatives[index as usize]));
         } else {
@@ -5243,19 +5268,22 @@ impl PhysicalAggregate {
                     state.group_count += 1;
                     new_rows.push(row);
                 }
-                group_of[codes[row as usize] as usize] = id;
+                group_of[code_of(row)] = id;
             }
         }
         self.add_groups(set, vectors, count, new_rows, state)?;
         // of few groups, each row's as a byte, which is what adding a chunk's values by group reads
         if state.group_count <= usize::from(u8::MAX) {
             let group_of: Vec<u8> = group_of.iter().map(|&id| id as u8).collect();
+            if let Some(few) = &few {
+                return Ok(Some(RowGroups::narrow(few.ids(&representatives, &group_of))));
+            }
             return Ok(Some(RowGroups::narrow(
                 codes.into_iter().map(|code| group_of[code as usize]).collect(),
             )));
         }
         Ok(Some(RowGroups::wide(
-            codes.into_iter().map(|code| group_of[code as usize]).collect(),
+            (0..count as u32).map(|row| group_of[code_of(row)]).collect(),
         )))
     }
 
@@ -6237,6 +6265,59 @@ impl PhysicalAggregate {
             }
         }
         Ok(())
+    }
+}
+
+/// The combination of dictionary entries of each row of a chunk, where there are few of them, as a byte: loops over
+/// them do many rows at once, where a table by combination is read row by row.
+struct FewCodes {
+    codes: Vec<u8>,
+}
+
+impl FewCodes {
+    /// the most combinations, one per bit of the mask of those a chunk has
+    const MAX: usize = 32;
+
+    /// `None` where a dictionary's rows have no indices to read. The product of the entries is at most [`Self::MAX`].
+    fn new(dictionaries: &[(&SelectionVector, usize)], count: usize) -> Option<Self> {
+        let mut codes = vec![0u8; count];
+        for (sel, entries) in dictionaries {
+            let entries = *entries as u8;
+            for (code, &index) in codes.iter_mut().zip(&sel.indices()?[..count]) {
+                *code = code.wrapping_mul(entries).wrapping_add(index as u8);
+            }
+        }
+        Some(Self { codes })
+    }
+
+    /// The first row of each combination the chunk has, in ascending order.
+    fn first_rows(&self) -> Vec<u32> {
+        let present = self.codes.iter().fold(0u32, |mask, &code| mask | 1 << (code & 31));
+        let mut rows: Vec<u32> = (0..Self::MAX as u8)
+            .filter(|code| present >> code & 1 == 1)
+            .filter_map(|code| self.codes.iter().position(|&c| c == code))
+            .map(|row| row as u32)
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// The group of each row: that of its combination in `group_of`. `first_rows` has a row of each combination.
+    fn ids(&self, first_rows: &[u32], group_of: &[u8]) -> Vec<u8> {
+        // past these, comparing with each combination takes longer than a read per row
+        const MAX_COMPARED: usize = 8;
+        if first_rows.len() > MAX_COMPARED {
+            return self.codes.iter().map(|&code| group_of[usize::from(code)]).collect();
+        }
+        let mut ids = vec![0u8; self.codes.len()];
+        for &row in first_rows {
+            let code = self.codes[row as usize];
+            let group = group_of[usize::from(code)];
+            for (id, &c) in ids.iter_mut().zip(&self.codes) {
+                *id |= if c == code { group } else { 0 };
+            }
+        }
+        ids
     }
 }
 
@@ -7492,6 +7573,31 @@ fn replace_subtree(expr: &mut BoundExpr, subtree: &BoundExpr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The combinations of a chunk as bytes give the first row of each and the group of each row that going through
+    /// the rows one by one gives, for few combinations and for all 32.
+    #[test]
+    fn few_codes_are_the_combinations_row_by_row() {
+        for (left, right) in [(1, 1), (4, 3), (3, 3), (8, 4), (1, 32), (32, 1)] {
+            for count in [0usize, 1, 7, 100, STANDARD_VECTOR_SIZE] {
+                let a: Vec<u32> = (0..count as u32).map(|i| (i * 7 + i / 5) % left).collect();
+                let b: Vec<u32> = (0..count as u32).map(|i| (i / 3) % right).collect();
+                let codes: Vec<u32> = a.iter().zip(&b).map(|(a, b)| a * right + b).collect();
+                let (a, b) = (SelectionVector::from_vec(a), SelectionVector::from_vec(b));
+                let few = FewCodes::new(&[(&a, left as usize), (&b, right as usize)], count).unwrap();
+                assert!(few.codes.iter().map(|&code| u32::from(code)).eq(codes.iter().copied()));
+                let mut seen = std::collections::HashSet::new();
+                let first: Vec<u32> = (0..count as u32)
+                    .filter(|&row| seen.insert(codes[row as usize]))
+                    .collect();
+                assert_eq!(few.first_rows(), first);
+                // any group up to the last a byte has
+                let group_of: Vec<u8> = (0..32).map(|code| 255 - code * 5).collect();
+                let expected: Vec<u8> = codes.iter().map(|&code| group_of[code as usize]).collect();
+                assert_eq!(few.ids(&first, &group_of), expected);
+            }
+        }
+    }
 
     #[test]
     fn output_chunks_are_whole_vectors_of_kept_rows() {
