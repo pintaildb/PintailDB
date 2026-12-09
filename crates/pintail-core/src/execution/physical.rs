@@ -5491,8 +5491,11 @@ impl PhysicalOperator for PhysicalAggregate {
             .expect("aggregate local state");
         // a state that never spilled waits for the others, to be put together by partition
         if self.partitioned_merge() && local.len() == 1 && !local[0].full {
-            // its groups go to their partitions here, on its thread
+            // its groups go to their partitions here, on its thread; its table gets no more of them, so its rows,
+            // entries and lists go now rather than wait, emptied, for the end of the query (the strings stay with the
+            // values in the partitions)
             self.flush_table(&mut local[0])?;
+            local[0].table = None;
             self.locals.lock().push(local.remove(0));
             return Ok(());
         }
@@ -5523,6 +5526,7 @@ impl PhysicalOperator for PhysicalAggregate {
                 let mut state = std::mem::replace(&mut states[0], AggregateSinkState::new(types, &self.aggregates));
                 if state.table.is_some() {
                     self.flush_table(&mut state)?;
+                    state.table = None;
                 }
                 locals.push(state);
             }
