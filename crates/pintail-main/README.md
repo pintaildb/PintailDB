@@ -26,6 +26,7 @@ the public facade, [`pintail`](../pintail/README.md). It was split out of `pinta
 | `pintail-common` | `Value`, `LogicalType`, `Error`/`ErrorKind`, `ColumnDataCollection` (the rows of a result), `DataChunk`, storage versions |
 | `pintail-parser` | `parse_ast_with_text` and `parse_ast_with` turn SQL into `Statement`s; the AST types the client matches on (`Statement`, `CreateInfo`, `AttachInfo`, `ExplainType`, ...) |
 | `pintail-core` | the catalog (`Catalog`, `Fork`, `DatabaseList`), the `Binder`, `optimize`, `create_plan`, `execute_plan_with`, `PhysicalResultCollector`, storage (`BufferManager`, `WriteAheadLog`, encryption), the profiler and the log manager |
+| `pintail-ext-host` | `LOAD 'file.pintail_extension'` (`load_extension_file`), and the registration of the extensions linked in that are built on the extension SDK (excel, through `load_static` in `new_user_functions`) |
 | `parking_lot` | `Mutex` and `RwLock` around the open transactions, the statement lock, settings and the attached databases |
 
 There are no other external crates.
@@ -242,10 +243,17 @@ feature `is not yet ported to pintail`, and `../../docs/REMAINING_WORK.md`.
   `../pintail/tests/fixtures/scan_v122880.db` (written by C++ baseline) read-only and checks that
   queries leave the tables in the file rather than loading them, and that a filter skips row
   groups (read from `EXPLAIN ANALYZE`'s `Row Groups Scanned`).
+- Integration test: [`tests/extension_load.rs`](tests/extension_load.rs). It loads the demo extension
+  ([`extensions/demo`](../../extensions/demo/src/lib.rs), a dev-dependency whose library cargo builds next to the
+  test) from a `.pintail_extension` file and calls its scalar, table, aggregate and copy functions, its replacement
+  scan and its setting; a COPY of `test_all_types()` round-trips through its format. Files with another ABI, another
+  platform, no footer, a signature, a name the code does not have, or unsigned ones with
+  `allow_unsigned_extensions` off are refused before any of their code runs, and a panic is an error of the query.
 
 ```sh
 cargo test -p pintail-main
 cargo test -p pintail-main --test file_scans
+cargo test -p pintail-main --test extension_load
 ```
 
 Most of the behaviour of this crate is checked through the sqllogictest corpus (`tools/sqllogictest`,

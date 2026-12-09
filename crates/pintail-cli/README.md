@@ -100,7 +100,7 @@ be written as `-`. An unknown option fails with a "Did you mean" hint.
 | `-storage-version` | VER | storage version for a new database file; an unknown version prints the valid ones |
 | `-table` | | output mode `table` |
 | `-unredacted` | | accepted; does nothing yet |
-| `-unsigned` | | accepted; does nothing yet |
+| `-unsigned` | | sets `allow_unsigned_extensions`, so `LOAD` takes unsigned `.pintail_extension` files |
 | `-version` | | print the version and exit |
 
 As in C++, the options are read in two passes. The first pass takes the database name and the options
@@ -301,7 +301,7 @@ Not done:
   of table metadata, and the layout of `.help`.
 - `pragma_version` / `version()`: the shell prints the crate version (`Shell::version`) instead of a
   The C++ baseline version.
-- `-unsigned` and `-unredacted` are accepted and ignored.
+- `-unredacted` is accepted and ignored.
 - Engine gaps the shell tests reach: `SET TimeZone` (ICU, item 50), `integer_division`,
   `preserve_identifier_case`, `lock_configuration`, CSV cardinality estimates for pipes.
 

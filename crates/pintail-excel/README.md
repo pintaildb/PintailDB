@@ -4,19 +4,21 @@
 function `xlsx` (`COPY ... TO 'file.xlsx'` and `COPY t FROM 'file.xlsx'`), a replacement scan that reads a table
 named like an `.xlsx` file, and the scalar functions `text` and `excel_text`, which format a number with an Excel
 number format. It is a port of the C++ baseline's excel extension (at commit 253b166; its repository is listed in
-[`third_party/cpp-baseline/LINKS.md`](../../third_party/cpp-baseline/LINKS.md)). The extension is built in rather
-than loaded: it sits on `pintail-common`, `pintail-parser` (the keyword list, for `normalize_names`) and
-`pintail-core` (the user-function interfaces, casts and the file system), and the only crate that uses it is
-[`pintail-main`](../pintail-main/README.md), which registers it on every new database when its `excel` feature
-(on by default) is enabled. Besides those it uses `flate2` (deflate), `quick-xml` (in place of the extension's
+[`third_party/cpp-baseline/LINKS.md`](../../third_party/cpp-baseline/LINKS.md)). It is written as an extension, on
+the extension SDK [`pintail-extension`](../pintail-extension/README.md) and `pintail-common`: casts, files,
+globbing and the keyword list come from the host through the extension ABI. It is used two ways, the same code
+behind both: [`pintail-main`](../pintail-main/README.md) links it in and registers it on every new database through
+the ABI when its `excel` feature (on by default) is enabled, and
+[`extensions/excel`](../../extensions/excel/src/lib.rs) builds it as `excel.pintail_extension`, which `LOAD` takes
+into a PintailDB built without that feature. Besides those it uses `flate2` (deflate), `quick-xml` (in place of the extension's
 expat) and `unicode-normalization`.
 
 ## At a glance
 
 | | |
 |---|---|
-| Lines of Rust | 11,084 (`find src -name '*.rs' \| xargs cat \| wc -l`), of which 7,409 are the number formatter in `src/numformat/` |
-| Entry points | `register(&UserFunctions)`, `read_xlsx_function()`, `copy_function()`, `replacement_scan()`, `numformat::{format_number, try_format_number}` |
+| Lines of Rust | 11,031 (`find src -name '*.rs' \| xargs cat \| wc -l`), of which 7,409 are the number formatter in `src/numformat/` |
+| Entry points | `init(&mut Extension)`, `entry()`, `read_xlsx_function()`, `numformat::{format_number, try_format_number}` |
 | C++ it ports | the C++ baseline's excel extension: `src/excel/xlsx/read_xlsx.cpp`, `copy_xlsx.cpp`, `zip_file.cpp`, the headers under `src/excel/include/xlsx/` (parsers, appender, writer), `src/excel/excel_extension.cpp`, and `src/excel/numformat` (itself a port of Apache OpenOffice's number formatter) |
 
 ## Using it
@@ -65,7 +67,7 @@ rewrites a sheet of that name and keeps the others. Both work on local files onl
 
 | File | What it holds | Ported from |
 |---|---|---|
-| [`src/lib.rs`](src/lib.rs) | `read_xlsx_function`, `replacement_scan`, `copy_function`, `register` | `ReadXLSX::GetFunction`, `XLSXReplacementScan`, `WriteXLSX::Register` |
+| [`src/lib.rs`](src/lib.rs) | `init` (what the extension registers), `entry` (its entry point, to link it in), `read_xlsx_function`, the replacement scan | `ReadXLSX::GetFunction`, `XLSXReplacementScan`, `WriteXLSX::Register`, `LoadInternal` |
 | [`src/read.rs`](src/read.rs) | the bind of `read_xlsx` (options, sheet lookup, header and type sniffing, COPY FROM's column check) and its scan (`ReadRun`), column names, serial numbers to dates and times | `src/excel/xlsx/read_xlsx.cpp` |
 | [`src/sheet.rs`](src/sheet.rs) | `SheetEvents` (the rows and cells of a sheet's `sheetData`), `sniff_range`, `sniff_header` | `parsers/worksheet_parser.hpp` |
 | [`src/parsers.rs`](src/parsers.rs) | the workbook's sheets, relationships, cell styles and shared strings (`StringTable`) | `parsers/{workbook,relationship,stylesheet,shared_strings}_parser.hpp`, `string_table.hpp` |
@@ -83,15 +85,14 @@ they come from.
 
 ## Key types and APIs
 
-- **`register(functions: &UserFunctions) -> Result<()>`**: adds `read_xlsx`, the copy function `xlsx`, `text` and
-  `excel_text` to a database's user functions. `pintail-main` calls it in `new_user_functions`, and adds
-  `replacement_scan()` to the database's replacement scans in `new_replacement_scans`.
-- **`read_xlsx_function() -> TableUdfSet`**: one overload, `(VARCHAR)` with the named parameters above. Its
-  function is `read::ReadXlsx`, a `TableUdf`; the bind gives a `TableUdfBinding` whose scan is `ReadData`.
-- **`copy_function() -> UserCopyFunction`**: `copy_to` is `copy::WriteXlsx` (a `CopyToUdf`), and `copy_from` is the
-  `read_xlsx` overload.
-- **`replacement_scan() -> ReplacementScan`**: a name ending in `.xlsx` (any case) becomes
-  `read_xlsx('<name>')`.
+- **`init(ext: &mut Extension) -> Result<()>`**: registers `read_xlsx`, the copy function `xlsx` (COPY TO with
+  `copy::WriteXlsx`, COPY FROM with `read_xlsx`), `text`, `excel_text` and the replacement scan of names ending in
+  `.xlsx` (any case), which become `read_xlsx('<name>')`.
+- **`entry() -> ExtensionInitFn`**: the entry point of the extension, for `pintail_ext_host::load_static`;
+  `pintail-main` calls it in `new_user_functions`. `extensions/excel` exports the same `init` with
+  `export_extension!`.
+- **`read_xlsx_function() -> Table`**: one overload, `(VARCHAR)` with the named parameters above. Its function is
+  `read::ReadXlsx`, a `TableFunction`; the bind gives a `TableBinding` whose scan is `ReadData`.
 - **`numformat::try_format_number(f64, &str) -> Option<String>`** and **`format_number`**: the formatter. Where the
   C++ throws, `try_format_number` gives `None` (the SQL function then fails with `Unexpected result for number
   format`) and `format_number` gives `""`.
@@ -108,7 +109,8 @@ are shared strings are looked up in `xl/sharedStrings.xml`, trimmed (or normaliz
 ...). For COPY FROM the table's columns replace these; a different column count fails with the extension's message.
 
 The scan loads the shared strings once, then pulls the sheet's XML one event at a time, filling up to 2048 rows as
-VARCHAR vectors, and casts each column to its type at the end of a chunk. Number cells in date and time columns
+VARCHAR vectors of its own, and has the host cast each column to its type at the end of a chunk
+(`pintail_extension::cast_vector`) before it writes the chunk out. Number cells in date and time columns
 are Excel serial numbers and are converted from DOUBLE. With `stop_at_empty` an empty or missing row ends the
 scan; without it, missing rows are read as NULL rows, and an explicit range is read to its last row.
 
