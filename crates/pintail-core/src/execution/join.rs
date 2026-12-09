@@ -96,6 +96,10 @@ impl PhysicalCrossProduct {
 }
 
 impl PhysicalOperator for PhysicalCrossProduct {
+    fn caches_output(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "CROSS_PRODUCT"
     }
@@ -2768,6 +2772,11 @@ impl PhysicalJoin {
 }
 
 impl PhysicalOperator for PhysicalJoin {
+    /// `PhysicalJoin` is a `CachingPhysicalOperator`
+    fn caches_output(&self) -> bool {
+        true
+    }
+
     /// `PhysicalHashJoin`: its probe and its build can take a CTE's rows as they come, one pushed
     /// chunk at a time
     fn external_input(&self) -> ExternalInput {
