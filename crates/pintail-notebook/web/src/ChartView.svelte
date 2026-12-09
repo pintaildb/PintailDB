@@ -40,7 +40,7 @@
       chart = undefined;
       return;
     }
-    const options = chartOptions(table, spec, theme.dark);
+    const options = chartOptions(table, spec, theme.dark, undefined, theme.palette);
     if (!options) return;
     chart?.destroy();
     chart = new FacetViz(host, options);

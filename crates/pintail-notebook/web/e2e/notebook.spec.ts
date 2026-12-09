@@ -242,6 +242,23 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   // the choice stays over a reload
   await page.reload();
   await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();
+
+  // the colour set, beside the side: Pintail at first, then Paper and Slate, each kept over a reload
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await expect(page.getByRole('menuitemradio', { name: 'Pintail' })).toHaveAttribute('aria-checked', 'true');
+  await page.getByRole('menuitemradio', { name: 'Paper' }).click();
+  await expect(html).toHaveAttribute('data-palette', 'paper');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(30, 29, 26)');
+  await page.reload();
+  await expect(html).toHaveAttribute('data-palette', 'paper');
+  await expect(html).toHaveCSS('color-scheme', 'dark');
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await page.getByRole('menuitemradio', { name: 'Slate' }).click();
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(18, 26, 43)');
+  await page.getByRole('button', { name: 'Theme: Dark' }).click();
+  await page.getByRole('menuitemradio', { name: 'Pintail' }).click();
+  await expect(html).not.toHaveAttribute('data-palette', /./);
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
 });
 
 test('a Markdown cell is edited and shown, and its HTML never runs', async ({ page }) => {

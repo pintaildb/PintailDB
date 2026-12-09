@@ -3,6 +3,7 @@
 
 import type { Table } from 'apache-arrow';
 import { columnOf, type Column } from './format';
+import type { Palette } from './theme.svelte';
 
 export type Aggregate = 'none' | 'sum' | 'avg' | 'count' | 'min' | 'max';
 export type ChartKind = 'auto' | 'column' | 'bar' | 'line' | 'area' | 'scatter' | 'pie';
@@ -29,8 +30,15 @@ export interface ChartSpec {
   of: string;
 }
 
-/** The series colours: the same in the light and the dark theme, each readable on both backgrounds. */
+/** The series colours (Pintail's): the same in the light and the dark theme, each readable on both backgrounds. */
 export const PALETTE = ['#1a8f82', '#e0683c', '#3b6fd8', '#c2448f', '#8a62d0', '#c49a1c', '#1f9d6c', '#d24a4a', '#6f8f2a', '#9b6a43', '#5f7da8', '#8c8c8c'];
+
+/** The series colours of a colour set: its accent first, the teal third where it gave its place up. */
+export function seriesColours(palette: Palette): string[] {
+  if (palette === 'paper') return ['#2f6fd0', PALETTE[1], PALETTE[0], ...PALETTE.slice(3)];
+  if (palette === 'slate') return ['#5b54e8', PALETTE[1], PALETTE[0], ...PALETTE.slice(3)];
+  return PALETTE;
+}
 
 export interface Plotted {
   type: Exclude<ChartKind, 'auto'>;
