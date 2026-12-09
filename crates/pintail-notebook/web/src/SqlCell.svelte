@@ -5,7 +5,7 @@
   import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
-  import { ApiError, cancel, explain, exportResult, formatSql, nextPage, run as runSql, type CellView, type ExportFormat, type SqlError } from './api.svelte';
+  import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { cellName, cleanView, newId } from './notebook';
   import { setCellView } from './catalog.svelte';
@@ -61,7 +61,8 @@
     | { kind: 'queued' }
     | { kind: 'running'; started: number }
     // `sql` is what ran, which Export and Plan use; `query`: the rows are a query's, not a statement's (Count)
-    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean }
+    // `refine`: the rows are the query's run again on the server, filtered and sorted so
+    | { kind: 'rows'; id: number; table: Table; done: boolean; elapsedMs: number; closed: boolean; sql: string; query: boolean; refine?: RefineSpec | null }
     | { kind: 'error'; error: SqlError; elapsedMs: number; sql: string }
     | { kind: 'cancelled'; elapsedMs: number | null }
     | { kind: 'failed'; message: string };
@@ -357,6 +358,9 @@
         const p = outcome.page;
         cell = { kind: 'rows', id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, sql, query: p.query };
         onresult?.({ sql, view: !!p.view });
+        refineNote = null;
+        // the grid filters or sorts on the server: a result it hasn't all of is filtered and sorted there again
+        if (wanted && p.query && !p.done) refineRows(wanted);
         // the view the run made, for the editors to complete; or the one dropped as the cell lost its name
         if (p.view || (madeAs && madeAs !== (name ?? null))) {
           const columns = p.view ? p.table.schema.fields.map((f) => ({ name: f.name, type: columnOf(f).type })) : [];
@@ -379,6 +383,42 @@
     } finally {
       runId = null;
       onrunning(false);
+    }
+  }
+
+  // Filtering and sorting on the server, for a result the page hasn't read all of: the cell's query runs again,
+  // filtered and sorted, and its rows take the place of those shown. `wanted` is what the grid asked for last.
+  let wanted: RefineSpec | null = null;
+  let refining = $state(false);
+  let refineNote = $state<string | null>(null);
+  let refineSeq = 0;
+  async function refineRows(spec: RefineSpec | null) {
+    wanted = spec;
+    if (cell.kind !== 'rows' || !cell.query) return;
+    const base = cell;
+    // no filter or sort, and the rows are the result's own: nothing to do
+    if (!spec && !base.refine) return;
+    const seq = ++refineSeq;
+    refining = true;
+    refineNote = null;
+    try {
+      const outcome = await inTurn(() => refineSql(base.sql, spec ?? { filter: null, sort: null }, newId()));
+      const now = cell;
+      if (seq !== refineSeq || now.kind !== 'rows' || now.sql !== base.sql) {
+        if (outcome.ok && !outcome.page.done) closeResult(outcome.page.id);
+        return;
+      }
+      if (outcome.ok) {
+        const p = outcome.page;
+        cell = { ...now, id: p.id, table: p.table, done: p.done, elapsedMs: p.elapsedMs, closed: false, refine: spec };
+        pageRows = 5000;
+      } else {
+        refineNote = `${outcome.error.kind} Error: ${outcome.error.message}`;
+      }
+    } catch (e) {
+      if (seq === refineSeq) refineNote = (e as Error).message;
+    } finally {
+      if (seq === refineSeq) refining = false;
     }
   }
 
@@ -702,7 +742,7 @@
         {#if exportNote}<p class="exported" class:bad={!exportNote.ok}>{exportNote.text}</p>{/if}
         <div role="tabpanel" id="panel-{uid}" aria-labelledby="tab-{uid}-{tab}">
         {#if gridTab}
-          <ResultGrid lead={tabsBar} trail={exportButton} table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
+          <ResultGrid lead={tabsBar} trail={exportButton} table={cell.table} done={cell.done || cell.closed} loading={loadingMore} onmore={more} onrefine={cell.query ? refineRows : undefined} refined={!!cell.refine} {refining} {refineNote} bind:height={gridHeight} bind:hiddenRight hidden={hiddenColumns} onhidden={(names) => ((hiddenColumns = names), keepView())} />
           {#if cell.done && cell.table.numRows === 0}<p class="hint none">No rows.</p>{/if}
         {:else if tab === 'chart'}
           {#await chartView()}

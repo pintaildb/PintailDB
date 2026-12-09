@@ -224,6 +224,7 @@ formatter, Markdown cells by the `markdown` crate (GitHub's Markdown, raw HTML a
 | `POST /api/values` `{"sql", "params"}` | the values of an input's choice: the first column of the SQL, first seen first, without NULLs or repeats, at most 1000 (`{"values", "type", "more"}`), read on a connection of its own with the inputs written in as literals (a `SET VARIABLE` there would wait while a result is open on the notebook's connection) |
 | `GET /api/peek?database=&schema=&name=&view=` | a table's or view's first 10 rows as text (`{"columns", "rows", "count"}`; `count`, the rows of a table, is `null` for a view), read on a connection of its own |
 | `POST /api/explain` `{"sql", "analyze", "params"}` | the plan of the SQL's last statement as text (`{"plan"}`) |
+| `POST /api/refine` `{"sql", "params", "filter": {"text", "columns"}, "sort": {"column", "descending"}, "rows", "run"}` | the SQL's last statement, a query, run again as `SELECT * FROM (...) WHERE <text in a column> ORDER BY <column> NULLS LAST` (`src/explore.rs`, `refined`): the grid's filter and sort for a result the page hasn't read all of. Answers as `/api/run` does, and its result is the open one |
 | `POST /api/export` `{"sql", "format", "name", "params"}` | writes the last statement's whole result as `csv`, `parquet` or `json`; `{"url", "bytes"}` |
 | `POST /api/format` `{"sql"}` | the SQL laid out (`{"sql"}`); 422 when it can't be without changing its tokens |
 | `GET /api/untitled` | the Untitled notebook as last kept (`{"untitled": {"cells", "at"}}`, or `null`) |

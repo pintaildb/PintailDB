@@ -163,17 +163,22 @@ On the Table tab one bar sits over the table: the tabs, then **Filter rows**, th
 and **Export** have a row of their own.
 
 **Filter rows** keeps the rows that have what you type (upper and lower case alike), in any column or the one picked
-at the end of the box (**in any column**, **in region**); NULL never matches. Like the sort, it looks through the rows loaded in the page: the
-line under the table says how many of them match, with **Load more** while the result has more rows. Escape clears
-it.
+at the end of the box (**in any column**, **in region**); NULL never matches. Escape clears it. When the page has
+all the rows of the result, it looks through them there, at once. When the result has more rows than the page has
+read, the query runs again on the server, filtered, so it finds every row of the result that matches, and those are
+the rows shown (they load as you scroll); the line under the table says so. A value is matched as text as the engine
+writes it (`CAST(x AS VARCHAR)`), which can differ from the grid's for a few types (the digits of a DOUBLE, say). A
+statement's result (not a query's) filters in the page only.
 
 The small bars beside a column's name open its **profile** under the table: how many rows, NULLs and distinct values,
 the smallest and largest, the mean of numbers, and how the values spread: a histogram of 20 bars for numbers with many
 values, else the commonest values with their counts. It is of the rows loaded (or those the filter keeps).
 
-Click a column's name to sort by it, again to reverse, a third time for the result's order. The sort is of the rows
-loaded in the page (all of them once the result is done; the line under the table says which), NULL last; the
-row numbers stay the result's. Drag the right edge of a column's header to make it wider or narrower, double-click
+Click a column's name to sort by it, again to reverse, a third time for the result's order. NULL is last either way.
+When the page has all the rows, they sort there and the row numbers stay the result's; when it hasn't, the query runs
+again on the server, sorted (and filtered, with a filter), and the row numbers are of the sorted rows. A result made
+so stays the server's until the filter and the sort are cleared, which runs the query once more as it was. The query
+that runs again is the cell's last statement: the statements before it don't run again. Drag the right edge of a column's header to make it wider or narrower, double-click
 it to fit the values. Click a value to pick it: the arrows move, Ctrl/⌘+C copies the value in full, Enter (or a
 double-click) opens it under the table, with JSON pretty-printed; Escape closes it. Shift+click, or Shift and the
 arrows, pick a range of cells, which Ctrl/⌘+C copies as tab-separated text (it pastes into a spreadsheet as cells;

@@ -9,7 +9,7 @@
 use crate::kernel::{Failure, Kernel};
 use pintail::arrow::array::{Array, RecordBatch, StringArray};
 use pintail::{Database, Error, ErrorKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -563,6 +563,67 @@ fn not_a_query(what: &str, statement: &str) -> Failure {
     ))
 }
 
+/// What a result is filtered and sorted by when its query runs again ([`refined`]): the filter and sort of the grid,
+/// on the server, for a result with more rows than the page has read.
+#[derive(Deserialize, Debug, Default)]
+pub struct Refine {
+    #[serde(default)]
+    pub filter: Option<FilterBy>,
+    #[serde(default)]
+    pub sort: Option<SortBy>,
+}
+
+/// The rows whose text has `text` in it (case aside) in any of `columns`; NULL never matches.
+#[derive(Deserialize, Debug)]
+pub struct FilterBy {
+    pub text: String,
+    pub columns: Vec<String>,
+}
+
+/// One column, up or down; NULL last either way, as the grid sorts.
+#[derive(Deserialize, Debug)]
+pub struct SortBy {
+    pub column: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+
+/// `statement`, a query, filtered and sorted as `refine` says: its rows as they are when there is nothing to do.
+pub fn refined(statement: &str, refine: &Refine) -> String {
+    // on a line of its own: a comment at the statement's end can't take the parenthesis with it
+    let mut sql = format!("SELECT * FROM (\n{statement}\n) AS refined");
+    if let Some(filter) = &refine.filter {
+        let text = filter.text.trim().to_lowercase();
+        if !text.is_empty() && !filter.columns.is_empty() {
+            let needle = quote_literal(&text);
+            let any: Vec<String> = filter
+                .columns
+                .iter()
+                .map(|c| format!("strpos(lower(CAST({} AS VARCHAR)), {needle}) > 0", quote_name(c)))
+                .collect();
+            sql.push_str(&format!("\nWHERE {}", any.join(" OR ")));
+        }
+    }
+    if let Some(sort) = &refine.sort {
+        let way = if sort.descending { "DESC" } else { "ASC" };
+        sql.push_str(&format!("\nORDER BY {} {way} NULLS LAST", quote_name(&sort.column)));
+    }
+    sql
+}
+
+/// The refusal of a filter or sort on the server for a statement that isn't a query.
+pub fn refuse_refine(statement: &str) -> Option<Failure> {
+    (!is_query(statement)).then(|| not_a_query("Filtering and sorting on the server", statement))
+}
+
+fn quote_name(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 /// Runs `sql` on the kernel and reads its whole result.
 pub fn run_to_end(kernel: &Kernel, sql: &str) -> Result<Vec<RecordBatch>, Failure> {
     let mut page = kernel.run(sql, crate::kernel::MAX_PAGE_ROWS)?;
@@ -814,6 +875,39 @@ fn file_stem(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refined_filters_and_sorts() {
+        use super::{FilterBy, Refine, SortBy, refined, refuse_refine};
+        let none = Refine::default();
+        assert_eq!(refined("SELECT 1", &none), "SELECT * FROM (\nSELECT 1\n) AS refined");
+        let both = Refine {
+            filter: Some(FilterBy {
+                text: "  O'Brien ".into(),
+                columns: vec!["name".into(), "a\"b".into()],
+            }),
+            sort: Some(SortBy {
+                column: "n".into(),
+                descending: true,
+            }),
+        };
+        assert_eq!(
+            refined("FROM t -- all", &both),
+            "SELECT * FROM (\nFROM t -- all\n) AS refined\nWHERE strpos(lower(CAST(\"name\" AS VARCHAR)), 'o''brien') > 0 \
+             OR strpos(lower(CAST(\"a\"\"b\" AS VARCHAR)), 'o''brien') > 0\nORDER BY \"n\" DESC NULLS LAST"
+        );
+        // an empty filter, or one in no column, keeps every row
+        let blank = Refine {
+            filter: Some(FilterBy {
+                text: " ".into(),
+                columns: vec!["x".into()],
+            }),
+            sort: None,
+        };
+        assert!(!refined("SELECT 1", &blank).contains("WHERE"));
+        assert!(refuse_refine("SELECT 1").is_none());
+        assert!(refuse_refine("INSERT INTO t VALUES (1)").is_some());
+    }
+
     use super::{file_stem, significant_end};
 
     #[test]
