@@ -336,6 +336,12 @@ impl Binder<'_> {
         let Ok(schema) = self.schema_of(name) else {
             return Ok(None);
         };
+        // `db.f`, `db` being this database (`BindSchemaOrCatalog`): the system's macros are not in it
+        // and `db.schema.f`, `db` being a database other than the system catalog: the qualified lookup misses,
+        // and the call becomes `f(db.schema)`
+        let parts: Vec<&String> = name.qualification.iter().filter(|q| !q.is_empty()).collect();
+        let own_database = (schema.is_none() && !parts.is_empty())
+            || matches!(parts.as_slice(), [catalog, _, ..] if !catalog.eq_ignore_ascii_case("system"));
         let schema = schema.as_deref();
         if let Some(schema) = schema
             && self.catalog.get_schema(schema).is_none()
@@ -372,6 +378,17 @@ impl Binder<'_> {
                 .catalog
                 .get_macro_in(schema, search_first, &name.name, !table_macro)?,
         };
+        // `pg_catalog.current_schema()` and the like call the function of the same name in `system.main`, which
+        // the search path reaches first
+        let hidden = |found_in: &str, entry: &MacroCatalogEntry| {
+            let wraps_main = schema.is_none()
+                && found_in.eq_ignore_ascii_case("pg_catalog")
+                && super::expression::PG_CATALOG_WRAPPERS
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&entry.name));
+            entry.internal && (own_database || wraps_main)
+        };
+        let found = found.filter(|(found_in, entry)| !hidden(found_in, entry));
         Ok(found.map(|(schema, entry)| {
             let mut read = self.read_macros.lock().expect("not poisoned");
             let noted = (schema, entry.name.clone(), entry.table_macro);

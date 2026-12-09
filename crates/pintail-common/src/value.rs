@@ -358,6 +358,13 @@ impl Value {
         if self.is_null() {
             return Ok("NULL".into());
         }
+        // a type an extension added casts to VARCHAR by the extension's cast
+        if let Some(text) = crate::types::extension_type_text(&self.ty) {
+            let mut result = crate::vector::Vector::new(LogicalType::VARCHAR, 1);
+            text.cast_to_varchar(&crate::vector::Vector::constant(self), &mut result, 1)?;
+            let bytes = result.str_at(0).unwrap_or(b"NULL");
+            return Ok(String::from_utf8_lossy(bytes).into_owned());
+        }
         let ty = self.ty.id();
         // `CastJSONListToVarchar`: the documents of a JSON[] as they are
         if let (ValueData::List(items), LogicalTypeId::List) = (&self.data, ty)
@@ -368,6 +375,20 @@ impl Value {
         {
             let texts = items.iter().map(Value::try_to_string).collect::<Result<Vec<_>>>()?;
             return Ok(format!("[{}]", texts.join(", ")));
+        }
+        // `CastTimestampPrecisionOperation`: a coarse timestamp is made one of microseconds first
+        if let (ValueData::Int64(v), LogicalTypeId::TimestampSec | LogicalTypeId::TimestampMs) = (&self.data, ty) {
+            let text = if ty == LogicalTypeId::TimestampSec {
+                crate::types::try_timestamp_sec_to_string(*v)
+            } else {
+                crate::types::try_timestamp_ms_to_string(*v)
+            };
+            return text.ok_or_else(|| {
+                Error::new(
+                    crate::ErrorKind::Conversion,
+                    "Could not convert Timestamp to higher precision.",
+                )
+            });
         }
         Ok(match (&self.data, ty) {
             (_, LogicalTypeId::Enum) => {

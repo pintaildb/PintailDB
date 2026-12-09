@@ -274,6 +274,7 @@ mod tests {
             headers: vec![("etag".to_string(), "\"abc\"".to_string())],
             body: bytes::Bytes::new(),
             url: String::new(),
+            reason: String::new(),
         };
         let attempt = Attempt {
             method: Method::Get,

@@ -17,7 +17,7 @@
 //! With `s3_enable_deprecated_url_parameters` (off by default, as in C++), a URL's query holds parameters that
 //! override the secret and settings (`?s3_region=...`) or choose a version, and a glob passes it on to what it finds.
 //!
-//! Differences from C++, for now: no `s3_url_scheme_aliases` or credential refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
+//! Differences from C++, for now: no `s3_url_scheme_aliases`; credential refresh only for secrets that can refresh; a glob lists flat, without C++'s per-directory strategy, and its results are not given the
 //! sizes the listing had, so opening each one asks HEAD; S3's retryable error codes in 4xx answers are not retried.
 
 pub mod auth;
@@ -155,13 +155,41 @@ fn region_redirect(response: &Response, params: &AuthParams) -> Option<String> {
     (!region.is_empty() && region != params.region).then_some(region)
 }
 
-/// A client's requests of one S3 path: its parameters, which a region S3 names corrects for the requests after.
+/// A client's requests of one S3 path: its parameters, which a region S3 names corrects for the requests after, and
+/// a refresh of its secret corrects after S3 refuses the credentials.
 #[derive(Debug)]
 struct Requester {
     params: Mutex<AuthParams>,
     http: HttpParams,
+    refresh: Option<Refresh>,
     /// `s3_version_id_pinning`
     pinning: bool,
+}
+
+/// `TryRefreshS3AuthMaterial`: what refreshes the secret of a requester's path, and the settings the path was resolved
+/// with, which the refreshed secret is read with.
+struct Refresh {
+    refresher: pintail_common::file_system::SecretRefresher,
+    settings: Settings,
+}
+
+impl std::fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refresh").field("settings", &self.settings).finish()
+    }
+}
+
+/// The httpfs settings of a client, as they were.
+#[derive(Debug)]
+struct Settings(Vec<(&'static str, pintail_common::value::Value)>);
+
+impl FileOpener for Settings {
+    fn setting(&self, name: &str) -> Option<pintail_common::value::Value> {
+        self.0
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+    }
 }
 
 /// `S3RequestUtil::IsRetryableReceivedResponse`: a 429 or 5xx, or an error document (even with a 200) whose code says
@@ -185,14 +213,47 @@ fn is_retryable_received_response(response: &Response) -> bool {
 
 impl Requester {
     fn new(path: &str, opener: &dyn FileOpener) -> Result<Self> {
+        // `S3RequestExecutor::CredentialRefreshEnabled`
+        let refresh_enabled = !opener
+            .setting("httpfs_enable_credential_refresh")
+            .is_some_and(|value| matches!(value.data(), pintail_common::value::ValueData::Bool(false)));
+        let refresh = refresh_enabled
+            .then(|| opener.secret_refresher())
+            .flatten()
+            .map(|refresher| Refresh {
+                refresher,
+                settings: Settings(
+                    crate::SETTINGS
+                        .iter()
+                        .filter_map(|setting| Some((setting.name, opener.setting(setting.name)?)))
+                        .collect(),
+                ),
+            });
         let params = AuthParams::resolve(path, opener)?;
         let http = HttpFileSystem::params_for(path, opener, &auth::SECRET_TYPES)?;
         auth::check_configured_headers(&http.extra_headers, params.route.provider)?;
         Ok(Self {
             params: Mutex::new(params),
             http,
+            refresh,
             pinning: opener_flag(opener, "s3_version_id_pinning"),
         })
+    }
+
+    /// `TryRefreshS3AuthMaterial` after S3 refused `params`: the parameters of the refreshed secret, in the region
+    /// `params` has if S3 named it; `None` if nothing was refreshed or nothing changed.
+    fn refreshed_params(&self, url: &str, params: &AuthParams, keep_region: bool) -> Result<Option<AuthParams>> {
+        let Some(refresh) = &self.refresh else {
+            return Ok(None);
+        };
+        let Some(secret) = (refresh.refresher)(url, &auth::SECRET_TYPES)? else {
+            return Ok(None);
+        };
+        let mut refreshed = AuthParams::resolve_with_secret(url, Some(secret), &refresh.settings)?;
+        if keep_region && refreshed.region != params.region {
+            refreshed = refreshed.with_region(&params.region)?;
+        }
+        Ok((refreshed != *params).then_some(refreshed))
     }
 
     fn params(&self) -> AuthParams {
@@ -267,6 +328,7 @@ impl Requester {
             _ => ("", String::new()),
         };
         let mut corrected = false;
+        let mut refreshed = false;
         loop {
             let params = self.params();
             let parsed = ParsedUrl::parse(url, &params)?;
@@ -310,6 +372,14 @@ impl Requester {
             if !corrected && let Some(region) = region_redirect(&response, &params) {
                 *self.params.lock() = params.with_region(&region)?;
                 corrected = true;
+                continue;
+            }
+            if (response.status == 401 || response.status == 403)
+                && !refreshed
+                && let Some(params) = self.refreshed_params(url, &params, corrected)?
+            {
+                *self.params.lock() = params;
+                refreshed = true;
                 continue;
             }
             return Ok(Ok(response));

@@ -199,6 +199,11 @@ running a cell closes the one before (asking it for more rows then answers 410).
 The page keeps the rows it has read, as Arrow; scrolling to the end of all 6,001,215 rows of four columns of TPC-H
 SF1 `lineitem` takes about 2 s and 280 MB of browser memory. The grid draws only the rows in view.
 
+`--run` (`src/headless.rs`) runs a notebook's cells on the same kernel with no server: SQL cells through `run_cell`, as
+`/api/run` runs them, and run cells through `chain`, as `/api/run-notebook` runs them. Its report is made in Rust, the
+same HTML and Markdown as the page's (`web/src/report.ts`, whose style it copies): values are written by Arrow's
+formatter, Markdown cells by the `markdown` crate (GitHub's Markdown, raw HTML as text). It draws no charts.
+
 ## Routes
 
 | Route | |

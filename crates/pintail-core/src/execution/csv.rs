@@ -99,10 +99,36 @@ impl CsvReadOptions {
     }
 }
 
-/// `CSVEncoder`: a file, in UTF-8.
+/// `EncodingFunctionSet::Initialize`: the encodings the reader has itself, with the longest byte sequence each
+/// decodes at once and the most UTF-8 bytes it gives for one (`pintaildb_encodings()` lists them).
+pub const CORE_ENCODINGS: [(&str, u64, u64); 3] = [("utf-8", 1, 1), ("latin-1", 1, 2), ("utf-16", 4, 3)];
+
+/// Encodings the CSV reader gets from outside (the `EncodingFunction`s an extension registers on `DBConfig`, as the
+/// encodings extension does): they decode a whole file at once.
+pub trait ExternalEncodings: Send + Sync {
+    /// `data` in the encoding `name` (in any case), as UTF-8; `None` if there is no encoding of that name.
+    fn decode(&self, name: &str, data: &[u8]) -> Option<Vec<u8>>;
+}
+
+static EXTERNAL_ENCODINGS: std::sync::OnceLock<Box<dyn ExternalEncodings>> = std::sync::OnceLock::new();
+
+/// Gives the CSV reader the encodings of `encodings`, for every database of the process; only the first call does.
+pub fn register_external_encodings(encodings: Box<dyn ExternalEncodings>) {
+    let _ = EXTERNAL_ENCODINGS.set(encodings);
+}
+
+/// `CSVEncoder`: a file, in UTF-8. The reader's own encodings come first, then those registered from outside
+/// ([`register_external_encodings`]), then the names it also takes for its own without the dash.
 pub fn read_csv_file(path: &str, options: &CsvReadOptions) -> Result<Vec<u8>> {
     let data = read_file(path, options.compression)?;
     let encoding = options.encoding.as_deref().unwrap_or("utf-8").to_lowercase();
+    if !CORE_ENCODINGS.iter().any(|(name, ..)| *name == encoding)
+        && let Some(decoded) = EXTERNAL_ENCODINGS
+            .get()
+            .and_then(|external| external.decode(&encoding, &data))
+    {
+        return Ok(decoded);
+    }
     match encoding.as_str() {
         "utf-8" | "utf8" => Ok(data),
         "latin-1" | "latin1" => {
@@ -1358,6 +1384,7 @@ pub fn scan_chunk(scan: &CsvScanData, state: &mut CsvScanState) -> Result<Option
         path,
         state.file,
         &mut state.virtual_rows,
+        None,
     )?;
     Ok(Some(project(scan, chunk)))
 }
@@ -1960,7 +1987,12 @@ fn read_rows(
                     .collect()
             };
             if !invalid.is_empty() {
-                let message = "Invalid unicode (byte sequence mismatch) detected. This file is not utf-8 encoded.";
+                // (`CSVError::InvalidUTF8`: the encoding as the options give it)
+                let message = format!(
+                    "Invalid unicode (byte sequence mismatch) detected. This file is not {} encoded.",
+                    scan.options.encoding.as_deref().unwrap_or("utf-8")
+                );
+                let message = message.as_str();
                 if !ignore {
                     return Err(csv_error(
                         ErrorKind::InvalidInput,

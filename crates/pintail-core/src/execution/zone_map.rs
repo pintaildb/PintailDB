@@ -709,10 +709,15 @@ impl Group<'_> {
                 // the infinities sort above the smallest values, and a cast to another unit moves those: of bounds
                 // that hold one, nothing is known
                 let infinite = |value: &Value| value.try_to_string().is_ok_and(|text| text.contains("infinity"));
+                // the smallest value sorts below -infinity: bounds from it hold -infinity
+                let below_infinity = |value: &Value| {
+                    matches!(value.data(), pintail_common::value::ValueData::Int64(raw) if *raw == i64::MIN)
+                };
                 match self.through(expr, child) {
                     Range::Bounds(min, max)
                         if [&min, &max].into_iter().any(infinite)
-                            || matches!(self.range(child), Range::Bounds(ref a, ref b) if infinite(a) || infinite(b)) =>
+                            || matches!(self.range(child), Range::Bounds(ref a, ref b)
+                                if infinite(a) || infinite(b) || below_infinity(a)) =>
                     {
                         Range::Unknown
                     }
@@ -725,6 +730,16 @@ impl Group<'_> {
                 self.through(expr, child)
             }
             // the date parts of an INTERVAL do not follow its order (1 year and 400 days)
+            // ICU's functions on TIMESTAMPTZ that are not monotone are function calls of unknown range
+            BoundExprKind::Function { function, children, .. }
+                if !crate::planner::expression::icu_monotone(
+                    &function.name,
+                    children,
+                    &children.iter().map(|c| c.return_type.clone()).collect::<Vec<_>>(),
+                ) =>
+            {
+                Range::Unknown
+            }
             BoundExprKind::Function { function, children, .. }
                 if children.len() == 1
                     && MONOTONE_FUNCTIONS.contains(&function.name.as_str())

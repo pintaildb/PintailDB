@@ -579,32 +579,73 @@ pub fn last_day(cal: &mut Cal, instant: i64) -> Result<i32> {
     Ok((millis / 1000).div_euclid(86_400) as i32)
 }
 
-/// `ICUMakeTimestampTZFunc::Operation`: the instant of fields of the calendar.
-pub fn make(cal: &mut Cal, parts: [i64; 5], seconds: f64) -> Result<i64> {
+/// The fields `ICUMakeTimestampTZFunc::Operation` sets: year, month (from 0), day, hour, minute, second,
+/// millisecond, and the microseconds past the millisecond.
+pub struct MakeFields {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    pub millis: i32,
+    pub micros: i64,
+}
+
+/// The arguments of `make_timestamptz` as the fields of a calendar, with the casts and the overflow check of
+/// `ICUMakeTimestampTZFunc::Operation` (`Cast::Operation`, `SubtractOperatorOverflowCheck`).
+pub fn make_fields(parts: [i64; 5], seconds: f64) -> Result<MakeFields> {
     let [yyyy, mm, dd, hr, mn] = parts;
     let int = |v: i64| {
         i32::try_from(v).map_err(|_| {
             Error::new(
-                ErrorKind::Conversion,
+                ErrorKind::InvalidInput,
                 format!("Type INT64 with value {v} can't be cast because the value is out of range for the destination type INT32"),
             )
         })
     };
-    let year = int(yyyy.checked_add(i64::from(yyyy < 0)).ok_or_else(overflow)?)?;
-    let month = int(mm.checked_sub(1).ok_or_else(overflow)?)?;
+    // a negative year counts from 1 BC; `AddOperator` cannot overflow here
+    let year = int(yyyy + i64::from(yyyy < 0))?;
+    let month = int(mm.checked_sub(1).ok_or_else(|| {
+        Error::new(ErrorKind::OutOfRange, format!("Overflow in subtraction of INT64 ({mm} - 1)!"))
+    })?)?;
     let (day, hour, minute) = (int(dd)?, int(hr)?, int(mn)?);
     if !(seconds > f64::from(i32::MIN) - 1.0 && seconds < f64::from(i32::MAX) + 1.0) {
         return Err(Error::new(
-            ErrorKind::Conversion,
+            ErrorKind::InvalidInput,
             format!(
                 "Type DOUBLE with value {seconds} can't be cast because the value is out of range for the destination type INT32"
             ),
         ));
     }
-    let secs = seconds as i32;
-    let fraction = (seconds - f64::from(secs)) * 1000.0;
+    let second = seconds as i32;
+    let fraction = (seconds - f64::from(second)) * 1000.0;
     let millis = fraction as i32;
     let micros = ((fraction - f64::from(millis)) * 1000.0).round() as i64;
+    Ok(MakeFields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        millis,
+        micros,
+    })
+}
+
+/// `ICUMakeTimestampTZFunc::Operation`: the instant of fields of the calendar.
+pub fn make(cal: &mut Cal, parts: [i64; 5], seconds: f64) -> Result<i64> {
+    let MakeFields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second: secs,
+        millis,
+        micros,
+    } = make_fields(parts, seconds)?;
     cal.set(Field::Year, year);
     cal.set(Field::Month, month);
     cal.set(Field::Date, day);

@@ -18,7 +18,7 @@ pub use pintail_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamIte
 /// What a replacement scan reads in place of a table ([`Database::add_replacement_scan`]).
 pub use pintail_core::planner::binder::{Replacement, ReplacementScan};
 pub use pintail_main::MaterializedQueryResult as QueryResult;
-pub use pintail_main::with_error_location;
+pub use pintail_main::{panic_error, with_error_location};
 
 /// Whether `path` is a data file (Parquet, CSV, JSON, compressed or not) that opens as views over it rather than as a
 /// database.

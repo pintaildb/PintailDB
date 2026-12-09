@@ -113,12 +113,16 @@ impl VirtualRows {
 }
 
 /// `chunk`, rows of file number `file` at `path`, with `columns` after its own.
+///
+/// `needed`, by virtual column, says which ones something reads; the others are NULL, which costs nothing to make.
+/// `None` makes them all.
 pub fn append_virtual_columns(
     chunk: DataChunk,
     columns: &[VirtualColumn],
     path: &str,
     file: usize,
     state: &mut VirtualRows,
+    needed: Option<&[bool]>,
 ) -> Result<DataChunk> {
     if state.file != Some(file) {
         state.file = Some(file);
@@ -131,7 +135,11 @@ pub fn append_virtual_columns(
         return Ok(chunk);
     }
     let mut result = chunk.columns().to_vec();
-    for column in columns {
+    for (at, column) in columns.iter().enumerate() {
+        if needed.is_some_and(|needed| !needed.get(at).copied().unwrap_or(true)) {
+            result.push(Vector::constant(&Value::null(column.logical_type())));
+            continue;
+        }
         result.push(match column {
             VirtualColumn::Filename => Vector::constant(&Value::varchar(path)),
             VirtualColumn::FileIndex => Vector::constant(&Value::ubigint(file as u64)),

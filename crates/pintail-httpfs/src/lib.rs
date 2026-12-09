@@ -147,6 +147,12 @@ pub const SETTINGS: &[Setting] = &[
         "Disable checks on ETag consistency",
     ),
     setting(
+        "httpfs_enable_credential_refresh",
+        "BOOLEAN",
+        Some("true"),
+        "Enable credential refresh for HTTPFS S3 secrets",
+    ),
+    setting(
         "s3_version_id_pinning",
         "BOOLEAN",
         Some("false"),
@@ -1100,6 +1106,7 @@ mod tests {
                 .collect(),
             body: Bytes::new(),
             url: String::new(),
+            reason: String::new(),
         }
     }
 

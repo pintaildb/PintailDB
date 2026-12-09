@@ -96,6 +96,11 @@ class IOException(OperationalError):
     pass
 
 
+class ConnectionException(OperationalError, ProgrammingError):
+    """A connection that was closed. An OperationalError as in the C++ baseline's package, and a ProgrammingError as
+    PEP 249 (and pintail before it had this class) gives a closed connection."""
+
+
 class InterruptException(OperationalError):
     pass
 
@@ -140,6 +145,7 @@ __all__ = [
     "SequenceException",
     "TransactionException",
     "IOException",
+    "ConnectionException",
     "InterruptException",
     "OutOfMemoryException",
     "SerializationException",

@@ -4450,6 +4450,9 @@ fn monotone_bounds(
         return None;
     }
     let types: Vec<LogicalType> = children.iter().map(|c| c.return_type.clone()).collect();
+    if !crate::planner::expression::icu_monotone(&function.name, children, &types) {
+        return None;
+    }
     let mut low = Vec::with_capacity(children.len());
     let mut high = Vec::with_capacity(children.len());
     let mut can_be_null = false;

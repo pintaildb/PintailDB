@@ -163,6 +163,28 @@ export function readersOf(cells: NotebookCell[], id: string): string[] {
   return cells.filter((c) => found.has(c.id)).map((c) => c.id);
 }
 
+/** What SQL cell `id` reads: the inputs it reads as `$name` and the named SQL cells it reads, and what those read in
+ * turn (a named cell is a view, so its inputs are read when it is), in the notebook's order. */
+export function sourcesOf(cells: NotebookCell[], id: string): { id: string; name: string; kind: 'input' | 'sql' }[] {
+  const found = new Set<string>();
+  const todo = [id];
+  while (todo.length) {
+    const next = todo.pop();
+    const c = cells.find((x) => x.id === next);
+    if (!c || c.kind !== 'sql') continue;
+    for (const o of cells) {
+      if (o.id === id || found.has(o.id) || !o.name) continue;
+      const hit = o.kind === 'input' ? uses(c.source, o.name) : o.kind === 'sql' && reads(c.source, o.name);
+      if (!hit) continue;
+      found.add(o.id);
+      if (o.kind === 'sql') todo.push(o.id);
+    }
+  }
+  return cells
+    .filter((c) => found.has(c.id))
+    .map((c) => ({ id: c.id, name: c.name!, kind: c.kind === 'input' ? ('input' as const) : ('sql' as const) }));
+}
+
 /** A line of the notebook's outline: a Markdown heading (levels 1 to 3), or a named SQL cell, a level under the
  * heading before it. */
 export interface OutlineItem {

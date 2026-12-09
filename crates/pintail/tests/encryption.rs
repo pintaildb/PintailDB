@@ -1,6 +1,7 @@
 //! Encrypted database files (`ENCRYPTION_KEY`): what goes into one comes back through its log and its checkpoints, under
 //! both ciphers, with the errors of C++ for a wrong or missing key, a key for a file that isn't encrypted, a cipher
-//! other than the file's, and writing without `force_mbedtls_unsafe`. Files the C++ baseline 1.4 encrypted open too.
+//! other than the file's, and writing without `force_mbedtls_unsafe` (with httpfs, or read-only without it). Files
+//! the C++ baseline 1.4 encrypted open too.
 
 use pintail::{Connection, Database};
 use std::path::{Path, PathBuf};
@@ -140,9 +141,18 @@ fn keys_and_ciphers_are_checked_as_in_pintaildb() {
         .contains("are not compatible")
     );
 
-    // without force_mbedtls_unsafe, encrypted files can only be read
+    // without force_mbedtls_unsafe, httpfs (autoloaded) writes encrypted files
+    let db = Database::open_in_memory().unwrap();
+    let mut writer = db.connect().unwrap();
+    writer.query(&attach(&file, "ENCRYPTION_KEY 'right'")).unwrap();
+    writer.query("INSERT INTO x.t VALUES (2)").unwrap();
+    writer.query("DELETE FROM x.t WHERE i = 2").unwrap();
+    writer.query("DETACH x").unwrap();
+
+    // without httpfs either, they can only be read
     let db = Database::open_in_memory().unwrap();
     let mut reader = db.connect().unwrap();
+    reader.query("SET autoload_known_extensions = false").unwrap();
     assert!(
         error(&mut reader, &attach(&file, "ENCRYPTION_KEY 'right'"))
             .contains("PintailDB currently has a read-only crypto module loaded")

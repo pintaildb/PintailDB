@@ -586,6 +586,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1547,6 +1556,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1621,6 +1636,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "markdown"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
+dependencies = [
+ "unicode-id",
 ]
 
 [[package]]
@@ -2026,12 +2050,56 @@ name = "pintail"
 version = "1.0.0"
 dependencies = [
  "arrow",
+ "bytes",
  "criterion",
  "libc",
+ "pintail-aws",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
  "pintail-httpfs",
  "pintail-main",
+]
+
+[[package]]
+name = "pintail-avro"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "bzip2",
+ "crc32fast",
+ "flate2",
+ "pintail-common",
+ "pintail-core",
+ "snap",
+ "zstd",
+]
+
+[[package]]
+name = "pintail-aws"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+ "pintail-httpfs",
+ "ring",
+ "serde_json",
+ "sha1",
+]
+
+[[package]]
+name = "pintail-azure"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "httpdate",
+ "parking_lot 0.13.0",
+ "pintail-common",
+ "pintail-httpfs",
+ "quick-xml",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]
@@ -2085,6 +2153,7 @@ dependencies = [
  "libm",
  "lz4_flex",
  "memchr",
+ "miniz_oxide",
  "parking_lot 0.13.0",
  "parquet",
  "pintail-common",
@@ -2103,6 +2172,15 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "pintail-encodings"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
  "zstd",
 ]
 
@@ -2138,14 +2216,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pintail-inet"
+version = "1.0.0"
+dependencies = [
+ "pintail-common",
+ "pintail-core",
+]
+
+[[package]]
 name = "pintail-main"
 version = "1.0.0"
 dependencies = [
  "parking_lot 0.13.0",
+ "pintail-avro",
+ "pintail-aws",
+ "pintail-azure",
  "pintail-common",
  "pintail-core",
+ "pintail-encodings",
  "pintail-excel",
  "pintail-httpfs",
+ "pintail-inet",
  "pintail-parser",
  "pintail-tpcds",
  "pintail-tpch",
@@ -2158,6 +2249,7 @@ dependencies = [
  "arrow-ipc",
  "axum",
  "clap",
+ "markdown",
  "pintail",
  "pintail-common",
  "pintail-parser",
@@ -3463,6 +3555,12 @@ name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
+
+[[package]]
+name = "unicode-id"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65dd75ab2d9d379dbe86d4059e91d8b5a6e7054865eaba1ddbfc7a817ff96392"
 
 [[package]]
 name = "unicode-ident"

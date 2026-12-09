@@ -371,24 +371,24 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
         let Some(db) = self.db.upgrade() else {
             return Ok(None);
         };
-        for secret_type in types {
-            if let Some(entry) =
-                db.secrets
-                    .lookup_secret(path, secret_type, &self.secret_settings, &self.connection_secrets)?
-            {
-                let secret = &entry.secret;
-                return Ok(Some(pintail_common::file_system::SecretValues {
-                    name: secret.name.clone(),
-                    secret_type: secret.secret_type.clone(),
-                    values: secret
-                        .map
-                        .iter()
-                        .map(|(key, (_, value))| (key.clone(), value.clone()))
-                        .collect(),
-                }));
+        secret_values(&db, path, types, &self.secret_settings, &self.connection_secrets)
+    }
+
+    fn secret_refresher(&self) -> Option<pintail_common::file_system::SecretRefresher> {
+        let (db, settings, connection) = (
+            self.db.clone(),
+            self.secret_settings.clone(),
+            self.connection_secrets.clone(),
+        );
+        Some(Arc::new(move |path: &str, types: &[&str]| {
+            let Some(db) = db.upgrade() else {
+                return Ok(None);
+            };
+            if !db.secrets.refresh_secret(path, types, &settings, &connection)? {
+                return Ok(None);
             }
-        }
-        Ok(None)
+            secret_values(&db, path, types, &settings, &connection)
+        }))
     }
 
     fn remote_stats(&self) -> Option<Arc<pintail_common::file_system::RemoteStats>> {
@@ -406,6 +406,32 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
     fn http_logger(&self) -> Option<Arc<dyn pintail_common::file_system::HttpLogger>> {
         Some(self.http_log.clone())
     }
+}
+
+/// The best secret for `path` of the first of `types` that has one, as the file systems read it.
+fn secret_values(
+    db: &DatabaseInstance,
+    path: &str,
+    types: &[&str],
+    settings: &secret::SecretSettings,
+    connection: &secret::ConnectionSecrets,
+) -> Result<Option<pintail_common::file_system::SecretValues>> {
+    for secret_type in types {
+        if let Some(entry) = db.secrets.lookup_secret(path, secret_type, settings, connection)? {
+            let secret = &entry.secret;
+            return Ok(Some(pintail_common::file_system::SecretValues {
+                name: secret.name.clone(),
+                secret_type: secret.secret_type.clone(),
+                provider: secret.provider.clone(),
+                values: secret
+                    .map
+                    .iter()
+                    .map(|(key, (_, value))| (key.clone(), value.clone()))
+                    .collect(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The opener of a database that opens its own file, outside any statement: the settings it was given, and the
@@ -437,7 +463,8 @@ fn block_prefetch_mode(value: Option<Value>) -> pintail_core::storage::buffer_po
         .unwrap_or_default()
 }
 
-/// `VirtualFileSystem` of a new database: the local files, and with the `httpfs` feature `http(s)://` and S3 ones.
+/// `VirtualFileSystem` of a new database: the local files, with the `httpfs` feature `http(s)://` and S3 ones, and
+/// with the `azure` feature `az://`, `azure://` and `abfss://` ones.
 fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
     let file_system = pintail_common::file_system::VirtualFileSystem::new();
     #[cfg(feature = "httpfs")]
@@ -449,23 +476,46 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
             .register(Arc::new(pintail_httpfs::S3FileSystem))
             .expect("a new file system has no S3 file system yet");
     }
+    #[cfg(feature = "azure")]
+    {
+        file_system
+            .register(Arc::new(pintail_azure::AzureBlobFileSystem))
+            .expect("a new file system has no Azure blob file system yet");
+        file_system
+            .register(Arc::new(pintail_azure::AzureDfsFileSystem))
+            .expect("a new file system has no Azure DFS file system yet");
+    }
     Arc::new(file_system)
 }
 
-/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`.
+/// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
+/// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
+/// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, and with the `avro`
+/// feature `read_avro`.
 fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
     let functions = pintail_core::function::udf::UserFunctions::default();
     #[cfg(feature = "excel")]
     pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    #[cfg(feature = "aws")]
+    pintail_aws::functions::register(&functions).expect("a new database has no load_aws_credentials yet");
+    #[cfg(feature = "encodings")]
+    pintail_encodings::register(&functions).expect("a new database has no pintaildb_encodings yet");
+    #[cfg(feature = "inet")]
+    pintail_inet::register(&functions).expect("a new database has no INET yet");
+    #[cfg(feature = "avro")]
+    pintail_avro::register(&functions).expect("a new database has no read_avro yet");
     Arc::new(functions)
 }
 
-/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx";
+/// with `avro`, one ending in ".avro".
 fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
     #[allow(unused_mut)]
     let mut scans = pintail_core::planner::binder::ReplacementScans::default();
     #[cfg(feature = "excel")]
     scans.0.push(pintail_excel::replacement_scan());
+    #[cfg(feature = "avro")]
+    scans.0.push(pintail_avro::replacement_scan());
     scans
 }
 
@@ -1562,35 +1612,25 @@ fn cast_type_name(e: &Expr) -> Option<&QualifiedName> {
     }
 }
 
-/// A column named with its database, which a statement that runs there doesn't have any more.
+/// A type named with its database, which a statement that runs there doesn't have any more.
 fn strip_database(statement: &mut Statement, database: &str) {
-    let mut strip = |e: &mut Expr| match &mut e.kind {
-        ExprKind::Cast {
+    // (a column qualified by the database finds its table by the catalog of the binding, and `db.f()` a macro of the
+    // database: the binder reads `db` as the database it binds in, which has none of the system's functions,
+    // `BindSchemaOrCatalog`)
+    let mut strip = |e: &mut Expr| {
+        if let ExprKind::Cast {
             target: pintail_parser::ast::CastType::Parsed(target),
             ..
-        } => {
-            if let ExprKind::Type(ty) = &mut target.kind
-                && ty
-                    .name
-                    .qualification
-                    .first()
-                    .is_some_and(|first| first.eq_ignore_ascii_case(database))
-            {
-                ty.name.qualification.remove(0);
-            }
-        }
-        // (a column qualified by the database finds its table by the catalog of the binding)
-        // `db.f()` calls `f` of the database
-        ExprKind::Function(function)
-            if function
+        } = &mut e.kind
+            && let ExprKind::Type(ty) = &mut target.kind
+            && ty
                 .name
                 .qualification
                 .first()
-                .is_some_and(|first| first.eq_ignore_ascii_case(database)) =>
+                .is_some_and(|first| first.eq_ignore_ascii_case(database))
         {
-            function.name.qualification.remove(0);
+            ty.name.qualification.remove(0);
         }
-        _ => {}
     };
     let mut visit = |e: &mut Expr| pintail_parser::transformer::visit_expr_mut(e, &mut strip);
     match statement {
@@ -1658,6 +1698,24 @@ fn search_path_schema(catalog: &Catalog, has: impl Fn(&SchemaCatalogEntry) -> bo
 
 /// `ErrorData::AddErrorLocation` with `QueryErrorContext::Format`: the message, and the line of `query` the error is
 /// at with a caret under it. The position is used up.
+/// Runs `run`, and makes a panic in it an internal error (`InternalException`) instead of letting it unwind into the
+/// caller: a panic is a bug in the engine, and it fails the statement that hit it rather than the program, or leaves
+/// a caller waiting for a result that never comes. The work the threads did for it panics here too, as
+/// [`std::thread::scope`] and rayon's scopes pass a panic of their tasks on to the thread that waits for them.
+pub(crate) fn catch_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|panic| Err(panic_error(&*panic)))
+}
+
+/// The internal error that a panic with `payload` is.
+pub fn panic_error(payload: &(dyn std::any::Any + Send)) -> Error {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|message| message.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_string());
+    Error::new(ErrorKind::Internal, message)
+}
+
 pub fn with_error_location(error: &Error, query: &str) -> Error {
     let mut error = error.clone();
     let Some(location) = error.position.take() else {
@@ -2503,6 +2561,8 @@ impl ClientContext {
             .chain(pintail_httpfs::DATABASE_SETTINGS.iter().copied());
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
+        #[cfg(feature = "azure")]
+        let names = names.chain(pintail_azure::SETTINGS.iter().map(|setting| setting.name));
         SettingsOpener {
             settings: names
                 .filter_map(|name| Some((name.to_string(), self.setting(name)?)))
@@ -2626,6 +2686,78 @@ impl ClientContext {
                     pintail_parser::ast::SetScope::Session
                 },
                 on_set,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `LoadInternal` of the aws extension, once per database: its settings, and the `aws_default` secret storage
+    /// (`AwsDefaultSecretStorage::Register`). Its `credential_chain` provider and `load_aws_credentials` are there
+    /// from the start, as C++ autoloads the extension for them.
+    #[cfg(feature = "aws")]
+    fn load_aws(&self) -> Result<()> {
+        self.load_httpfs()?;
+        if self.lookup_setting(pintail_aws::DEFAULT_CREDENTIALS_SETTING).is_some() {
+            return Ok(());
+        }
+        let flag = |name: &str, description: &str, default: bool, default_scope| settings::ExtensionOption {
+            name: name.to_string(),
+            description: description.to_string(),
+            ty: LogicalType::BOOLEAN,
+            default_value: Value::boolean(default),
+            default_scope,
+            on_set: None,
+        };
+        self.add_extension_option(flag(
+            "aws_network_calls_via_duckdb",
+            "Route all AWS SDK network calls through the HTTP layer (httpfs transport) instead of the AWS SDK's own \
+             HTTP client. PintailDB's credential providers always use its own HTTP client, so the setting has no \
+             effect.",
+            false,
+            pintail_parser::ast::SetScope::Global,
+        ))?;
+        self.add_extension_option(flag(
+            pintail_aws::DEFAULT_CREDENTIALS_SETTING,
+            "Use the credentials the default AWS credential chain finds when no secret matches",
+            true,
+            pintail_parser::ast::SetScope::Session,
+        ))?;
+        self.home.secrets.load_aws_default_storage();
+        Ok(())
+    }
+
+    /// `LoadInternal` of the azure extension: its settings, once per database. Its file systems and secret type are
+    /// there from the start, as C++ autoloads the extension at the first `az://` path or `TYPE azure` secret.
+    #[cfg(feature = "azure")]
+    fn load_azure(&self) -> Result<()> {
+        if self.lookup_setting("azure_endpoint").is_some() {
+            return Ok(());
+        }
+        for setting in pintail_azure::SETTINGS {
+            let ty = match setting.ty {
+                "BOOLEAN" => LogicalType::BOOLEAN,
+                "INTEGER" => LogicalType::INTEGER,
+                "BIGINT" => LogicalType::BIGINT,
+                "UBIGINT" => LogicalType::UBIGINT,
+                _ => LogicalType::VARCHAR,
+            };
+            let default_value = match pintail_azure::setting_default(setting) {
+                None => Value::null(ty.clone()),
+                Some(text) => match setting.ty {
+                    "BOOLEAN" => Value::boolean(text == "true"),
+                    "INTEGER" => Value::integer(text.parse().unwrap_or(0)),
+                    "BIGINT" => Value::bigint(text.parse().unwrap_or(0)),
+                    "UBIGINT" => Value::ubigint(text.parse().unwrap_or(0)),
+                    _ => Value::varchar(text),
+                },
+            };
+            self.add_extension_option(settings::ExtensionOption {
+                name: setting.name.to_string(),
+                description: setting.description.to_string(),
+                ty,
+                default_value,
+                default_scope: pintail_parser::ast::SetScope::Session,
+                on_set: None,
             })?;
         }
         Ok(())
@@ -4454,8 +4586,9 @@ impl ClientContext {
             handle: Some(self.interrupt.clone()),
         };
         let zone = self.icu_zone();
+        // a panic outside of the statement's execution (binding a statement it runs first, say) fails it too
         let mut result = interrupt::with_state(state, || {
-            pintail_core::function::icu::with_zone(zone, || self.run_statement_inner(statement))
+            pintail_core::function::icu::with_zone(zone, || catch_panic(|| self.run_statement_inner(statement)))
         });
         // `ClientContext::Query`: the statements after a failed one are not bothered by an interruption
         if result.is_err() {
@@ -5398,7 +5531,7 @@ impl ClientContext {
                 key,
                 cipher: encryption_cipher,
                 version,
-                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true",
+                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true" || self.httpfs_crypto()?,
             });
         }
         let in_memory = path.is_empty() || path == ":memory:";
@@ -5604,6 +5737,33 @@ impl ClientContext {
     }
 
     /// Whether an encrypted database is attached that takes writes.
+    /// `DatabaseInstance::GetEncryptionUtil`: without `force_mbedtls_unsafe`, encrypted files are written with the
+    /// crypto of httpfs, there once httpfs is loaded or autoloading may load it. Without it they are only read.
+    fn httpfs_crypto(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            if self.lookup_setting("http_timeout").is_some() {
+                return Ok(true);
+            }
+            if self.setting_text("autoload_known_extensions") == "true" {
+                return self.autoload_httpfs();
+            }
+        }
+        Ok(false)
+    }
+
+    /// `ExtensionHelper::TryAutoLoadExtension` of httpfs: it is compiled in, so loading it succeeds, unless this
+    /// build leaves it out.
+    fn autoload_httpfs(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            self.load_httpfs()?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "httpfs"))]
+        Ok(false)
+    }
+
     fn writable_encrypted_database(&self) -> bool {
         let mut databases = vec![self.home.clone()];
         databases.extend(self.home.attached.read().values().cloned());
@@ -6259,8 +6419,14 @@ impl ClientContext {
         Err(self.checkpoint_failure(&database, error))
     }
 
-    /// `ClientContext::PendingStatementOrPreparedStatement` + `ExecutePendingQueryInternal`.
+    /// `ClientContext::PendingStatementOrPreparedStatement` + `ExecutePendingQueryInternal`. A panic in the engine
+    /// fails the statement with an internal error (C++'s `InternalException`), so that what a failed statement
+    /// undoes is undone, and its transaction is invalidated, as for any other error.
     fn execute_statement(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
+        catch_panic(|| self.execute_statement_unguarded(statement))
+    }
+
+    fn execute_statement_unguarded(&mut self, statement: &Statement) -> Result<MaterializedQueryResult> {
         // `SELECT * FROM enable_logging(...)` is the CALL it is short for, of the functions that configure
         if let Some(call) = configuring_select(statement) {
             return self.execute_statement(&Statement::Call(Box::new(call)));
@@ -6275,6 +6441,15 @@ impl ClientContext {
                 .any(|setting| setting.name.eq_ignore_ascii_case(name))
         {
             self.load_httpfs()?;
+        }
+        #[cfg(feature = "azure")]
+        if let Statement::SetVariable { name, scope, .. } | Statement::ResetVariable { name, scope } = statement
+            && *scope != pintail_parser::ast::SetScope::Variable
+            && pintail_azure::SETTINGS
+                .iter()
+                .any(|setting| setting.name.eq_ignore_ascii_case(name))
+        {
+            self.load_azure()?;
         }
         match statement {
             Statement::Export { database, info } => return self.export_database(database, info),
@@ -6436,6 +6611,7 @@ impl ClientContext {
                     && !value.is_null()
                     && value.try_to_string()? == "false"
                     && self.writable_encrypted_database()
+                    && !self.autoload_httpfs()?
                 {
                     return Err(Error::new(
                         ErrorKind::InvalidConfiguration,
@@ -6928,6 +7104,32 @@ impl ClientContext {
                 }
                 return Ok(Self::success());
             }
+            // aws is compiled in; loading it adds its settings and its default secrets
+            #[cfg(feature = "aws")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("aws") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_aws()?;
+                }
+                return Ok(Self::success());
+            }
+            // azure is compiled in; loading it adds its settings
+            #[cfg(feature = "azure")]
+            Statement::Load(info)
+                if matches!(
+                    info.load_type,
+                    pintail_parser::ast::LoadType::Load | pintail_parser::ast::LoadType::Install
+                ) && info.filename.eq_ignore_ascii_case("azure") =>
+            {
+                if info.load_type == pintail_parser::ast::LoadType::Load {
+                    self.load_azure()?;
+                }
+                return Ok(Self::success());
+            }
             // what is compiled in needs no loading
             Statement::Load(info)
                 if matches!(
@@ -6936,6 +7138,9 @@ impl ClientContext {
                 ) && ["parquet", "json", "tpch", "tpcds"]
                     .iter()
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
+                    .chain(cfg!(feature = "encodings").then_some(&"encodings"))
+                    .chain(cfg!(feature = "inet").then_some(&"inet"))
+                    .chain(cfg!(feature = "avro").then_some(&"avro"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());

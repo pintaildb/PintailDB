@@ -143,7 +143,9 @@ fn check_peg_parser(sql: &str) -> Result<()> {
 
 /// The built-in functions of the baseline's catalog, as `set<TAB>name` lines: the scalar set
 /// (scalar, aggregate, window functions and macros), the table set (table functions and table
-/// macros) and the pragmas. Made with the baseline's `pintaildb_functions()`.
+/// macros) and the pragmas. Made with the baseline's `pintaildb_functions()`, plus the four functions of
+/// its autocomplete extension (`check_peg_parser`, `sql_auto_complete`, `sql_tokenize`,
+/// `pintaildb_format_sql`), which PintailDB has built in and the baseline lists once the extension is loaded.
 const BUILTIN_FUNCTION_NAMES: &str = include_str!("builtin_function_names.tsv");
 
 /// `ClientContextCatalogProvider`: the names of the catalog, read from the system tables.

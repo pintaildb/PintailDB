@@ -8,7 +8,14 @@
 //!   names a file of the checkout or one the test writes itself;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
 //!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
-//!   names made with it (`<name>_tables`) are values that come from the engine.
+//!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
+//!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
+//!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
+//!   replaced. So is a literal that is the product name alone and the value of a name that ends in
+//!   `type` (`TYPE '<name>'`, `db_type = '<name>'`, `'attached_db_type': '<name>'`): it is the
+//!   storage type of a database. And in the expected result of a query that reads the user name
+//!   (`user`, `current_user`, `session_user`, or a column such as `viewowner`), a value that is the
+//!   product name alone is that user name, which is the product name of the engine.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -36,8 +43,11 @@ fn names() -> &'static HashMap<&'static str, &'static str> {
 pub enum Words {
     /// every name, the product name on its own too (SQL outside literals, error messages)
     All,
-    /// only names made with the product name (values: string literals, results)
+    /// only names made with the product name (values: results)
     Compound,
+    /// as [`Words::Compound`], and the product name as the `<name>:` prefix the text starts with
+    /// (string literals of the SQL)
+    Literal,
 }
 
 fn is_word(b: u8) -> bool {
@@ -55,6 +65,22 @@ fn in_path(bytes: &[u8], start: usize, end: usize) -> bool {
         e += 1;
     }
     bytes[s..e].contains(&b'/')
+}
+
+/// The start of a compound name the map lists (`<name>_ty` of `<name>_types`), as the input of
+/// `sql_auto_complete` has it: the product prefix replaced as in the full name.
+fn compound_prefix(word: &str) -> Option<String> {
+    static PREFIX: OnceLock<Option<(&'static str, &'static str)>> = OnceLock::new();
+    let (from_product, to_product) = (*PREFIX.get_or_init(|| {
+        names().iter().find(|(_, to)| **to == "pintaildb").map(|(from, to)| (*from, *to))
+    }))?;
+    let rest = word.strip_prefix(from_product)?.strip_prefix('_')?;
+    let full = names().iter().find(|(from, to)| {
+        from.len() > word.len()
+            && from.starts_with(word)
+            && to.strip_prefix(to_product).and_then(|t| t.strip_prefix('_')) == Some(&from[word.len() - rest.len()..])
+    });
+    full.map(|_| format!("{to_product}_{rest}"))
 }
 
 fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
@@ -82,9 +108,17 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
                     None => continue,
                 }
             }
-            None => continue,
+            None => match compound_prefix(word) {
+                Some(to) => Cow::Owned(to),
+                None => continue,
+            },
         };
-        if (words == Words::Compound && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
+        let value = match words {
+            Words::All => false,
+            Words::Compound => true,
+            Words::Literal => !(start == 0 && bytes.get(i) == Some(&b':')),
+        };
+        if (value && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -106,8 +140,56 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
     }
 }
 
+/// Whether `sql` reads the name of the user: `user`, `current_user` or `session_user`, or a column
+/// whose name ends in `owner` (`pg_views.viewowner`, `pg_tables.tableowner`), outside string
+/// literals.
+pub fn reads_user_name(sql: &str) -> bool {
+    sql.split('\'').step_by(2).any(|outside| {
+        outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
+            let word = word.to_ascii_lowercase();
+            matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
+        })
+    })
+}
+
+/// A line of a query's expected result with the baseline's names replaced ([`Words::Compound`]),
+/// and, when the query reads the user name, the product name in a value of its own too.
+pub fn translate_result(line: &str, user_name: bool) -> Cow<'_, str> {
+    let line = translate(line, Words::Compound);
+    if !user_name {
+        return line;
+    }
+    let user = |cell: &str| {
+        names()
+            .get(cell)
+            .copied()
+            .filter(|to| to.eq_ignore_ascii_case("pintaildb"))
+    };
+    if !line.split('\t').any(|cell| user(cell).is_some()) {
+        return line;
+    }
+    let cells: Vec<&str> = line.split('\t').map(|cell| user(cell).unwrap_or(cell)).collect();
+    Cow::Owned(cells.join("\t"))
+}
+
+/// Whether `literal` (the text of a string literal, up to and with its closing quote) is the
+/// product name alone, given as the value of a name ending in `type`: what precedes its opening
+/// quote, `before`, ends in that name, perhaps quoted, then perhaps `=` or `:`.
+fn is_storage_type(before: &str, literal: &str) -> bool {
+    let body = literal.strip_suffix('\'').unwrap_or(literal);
+    let to = names().get(body).or_else(|| names().get(body.to_ascii_lowercase().as_str()));
+    if !to.is_some_and(|to| to.eq_ignore_ascii_case("pintaildb")) {
+        return false;
+    }
+    let before = before.trim_end();
+    let before = before.strip_suffix(['=', ':']).unwrap_or(before).trim_end();
+    let before = before.strip_suffix('\'').unwrap_or(before);
+    let name_start = before.bytes().rposition(|b| !is_word(b)).map_or(0, |p| p + 1);
+    before[name_start..].to_ascii_lowercase().ends_with("type")
+}
+
 /// SQL text with the baseline's names replaced: all of them outside string literals, only
-/// [`Words::Compound`] inside them.
+/// [`Words::Literal`] inside them.
 pub fn translate_sql(sql: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(sql.len());
     let mut changed = false;
@@ -117,7 +199,15 @@ pub fn translate_sql(sql: &str) -> Cow<'_, str> {
         // a literal ends at the next quote; `''` inside it is two literals back to back, the same here
         let end = rest.find('\'').map_or(rest.len(), |p| p + 1);
         let (part, tail) = rest.split_at(end);
-        changed |= translate_into(part, if quoted { Words::Compound } else { Words::All }, &mut out);
+        let words = if !quoted {
+            Words::All
+        } else if is_storage_type(&out[..out.len() - 1], part) {
+            // the product name as a storage type names the engine
+            Words::All
+        } else {
+            Words::Literal
+        };
+        changed |= translate_into(part, words, &mut out);
         if part.ends_with('\'') {
             quoted = !quoted;
         }
@@ -160,6 +250,61 @@ mod tests {
         let text = format!("{product} version 1\t{tables}");
         assert_eq!(translate(&text, Words::Compound), format!("{product} version 1\tpintaildb_tables"));
         assert_eq!(translate(&text, Words::All), "PintailDB version 1\tpintaildb_tables");
+    }
+
+    #[test]
+    fn attach_type_prefix_names_the_engine() {
+        let product = baseline("pintaildb");
+        let sql = format!("ATTACH '{product}:__TEST_DIR__/f.parquet' AS a");
+        assert_eq!(translate_sql(&sql), "ATTACH 'pintaildb:__TEST_DIR__/f.parquet' AS a");
+        // only as the prefix: elsewhere in a literal, and in results, it stays a value
+        let kept = format!("SELECT 'x {product}:y', '{product}'");
+        assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
+        let result = format!("{product}:x");
+        assert_eq!(translate(&result, Words::Compound), result);
+    }
+
+    #[test]
+    fn storage_type_values_name_the_engine() {
+        let product = baseline("pintaildb");
+        let capitals = product.to_ascii_uppercase();
+        let sql = format!(
+            "SET VARIABLE db_type='{capitals}'; ATTACH ':memory:' (TYPE '{product}');\n\
+             SELECT MAP {{'attached_db_type': '{product}'}}"
+        );
+        assert_eq!(
+            translate_sql(&sql),
+            "SET VARIABLE db_type='PINTAILDB'; ATTACH ':memory:' (TYPE 'pintaildb');\n\
+             SELECT MAP {'attached_db_type': 'pintaildb'}"
+        );
+        // as data, and next to other text, it stays a value
+        let kept = format!("INSERT INTO t VALUES ('{product}'); SELECT 'type', '{product}', typeof('{product} x')");
+        assert!(matches!(translate_sql(&kept), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn user_names_in_results() {
+        let product = baseline("pintaildb");
+        assert!(reads_user_name("SELECT CURRENT_USER"));
+        assert!(reads_user_name("SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"));
+        assert!(!reads_user_name("SELECT 'user', name FROM t"));
+        let line = format!("v1\t{product}");
+        assert_eq!(translate_result(&line, true), "v1\tpintaildb");
+        assert_eq!(translate_result(&line, false), line);
+        // only a value of its own
+        let line = format!("{product} x\t{product}s");
+        assert_eq!(translate_result(&line, true), line);
+    }
+
+    #[test]
+    fn starts_of_compound_names() {
+        let types = baseline("pintaildb_types");
+        let start = &types[..types.len() - 3];
+        assert_eq!(translate_sql(&format!("SELECT * FROM f('call {start}')")), "SELECT * FROM f('call pintaildb_ty')");
+        // a word that starts no listed name stays as it is
+        let product = baseline("pintaildb");
+        let other = format!("{product}_zzz");
+        assert_eq!(translate(&other, Words::Compound), other);
     }
 
     #[test]

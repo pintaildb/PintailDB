@@ -1,3 +1,4 @@
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional, Union, final
 
@@ -51,6 +52,8 @@ class Connection:
         side_effects: bool = False,
     ) -> Self: ...
     def interrupt(self) -> None: ...
+    def abort(self) -> None: ...
+    def _is_closed(self) -> bool: ...
     def unregister(self, name: str) -> Self: ...
     def cursor(self) -> Connection: ...
     def begin(self) -> None: ...
@@ -104,6 +107,80 @@ class Relation:
     def create_view(self, view_name: str, replace: bool = True) -> Relation: ...
     def to_view(self, view_name: str, replace: bool = True) -> Relation: ...
     def insert_into(self, table_name: str) -> None: ...
+    def write_csv(
+        self,
+        file_name: Union[str, "os.PathLike[str]"],
+        *,
+        sep: Optional[str] = None,
+        na_rep: Optional[str] = None,
+        header: Optional[bool] = None,
+        quotechar: Optional[str] = None,
+        escapechar: Optional[str] = None,
+        date_format: Optional[str] = None,
+        timestamp_format: Optional[str] = None,
+        quoting: Union[str, int, None] = None,
+        encoding: Optional[str] = None,
+        compression: Optional[str] = None,
+        overwrite: Optional[bool] = None,
+        per_thread_output: Optional[bool] = None,
+        use_tmp_file: Optional[bool] = None,
+        partition_by: Optional[list[str]] = None,
+        write_partition_columns: Optional[bool] = None,
+    ) -> None: ...
+    def to_csv(
+        self,
+        file_name: Union[str, "os.PathLike[str]"],
+        *,
+        sep: Optional[str] = None,
+        na_rep: Optional[str] = None,
+        header: Optional[bool] = None,
+        quotechar: Optional[str] = None,
+        escapechar: Optional[str] = None,
+        date_format: Optional[str] = None,
+        timestamp_format: Optional[str] = None,
+        quoting: Union[str, int, None] = None,
+        encoding: Optional[str] = None,
+        compression: Optional[str] = None,
+        overwrite: Optional[bool] = None,
+        per_thread_output: Optional[bool] = None,
+        use_tmp_file: Optional[bool] = None,
+        partition_by: Optional[list[str]] = None,
+        write_partition_columns: Optional[bool] = None,
+    ) -> None: ...
+    def write_parquet(
+        self,
+        file_name: Union[str, "os.PathLike[str]"],
+        *,
+        compression: Optional[str] = None,
+        field_ids: Union[Mapping[str, Any], str, None] = None,
+        row_group_size_bytes: Union[int, str, None] = None,
+        row_group_size: Optional[int] = None,
+        overwrite: Optional[bool] = None,
+        per_thread_output: Optional[bool] = None,
+        use_tmp_file: Optional[bool] = None,
+        partition_by: Optional[list[str]] = None,
+        write_partition_columns: Optional[bool] = None,
+        append: Optional[bool] = None,
+        filename_pattern: Optional[str] = None,
+        file_size_bytes: Union[int, str, None] = None,
+    ) -> None: ...
+    def to_parquet(
+        self,
+        file_name: Union[str, "os.PathLike[str]"],
+        *,
+        compression: Optional[str] = None,
+        field_ids: Union[Mapping[str, Any], str, None] = None,
+        row_group_size_bytes: Union[int, str, None] = None,
+        row_group_size: Optional[int] = None,
+        overwrite: Optional[bool] = None,
+        per_thread_output: Optional[bool] = None,
+        use_tmp_file: Optional[bool] = None,
+        partition_by: Optional[list[str]] = None,
+        write_partition_columns: Optional[bool] = None,
+        append: Optional[bool] = None,
+        filename_pattern: Optional[str] = None,
+        file_size_bytes: Union[int, str, None] = None,
+    ) -> None: ...
     def explain(self) -> str: ...
     def __len__(self) -> int: ...
     def __getattr__(self, name: str) -> Relation: ...

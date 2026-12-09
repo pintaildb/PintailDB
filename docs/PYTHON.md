@@ -52,6 +52,24 @@ con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)]
 
 `con.close()` closes the connection. Use `with pintail.connect(...) as con:` to close it at the end of a block.
 
+### The default connection
+
+The module has functions of the same names as the connection's methods: `pintail.sql`, `pintail.execute`,
+`pintail.fetchall`, `pintail.register`, `pintail.from_df`, `pintail.read_parquet`, `pintail.begin`, ... They run on the
+connection passed as `connection=`, or else on the module's default connection, a database in memory opened the first
+time it is needed:
+
+```python
+pintail.execute("CREATE TABLE t AS SELECT * FROM range(10)")
+pintail.sql("SELECT sum(range) FROM t").fetchall()                # [(45,)]
+pintail.sql("SELECT 1", connection=con)                            # on `con` instead
+pintail.filter(frame, "fare > 20")                                 # a relation over a DataFrame
+pintail.default_connection()                                       # the same as pintail.connect(":default:")
+pintail.set_default_connection(con)
+```
+
+Closing the default connection (`pintail.close()`) loses what its database held; the next call opens a new one.
+
 ### Big results
 
 A result streams while its query runs. `execute` returns once the first rows are ready, and `fetchone`, `fetchmany`,
@@ -171,7 +189,19 @@ The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`
 `inner`, `left`, `right`, `outer`, `semi` or `anti`; the condition is SQL, or a list of column names for `USING`),
 `cross`, `union`, `except_`, `intersect` and `set_alias`. `rel.column_name` is a relation of that column.
 
-A relation can be saved with `rel.create("table")`, `rel.insert_into("table")`, or `rel.create_view("name")`.
+A relation can be saved with `rel.create("table")`, `rel.insert_into("table")`, or `rel.create_view("name")`, and
+written to a file with `rel.write_csv(path, ...)` / `rel.to_csv` or `rel.write_parquet(path, ...)` / `rel.to_parquet`
+(`COPY ... TO`). Their keyword arguments are the C++ baseline's package's: for CSV `sep`, `na_rep`, `header`,
+`quotechar`, `escapechar`, `date_format`, `timestamp_format`, `quoting` (`"ALL"` or `csv.QUOTE_ALL`) and `encoding`
+(UTF-8 only); for Parquet `field_ids`, `row_group_size`, `row_group_size_bytes`, `append`, `filename_pattern` and
+`file_size_bytes`; for both `compression`, `partition_by` (a list of columns), `write_partition_columns`,
+`per_thread_output`, `use_tmp_file` and `overwrite` (`False` refuses a file that is there):
+
+```python
+rel.write_parquet("trips.parquet", compression="zstd")
+rel.write_csv("by_city", partition_by=["city"])
+pintail.write_csv(frame, "frame.csv")                  # a DataFrame, on the default connection
+```
 
 A query can name a relation, as it names a dataframe: `con.sql("SELECT * FROM rel JOIN other USING (id)")`. The
 relation's query is read in its place, with the Python objects it read when it was made, so a name reused later
@@ -268,14 +298,17 @@ except pintail.CatalogException as e:      # a ProgrammingError
 | `ConstraintException` | `IntegrityError` | a key or `NOT NULL` violated |
 | `ConversionException`, `OutOfRangeException`, `DivideByZeroException` | `DataError` | a value that doesn't fit |
 | `TransactionException`, `IOException`, `InterruptException`, `OutOfMemoryException` | `OperationalError` | the database couldn't do it |
+| `ConnectionException` | `OperationalError` and `ProgrammingError` | the connection is closed |
 | `NotImplementedException` | `NotSupportedError` | a feature PintailDB doesn't have yet |
+| `InternalException` | `InternalError` | a bug in PintailDB: the statement fails, and the connection goes on working |
 
 ## From the `pintaildb` package
 
 Code written for `pintaildb` mostly runs with the import changed. These are the differences:
 
-- `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. There is no module-level default connection
-  (`pintaildb.sql(...)`): make a connection.
+- `import pintail`, and `pintail.connect` instead of `pintaildb.connect`. The module-level functions take the same
+  `connection=` keyword; `sql(params=...)`, `query_df`, the type functions (`list_type`, ...) and the
+  appender are not there yet.
 - Bulk inserts use `con.append(table, data)`, not an appender object. There is no `remove_function`.
 - There is no progress bar. pandas input goes through pyarrow.
 

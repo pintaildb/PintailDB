@@ -16,8 +16,8 @@ And for the server: a `[[databases]]` entry may name a remote database file, ope
 can start on any machine and serve data it does not hold (the first step to "stateless compute").
 
 Out of scope: writable database files on object storage (C++ does not do it either: a remote database is
-read-only), Azure (C++ has it in a separate extension), `hf://`, the `aws` extension's `credential_chain` provider
-(a later phase), distributed queries.
+read-only), Azure (C++ has it in a separate extension), `hf://`, distributed queries. (The `aws` extension's
+`credential_chain` provider was first left out; it is done in phase 375, at the end of §6.)
 
 ## 2. What C++ does (the baseline)
 
@@ -247,7 +247,7 @@ environment as C++'s do and autoload httpfs on `SET`; `s3_url_style` is checked 
 CSV from the test server's S3, which checks each request's signature by rebuilding it: credentials from a secret and
 from settings, a secret scoped elsewhere, globs over paged listings, a corrected region, and the errors. Left for
 later: writes (4e, done in phase 309); URL parameters (`s3_enable_deprecated_url_parameters`, off by default in C++ as well) (done in phase 399),
-`s3_url_scheme_aliases`, object versions, SSE-C (done in phase 401), credential refresh (`REFRESH` is refused), `extra_http_headers` and
+`s3_url_scheme_aliases`, object versions, SSE-C (done in phase 401), credential refresh (done in phase 375 for `credential_chain` secrets), `extra_http_headers` and
 proxies; C++'s per-directory listing strategy and `s3_list_concurrency` (a glob lists flat, one request at a time);
 the sizes a listing gives are not kept, so each matched file is HEADed when opened (done in phase 346); the region a request learned is
 not kept across opens (C++ does not keep it either: its request session is the handle's); S3's retryable error codes
@@ -505,6 +505,96 @@ longer sends a HEAD each time.
     in `crates/pintail/tests/httpfs.rs` cover SQL: the default `{}`, the database scope, a secret's override,
     `map_concat`, the NULL errors, a signed S3 header, both S3 errors, and no request sent for them.
 - Left: C++ also sends its `User-Agent` (`SetUserAgent`); this client sends its own.
+
+**Done, phase 375:** the C++ aws extension, built in as `crates/pintail-aws` behind the default `aws` feature
+of `pintail-main`.
+- Why not `aws-config`: it locks 189 crates, among them `aws-lc-sys` (C and CMake) and the generated STS, SSO and
+  SSO-OIDC SDKs. `pintail-aws` instead reuses the `pintail-httpfs` HTTP client and signs its STS calls with its own
+  SigV4 (checked against the AWS documentation's example).
+- `pintail-aws` resolves credentials and the region. The providers are the environment, the config and credentials
+  files, `credential_process`, SSO (from the token cache), STS assume-role, web identity, ECS container
+  credentials and instance metadata (IMDSv2). The default chain and the `CHAIN` values follow C++.
+- `secret/aws_secrets.rs` in `pintail-main` builds the secret, as `s3_secrets.rs` does for `config`:
+  `credential_chain` for `s3`, `r2`, `gcs`, `aws` and `rds`, and `none`. It also holds the `aws_default` storage
+  with its lazy `__aws_default` and `__aws_default_s3` secrets, added on `LOAD aws`, and writes the region
+  warning to the log.
+- Refresh: `FileOpener::secret_refresher` gives the S3 requester a closure. On a 401 or 403 the requester rebuilds
+  the secret from its `refresh_info` once and retries, unless `httpfs_enable_credential_refresh` is off.
+  `load_aws_credentials()` gives C++'s "no longer supported" error.
+- Tests:
+  - `crates/pintail-aws/tests/chain.rs` covers each provider against fake files, a fixed environment and a local
+    mock of the metadata, container, STS and SSO endpoints;
+  - `crates/pintail/tests/aws.rs` covers the secret strings, the errors, the default secrets and a refresh.
+- The extension's own SQL tests, run through the runner with a fake HOME and the C++ system function names changed to
+  `pintaildb_*` (22 files):
+  - 5 pass: `aws_credential_chain_external_access`, `aws_default_secret_external_access`,
+    `aws_default_secret_persistent_none`, `aws_network_via_duckdb_setting`, and `aws_secret_region_warning`
+    (with the credential files of `scripts/create_minio_credential_file.sh` under the fake HOME).
+  - 2 pass once a few statements are cut:
+    - `aws_default_secret` reads `pintaildb_secrets(redact=false)`, which our runner refuses: unlike the C++
+      runner, it does not open databases with `allow_unredacted_secrets`;
+    - in `aws_errors`, the statements that expect `credential_chain` and `s3` to be missing before `LOAD`
+      fail, because both are built in.
+  - 2 fail on what is not ported: `aws_default_secret_identity` (RDS and Redshift attach) and
+    `cloudformation_functions`.
+  - 13 need a MinIO or S3 test server, real AWS credentials or an RDS server, so the runner skips them.
+- Differences from C++:
+  - RDS tokens are not generated (an `rds` secret is made, then using it is not implemented). The Redshift, RDS
+    and ARN storages, the `cloudformation_*` functions, `quack_on_ec2` and the session id are not ported.
+  - `aws_network_calls_via_duckdb` exists but changes nothing: all calls already go through our own client.
+  - Each STS session lasts 900 seconds, while an `sts` chain's `expiration` is now + 300 s, as in C++.
+  - AssumeRole from a profile:
+    - its expiry is STS's real one, where C++ gives a placeholder;
+    - its source credentials come from `source_profile`, where C++ uses the default chain;
+    - its session name is `pintaildb-<ms>`.
+  - SSO tokens are read from the cache and not refreshed through SSO-OIDC.
+  - The `config` provider still refuses `REFRESH`.
+  - The `aws_default` storage is listed after the other storages.
+
+**Done, phase 376:** Azure Blob Storage and ADLS Gen2, ported from the C++ baseline's azure extension into the
+crate `pintail-azure` (a default feature `azure` of `pintail-main`, as httpfs and excel are).
+- File systems: `AzureBlobStorageFileSystem` (`az://`, `azure://`) and `AzureDfsStorageFileSystem` (`abfss://`,
+  `abfs://`). They read in concurrent range GETs, glob over paged listings a path segment at a time (`**` only at
+  the end for abfss, as in C++), and write: block blobs by Put Block and Put Block List (committed every
+  `azure_write_staged_blocks_per_commit` blocks), DFS files by append and flush. They answer `file_exists`,
+  `directory_exists`, stats and `remove_file`, and fill the metadata cache from listings.
+- The Blob and DFS REST calls, Shared Key signing, SAS tokens and Entra ID bearer tokens are written in the crate,
+  on `pintail-httpfs`'s HTTP client (no Azure SDK). Tokens: a service principal's secret or certificate (RS256
+  JWT), workload identity, managed identity (IMDS and App Service), the Azure CLI, the environment, and
+  `DefaultAzureCredential`'s chain; cached and refreshed five minutes before they expire.
+- `CREATE SECRET (TYPE azure)` with the providers `config` (connection string or account name),
+  `credential_chain`, `managed_identity`, `service_principal` and `access_token`; their parameters, redaction
+  and `secret_string` match C++'s. The 18 `azure_*` settings, with C++'s defaults.
+- Shared hooks changed: `pintail-httpfs`'s client has `PATCH` and a response's reason phrase; `SecretValues`
+  carries the secret's provider.
+- Core, to match C++: a remote path that is no file and has no glob is read as a directory (`FALLBACK_GLOB`, as
+  local paths already were); `glob()` and `read_text`/`read_blob` raise a remote file system's errors instead of
+  finding nothing; a quoted table name with a remote scheme asks that file system whether the file exists, so
+  `FROM 'az://x'` gives the URL error.
+- Tests:
+  - `crates/pintail/tests/azure.rs` against `pintail_azure::test_server`, a mock account that checks every Shared
+    Key signature and bearer token: reads, globs over paged listings, secrets and their output, block writes,
+    ADLS Gen2, tokens of a service principal and a managed identity, and C++'s errors.
+  - `tools/azurite/run.sh <azure extension checkout>` runs the extension's sqllogictest files against Azurite
+    (3.35.0, on 127.0.0.1:28000). `azure_secret`, `azure_glob`, `azure_writes` and `azure_scope_and_full_path`
+    pass; `azure`, `azure_etag`, `azure_vfs_ops` and `http` fail on one statement each, for the reasons below.
+  - The same queries in the pintail shell and in the C++ baseline's 2.0.1 CLI with the azure extension, against
+    Azurite, give the same output.
+- What differs from C++, and why:
+  - No HTTP proxy: an `azure_http_proxy` setting or a secret's `http_proxy` is a "not supported yet" error.
+    `pintail-httpfs`'s client has no proxy support to reuse. The `test/sql/proxy` files need squid besides.
+  - No `Azure HTTP Stats` in EXPLAIN ANALYZE, and no HTTP logging: pintail's profiler and log have no hook for a
+    file system's requests yet (`azure.test:51`, `azure_etag.test`, `http.test`, `fs_logs.test`,
+    `http_log_redaction.test`).
+  - `INSTALL 'az://…'` (`azure_vfs_ops.test`) is not ported: PintailDB has its own extension system (Phase 14).
+  - `azure_read_buffer_size` reads are not buffered across reads of a handle, and `azure_context_caching` keeps
+    no client between queries: the settings are accepted and do nothing. The metadata cache still spares HEADs.
+  - A bearer token may be sent over plain http to a loopback host (for tests); C++'s SDK refuses http always.
+  - abfss reads and HEADs go to the DFS endpoint; the C++ SDK sends them to the blob endpoint. Same answers.
+  - Azurite has no DFS endpoint, so abfss is tested against the mock only; `test/sql/cloud` needs a real account
+    and was not run.
+  - The C++ extension compared against is the one 2.0.1 installs (bf93a0af8f), not the commit
+    `cpp-baseline/.github/config/extensions/azure.cmake` pins.
 
 **Done, phase 391:** HTTP proxies, as C++'s curl client uses them.
 - The database's `http_proxy`, `http_proxy_username` and `http_proxy_password` reach the file systems

@@ -5,6 +5,7 @@ pub mod bignum;
 pub mod bit;
 mod date;
 mod date_part;
+mod extension;
 mod identifier;
 mod interval;
 mod native;
@@ -15,6 +16,7 @@ mod uuid;
 
 pub use date::{Date, DateCastError, ParsedDate, date_error};
 pub use date_part::DatePart;
+pub use extension::{ExtensionTypeText, extension_type_text, register_extension_type};
 pub use identifier::{set_keyword_check, sql_identifier};
 pub use interval::{Interval, IntervalParseError};
 pub use native::{ListEntry, NativeType};
@@ -25,7 +27,8 @@ pub use time::{
 };
 pub use timestamp::{
     Timestamp, TimestampCastError, ZonedTimestamp, timestamp_error, timestamp_ms_to_string, timestamp_ns_to_string,
-    timestamp_sec_to_string, timestamp_to_string, try_convert_timestamp_tz,
+    timestamp_sec_to_string, timestamp_to_string, try_convert_timestamp_tz, try_timestamp_ms_to_string,
+    try_timestamp_sec_to_string,
 };
 pub use uuid::{uuid_from_str, uuid_to_string};
 

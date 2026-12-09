@@ -829,11 +829,13 @@ pub(super) fn truncate(part: DatePart, micros: i64) -> Result<i64> {
             .and_then(|d| i64::from(d.0).checked_mul(MICROS_PER_DAY))
             .ok_or_else(|| conversion("Date out of range".to_string()))
     };
-    let floor_to = |value: i32, size: i32| value.div_euclid(size) * size;
+    // `CenturyOperator` and its kin divide the year as C++ does: towards zero, so a year before the common era goes
+    // up to its century
+    let truncate_to = |value: i32, size: i32| value / size * size;
     match part {
-        DatePart::Millennium => ymd(floor_to(year, 1000), 1),
-        DatePart::Century => ymd(floor_to(year, 100), 1),
-        DatePart::Decade => ymd(floor_to(year, 10), 1),
+        DatePart::Millennium => ymd(truncate_to(year, 1000), 1),
+        DatePart::Century => ymd(truncate_to(year, 100), 1),
+        DatePart::Decade => ymd(truncate_to(year, 10), 1),
         DatePart::Year => ymd(year, 1),
         DatePart::Quarter => ymd(year, (month - 1) / 3 * 3 + 1),
         DatePart::Month => ymd(year, month),
@@ -1035,6 +1037,20 @@ fn date_sub(args: &DataChunk, result: &mut Vector) -> Result<()> {
         if constant == Some(DatePart::Era) {
             let zone = icu_zone(args.columns()[1].logical_type()).expect("a zone");
             return super::icu::functions::era_difference(&zone, args, result);
+        }
+        let by_fields = constant.is_none_or(|part| {
+            matches!(
+                part,
+                DatePart::Millennium
+                    | DatePart::Century
+                    | DatePart::Decade
+                    | DatePart::Year
+                    | DatePart::Quarter
+                    | DatePart::Month
+            )
+        });
+        if by_fields {
+            return super::icu::functions::gregorian_difference(&zone, args, result);
         }
         let elapsed = constant.is_some_and(super::icu::functions::is_elapsed);
         return date_sub(&super::icu::functions::as_naive(args, !elapsed)?, result);
@@ -2147,6 +2163,10 @@ fn try_strptime(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// The function of its own that a `date_part` of `name` amounts to, if it has one. An unknown name
 /// has none, so it fails where `date_part` would.
 pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
+    let zoned = matches!(
+        value.return_type.id(),
+        LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
+    ) && super::icu::current().is_some();
     let function = match DatePart::parse(name)? {
         DatePart::Year => "year",
         DatePart::Month => "month",
@@ -2165,6 +2185,17 @@ pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
         DatePart::Second => "second",
         DatePart::Minute => "minute",
         DatePart::Hour => "hour",
+        // ICU's `BindBinaryDatePart` binds the unary function of every part (`DatePartUnaryFunctionName`)
+        part if zoned => match part {
+            DatePart::Epoch => "epoch",
+            DatePart::Era => "era",
+            DatePart::JulianDay => "julian",
+            DatePart::IsoYear => "isoyear",
+            DatePart::Timezone => "timezone",
+            DatePart::TimezoneHour => "timezone_hour",
+            DatePart::TimezoneMinute => "timezone_minute",
+            _ => return None,
+        },
         _ => return None,
     };
     let set = BuiltinFunctions::get().scalar(function)?;
@@ -2176,6 +2207,50 @@ pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
         BoundExprKind::Function { children, .. } if children[0].return_type == ty => Some(call),
         _ => None,
     }
+}
+
+/// The arguments of a call in the order of the parameters: of `date_part(part, ts)` and `date_trunc(part,
+/// timestamp)`, named arguments go to their parameters (`BindFunctionArguments`); the others are as written.
+pub fn date_function_arguments<'a>(
+    name: &str,
+    args: &'a [pintail_parser::ast::FunctionArgument],
+) -> Result<Vec<&'a pintail_parser::ast::Expr>> {
+    if args.iter().all(|a| a.name.is_empty()) {
+        return Ok(args.iter().map(|a| &a.expr).collect());
+    }
+    let lower = name.to_ascii_lowercase();
+    let parameters: &[&str] = match lower.as_str() {
+        "date_part" | "datepart" => &["part", "ts"],
+        "date_trunc" | "datetrunc" => &["part", "timestamp"],
+        _ => return Err(crate::unported("named function arguments")),
+    };
+    let mut ordered: Vec<Option<&pintail_parser::ast::Expr>> = vec![None; parameters.len().max(args.len())];
+    for (next, arg) in args.iter().filter(|a| a.name.is_empty()).enumerate() {
+        ordered[next] = Some(&arg.expr);
+    }
+    for arg in args.iter().filter(|a| !a.name.is_empty()) {
+        let Some(at) = parameters.iter().position(|p| p.eq_ignore_ascii_case(&arg.name)) else {
+            return Err(Error::new(
+                ErrorKind::Binder,
+                format!(
+                    "No function matches the given name and argument types '{lower}'. You might need to add explicit \
+                     type casts.\n\tHas no parameter named \"{}\"",
+                    arg.name
+                ),
+            ));
+        };
+        if ordered[at].is_some() {
+            return Err(Error::new(
+                ErrorKind::Binder,
+                format!("Duplicate parameter \"{}\"", arg.name),
+            ));
+        }
+        ordered[at] = Some(&arg.expr);
+    }
+    ordered
+        .into_iter()
+        .map(|a| a.ok_or_else(|| Error::new(ErrorKind::Binder, format!("Missing parameter of {lower}"))))
+        .collect()
 }
 
 /// Whether [`bind_date_function`] binds `name`.
@@ -2234,7 +2309,11 @@ pub fn bind_date_function(name: &str, children: Vec<BoundExpr>) -> Result<BoundE
     let args = vec![part, value];
     if lower == "date_part" || lower == "datepart" {
         // `DatePartBind` / `BindBinaryDatePart`: a part that is not constant gives DOUBLE, as epoch can
+        // a NULL value is folded before the bind sees the part: the type is that of the function, DOUBLE
+        let null_value = args[1].is_foldable()
+            && crate::execution::expression_executor::try_evaluate_scalar(&args[1]).is_some_and(|v| v.is_null());
         let ty = match constant {
+            _ if null_value => LogicalType::DOUBLE,
             Some(DatePart::Epoch | DatePart::JulianDay) | None => LogicalType::DOUBLE,
             Some(_) => LogicalType::BIGINT,
         };

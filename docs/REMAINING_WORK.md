@@ -327,7 +327,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `RECOVERY_MODE` (`NO_WAL_WRITES` keeps commits out of the log until a checkpoint)
   - [x] `ENCRYPTION_KEY`, `COMPRESS`, `IO_MODE` and the other ATTACH options: `DEFAULT_TABLE`, `HIDDEN`, `COMPRESS`,
     `IO_MODE` and `MMAP_RESERVE_SIZE` (part 74); encrypted files, GCM and CTR, readable and writable both ways with
-    The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75)
+    The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
+    autoloading on (httpfs is compiled in), or `force_mbedtls_unsafe`, as in C++'s `GetEncryptionUtil` (phase 375)
 - [x] 11. Files that C++ baseline v69 can read and write (`sql/storage_version`: all pass)
 - [ ] 12. `VACUUM` (`sql/vacuum`: 1 failing)
 - [ ] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify
@@ -1001,9 +1002,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
     which prints `RANGE` boxes where the engine prints an indented plan
   - [ ] `getenv` and `shell_history` (functions the shell extension registers; the shell can register them
     itself), `-serve` / `-connect` (the quack protocol), agent mode, `.manual`, `.edit`, `.log`, the pager,
-    `.progress_bar`, `.prompt`, autocomplete, highlighting of duckbox results, the `.help` layout,
+    `.progress_bar`, `.prompt`, highlighting of duckbox results, the `.help` layout,
     `pragma_version` / `version()` (the shell prints the crate version)
-  - [ ] engine gaps the tests reach: `SET TimeZone` (ICU, item 50), `integer_division`,
+  - [x] autocomplete: Tab completes dot commands from the command table and SQL with `sql_auto_complete`
+    (the baseline's autocomplete extension, built in: all 27 files of `test/sql/function/autocomplete` pass)
+  - [ ] the shell's grammar extension (`shell_grammar_extension.cpp`: a bare expression list or table name
+    runs as a query, `tbl;` is `SELECT * FROM tbl`); without it Tab offers no `;` after a bare name.
+    linenoise cycles through tied completions in place, rustyline lists them on a second Tab
+  - [ ] engine gaps the tests reach (`SET TimeZone` works since item 50): `integer_division`,
     `preserve_identifier_case`, `lock_configuration`, CSV cardinality estimates for pipes
 - [ ] 43. **Rust API** (`crates/pintail`)
   - [x] `Appender` (rows into a table, flushed as an INSERT: constraints, triggers and the WAL as for any INSERT)
@@ -1131,9 +1137,89 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
     PintailDB key
   - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
-- [ ] 50. ICU: time zones and collations. This unlocks the 22 skipped `sql/timezone` files.
-- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, and excel (`read_xlsx`,
-  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342).
+- [x] 50. ICU: time zones and collations, built in (phases 181, 190, 197 and 389). All `sql/timezone` files pass
+  (`test_icu_calendar_properties` with `--slow`). Phase 389 added what the remaining ICU tests reach:
+  - `make_timestamptz` and `make_timestamp` errors as ICU raises them, `date_sub` of TIMESTAMPTZ with ICU's
+    `fieldDifference` (months and years), era, decade, century and millennium of ICU years (counted from 1 BC)
+  - the unary ICU `date_part` specializations (`epoch`, `era`, `julian`, `isoyear`, `timezone*`) and named
+    arguments of `date_part` / `date_trunc`
+  - `CONSISTENT_WITHIN_QUERY` per overload in `pintaildb_functions()` and in the index binder, which refuses keys
+    that read the session's time zone (casts, `strftime`, `strptime`, zoned date parts)
+  - no monotone rewrites, zone-map ranges or statistics bounds for the TIMESTAMPTZ parts ICU leaves unannotated
+    (`year`, `decade`, `century`, `millennium`, `yearweek`; `date_trunc`, `date_diff`, `date_sub` of those units);
+    calendar fields that pass `i64` at the ends of the range (`isoyear` of the largest TIMESTAMPTZ in a zone east
+    of UTC)
+  - `time_bucket` of TIMESTAMPTZ_NS with an offset as the C++ baseline computes it, `range` of TIMESTAMPTZ that
+    overflows failing at bind
+  - [ ] `test/sql/optimizer/consistent_within_query_optimizations.test`: needs functions that are consistent within
+    a query (`age`, `now`, `date_diff(.., now())`) folded at plan time, with prepared statements planned again at
+    each execution
+  - not ICU, in files that require it: `summarize_nanosecond_types` (`avg` of TIME_NS), `extension_function_error`
+    (tpch), `variant_cast_pushdown_semantics` (VARIANT to ENUM error), `table_at_clause` (AT clauses),
+    `test_value_functions` (`user`), `set_statement` (quoting in the option error), `set_scoped_time_zone_schema`
+    (`SET LOCAL SCHEMA`), the slow `pintaildb_functions()` test (parameter names `col0`); `autoloading_types`,
+    `install_and_load` and `prepared_time_zone_remote_catalog` need other extensions
+- [ ] 51. delta and spatial. httpfs (S3 and HTTP) is compiled in as `pintail-httpfs`, excel (`read_xlsx`,
+  COPY TO/FROM xlsx, `text`/`excel_text`) as `pintail-excel` (phase 342), aws (the `credential_chain` secret
+  provider, the `aws_default` secret storage, `load_aws_credentials()` and credential refresh) as `pintail-aws`
+  (phase 375; what it leaves out is in `docs/OBJECT_STORAGE_DESIGN.md`, "Done, phase 375"), azure (`az://`,
+  `azure://`, `abfss://`, the `azure` secret and its settings) as `pintail-azure` (phase 376; what differs from the
+  C++ baseline is in [`OBJECT_STORAGE_DESIGN.md`](OBJECT_STORAGE_DESIGN.md) §6), and inet (the INET type, its casts,
+  `host`, `family`, `netmask`, `network`, `broadcast`, `+`/`-`, `<<=`/`>>=`, `html_escape`/`html_unescape`) as
+  `pintail-inet` (phase 377). INET is the extension's STRUCT under the name INET, registered with
+  `UserFunctions::register_type`; its casts to and from VARCHAR are registered for the process
+  (`pintail_common::types::register_extension_type`), so nested casts and result text use them; `+`/`-` are
+  overloads of the built-in operators that a call with an INET argument binds among. All 12 upstream test files
+  pass, and 44 probes give what the C++ baseline 2.0.1 gives with the extension loaded, but for one: an IPv4 address
+  that adds too many quibbles to an IPv6 one (`'1:2:3:4:5:6:7:1.2.3.4'`) is an error here, where the extension
+  writes past its array and the C++ baseline aborts.
+  - [ ] azure: requests through an HTTP proxy (`azure_http_proxy`, the secret's `http_proxy`), and the
+    `test/sql/proxy` files with squid
+  - [ ] azure: `Azure HTTP Stats` in EXPLAIN ANALYZE (`azure.test`, `azure_etag.test`) and HTTP logging
+    (`http.test`, `fs_logs.test`, `http_log_redaction.test`)
+  - [ ] azure: the read buffer and `azure_context_caching` (the settings are accepted and do nothing)
+- [x] 51a. encodings (phase 378): `pintail-encodings`, compiled in behind the default `encodings` feature of
+  `pintail-main`. `read_csv(encoding := ...)` takes the extension's 1,348 names (990 ICU tables, 692 distinct, with
+  Python's codec names as aliases, in any case), and `pintaildb_encodings()` lists them with the reader's own
+  three. The tables are data read out of the extension's generated maps by `tools/generate.py`
+  (`data/tables.zst`, 260 KB); a table is unpacked the first time a file is read in it. The CSV reader takes
+  encodings from outside through `ExternalEncodings` in `execution/csv.rs`. All 9 upstream test files pass (with
+  the baseline's name for `pintaildb_encodings()` read as ours), and the 990 sample files decode byte for byte as the
+  extension's `Decode` does over its own maps. Against the C++ baseline 2.0.1 with the extension loaded, files in
+  Shift-JIS, GBK, Big5, EUC-JP, KOI8-R, windows-1251, cp037 and latin1 read the same, `pintaildb_encodings()` lists
+  the same 1,351 names and sizes, and a byte a table does not map gives the same "This file is not <encoding>
+  encoded" error (which now names the encoding the options give, not always utf-8). Left:
+  - [ ] the CSV reader decodes a file in another encoding whole, not a buffer at a time, as it does latin-1 and
+    utf-16; a file larger than memory in one of them is not streamed
+  - [ ] `test/sql/copy/csv/test_encodings.test_slow:21` expects 'Shift-JIS' to be refused, which holds only
+    without the extension; with it built in, `shift-jis` is one of its names
+  - [ ] the error for an unknown encoding does not list the encodings there are, as the C++ baseline's does
+  - [ ] (not from this port) the invalid-unicode error of the scan shows the row it is on as "Original Line",
+    where the C++ baseline shows the line before it; with `header=true` and a bad header the C++ baseline gives
+    "CSV Error on Line: 1" where pintail gives "File: <path>"; both are the same for utf-8
+- [x] 51b. avro (phase 379): `pintail-avro`, compiled in behind the default `avro` feature of `pintail-main`.
+  `read_avro(path or list, ...)` with the multi-file options (globs, lists of paths or of file structs, `filename`,
+  `union_by_name`, hive partitions), `read_single_avro_file`, `avro_metadata`, COPY TO avro (`CODEC` null, deflate,
+  snappy, zstandard or bzip2, `ROOT_NAME`, `FIELD_IDS`, `METADATA`, `SANITIZE_FIELD_NAMES`) and COPY FROM avro, and a
+  replacement scan for `*.avro`. The crate reads and writes the container format itself (the extension uses
+  avro-c), decodes straight into typed vectors, and writes the schema text as avro-c re-serializes it. `AvroReader` reads one file chunk by chunk from Rust (for
+  the iceberg manifests). Engine changes: a COPY without FORMAT takes a copy function an extension registered from
+  the file's extension, as `ExtractFormat` does (`planner/binder/user_functions.rs`), and `reader_hive_columns`
+  gives extensions the hive partitions of their files (`planner/binder/copy.rs`). Of the 30 upstream test files,
+  26 pass, `write_failure.test` needs Linux (`/dev/full`), and 3 fail on what is listed below. Against the C++
+  baseline 2.0.1 with the extension loaded, DESCRIBE, the rows and `count(*)` of all 50 test files are the same
+  (the two TIMESTAMPTZ files in UTC: 2.0.1 shows them in the local time zone through ICU), and so are the errors
+  of 13 failing calls. Left:
+  - [ ] `RETURN_STATS` and `PARTITION_BY` for copy functions an extension registers (`execution/user_copy.rs`):
+    `written_statistics.test`, `block_boundary.test:35`
+  - [ ] `read_avro`'s `hive_types`, `schema` and `column_statistics` are refused as not implemented
+  - [ ] a table function's error has no `LINE 1:` position under it, as the C++ baseline's has
+  - [ ] the `*.avro` replacement scan is ours: the C++ baseline's extension registers none, so there
+    `FROM 'x.avro'` fails
+  - [ ] `sanitize_field_names.test:88`: the extension expects `SANITIZE_FIELD_NAMES NULL` to reach it; the C++
+    baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
+  - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
+    `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
 
 ## After v1: the C++ scheduler
 

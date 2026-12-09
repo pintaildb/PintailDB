@@ -271,6 +271,7 @@ mod tests {
                 .collect(),
             body: bytes::Bytes::new(),
             url: String::new(),
+            reason: String::new(),
         }
     }
 

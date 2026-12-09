@@ -386,7 +386,9 @@ pub fn glob_or_directory(pattern: &str, extension: &str) -> Vec<String> {
 /// [`glob_or_directory`], with the error of a remote file system's `Glob`.
 pub fn try_glob_or_directory(pattern: &str, extension: &str) -> Result<Vec<String>> {
     let found = try_glob(pattern)?;
-    if !found.is_empty() || has_glob(pattern) || pintail_common::file_system::is_remote(pattern) {
+    // a remote path too: a generic http(s) file system's `Glob` gives the path back, so only one that
+    // lists (blob storage) gets here
+    if !found.is_empty() || has_glob(pattern) {
         return Ok(found);
     }
     try_glob(&join(&join(pattern, "**"), &format!("*.{extension}")))

@@ -17,6 +17,7 @@ fn class_name(kind: ErrorKind) -> &'static str {
         DivideByZero => "DivideByZeroException",
         InvalidInput | ParameterNotResolved | ParameterNotAllowed => "InvalidInputException",
         Transaction => "TransactionException",
+        Connection => "ConnectionException",
         Io | Http => "IOException",
         Interrupt => "InterruptException",
         NotImplemented => "NotImplementedException",
@@ -53,6 +54,11 @@ pub fn engine(py: Python<'_>, error: &Error, query: Option<&str>) -> PyErr {
 /// `ProgrammingError`: the API used wrongly (a closed connection, no result to fetch).
 pub fn programming(py: Python<'_>, message: impl Into<String>) -> PyErr {
     raise(py, "ProgrammingError", message)
+}
+
+/// `ConnectionException`: the connection was closed.
+pub fn closed(py: Python<'_>) -> PyErr {
+    raise(py, "ConnectionException", "Connection already closed")
 }
 
 /// `NotSupportedError`: a Python value that has no SQL type.

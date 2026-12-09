@@ -4,12 +4,13 @@
 use crate::arrow_io;
 use crate::error;
 use crate::pytypes::PyTypes;
+use crate::writers;
 use crate::{ARROW_BATCH_ROWS, PyConnection, ResultSet, lock};
 use pintail::arrow::datatypes::SchemaRef;
 use pintail::arrow::record_batch::RecordBatch;
 use pintail::{JoinKind, LogicalType, Relation};
 use pyo3::prelude::*;
-use pyo3::types::{PyCapsule, PyList, PyString, PyTuple};
+use pyo3::types::{PyCapsule, PyDict, PyList, PyString, PyTuple};
 use pyo3_arrow::{PyRecordBatchReader, PyTable};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -199,6 +200,30 @@ impl PyRelation {
     /// Runs a statement over the relation, such as `CREATE TABLE ... AS`, for its side effect.
     fn run_statement(&self, py: Python<'_>, sql: &str) -> PyResult<()> {
         self.run(py, sql).map(drop)
+    }
+
+    /// `COPY (query) TO 'file_name' (options)`. With `overwrite=False` a single file that is there already is refused
+    /// first, which `COPY` would replace.
+    fn copy_to(&self, py: Python<'_>, file_name: &Bound<'_, PyAny>, options: writers::CopyOptions<'_>) -> PyResult<()> {
+        let path: String = py.import("os")?.call_method1("fspath", (file_name,))?.extract()?;
+        let target = writers::string_literal(&path);
+        if options.refuse_existing && options.single_file() {
+            let mut result = self.run(py, &format!("SELECT count(*) FROM glob({target})"))?;
+            let rows = result.fetch(&PyTypes::new(py)?, 1)?;
+            let found: i64 = match rows.first() {
+                Some(row) => row.bind(py).cast::<PyTuple>()?.get_item(0)?.extract()?,
+                None => 0,
+            };
+            if found > 0 {
+                return Err(error::raise(
+                    py,
+                    "IOException",
+                    format!("Cannot write to \"{path}\" - it exists! Pass overwrite=True to overwrite the file"),
+                ));
+            }
+        }
+        let sql = format!("COPY ({}) TO {target} ({})", self.relation.sql(), options.listed());
+        self.run_statement(py, &sql)
     }
 
     /// The first `max_rows` rows as a text table, with the names and types of the columns.
@@ -601,6 +626,45 @@ impl PyRelation {
     #[pyo3(signature = (view_name, replace = true))]
     fn to_view<'py>(slf: &Bound<'py, Self>, view_name: &str, replace: bool) -> PyResult<Bound<'py, Self>> {
         Self::create_view(slf, view_name, replace)
+    }
+
+    /// Writes the rows to the CSV file `file_name` (`COPY ... TO`); the keyword arguments are `COPY`'s options.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn write_csv(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::csv_options(py, "write_csv", kwargs)?)
+    }
+
+    /// The same as `write_csv`.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn to_csv(&self, py: Python<'_>, file_name: &Bound<'_, PyAny>, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::csv_options(py, "to_csv", kwargs)?)
+    }
+
+    /// Writes the rows to the Parquet file `file_name` (`COPY ... TO`); the keyword arguments are `COPY`'s options.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn write_parquet(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::parquet_options(py, "write_parquet", kwargs)?)
+    }
+
+    /// The same as `write_parquet`.
+    #[pyo3(signature = (file_name, **kwargs))]
+    fn to_parquet(
+        &self,
+        py: Python<'_>,
+        file_name: &Bound<'_, PyAny>,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        self.copy_to(py, file_name, writers::parquet_options(py, "to_parquet", kwargs)?)
     }
 
     /// The rows added to the table `table_name`.
