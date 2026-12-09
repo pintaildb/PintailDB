@@ -455,12 +455,26 @@ fn scatter(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
         macro_rules! typed {
             ($t:ty) => {{
                 let data = u.data::<$t>();
-                for (i, &row) in rows.iter().enumerate() {
-                    let index = u.sel.get(i);
-                    if u.validity.is_valid(index) {
-                        result.data_mut::<$t>()[row as usize] = data[index];
-                    } else {
-                        result.set_null(row as usize, true);
+                if !source.is_constant_null() {
+                    let values = result.data_mut::<$t>();
+                    match u.sel.indices() {
+                        Some(indices) => {
+                            for (&row, &index) in rows.iter().zip(&indices[..rows.len()]) {
+                                values[row as usize] = data[index as usize];
+                            }
+                        }
+                        None => {
+                            for (i, &row) in rows.iter().enumerate() {
+                                values[row as usize] = data[u.sel.get(i)];
+                            }
+                        }
+                    }
+                }
+                if !u.validity.all_valid() {
+                    let valid = result.validity_mut().entries_mut();
+                    for (i, &row) in rows.iter().enumerate() {
+                        let null = u64::from(!u.validity.is_valid(u.sel.get(i)));
+                        valid[row as usize / 64] &= !(null << (row % 64));
                     }
                 }
                 return Ok(());

@@ -176,7 +176,6 @@ pub fn scan_validity(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Resul
 
 /// `RLEScan`: a table of values and one of how often each repeats.
 pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
-    const RLE_HEADER_SIZE: usize = 8;
     let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
     if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
         return Err(Error::new(
@@ -199,13 +198,144 @@ pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -
             return Err(corrupt("an RLE run exceeds the rows of the segment"));
         }
         let value = bytes(segment, RLE_HEADER_SIZE + entry * width, width, "an RLE value")?;
-        for _ in 0..run {
-            out.extend_from_slice(value);
-        }
+        let at = out.len();
+        out.resize(at + run * width, 0);
+        fill_value(&mut out[at..], value);
         remaining -= run;
         entry += 1;
     }
     Ok(())
+}
+
+const RLE_HEADER_SIZE: usize = 8;
+
+/// Fills `out` with `value` over and over.
+fn fill_value(out: &mut [u8], value: &[u8]) {
+    macro_rules! fill {
+        ($size:literal) => {
+            out.as_chunks_mut::<$size>()
+                .0
+                .fill(value.try_into().expect("a value of the width"))
+        };
+    }
+    match value.len() {
+        1 => out.fill(value[0]),
+        2 => fill!(2),
+        4 => fill!(4),
+        8 => fill!(8),
+        16 => fill!(16),
+        width => out.chunks_exact_mut(width).for_each(|slot| slot.copy_from_slice(value)),
+    }
+}
+
+/// `RLEScanState`: the rows of an RLE segment read a vector at a time, from the run the last ones ended in.
+pub struct RleSegment {
+    block: std::sync::Arc<Vec<u8>>,
+    /// where the segment is in its block, and where its run counts are in the segment
+    offset: usize,
+    counts_at: usize,
+    width: usize,
+    entries: usize,
+    count: usize,
+    /// the run the segment is at, its first row, and the row past its last
+    entry: usize,
+    start: usize,
+    end: usize,
+}
+
+impl RleSegment {
+    pub fn open(block: std::sync::Arc<Vec<u8>>, offset: usize, count: usize, width: usize) -> Result<Self> {
+        let segment = block
+            .get(offset..)
+            .ok_or_else(|| corrupt("an RLE segment past its block"))?;
+        let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
+        if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
+            return Err(corrupted("Corrupted RLE segment: rle_count_offset is corrupted"));
+        }
+        let entries = ((counts_at - RLE_HEADER_SIZE) / width).min((segment.len() - counts_at) / 2);
+        let mut opened = Self {
+            block,
+            offset,
+            counts_at,
+            width,
+            entries,
+            count,
+            entry: 0,
+            start: 0,
+            end: 0,
+        };
+        opened.end = opened.run(0)?;
+        Ok(opened)
+    }
+
+    /// How many rows run `entry` has.
+    fn run(&self, entry: usize) -> Result<usize> {
+        if entry >= self.entries {
+            return Err(corrupted(
+                "Corrupted RLE segment: run counts do not cover the segment row count",
+            ));
+        }
+        let at = self.offset + self.counts_at + entry * 2;
+        Ok(usize::from(u16::from_le_bytes([self.block[at], self.block[at + 1]])))
+    }
+
+    /// Moves to the run that has row `row`.
+    fn seek(&mut self, row: usize) -> Result<()> {
+        if row >= self.count {
+            return Err(corrupt("rows past the rows of an RLE segment"));
+        }
+        if row < self.start {
+            (self.entry, self.start, self.end) = (0, 0, self.run(0)?);
+        }
+        while row >= self.end {
+            let run = self.run(self.entry + 1)?;
+            self.entry += 1;
+            self.start = self.end;
+            self.end += run;
+        }
+        if self.end > self.count {
+            return Err(corrupt("an RLE run exceeds the rows of the segment"));
+        }
+        Ok(())
+    }
+
+    /// The value of the run the segment is at.
+    fn value(&self) -> &[u8] {
+        let at = self.offset + RLE_HEADER_SIZE + self.entry * self.width;
+        &self.block[at..at + self.width]
+    }
+
+    /// Rows `rows` into `out`.
+    pub fn scan(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        let (mut row, width) = (rows.start, self.width);
+        while row < rows.end {
+            self.seek(row)?;
+            let end = self.end.min(rows.end);
+            fill_value(
+                &mut out[(row - rows.start) * width..(end - rows.start) * width],
+                self.value(),
+            );
+            row = end;
+        }
+        Ok(())
+    }
+
+    /// Rows `rows` (ascending; `delta` added, wrapping) into `out`.
+    pub fn select(&mut self, rows: &[u32], delta: u32, out: &mut [u8]) -> Result<()> {
+        let at = |row: u32| row.wrapping_add(delta) as usize;
+        let mut from = 0;
+        while from < rows.len() {
+            self.seek(at(rows[from]))?;
+            // a run has few of the rows more often than many
+            let mut to = from + 1;
+            while to < rows.len() && at(rows[to]) < self.end {
+                to += 1;
+            }
+            fill_value(&mut out[from * self.width..to * self.width], self.value());
+            from = to;
+        }
+        Ok(())
+    }
 }
 
 /// The `width`-bit value at bit `position`. The packed layouts are one stream of bits, least
@@ -2879,6 +3009,40 @@ impl DictFsstSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_of_runs_read_in_pieces_are_those_of_the_segment() {
+        let runs: Vec<u16> = (0..400).map(|run| [1, 5, 1, 0, 300, 2][run % 6]).collect();
+        let count: usize = runs.iter().map(|&run| usize::from(run)).sum();
+        for width in [1usize, 2, 4, 8, 16] {
+            // some bytes of another segment before it
+            let mut block = vec![9; 24];
+            block.extend((8 + runs.len() * width).to_le_bytes());
+            for run in 0..runs.len() {
+                block.extend((0..width).map(|byte| (run * 31 + byte) as u8));
+            }
+            runs.iter().for_each(|run| block.extend(run.to_le_bytes()));
+            let mut whole = Vec::new();
+            scan_rle(&block[24..], count, width, &mut whole).unwrap();
+            let mut segment = RleSegment::open(std::sync::Arc::new(block), 24, count, width).unwrap();
+            for start in (0..count).step_by(777) {
+                let rows = start..(start + 777).min(count);
+                let mut out = vec![0; rows.len() * width];
+                segment.scan(rows.clone(), &mut out).unwrap();
+                assert_eq!(out, whole[rows.start * width..rows.end * width]);
+                // some of those again, given as offsets
+                let picked: Vec<u32> = (0..rows.len() as u32).filter(|row| row % 5 != 2).collect();
+                let mut out = vec![0; picked.len() * width];
+                segment.select(&picked, start as u32, &mut out).unwrap();
+                let expected: Vec<u8> = picked
+                    .iter()
+                    .flat_map(|&row| whole[(start + row as usize) * width..][..width].to_vec())
+                    .collect();
+                assert_eq!(out, expected);
+            }
+            assert!(segment.scan(count..count + 1, &mut vec![0; width]).is_err());
+        }
+    }
 
     #[test]
     fn rows_gathered_together_are_those_one_by_one() {

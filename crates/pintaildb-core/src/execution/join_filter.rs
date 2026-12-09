@@ -8,9 +8,9 @@
 use crate::planner::expression::{BoundExpr, BoundExprKind};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
-use pintaildb_common::types::{LogicalType, LogicalTypeId};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType};
 use pintaildb_common::value::Value;
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_parser::ast::JoinType;
 use std::fmt;
 use std::sync::OnceLock;
@@ -581,14 +581,22 @@ impl Keys {
         kept.clear();
         kept.reserve(values.len());
         for (n, block) in values.chunks(64).enumerate() {
-            let mask = match (&self.exact, <&[T; 64]>::try_from(block)) {
-                (Some(bits), Ok(block)) => self.exact_mask(bits, block),
-                (None, Ok(block)) => self.bloom_mask(block),
-                (_, Err(_)) => block.iter().enumerate().fold(0, |mask, (i, &value)| {
+            let mask = match <&[T; 64]>::try_from(block) {
+                Ok(block) => self.mask(block),
+                Err(_) => block.iter().enumerate().fold(0, |mask, (i, &value)| {
                     mask | (u64::from(self.may_contain(value.into())) << i)
                 }),
             };
             push_rows(mask, (n * 64) as u32, kept);
+        }
+    }
+
+    /// A bit for each of `block` that the filter lets through.
+    #[inline]
+    fn mask<T: Copy + Into<i64>>(&self, block: &[T; 64]) -> u64 {
+        match &self.exact {
+            Some(bits) => self.exact_mask(bits, block),
+            None => self.bloom_mask(block),
         }
     }
 
@@ -629,9 +637,57 @@ impl Keys {
     }
 }
 
+/// Adds the rows of `0..count` to `kept` that `test` passes, which gets 64 values at a time and gives a bit for each;
+/// of NULLs, all where `null_passes`.
+pub(super) fn select_blocks<T: NativeType>(
+    unified: &UnifiedFormat,
+    count: usize,
+    null_passes: bool,
+    kept: &mut Vec<u32>,
+    test: impl Fn(&[T; 64]) -> u64,
+) {
+    let data = unified.data::<T>();
+    let identity = matches!(unified.sel, SelectionVector::Identity);
+    let indices = unified.sel.indices();
+    for first in (0..count).step_by(64) {
+        let rows = (count - first).min(64);
+        let mut gathered = [T::default(); 64];
+        let block = match (identity, indices) {
+            (true, _) if rows == 64 => data[first..].first_chunk().expect("64 rows left"),
+            (true, _) => {
+                gathered[..rows].copy_from_slice(&data[first..first + rows]);
+                &gathered
+            }
+            (_, Some(indices)) => {
+                for (slot, &index) in gathered.iter_mut().zip(&indices[first..first + rows]) {
+                    *slot = data[index as usize];
+                }
+                &gathered
+            }
+            (_, None) => {
+                for (i, slot) in gathered[..rows].iter_mut().enumerate() {
+                    *slot = data[unified.sel.get(first + i)];
+                }
+                &gathered
+            }
+        };
+        let mut mask = test(block);
+        if let Some(entries) = unified.validity.entries() {
+            let valid = match identity {
+                true => entries[first / 64],
+                false => (0..rows).fold(0, |valid, i| {
+                    valid | u64::from(unified.validity.is_valid(unified.sel.get(first + i))) << i
+                }),
+            };
+            mask = (mask & valid) | if null_passes { !valid } else { 0 };
+        }
+        push_rows(mask & (u64::MAX >> (64 - rows)), first as u32, kept);
+    }
+}
+
 /// Adds the rows of the bits of `mask`, from row `first` on, to `kept`.
 #[inline(always)]
-pub(super) fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
+fn push_rows(mut mask: u64, first: u32, kept: &mut Vec<u32>) {
     match mask.count_ones() {
         0 => {}
         // few rows: each found in turn
@@ -1097,7 +1153,7 @@ impl JoinFilter {
             return None;
         }
         let mut kept = Vec::with_capacity(count);
-        // the keys' filter alone over a flat vector without NULLs: one test a row, with no closure per row
+        // the keys' filter alone over a flat vector without NULLs: the values read where they are
         if let (None, Some(keys)) = (published, keys)
             && supported(values.logical_type())
         {
@@ -1113,24 +1169,29 @@ impl JoinFilter {
             }
         }
         if supported(values.logical_type()) {
-            let int = |key: &Key| key.int.unwrap_or_default();
-            for_each_value(values, count, |row, value| {
-                let pass = match value {
-                    None => null_passes,
-                    Some(value) => {
-                        let exact = match published {
-                            Some(Published::Single(key)) => value == int(key),
-                            Some(Published::In(keys)) => keys.binary_search_by(|k| int(k).cmp(&value)).is_ok(),
-                            Some(Published::Range(min, max)) => value >= int(min) && value <= int(max),
-                            None => true,
-                        };
-                        exact && keys.is_none_or(|keys| keys.may_contain(value))
+            let unified = values.to_unified(count);
+            // one key, or the filter of the keys: of those published, only one key is left here
+            macro_rules! select {
+                ($t:ty) => {
+                    match (published, keys) {
+                        (Some(Published::Single(key)), _) => {
+                            let key = key.int.unwrap_or_default();
+                            select_blocks::<$t>(&unified, count, null_passes, &mut kept, |block| {
+                                mask_of(&block.map(|value| i64::from(value) == key))
+                            })
+                        }
+                        (_, Some(keys)) => select_blocks::<$t>(&unified, count, null_passes, &mut kept, |block| {
+                            keys.mask(block)
+                        }),
+                        _ => return None,
                     }
                 };
-                if pass {
-                    kept.push(row as u32);
-                }
-            });
+            }
+            if values.logical_type().id() == LogicalTypeId::BigInt {
+                select!(i64)
+            } else {
+                select!(i32)
+            }
         } else {
             let published = published?;
             for (row, key) in keys_of(values, count).into_iter().enumerate() {
@@ -1724,6 +1785,38 @@ mod tests {
             let passed = kept.binary_search(&(row as u32)).is_ok();
             assert!(passed || !keys.contains(value));
             assert!(!exact || passed == keys.contains(value));
+        }
+    }
+
+    /// Rows tested 64 at a time are those tested alone, of a flat vector and of rows of one, with NULLs and without.
+    #[test]
+    fn rows_in_blocks_are_those_one_by_one() {
+        for rows in [0usize, 1, 63, 64, 65, 200, 2048] {
+            for (nulls, sliced) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut vector = bigints(&(0..rows as i64).map(|row| row * 37 % 101).collect::<Vec<_>>());
+                if nulls {
+                    (0..rows).step_by(7).for_each(|row| vector.set_null(row, true));
+                }
+                let mut count = rows;
+                if sliced {
+                    let picked: Vec<u32> = (0..rows as u32).rev().filter(|row| row % 3 != 0).collect();
+                    count = picked.len();
+                    vector.slice(&SelectionVector::from_vec(picked), count);
+                }
+                for null_passes in [false, true] {
+                    let mut kept = Vec::new();
+                    select_blocks::<i64>(&vector.to_unified(count), count, null_passes, &mut kept, |block| {
+                        mask_of(&block.map(|value| value < 50))
+                    });
+                    let mut expected = Vec::new();
+                    for_each_value(&vector, count, |row, value| {
+                        if value.map_or(null_passes, |value| value < 50) {
+                            expected.push(row as u32);
+                        }
+                    });
+                    assert_eq!(kept, expected, "{rows} rows, nulls {nulls}, sliced {sliced}");
+                }
+            }
         }
     }
 

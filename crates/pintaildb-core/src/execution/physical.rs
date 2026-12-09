@@ -11,7 +11,7 @@
 
 use super::constraints;
 use super::expression_executor::{execute, select};
-use super::join_filter::{mask_of, push_rows};
+use super::join_filter::{mask_of, select_blocks};
 use super::result_collection::{Gatherer, ResultCollection};
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
@@ -1507,43 +1507,17 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
 fn select_range(vector: &Vector, count: usize, (lower, upper): (i64, i64)) -> Option<Vec<u32>> {
     let unified = vector.to_unified(count);
     let mut kept = Vec::with_capacity(count);
-    let flat = unified.sel.is_identity() && unified.validity.all_valid();
     macro_rules! keep {
         ($t:ty) => {{
-            let data = unified.data::<$t>();
-            if flat {
-                // the bounds in the column's type: no value lies past what that holds
-                if lower > i64::from(<$t>::MAX) || upper < i64::from(<$t>::MIN) {
-                    return Some(kept);
-                }
-                let low = lower.max(i64::from(<$t>::MIN)) as $t;
-                let high = upper.min(i64::from(<$t>::MAX)) as $t;
-                // 64 rows compared on vectors, and then the rows of those that passed
-                let mut blocks = data[..count].chunks_exact(64);
-                let mut first = 0;
-                for block in blocks.by_ref() {
-                    let block: &[$t; 64] = block.try_into().expect("64 values");
-                    push_rows(
-                        mask_of(&block.map(|value| value >= low && value <= high)),
-                        first,
-                        &mut kept,
-                    );
-                    first += 64;
-                }
-                let rest = (first..).zip(blocks.remainder());
-                kept.extend(
-                    rest.filter(|&(_, &value)| value >= low && value <= high)
-                        .map(|(row, _)| row),
-                );
+            // the bounds in the column's type: no value lies past what that holds
+            if lower > i64::from(<$t>::MAX) || upper < i64::from(<$t>::MIN) {
                 return Some(kept);
             }
-            for row in 0..count {
-                let index = unified.sel.get(row);
-                let value = i64::from(data[index]);
-                if value >= lower && value <= upper && unified.validity.is_valid(index) {
-                    kept.push(row as u32);
-                }
-            }
+            let low = lower.max(i64::from(<$t>::MIN)) as $t;
+            let high = upper.min(i64::from(<$t>::MAX)) as $t;
+            select_blocks::<$t>(&unified, count, false, &mut kept, |block| {
+                mask_of(&block.map(|value| value >= low && value <= high))
+            });
         }};
     }
     use pintaildb_common::types::PhysicalType;

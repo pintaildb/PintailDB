@@ -5,14 +5,14 @@
 //! segment's pinned block and what was read of it once (a DICT_FSST dictionary's lengths and symbol table), and
 //! decodes only the rows of each vector. So a scan holds a vector of each column, not the row group.
 //!
-//! Bit-packed, uncompressed and constant numbers, and DICT_FSST strings, are read this way, which is what files of
+//! Bit-packed, uncompressed, constant and RLE numbers, and DICT_FSST strings, are read this way, which is what files of
 //! the default compression have. Other columns (other compressions, nested types, VARIANT, spatial GEOMETRY) are
 //! decoded whole the first time, as before, and handed out a vector at a time.
 
 use super::buffer_manager::BufferManager;
 use super::compression::{
-    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_UNCOMPRESSED, DictFsstSegment, StringRows,
-    scan_bitpacking_rows, select_bitpacking_rows,
+    COMPRESSION_BITPACKING, COMPRESSION_CONSTANT, COMPRESSION_RLE, COMPRESSION_UNCOMPRESSED, DictFsstSegment,
+    RleSegment, StringRows, scan_bitpacking_rows, select_bitpacking_rows,
 };
 use super::table_data::{
     PersistentColumn, check_rows, dictionary_column, fixed_width, numbers_as_in_file, scan_table_column,
@@ -43,7 +43,7 @@ pub(super) struct ColumnReader {
 }
 
 enum Data {
-    /// numbers whose bytes are those of the file, from bit-packed, uncompressed and constant segments
+    /// numbers whose bytes are those of the file, from bit-packed, uncompressed, constant and RLE segments
     Fixed {
         width: usize,
         at: SegmentAt,
@@ -75,16 +75,37 @@ enum FixedSegment {
     BitPacked(Arc<Vec<u8>>, usize),
     Uncompressed(Arc<Vec<u8>>, usize),
     Constant([u8; 16]),
+    Rle(Box<RleSegment>),
 }
 
 impl FixedSegment {
     /// The segment of `pointer`, its block pinned.
-    fn open(buffer: &BufferManager, pointer: &super::table_data::DataPointer) -> Result<Self> {
+    fn open(buffer: &BufferManager, pointer: &super::table_data::DataPointer, width: usize) -> Result<Self> {
         Ok(match pointer.compression {
+            COMPRESSION_RLE => Self::Rle(Box::new(RleSegment::open(
+                segment(buffer, pointer)?,
+                pointer.offset,
+                pointer.tuple_count,
+                width,
+            )?)),
             COMPRESSION_CONSTANT => Self::Constant(pointer.statistics.min.map_or([0u8; 16], |min| min)),
             COMPRESSION_UNCOMPRESSED => Self::Uncompressed(segment(buffer, pointer)?, pointer.offset),
             _ => Self::BitPacked(segment(buffer, pointer)?, pointer.offset),
         })
+    }
+}
+
+/// Makes the rows of a vector of numbers NULL whose `valid` is false, from its first row on.
+fn set_nulls(vector: &mut Vector, valid: impl ExactSizeIterator<Item = bool>) {
+    let (rows, mut word) = (valid.len(), 0u64);
+    for (row, valid) in valid.enumerate() {
+        word |= u64::from(!valid) << (row % 64);
+        if row % 64 == 63 || row + 1 == rows {
+            if word != 0 {
+                vector.validity_mut().entries_mut()[row / 64] &= !word;
+            }
+            word = 0;
+        }
     }
 }
 
@@ -127,7 +148,7 @@ impl ColumnReader {
                 && column.pointers.iter().all(|p| {
                     matches!(
                         p.compression,
-                        COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT
+                        COMPRESSION_BITPACKING | COMPRESSION_UNCOMPRESSED | COMPRESSION_CONSTANT | COMPRESSION_RLE
                     )
                 })
         });
@@ -242,7 +263,7 @@ impl ColumnReader {
                     let out = &mut target[filled * width..(filled + n) * width];
                     let segment_now = match current {
                         Some(segment_now) => segment_now,
-                        None => current.insert(FixedSegment::open(&self.buffer, pointer)?),
+                        None => current.insert(FixedSegment::open(&self.buffer, pointer, width)?),
                     };
                     match segment_now {
                         FixedSegment::Constant(value) => {
@@ -260,6 +281,7 @@ impl ColumnReader {
                                 })?;
                             out.copy_from_slice(bytes);
                         }
+                        FixedSegment::Rle(rle) => rle.scan(local..local + n, out)?,
                         FixedSegment::BitPacked(block, offset) => scan_bitpacking_rows(
                             &block[*offset..],
                             pointer.tuple_count,
@@ -388,11 +410,7 @@ impl ColumnReader {
             }
         };
         if let Some(validity) = &self.validity {
-            for (row, &valid) in validity[first..first + count].iter().enumerate() {
-                if !valid {
-                    vector.set_null(row, true);
-                }
-            }
+            set_nulls(&mut vector, validity[first..first + count].iter().copied());
         }
         self.cache.keep(&vector);
         if let Some(keep) = kept_rows {
@@ -438,7 +456,7 @@ impl ColumnReader {
             from = to;
             let segment_now = match current {
                 Some(segment_now) => segment_now,
-                None => current.insert(FixedSegment::open(&self.buffer, pointer)?),
+                None => current.insert(FixedSegment::open(&self.buffer, pointer, width)?),
             };
             match segment_now {
                 FixedSegment::Constant(value) => {
@@ -455,17 +473,14 @@ impl ColumnReader {
                         })?);
                     }
                 }
+                FixedSegment::Rle(rle) => rle.select(local, local_delta, out)?,
                 FixedSegment::BitPacked(block, offset) => {
                     select_bitpacking_rows(&block[*offset..], pointer.tuple_count, width, local, local_delta, out)?
                 }
             }
         }
         if let Some(validity) = &self.validity {
-            for (position, &row) in rows.iter().enumerate() {
-                if !validity[row_of(row)] {
-                    vector.set_null(position, true);
-                }
-            }
+            set_nulls(&mut vector, rows.iter().map(|&row| validity[row_of(row)]));
         }
         self.cache.keep(&vector);
         Ok(vector)
