@@ -2210,7 +2210,8 @@ pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
 }
 
 /// The arguments of a call in the order of the parameters: of `date_part(part, ts)` and `date_trunc(part,
-/// timestamp)`, named arguments go to their parameters (`BindFunctionArguments`); the others are as written.
+/// timestamp)`, named arguments go to their parameters (`BindFunctionArguments`); the others, and every
+/// argument of another function, are as written.
 pub fn date_function_arguments<'a>(
     name: &str,
     args: &'a [pintail_parser::ast::FunctionArgument],
@@ -2222,7 +2223,9 @@ pub fn date_function_arguments<'a>(
     let parameters: &[&str] = match lower.as_str() {
         "date_part" | "datepart" => &["part", "ts"],
         "date_trunc" | "datetrunc" => &["part", "timestamp"],
-        _ => return Err(crate::unported("named function arguments")),
+        // the other generic functions (`least`, `greatest`, `concat`, ...) take `*args`: a named argument
+        // is one more positional one, as written
+        _ => return Ok(args.iter().map(|a| &a.expr).collect()),
     };
     let mut ordered: Vec<Option<&pintail_parser::ast::Expr>> = vec![None; parameters.len().max(args.len())];
     for (next, arg) in args.iter().filter(|a| a.name.is_empty()).enumerate() {
