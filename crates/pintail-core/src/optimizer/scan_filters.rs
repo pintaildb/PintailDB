@@ -614,6 +614,7 @@ fn push_into(
         K::ParquetScan { scan: data, .. } => {
             let data = std::sync::Arc::make_mut(data);
             prune_files(data, &scan, &mut conjuncts);
+            prune_files_by_zones(data, &scan, &conjuncts);
             (&mut data.filters, Some(&mut data.optional_filters))
         }
         _ => unreachable!("checked above"),
@@ -815,6 +816,76 @@ impl FileList for crate::execution::json_scan::JsonScanData {
         self.file_filters.push_str(file_filters);
         self.total_files = Some(total);
     }
+}
+
+/// The files whose `column_statistics` (`file_zones`) rule out a filter are left out (as Iceberg's
+/// `IcebergMultiFileList` does by the bounds its manifests give). The filters stay: they still filter the rows of
+/// the files read.
+fn prune_files_by_zones(
+    scan: &mut crate::execution::parquet::ParquetScanData,
+    bindings: &[ColumnBinding],
+    conjuncts: &[BoundExpr],
+) {
+    if scan.file_zones.is_empty() || conjuncts.is_empty() {
+        return;
+    }
+    // the filters on the columns of the scan alone, with the columns as their positions
+    let filters: Vec<(&BoundExpr, BoundExpr)> = conjuncts
+        .iter()
+        .filter_map(|conjunct| {
+            let mut columns = Vec::new();
+            let mut outer = false;
+            columns_of(conjunct, &mut columns, &mut outer);
+            if columns.is_empty() || outer || conjunct.is_volatile() || !columns.iter().all(|c| bindings.contains(c)) {
+                return None;
+            }
+            let mut positioned = conjunct.clone();
+            let mut subquery = false;
+            positioned.walk_mut(&mut |e| match &e.kind {
+                BoundExprKind::ColumnRef { binding, depth: 0 } => {
+                    e.kind = BoundExprKind::Reference(binding.column_index)
+                }
+                BoundExprKind::Subquery { .. } => subquery = true,
+                _ => {}
+            });
+            (!subquery).then_some((conjunct, positioned))
+        })
+        .collect();
+    if filters.is_empty() {
+        return;
+    }
+    let paths = scan.files.clone();
+    let mut keep = vec![true; paths.len()];
+    let mut applied = vec![false; filters.len()];
+    for (path, keep) in paths.iter().zip(keep.iter_mut()) {
+        let Some(zones) = scan.file_zones.get(path) else {
+            continue;
+        };
+        let zone = |at: usize| {
+            zones
+                .iter()
+                .find(|(column, _)| *column == at)
+                .map(|(_, zone)| zone.clone())
+        };
+        if let Some(at) = filters
+            .iter()
+            .position(|(_, filter)| crate::execution::zone_map::never_true(&zone, filter))
+        {
+            *keep = false;
+            applied[at] = true;
+        }
+    }
+    if keep.iter().all(|k| *k) {
+        return;
+    }
+    let mut file_filters = String::new();
+    for ((conjunct, _), applied) in filters.iter().zip(applied) {
+        if applied {
+            file_filters.push_str(&crate::planner::expression::filter_text(conjunct));
+        }
+    }
+    let total = scan.total_files.unwrap_or(paths.len());
+    scan.keep_files(&keep, &file_filters, total);
 }
 
 /// `HivePartitioning::ApplyFiltersToFileList`: the filters that only read the hive partitions and the file name

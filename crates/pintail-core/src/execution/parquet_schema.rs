@@ -548,9 +548,10 @@ mod tests {
         assert_eq!(columns[1].children[0].mapped_names, ["x"]);
         assert!(columns[2].mapped_names.is_empty());
 
-        let with_id = Field::new("other", DataType::Int32, true).with_metadata(
-            std::collections::HashMap::from([("PARQUET:field_id".to_string(), "1".to_string())]),
-        );
+        let with_id = Field::new("other", DataType::Int32, true).with_metadata(std::collections::HashMap::from([(
+            "PARQUET:field_id".to_string(),
+            "1".to_string(),
+        )]));
         let plain = Field::new("OLD_A", DataType::Int32, true);
         // a file column without a field id is found by a mapped name, in any case
         assert_eq!(find_column(&[&plain], &columns[0]), Some(0));

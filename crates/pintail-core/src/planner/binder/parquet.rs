@@ -246,7 +246,7 @@ impl Binder<'_> {
         }
         let entries = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
         // `ParquetReader::LoadMetadata`: a footer length given for a file must fit in it
-        for (path, footer_size) in &entries {
+        for (path, footer_size, _) in &entries {
             if let Some(length) = footer_size {
                 let size = crate::execution::file_system::file_size(path).unwrap_or(0);
                 if *length == 0 || *length > u64::from(u32::MAX) || size < 12 + *length {
@@ -257,7 +257,13 @@ impl Binder<'_> {
                 }
             }
         }
-        let patterns: Vec<String> = entries.into_iter().map(|(path, _)| path).collect();
+        // what each file given as a STRUCT says of its columns, for leaving files out by the filters
+        let given_file_statistics: Vec<(String, Vec<GivenStatistics>)> = entries
+            .iter()
+            .filter(|(_, _, statistics)| !statistics.is_empty())
+            .map(|(path, _, statistics)| (path.clone(), statistics.clone()))
+            .collect();
+        let patterns: Vec<String> = entries.into_iter().map(|(path, ..)| path).collect();
         let mut files = Vec::new();
         for pattern in &patterns {
             self.check_file_access(pattern)?;
@@ -457,6 +463,7 @@ impl Binder<'_> {
         };
         // `MultiFileOptions::VerifyColumnStatistics`, against the columns of the scan
         let explicit_statistics = explicit_statistics(&column_statistics, &output_names, &output_types)?;
+        let file_zones = file_zones(&given_file_statistics, &output_names, &output_types)?;
         let mut output_names = Self::alias_columns(table_ref, &alias, output_names)?;
         // `Binder::BindTableFunctionInternal`: a column without a name is `C` and its index
         for (i, name) in output_names.iter_mut().enumerate() {
@@ -508,6 +515,7 @@ impl Binder<'_> {
             schema,
             bound: bound_schema.is_some(),
             explicit_statistics,
+            file_zones,
             read: None,
             hive_overrides,
             function_name: call.name.name.to_lowercase(),
@@ -1331,17 +1339,24 @@ fn parse_field_ids(
     Ok(ids)
 }
 
+/// A file of a Parquet scan: its path or pattern, its `footer_size` and its `column_statistics`.
+type FileEntry = (String, Option<u64>, Vec<GivenStatistics>);
+
 /// The files of a Parquet scan: paths, or STRUCTs of a `filename` and the options of that file
-/// (`OpenFileInfo::extended_info`), of which `footer_size` is kept.
-fn file_entries(value: &Value) -> Result<Vec<(String, Option<u64>)>> {
+/// (`OpenFileInfo::extended_info`), of which `footer_size` is kept, and `column_statistics`: what the file's
+/// columns hold, in the form of the option of that name, which leaves the file out where a filter can't be true.
+fn file_entries(value: &Value) -> Result<Vec<FileEntry>> {
     let ValueData::List(items) = value.data() else {
-        return Ok(strings(value)?.into_iter().map(|path| (path, None)).collect());
+        return Ok(strings(value)?
+            .into_iter()
+            .map(|path| (path, None, Vec::new()))
+            .collect());
     };
     items
         .iter()
         .map(|item| {
             let ValueData::Struct(children) = item.data() else {
-                return Ok((super::copy::text(item)?, None));
+                return Ok((super::copy::text(item)?, None, Vec::new()));
             };
             let fields = item.logical_type().struct_children();
             let field = |name: &str| {
@@ -1361,9 +1376,66 @@ fn file_entries(value: &Value) -> Result<Vec<(String, Option<u64>)>> {
                 ),
                 _ => None,
             };
-            Ok((path, footer_size))
+            let statistics = match field("column_statistics") {
+                Some(given) => column_statistics_option("column_statistics", given)?,
+                None => Vec::new(),
+            };
+            Ok((path, footer_size, statistics))
         })
         .collect()
+}
+
+/// The zones of the columns of the files given with `column_statistics`, by file and by the position of the
+/// column. Only top-level columns are used, and not floating point ones, whose NaN no bounds cover; a column
+/// whose bounds don't cast to its type is left as unknown.
+fn file_zones(
+    given: &[(String, Vec<GivenStatistics>)],
+    names: &[String],
+    types: &[LogicalType],
+) -> Result<crate::execution::parquet::FileZones> {
+    let mut result = std::collections::HashMap::new();
+    for (path, statistics) in given {
+        let mut zones = Vec::new();
+        for (key, stats) in statistics {
+            if key.contains('"') {
+                continue;
+            }
+            let Some(column) = names.iter().position(|name| name == key) else {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("column_statistics: '{key}' names no column of the scan"),
+                ));
+            };
+            let ty = &types[column];
+            if matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double) || ty.is_nested() {
+                continue;
+            }
+            let stat = |name: &str| stats.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+            let bound = |name: &str| {
+                stat(name).and_then(|text| crate::execution::parquet::try_cast_value(&Value::varchar(text), ty))
+            };
+            let (Some(min), Some(max)) = (bound("min"), bound("max")) else {
+                continue;
+            };
+            let has_null = stat("null_count").is_none_or(|count| count.parse::<u64>().map_or(true, |n| n > 0));
+            zones.push((
+                column,
+                crate::catalog::ColumnZone {
+                    min: Some(min),
+                    max: Some(max),
+                    has_null,
+                    unknown: false,
+                    lengths: None,
+                    has_unicode: true,
+                    elements: None,
+                },
+            ));
+        }
+        if !zones.is_empty() {
+            result.insert(path.clone(), zones);
+        }
+    }
+    Ok(std::sync::Arc::new(result))
 }
 
 impl Binder<'_> {

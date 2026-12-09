@@ -1236,7 +1236,13 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   bound in its place (`planner/binder/user_functions.rs`); bind inputs can read settings (`try_setting`).
   `read_parquet` takes a `name_mapping` (Iceberg's `schema.name-mapping.default` JSON) with a `schema` keyed by
   field id: a file column without a field id is the column whose id the mapping gives its name, at each level
-  (`execution/parquet_schema.rs`); `iceberg_scan` passes the table's. Of the 58 upstream files under
+  (`execution/parquet_schema.rs`); `iceberg_scan` passes the table's. Pruning: a branch of an identity partition
+  selects the partition's value as a constant, which a filter on it folds away; and a file given to `read_parquet`
+  as a STRUCT can have `column_statistics` (as the option of that name: min, max, null_count by column), which
+  leave the file out when the filters are pushed into the scan (`prune_files_by_zones` in
+  `optimizer/scan_filters.rs`; EXPLAIN shows `Scanning Files: n/m`). `iceberg_scan` gives each data file the
+  bounds and null counts of its manifest entry (not for floating point, binary, or columns a name mapping leaves
+  out). Of the 58 upstream files under
   `test/sql/local` that need only local data, 39 pass, 4 are skipped by their `require` lines and 15 fail on what
   is listed below. The comparison against the C++ baseline 2.0.1 with the extension
   loaded was not run (installing the extension was not allowed here); the upstream expected results stand in for
@@ -1247,7 +1253,9 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
     properties functions, view metadata, the `bucket`/`truncate` scalars
   - [ ] name mapping is applied to data files, not to equality delete files (as in the extension, which has a
     TODO for it)
-  - [ ] partition pruning: no manifest or file is skipped on a filter yet
+  - [ ] pruning is by the data files' bounds and identity partitions: manifests are all read (their partition
+    summaries aren't used, as the filters aren't known when `iceberg_scan` is bound), and the other transforms
+    (day, bucket, truncate, ...) prune only through the bounds of the source column
   - [ ] the `filename` virtual column of `iceberg_scan` (`equality_deletes.test:71`), and row lineage
     (`_row_id`, `_last_updated_sequence_number`: `row_lineage_stored_columns.test`)
   - [ ] the `ICEBERG_FIXED(n)` type (fixed reads as BLOB: `fixed_type.test`), the 'Iceberg' log type

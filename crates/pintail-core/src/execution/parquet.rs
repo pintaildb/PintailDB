@@ -42,6 +42,9 @@ fn unsupported(what: impl std::fmt::Display) -> Error {
     crate::unported(format!("{what} in a Parquet file"))
 }
 
+/// The zones of the columns of files, by path and by the position of the column.
+pub type FileZones = Arc<std::collections::HashMap<String, Vec<(usize, crate::catalog::ColumnZone)>>>;
+
 /// What `read_parquet` found and was told.
 #[derive(Debug, Clone)]
 pub struct ParquetScanData {
@@ -70,6 +73,9 @@ pub struct ParquetScanData {
     pub bound: bool,
     /// `column_statistics`: what the caller says of columns, by position, in place of what the files say
     pub explicit_statistics: Vec<(usize, crate::catalog::ColumnStatistics)>,
+    /// what the caller says of the columns of each file (its `column_statistics`), by path and by the position of
+    /// the column: a file a filter can't be true for is left out when the filters are pushed into the scan
+    pub file_zones: FileZones,
     /// by the columns from the files, those the query reads (`column_ids`); the others are NULL
     pub read: Option<Vec<bool>>,
     /// the hive partitions that are also columns of the files, by the position of the column

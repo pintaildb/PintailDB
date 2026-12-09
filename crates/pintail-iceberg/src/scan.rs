@@ -228,6 +228,10 @@ struct DataFileTask {
     sequence_number: i64,
     spec_id: i32,
     partition: Value,
+    /// `lower_bounds`, `upper_bounds` and `null_value_counts` of the manifest, by field id
+    lower_bounds: Value,
+    upper_bounds: Value,
+    null_value_counts: Value,
 }
 
 struct DeleteFile {
@@ -321,6 +325,9 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
                         sequence_number,
                         spec_id: manifest.file.spec_id,
                         partition: file.partition.clone(),
+                        lower_bounds: file.lower_bounds.clone(),
+                        upper_bounds: file.upper_bounds.clone(),
+                        null_value_counts: file.null_value_counts.clone(),
                     });
                 }
                 POSITION_DELETES | EQUALITY_DELETES => {
@@ -466,6 +473,18 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
     }
     let schema_parameter = query.parameter(schema_value(&read_columns)?);
     // `IcebergTableMetadata::mappings`: files written without field ids (migrated tables) are read by name
+    // a file without field ids reads a column the name mapping leaves out as NULL: its bounds don't hold then
+    let mapped_ids: Option<Vec<i32>> =
+        metadata
+            .property("schema.name-mapping.default")
+            .map(|text| match &pintail_common::json::parse(text) {
+                Ok(pintail_common::json::Json::Array(entries)) => entries
+                    .iter()
+                    .filter_map(|entry| crate::metadata::member(entry, "field-id").and_then(crate::metadata::as_i64))
+                    .filter_map(|id| i32::try_from(id).ok())
+                    .collect(),
+                _ => Vec::new(),
+            });
     let name_mapping = match metadata.property("schema.name-mapping.default") {
         Some(mapping) => format!(", name_mapping={}", query.parameter(Value::varchar(mapping))),
         None => String::new(),
@@ -488,7 +507,15 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
             }
         }
         let files: Vec<&DataFileTask> = group.files.iter().map(|&i| &data_files[i]).collect();
-        let files_parameter = query.parameter(varchar_list(files.iter().map(|f| f.path.clone()))?);
+        // each file with the bounds of its columns, which `read_parquet` leaves the file out by
+        let file_entries = files
+            .iter()
+            .map(|file| file_entry(file, &schema.fields, &names, mapped_ids.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
+        let files_parameter = match file_entries.first() {
+            Some(first) => query.parameter(Value::list(first.logical_type().clone(), file_entries)?),
+            None => query.parameter(varchar_list(Vec::new())?),
+        };
         // the positional deletes that may apply: older data files, the referenced file if any
         let positional: Vec<&DeleteFile> = position_files
             .iter()
@@ -599,6 +626,91 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
         sql: query.sql,
         parameters: query.parameters,
     })
+}
+
+/// A data file as `read_parquet` takes it: its path, and its `column_statistics` from the bounds and null counts
+/// the manifest has for the top-level columns of `fields` (named `names`), for skipping it by the filters
+/// (`IcebergMultiFileList`'s pruning by the data file's bounds). Floating point columns (NaN), binary ones and
+/// strings that aren't UTF-8 get none, and with a name mapping the columns it doesn't map.
+fn file_entry(file: &DataFileTask, fields: &[Field], names: &[String], mapped_ids: Option<&[i32]>) -> Result<Value> {
+    use pintail_common::types::LogicalTypeId as Id;
+    let by_id = |map: &Value, id: i32| -> Option<Value> {
+        let ValueData::List(entries) = map.data() else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|entry| manifest::int_of(manifest::field(entry, "key")) == Some(i64::from(id)))
+            .and_then(|entry| manifest::field(entry, "value").cloned())
+    };
+    let bytes = |value: Option<Value>| -> Option<Vec<u8>> {
+        match value?.data() {
+            ValueData::Bytes(bytes) => Some(bytes.clone()),
+            _ => None,
+        }
+    };
+    let stats_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
+    let mut columns = Vec::new();
+    for (field, name) in fields.iter().zip(names) {
+        let IcebergType::Primitive(_) = &field.ty else {
+            continue;
+        };
+        if mapped_ids.is_some_and(|ids| !ids.contains(&field.id)) {
+            continue;
+        }
+        let ty = logical_type(&field.ty)?;
+        if !matches!(
+            ty.id(),
+            Id::Boolean
+                | Id::Integer
+                | Id::BigInt
+                | Id::Decimal
+                | Id::Date
+                | Id::Time
+                | Id::Timestamp
+                | Id::TimestampTz
+                | Id::TimestampNs
+                | Id::TimestampTzNs
+                | Id::Varchar
+                | Id::Uuid
+        ) {
+            continue;
+        }
+        let (Some(lower), Some(upper)) = (
+            bytes(by_id(&file.lower_bounds, field.id)),
+            bytes(by_id(&file.upper_bounds, field.id)),
+        ) else {
+            continue;
+        };
+        if ty.id() == Id::Varchar && (std::str::from_utf8(&lower).is_err() || std::str::from_utf8(&upper).is_err()) {
+            continue;
+        }
+        let (min, max) = (
+            crate::bounds::deserialize(&lower, &ty),
+            crate::bounds::deserialize(&upper, &ty),
+        );
+        if min.is_null() || max.is_null() {
+            continue;
+        }
+        let mut stats = vec![
+            (Value::varchar("min"), Value::varchar(min.try_to_string()?)),
+            (Value::varchar("max"), Value::varchar(max.try_to_string()?)),
+        ];
+        if let Some(nulls) = manifest::int_of(by_id(&file.null_value_counts, field.id).as_ref()) {
+            stats.push((Value::varchar("null_count"), Value::varchar(nulls.to_string())));
+        }
+        columns.push((
+            Value::varchar(name),
+            map_value(LogicalType::VARCHAR, LogicalType::VARCHAR, stats)?,
+        ));
+    }
+    Ok(Value::struct_value(vec![
+        ("filename".to_string(), Value::varchar(&file.path)),
+        (
+            "column_statistics".to_string(),
+            map_value(LogicalType::VARCHAR, stats_type, columns)?,
+        ),
+    ]))
 }
 
 /// `IcebergPartitionConstants::Resolve`: the columns of `fields` (by position) an identity partition of `data`'s
