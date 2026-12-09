@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 mod chain;
 pub mod explore;
 mod format;
+pub mod headless;
 pub mod kernel;
 mod location;
 mod named;
@@ -69,6 +70,22 @@ pub struct Options {
     /// Open the database read-only.
     #[arg(long)]
     pub read_only: bool,
+    /// Run the notebook's cells here, in order, with no browser, and stop; the exit code is 1 when a cell fails.
+    #[arg(long)]
+    pub run: bool,
+    /// With --run: the value of the notebook's input $NAME, in place of the one saved in it. Give it once an input.
+    #[arg(long = "set", value_name = "NAME=VALUE", requires = "run")]
+    pub set: Vec<String>,
+    /// With --run: write what the cells show to FILE, a report as Export makes: HTML (.html) or Markdown (.md).
+    #[arg(long, value_name = "FILE", requires = "run")]
+    pub report: Option<PathBuf>,
+    /// With --report: the most rows of each result in it, 1 to 1000.
+    #[arg(long, value_name = "N", default_value_t = 50, requires = "report",
+          value_parser = clap::value_parser!(u16).range(1..=headless::MAX_REPORT_ROWS as i64))]
+    pub rows: u16,
+    /// With --report: leave each cell's SQL out of it.
+    #[arg(long, requires = "report")]
+    pub no_sql: bool,
 }
 
 /// What the command line asks to open.
@@ -92,6 +109,9 @@ impl Options {
             return Err("give at most one database and one notebook (.pnb)".into());
         }
         let notebook = notebooks.first().copied();
+        if self.run && notebook.is_none() {
+            return Err("--run needs a notebook (.pnb) to run".into());
+        }
         let folder_of = |file: &FilePath| match file.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -255,6 +275,8 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     };
     let token = match new_token() {
         Some(token) => token,
+        // a run here serves no page, so it needs no token
+        None if options.run => String::new(),
         None => {
             eprintln!("pintail notebook: the system's random source failed");
             return 1;
@@ -267,12 +289,32 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     };
-    let app = match App::new(database, name, token)
+    let app = App::new(database, name, token)
         .map_err(|e| e.to_string())
         .and_then(|app| {
             app.with_notebooks(&startup.folder, startup.notebook.clone())
                 .map_err(|e| e.to_string())
-        }) {
+        });
+    if options.run {
+        return match (app, &startup.notebook) {
+            (Ok(app), Some(path)) => headless::main(
+                &app,
+                path,
+                &headless::Settings {
+                    sets: &options.set,
+                    report: options.report.as_deref(),
+                    rows: usize::from(options.rows),
+                    code: !options.no_sql,
+                },
+            ),
+            (Err(error), _) => {
+                eprintln!("pintail notebook: {error}");
+                1
+            }
+            (Ok(_), None) => 1,
+        };
+    }
+    let app = match app {
         // the Untitled notebook outlives this run and this port
         Ok(app) => Arc::new(app.with_state(state::default_dir())),
         Err(error) => {
