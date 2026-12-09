@@ -88,11 +88,11 @@
 
 # Extensions
 
-- [Built-in extensions]()
-- [Writing an extension]()
+- [Built-in extensions](extensions/built-in.md)
+- [Writing an extension](extensions/writing.md)
 
 # More
 
-- [Benchmarks]()
+- [Benchmarks](more/benchmarks.md)
 - [Release notes](more/release-notes.md)
 - [Internals for contributors](more/internals.md)

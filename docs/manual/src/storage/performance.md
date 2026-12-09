@@ -26,7 +26,7 @@ SELECT '10' < '9' AS as_text, 10 < 9 AS as_integer,
 ```
 
 When a CSV file gives you text, cast it once while loading (`CAST(col AS DATE)`, or the `types` option of
-[read_csv](../data/csv.md)) rather than in every query. See [Data types](../sql/types/README.md) for the types.
+[read_csv](../data/csv.md)) rather than in every query. See [Data types](../sql/types/index.html) for the types.
 
 For columns with few distinct strings, such as a status or a country, an `ENUM` stores each value as a small
 number (see [Other types](../sql/types/other.md)).

@@ -1621,3 +1621,19 @@ test('a notebook that saves its results opens with them shown, until a cell runs
   expect(plain.results).toBeUndefined();
   expect(plain.cells[0].output).toBeUndefined();
 });
+
+test('text picked with Shift and an arrow shows, and the cursor line has no band over it', async ({ page }) => {
+  await open(page);
+  const editor = cell(page, 0).locator('.cm-content');
+  await editor.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('SELECT 42 AS answer');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  await page.keyboard.press('Shift+ArrowRight');
+  const picked = cell(page, 0).locator('.cm-selectionBackground').first();
+  await expect(picked).toBeVisible();
+  await expect(picked).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(cell(page, 0).locator('.cm-activeLine')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+});

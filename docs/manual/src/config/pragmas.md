@@ -151,7 +151,7 @@ SELECT database_name, internal, readonly FROM pintaildb_databases();
 
 `PRAGMA functions` lists every scalar and aggregate function with its parameter types, return type and whether it
 has side effects, one row per signature. It is long; `pintaildb_functions()` has the same and more, and can be
-filtered. See the [function reference](../functions/README.md).
+filtered. See the [function reference](../functions/index.html).
 
 ```sql,no-run
 PRAGMA functions;
@@ -379,7 +379,7 @@ PRAGMA disable_profiling;
 ## Benchmark queries
 
 `PRAGMA tpch(n)` runs query `n` (1 to 22) of the TPC-H benchmark on the tables `CALL dbgen(sf = ...)` made.
-`tpch_queries()` lists the text of the queries.
+`tpch_queries()` lists the text of the queries. See [Benchmarks](../more/benchmarks.md) for more.
 
 ```sql,no-run
 CALL dbgen(sf = 0.01);

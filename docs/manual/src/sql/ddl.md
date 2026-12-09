@@ -14,7 +14,7 @@ CREATE [OR REPLACE] [TEMPORARY] TABLE [IF NOT EXISTS] name (
 ```
 
 `CREATE TABLE` makes a table from a list of columns, each with a name and a type. The types are described in
-[Data types](types/README.md).
+[Data types](types/index.html).
 
 ```sql
 CREATE TABLE customers (
