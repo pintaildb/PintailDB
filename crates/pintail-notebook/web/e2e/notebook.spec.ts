@@ -238,7 +238,7 @@ test('the keyboard reaches the result tabs, and the theme switches', async ({ pa
   await page.getByRole('button', { name: 'Theme: Light' }).click();
   await page.getByRole('menuitemradio', { name: 'Dark' }).click();
   await expect(html).toHaveCSS('color-scheme', 'dark');
-  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(11, 12, 12)');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(24, 29, 28)');
   // the choice stays over a reload
   await page.reload();
   await expect(page.getByRole('button', { name: 'Theme: Dark' })).toBeVisible();

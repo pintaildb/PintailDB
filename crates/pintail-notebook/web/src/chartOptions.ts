@@ -2,7 +2,7 @@
 // an SVG of its own.
 
 import type { Table } from 'apache-arrow';
-import { FacetViz, type ChartOptions } from 'facetviz/core';
+import { FacetViz, type ChartOptions, type ThemeInput } from 'facetviz/core';
 import 'facetviz/series/line';
 import 'facetviz/series/column';
 import 'facetviz/series/area';
@@ -20,6 +20,24 @@ export function stackWhy(plotted: Plotted | { error: string }): string {
   return '';
 }
 
+// The chart's own colours, the page's (app.css) in hex: the chart sits on the cell like the rest of it.
+const PINTAIL_LIGHT: ThemeInput = {
+  base: 'light',
+  backgroundColor: '#ffffff',
+  axis: { labelColor: '#5a625f', titleColor: '#5a625f', lineColor: '#c9d0cc', gridLineColor: '#e8ece9' },
+  legend: { color: '#1b1f1e', hiddenColor: '#b5bcb8' },
+  dataLabel: { color: '#1b1f1e' },
+  tooltip: { backgroundColor: '#ffffff', borderColor: '#dde2df', color: '#1b1f1e' },
+};
+const PINTAIL_DARK: ThemeInput = {
+  base: 'dark',
+  backgroundColor: '#181d1c',
+  axis: { labelColor: '#99a49f', titleColor: '#99a49f', lineColor: '#3a4442', gridLineColor: '#262e2c' },
+  legend: { color: '#e6ebe8', hiddenColor: '#5b6662' },
+  dataLabel: { color: '#e6ebe8' },
+  tooltip: { backgroundColor: '#1e2422', borderColor: '#2b3331', color: '#e6ebe8' },
+};
+
 /** The options to draw `spec` (or the chart suggested) of `table` with; null when there is nothing to draw. */
 export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean, height = 360): ChartOptions | null {
   const columns = columnsOf(table);
@@ -34,7 +52,7 @@ export function chartOptions(table: Table, spec: ChartSpec | null, dark: boolean
   const yTitle = p.series.length === 1 || current.by ? (current.aggregate === 'count' ? 'count' : current.aggregate === 'none' ? y0 : `${current.aggregate}(${y0})`) : '';
   return {
     chart: { type: p.type, height, animation: false },
-    theme: dark ? 'dark' : 'light',
+    theme: dark ? PINTAIL_DARK : PINTAIL_LIGHT,
     // one palette for both themes, so a series keeps its colour when the theme changes
     colors: PALETTE,
     xAxis:

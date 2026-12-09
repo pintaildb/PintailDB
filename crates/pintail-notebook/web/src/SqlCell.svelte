@@ -883,7 +883,7 @@
 <style>
   .chead { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--mute); }
   /* the blue of the selected cell: one accent in the cell */
-  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: light-dark(#ffffff, #0b0c0c); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
+  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: var(--on-accent); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
   .run.stop { background: var(--ink); color: var(--bg); }
   .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
   .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12px var(--mono); padding: 1px 8px; border-radius: 999px; cursor: pointer; }
@@ -905,10 +905,10 @@
   /* a result older than what it reads: dimmed under its line, which says why */
   .result.dated > :not(.meta) { opacity: 0.55; transition: opacity 0.15s; }
   .result.dated:hover > :not(.meta), .result.dated:focus-within > :not(.meta) { opacity: 0.85; }
-  .outdated { display: inline-flex; align-items: center; gap: 5px; color: var(--num); font-weight: 500; }
+  .outdated { display: inline-flex; align-items: center; gap: 5px; color: var(--warn); font-weight: 500; }
   .outdated svg { flex: none; }
   .rerun { border: 1px solid var(--line); background: var(--bg); color: var(--ink); font: 500 12px Inter, system-ui, sans-serif; padding: 1px 8px; border-radius: 999px; cursor: pointer; }
-  .rerun:hover { border-color: var(--num); }
+  .rerun:hover { border-color: var(--warn); }
   .rerun:focus-visible { outline: 2px solid var(--kw); outline-offset: 1px; }
   /* scrolled to after a run with a few rows of the result under it */
   .meta { scroll-margin-bottom: 160px; scroll-margin-top: 64px; font-size: 13px; color: var(--mute); padding: 0 2px 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
