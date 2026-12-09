@@ -1032,6 +1032,83 @@ impl LogicalOperator {
             _ => Vec::new(),
         }
     }
+
+    /// The expressions of this operator, as `expressions_mut` gives them, for passes that only read them.
+    pub fn expressions(&self) -> Vec<&BoundExpr> {
+        match &self.kind {
+            LogicalOperatorKind::AsOfJoin {
+                left, right, predicate, ..
+            } => {
+                let mut result: Vec<&BoundExpr> = vec![left, right];
+                result.extend(predicate.iter());
+                result
+            }
+            LogicalOperatorKind::MarkJoin { predicate, .. } => predicate.iter().collect(),
+            LogicalOperatorKind::Get {
+                filters,
+                zone_filters,
+                optional_filters,
+                ..
+            } => filters
+                .iter()
+                .chain(zone_filters.iter())
+                .chain(optional_filters.iter())
+                .collect(),
+            LogicalOperatorKind::ParquetScan { scan, .. } => {
+                scan.filters
+                    .iter()
+                    .chain(scan.optional_filters.iter())
+                    .collect()
+            }
+            LogicalOperatorKind::Delete { row_id, .. } => vec![&**row_id],
+            LogicalOperatorKind::MergeInto {
+                actions,
+                row_id,
+                marker,
+                ..
+            } => {
+                let mut result: Vec<&BoundExpr> = vec![row_id];
+                result.extend(marker.iter());
+                for action in actions.iter().flat_map(|(_, actions)| actions) {
+                    result.extend(action.condition.iter());
+                    result.extend(action.expressions.iter());
+                }
+                result
+            }
+            LogicalOperatorKind::Filter { expressions }
+            | LogicalOperatorKind::Projection { expressions, .. }
+            | LogicalOperatorKind::Unnest { expressions, .. } => expressions.iter().collect(),
+            LogicalOperatorKind::Distinct { targets, orders, .. } => targets
+                .iter()
+                .chain(orders.iter().map(|o| &o.expr))
+                .collect(),
+            LogicalOperatorKind::LateralJoin {
+                correlated, predicate, ..
+            } => correlated.iter().chain(predicate.iter()).collect(),
+            LogicalOperatorKind::Order { orders } | LogicalOperatorKind::TopN { orders, .. } => {
+                orders.iter().map(|o| &o.expr).collect()
+            }
+            LogicalOperatorKind::Aggregate { groups, aggregates, .. } => groups
+                .iter()
+                .chain(aggregates.iter().flat_map(|a| {
+                    a.children
+                        .iter()
+                        .chain(a.filter.iter())
+                        .chain(a.order_by.iter().map(|(expr, _)| expr))
+                        .chain(a.distinct_key.iter())
+                }))
+                .collect(),
+            LogicalOperatorKind::Window { windows, .. } => {
+                windows.iter().flat_map(BoundWindow::expressions).collect()
+            }
+            LogicalOperatorKind::ExpressionGet { expressions, .. } => expressions.iter().flatten().collect(),
+            // the join conditions read one child each, see `resolve_column_bindings`
+            LogicalOperatorKind::Join { predicate, .. } | LogicalOperatorKind::DelimJoin { predicate, .. } => {
+                predicate.iter().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The columns of a `SystemCatalogScanner` function's rows that name the database, schema and entry of each row
