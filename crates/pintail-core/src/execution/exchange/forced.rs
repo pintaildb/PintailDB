@@ -1,7 +1,7 @@
 //! Forced exchanges, a test mode (`docs/DISTRIBUTED.md` §9): with `PINTAIL_FORCE_EXCHANGE=N` in the environment,
 //! every hash aggregate that groups by columns runs as `N` copies, one for each partition of a hash exchange on its
-//! group columns, in fragments over the in-memory transport, and [`PhysicalFragmentGather`] hands on what they
-//! produced. Results must not change: the corpus run in this mode checks the exchange path on real plans before
+//! group columns, and every hash join as `N` copies over hash exchanges of both sides on its keys, in fragments over
+//! the in-memory transport; [`PhysicalFragmentGather`] hands on what they produced. Results must not change: the corpus run in this mode checks the exchange path on real plans before
 //! the distributed planner (phase 3) places exchanges itself.
 
 use super::{
@@ -11,6 +11,8 @@ use super::{
 use crate::execution::execute_plan_with;
 use crate::execution::physical::{PhysicalOperator, SourceState};
 use crate::planner::expression::{BoundExpr, BoundExprKind};
+use crate::planner::logical::JoinCondition;
+use pintail_parser::ast::{ComparisonOp, JoinType};
 use parking_lot::Mutex;
 use pintail_common::Result;
 use pintail_common::column_data::ColumnDataCollection;
@@ -80,27 +82,87 @@ pub fn partitioned(
     partitions: usize,
     operator: impl Fn(Box<dyn PhysicalOperator>) -> Box<dyn PhysicalOperator>,
 ) -> Box<dyn PhysicalOperator> {
+    partitioned_inputs(vec![(child, keys)], partitions, |mut inputs| operator(inputs.remove(0)))
+}
+
+/// The keys of a hash join that its sides can be partitioned on: the columns of its equality conditions, when the
+/// join gives the same rows for each partition of them as for all rows. Not for MARK joins (whether the right side
+/// has a NULL decides their NULLs), nor where the join tells a scan below it about its keys (a filter or a bound,
+/// which each copy would set from its own partition), nor for keys of different types, which hash differently.
+pub fn join_keys(join_type: JoinType, conditions: &[JoinCondition]) -> Option<(Vec<usize>, Vec<usize>)> {
+    if matches!(join_type, JoinType::Mark) || conditions.is_empty() {
+        return None;
+    }
+    if conditions.iter().any(|c| c.filter.is_some() || c.bound.is_some()) {
+        return None;
+    }
+    let mut keys = (Vec::new(), Vec::new());
+    for condition in conditions {
+        if !matches!(condition.comparison, ComparisonOp::Equal | ComparisonOp::NotDistinctFrom) {
+            continue;
+        }
+        let (BoundExprKind::Reference(left), BoundExprKind::Reference(right)) =
+            (&condition.left.kind, &condition.right.kind)
+        else {
+            continue;
+        };
+        if condition.left.return_type != condition.right.return_type {
+            continue;
+        }
+        keys.0.push(*left);
+        keys.1.push(*right);
+    }
+    (!keys.0.is_empty()).then_some(keys)
+}
+
+/// Each of `inputs` hash-partitioned on its keys into `partitions`, through an exchange of its own, with `operator`
+/// built over partition `i` of every input, for each `i`.
+pub fn partitioned_inputs(
+    inputs: Vec<(Box<dyn PhysicalOperator>, Vec<usize>)>,
+    partitions: usize,
+    operator: impl Fn(Vec<Box<dyn PhysicalOperator>>) -> Box<dyn PhysicalOperator>,
+) -> Box<dyn PhysicalOperator> {
     let transport: Arc<dyn ExchangeTransport> = Arc::new(InMemoryTransport::new());
-    let id = ExchangeId { query: 0, exchange: 0 };
-    let input_types = child.types().to_vec();
-    let producer = PhysicalExchangeSink::new(child, Arc::clone(&transport), id, Partitioning::Hash(keys), partitions);
+    let ids: Vec<ExchangeId> = (0..inputs.len() as u32)
+        .map(|exchange| ExchangeId { query: 0, exchange })
+        .collect();
+    let input_types: Vec<Vec<LogicalType>> = inputs.iter().map(|(child, _)| child.types().to_vec()).collect();
+    let producers: Vec<Box<dyn PhysicalOperator>> = inputs
+        .into_iter()
+        .zip(&ids)
+        .map(|((child, keys), &id)| {
+            Box::new(PhysicalExchangeSink::new(
+                child,
+                Arc::clone(&transport),
+                id,
+                Partitioning::Hash(keys),
+                partitions,
+            )) as Box<dyn PhysicalOperator>
+        })
+        .collect();
     let consumers: Vec<GatherCollect> = (0..partitions)
         .map(|partition| {
-            let source = PhysicalExchangeSource {
-                types: input_types.clone(),
-                transport: Arc::clone(&transport),
-                id,
-                partition,
-            };
-            GatherCollect::new(operator(Box::new(source)))
+            let sources = ids
+                .iter()
+                .zip(&input_types)
+                .map(|(&id, types)| {
+                    Box::new(PhysicalExchangeSource {
+                        types: types.clone(),
+                        transport: Arc::clone(&transport),
+                        id,
+                        partition,
+                    }) as Box<dyn PhysicalOperator>
+                })
+                .collect();
+            GatherCollect::new(operator(sources))
         })
         .collect();
     Box::new(PhysicalFragmentGather {
         types: consumers[0].types.clone(),
         transport,
-        id,
+        ids,
         partitions,
-        producer: vec![Box::new(producer)],
+        producers,
         consumers,
     })
 }
@@ -143,17 +205,17 @@ impl PhysicalOperator for GatherCollect {
     }
 }
 
-/// Runs a producer fragment, which writes its input into a hash exchange, and one consumer fragment for each
-/// partition, at once; then hands on the rows of the consumers, partition by partition. Each run opens the exchange
-/// and closes it again. Its child is the producer, which `EXPLAIN` and the profile show; the pipelines of the query
-/// stop at it, as it is a source.
+/// Runs a producer fragment for each input, which writes it into a hash exchange, and one consumer fragment for each
+/// partition, at once; then hands on the rows of the consumers, partition by partition. Each run opens the exchanges
+/// and closes them again. Its children are the producers, which `EXPLAIN` and the profile show; the pipelines of the
+/// query stop at it, as it is a source.
 #[derive(Debug)]
 pub struct PhysicalFragmentGather {
     types: Vec<LogicalType>,
     transport: Arc<dyn ExchangeTransport>,
-    id: ExchangeId,
+    ids: Vec<ExchangeId>,
     partitions: usize,
-    producer: Vec<Box<dyn PhysicalOperator>>,
+    producers: Vec<Box<dyn PhysicalOperator>>,
     consumers: Vec<GatherCollect>,
 }
 
@@ -174,14 +236,29 @@ impl PhysicalFragmentGather {
             producers: 1,
             byte_cap: FORCED_BYTE_CAP,
         };
-        self.transport.open(self.id, spec)?;
-        let threads = crate::execution::temporary::current().threads();
-        let mut fragments: Vec<Fragment<'_>> = vec![Box::new(|| execute_plan_with(self.producer[0].as_ref(), threads))];
-        for consumer in &self.consumers {
-            fragments.push(Box::new(move || execute_plan_with(consumer, threads)));
+        let mut opened = Vec::with_capacity(self.ids.len());
+        let mut result = Ok(());
+        for &id in &self.ids {
+            result = self.transport.open(id, spec);
+            if result.is_err() {
+                break;
+            }
+            opened.push(id);
         }
-        let result = run_fragments(self.transport.as_ref(), &[self.id], fragments);
-        self.transport.close(self.id);
+        if result.is_ok() {
+            let threads = crate::execution::temporary::current().threads();
+            let mut fragments: Vec<Fragment<'_>> = Vec::with_capacity(self.producers.len() + self.consumers.len());
+            for producer in &self.producers {
+                fragments.push(Box::new(move || execute_plan_with(producer.as_ref(), threads)));
+            }
+            for consumer in &self.consumers {
+                fragments.push(Box::new(move || execute_plan_with(consumer, threads)));
+            }
+            result = run_fragments(self.transport.as_ref(), &self.ids, fragments);
+        }
+        for id in opened {
+            self.transport.close(id);
+        }
         result
     }
 }
@@ -197,7 +274,7 @@ impl PhysicalOperator for PhysicalFragmentGather {
         ]
     }
     fn children(&self) -> &[Box<dyn PhysicalOperator>] {
-        &self.producer
+        &self.producers
     }
     fn types(&self) -> &[LogicalType] {
         &self.types

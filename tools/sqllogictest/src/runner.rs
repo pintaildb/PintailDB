@@ -395,7 +395,38 @@ impl Shared {
             comparison = split;
         }
         if any_order {
-            sort_values(SortStyle::RowSort, &mut comparison, expected_column_count)?;
+            // values compare more loosely than their text sorts (`-10.0` is `-10`): each expected row is paired with
+            // an equal row of the result, whatever their order
+            let width = expected_column_count;
+            let mut unused: Vec<&[String]> = values.chunks(width).collect();
+            for (row, wanted) in comparison.chunks(width).enumerate() {
+                let equal = |actual: &&[String]| {
+                    actual.iter().zip(wanted).enumerate().all(|(column, (actual, wanted))| {
+                        values_equal(actual, wanted, output.types[column], |s| self.replace_keywords(s))
+                    })
+                };
+                match unused.iter().position(equal) {
+                    Some(found) => {
+                        unused.swap_remove(found);
+                    }
+                    None => {
+                        return Err(format!(
+                            "Wrong result in query!\nNo row of the result (in any order) is expected row {}: {}\n{}",
+                            row + 1,
+                            wanted.join("\t"),
+                            render_result(&values, result_columns)
+                        ));
+                    }
+                }
+            }
+            return if column_mismatch {
+                Err(format!(
+                    "Wrong column count in query!\nexpected {} columns, but got {result_columns} columns (the values themselves are correct)",
+                    comparison.len() / output.row_count().max(1)
+                ))
+            } else {
+                Ok(())
+            };
         }
         for (i, (actual, wanted)) in values.iter().zip(&comparison).enumerate() {
             let column = i % expected_column_count;
@@ -1409,17 +1440,35 @@ mod tests {
 enum OrderFreedom {
     /// the order of the rows
     AnyOrder,
-    /// the rows themselves: the result shows the plan, or a LIMIT keeps any rows
+    /// the rows themselves: the result shows the plan (EXPLAIN, profiles, logs), or a LIMIT keeps any rows
     Unchecked,
 }
 
 /// What forced exchanges may change in the result of `sql`, or `None` when nothing.
 fn order_freedom(sql: &str) -> Option<OrderFreedom> {
     let lower = sql.to_ascii_lowercase();
-    const PLAN: &[&str] = &["explain", "profil", "intermediate_rows", "operator_cardinality", "operator_type"];
-    let ordered = lower.contains("order by");
-    if PLAN.iter().any(|word| lower.contains(word)) || (lower.contains("limit") && !ordered) {
+    const PLAN: &[&str] = &[
+        "explain",
+        "profil",
+        "intermediate_rows",
+        "operator_cardinality",
+        "operator_type",
+        "rows_scanned",
+        "_logs",
+    ];
+    if PLAN.iter().any(|word| lower.contains(word)) || (lower.contains("limit") && !lower.contains("order by")) {
         return Some(OrderFreedom::Unchecked);
+    }
+    // only an ORDER BY outside parentheses orders the result: not one of a window, an aggregate or a subquery
+    let mut depth = 0usize;
+    let mut ordered = false;
+    for (at, c) in lower.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'o' if depth == 0 && lower[at..].starts_with("order by") => ordered = true,
+            _ => {}
+        }
     }
     (!ordered).then_some(OrderFreedom::AnyOrder)
 }
@@ -1435,6 +1484,15 @@ mod order_freedom_tests {
         assert_eq!(order_freedom("EXPLAIN SELECT 1"), Some(OrderFreedom::Unchecked));
         assert_eq!(order_freedom("SELECT * FROM t LIMIT 3"), Some(OrderFreedom::Unchecked));
         assert_eq!(order_freedom("SELECT * FROM t ORDER BY a LIMIT 3"), None);
+        assert_eq!(
+            order_freedom("SELECT a FROM t QUALIFY row_number() OVER (ORDER BY a) < 3"),
+            Some(OrderFreedom::AnyOrder)
+        );
+        assert_eq!(order_freedom("SELECT list(a ORDER BY a) FROM t GROUP BY b"), Some(OrderFreedom::AnyOrder));
+        assert_eq!(
+            order_freedom("SELECT count(*) FROM duckdb_logs_parsed('ParquetPrefetch')"),
+            Some(OrderFreedom::Unchecked)
+        );
         assert_eq!(
             order_freedom("SELECT sum(value->>'intermediate_rows') FROM read_text('p.json')"),
             Some(OrderFreedom::Unchecked)

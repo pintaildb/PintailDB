@@ -317,7 +317,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        let regressions = report::regressions(&known, &reports);
+        let mut regressions = report::regressions(&known, &reports);
+        if args.force_exchange.is_some() {
+            // what differs with forced exchanges for a reason that isn't a bug
+            let differences = path.with_file_name("forced_exchange_differences.txt");
+            let differences = std::fs::read_to_string(&differences).unwrap_or_default();
+            let expected: std::collections::HashSet<&str> = differences
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect();
+            regressions.retain(|file| !expected.contains(file));
+        }
         if !regressions.is_empty() {
             println!(
                 "\n{} regressions (listed in {} but not passing):",

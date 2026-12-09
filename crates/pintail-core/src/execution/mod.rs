@@ -167,7 +167,10 @@ fn order_plan(
 
 /// `PhysicalPlanGenerator::CreatePlan`.
 pub fn create_plan(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
-    join_filter::push_join_filters(&mut op);
+    // with forced exchanges each copy of a join would set the filter from its own partition: they go without
+    if exchange::forced::forced_partitions().is_none() {
+        join_filter::push_join_filters(&mut op);
+    }
     create_physical(op)
 }
 
@@ -879,9 +882,29 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             conditions,
             predicate,
             algorithm,
-        } => Box::new(join::PhysicalJoin::for_algorithm(
-            types, join_type, conditions, predicate, algorithm, children,
-        )),
+        } => match exchange::forced::forced_partitions()
+            .filter(|_| algorithm == crate::planner::logical::JoinAlgorithm::Hash)
+            .zip(exchange::forced::join_keys(join_type, &conditions))
+        {
+            // the test mode of forced exchanges: one join for each partition of the keys of both sides
+            Some((partitions, (left, right))) => {
+                let right_child = children.pop().expect("a join has two children");
+                let left_child = children.pop().expect("a join has two children");
+                exchange::forced::partitioned_inputs(vec![(left_child, left), (right_child, right)], partitions, |sides| {
+                    Box::new(join::PhysicalJoin::for_algorithm(
+                        types.clone(),
+                        join_type,
+                        conditions.clone(),
+                        predicate.clone(),
+                        algorithm,
+                        sides,
+                    ))
+                })
+            }
+            None => Box::new(join::PhysicalJoin::for_algorithm(
+                types, join_type, conditions, predicate, algorithm, children,
+            )),
+        },
         LogicalOperatorKind::AsOfJoin {
             join_type,
             conditions,

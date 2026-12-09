@@ -30,7 +30,7 @@ fn sorted(mut rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
 const FILL: &str = "CREATE TABLE t AS SELECT i AS id, \
     CASE WHEN i % 31 = 0 THEN NULL ELSE 'Brand#' || (i % 25) END AS brand, \
     (i % 50)::INTEGER AS size, \
-    (i * 7919 % 10007)::INTEGER AS supplier \
+    (i * 7919 % 10007) AS supplier \
     FROM range(200000) r(i)";
 
 /// Queries, and whether their rows come in an order the query asks for.
@@ -47,6 +47,22 @@ const QUERIES: &[(&str, bool)] = &[
     ),
     // no rows
     ("SELECT brand, count(*) FROM t WHERE id < 0 GROUP BY brand", false),
+    // joins of every kind the mode partitions, with keys that are NULL and keys that match nothing
+    ("SELECT a.id, b.id FROM t a JOIN t b ON a.supplier = b.id WHERE a.id % 97 = 0", false),
+    ("SELECT a.id, b.size FROM t a LEFT JOIN (SELECT * FROM t WHERE id < 5000) b ON a.id = b.supplier", false),
+    ("SELECT a.id, b.id FROM (SELECT * FROM t WHERE id % 13 = 0) a RIGHT JOIN t b ON a.supplier = b.id", false),
+    (
+        "SELECT a.id, b.id FROM (SELECT * FROM t WHERE id % 3 = 0) a FULL JOIN (SELECT * FROM t WHERE id % 5 = 0) b \
+           ON a.brand = b.brand AND a.id = b.id",
+        false,
+    ),
+    ("SELECT id FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.supplier = a.id AND b.size = 7)", false),
+    ("SELECT id FROM t a WHERE NOT EXISTS (SELECT 1 FROM t b WHERE b.supplier = a.id)", false),
+    (
+        "SELECT a.brand, count(*) FROM (SELECT * FROM t WHERE id < 2000) a JOIN (SELECT * FROM t WHERE id < 2000) b \
+           ON a.brand IS NOT DISTINCT FROM b.brand AND a.size = b.size GROUP BY a.brand",
+        false,
+    ),
 ];
 
 fn check(connection: &mut Connection) {
@@ -76,6 +92,11 @@ fn forced_exchanges_give_the_same_rows() {
     });
     let plan = plan.concat().join("\n");
     assert!(plan.contains("Fragment Gather"), "the plan has the fragments:\n{plan}");
+    let plan = with_forced_partitions(Some(3), || {
+        rows(&mut connection, "EXPLAIN SELECT count(*) FROM t a JOIN t b ON a.supplier = b.id")
+    });
+    let plan = plan.concat().join("\n");
+    assert_eq!(plan.matches("Exchange Sink").count(), 2, "both sides of the join go through exchanges:\n{plan}");
 }
 
 #[test]
