@@ -1233,17 +1233,20 @@ PintailDB has its own extension system, not compatible with the C++ baseline's (
   deletes, Puffin deletion vectors (verified unless `iceberg_unsafe_skip_puffin_verification`) and equality deletes
   are anti joins, with data files grouped by the equality deletes that apply to them. Engine change: a table UDF
   can return the SQL it stands for (`TableUdf::bind_replace` in `function/udf.rs`), with typed `$name` parameters,
-  bound in its place (`planner/binder/user_functions.rs`); bind inputs can read settings (`try_setting`). Of the 58
-  upstream files under `test/sql/local` that need only local data, 37 pass, 4 are skipped by their `require`
-  lines and 17 fail on what is listed below. The comparison against the C++ baseline 2.0.1 with the extension
+  bound in its place (`planner/binder/user_functions.rs`); bind inputs can read settings (`try_setting`).
+  `read_parquet` takes a `name_mapping` (Iceberg's `schema.name-mapping.default` JSON) with a `schema` keyed by
+  field id: a file column without a field id is the column whose id the mapping gives its name, at each level
+  (`execution/parquet_schema.rs`); `iceberg_scan` passes the table's. Of the 58 upstream files under
+  `test/sql/local` that need only local data, 39 pass, 4 are skipped by their `require` lines and 15 fail on what
+  is listed below. The comparison against the C++ baseline 2.0.1 with the extension
   loaded was not run (installing the extension was not allowed here); the upstream expected results stand in for
   it. Left:
   - [ ] `ATTACH ... (TYPE iceberg)`: the REST, Glue and S3 Tables catalogs, and the catalog tests
   - [ ] writes: INSERT, UPDATE, DELETE, CREATE TABLE, `rewrite_data_files`, rollback, the conversion to a lake catalog
   - [ ] `iceberg_column_stats`, `iceberg_partition_stats`, `iceberg_scan_plan`, `iceberg_scan_tasks`, the table
     properties functions, view metadata, the `bucket`/`truncate` scalars
-  - [ ] name mapping (`schema.name-mapping.default`) for data files without field ids: `read_parquet` would need
-    to fall back from field id to name per file (`column_mapping.test`, `column_mapping_delete.test`)
+  - [ ] name mapping is applied to data files, not to equality delete files (as in the extension, which has a
+    TODO for it)
   - [ ] partition pruning: no manifest or file is skipped on a filter yet
   - [ ] the `filename` virtual column of `iceberg_scan` (`equality_deletes.test:71`), and row lineage
     (`_row_id`, `_last_updated_sequence_number`: `row_lineage_stored_columns.test`)

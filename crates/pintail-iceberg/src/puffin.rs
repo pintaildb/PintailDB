@@ -57,11 +57,15 @@ pub fn verify(path: &str, offset: i64, length: i64) -> Result<Option<String>> {
     }
     let payload_size = payload_size as usize;
     if payload_size + FOOTER_FIXED_SIZE > size {
-        return Ok(Some(format!("Puffin file '{path}' footer extends past the end of the file")));
+        return Ok(Some(format!(
+            "Puffin file '{path}' footer extends past the end of the file"
+        )));
     }
     let payload_start = size - FOOTER_TRAILER_SIZE - payload_size;
     if payload_start < PUFFIN_MAGIC.len() {
-        return Ok(Some(format!("Puffin file '{path}' has an invalid footer payload offset")));
+        return Ok(Some(format!(
+            "Puffin file '{path}' has an invalid footer payload offset"
+        )));
     }
     let footer = file_system::read_range(path, (payload_start - 4) as u64, payload_size + 4)?;
     if &footer[..4] != PUFFIN_MAGIC {
@@ -114,7 +118,12 @@ pub fn decode(blob: &[u8]) -> Result<Vec<i64>> {
         return Err(invalid_input("Magic bytes mismatch, deletion vector is corrupt!"));
     }
     let body_end = blob.len() - 4;
-    let stored = u32::from_be_bytes([blob[body_end], blob[body_end + 1], blob[body_end + 2], blob[body_end + 3]]);
+    let stored = u32::from_be_bytes([
+        blob[body_end],
+        blob[body_end + 1],
+        blob[body_end + 2],
+        blob[body_end + 3],
+    ]);
     let computed = crc32fast::hash(&blob[4..body_end]);
     if stored != computed {
         return Err(invalid_input(format!(
@@ -131,7 +140,9 @@ pub fn decode(blob: &[u8]) -> Result<Vec<i64>> {
     for _ in 0..count {
         let key = u32_le(body, at)?;
         at += 4;
-        at += read_roaring32(&body[at..], |low| positions.push((i64::from(key) << 32) | i64::from(low)))?;
+        at += read_roaring32(&body[at..], |low| {
+            positions.push((i64::from(key) << 32) | i64::from(low))
+        })?;
     }
     Ok(positions)
 }
@@ -171,7 +182,9 @@ fn read_roaring32(bytes: &[u8], mut out: impl FnMut(u32)) -> Result<usize> {
     }
     for (i, (key, cardinality)) in headers.into_iter().enumerate() {
         let high = u32::from(key) << 16;
-        let is_run = run_flags.as_ref().is_some_and(|flags| flags[i / 8] & (1 << (i % 8)) != 0);
+        let is_run = run_flags
+            .as_ref()
+            .is_some_and(|flags| flags[i / 8] & (1 << (i % 8)) != 0);
         if is_run {
             let runs = usize::from(u16_le(bytes, at)?);
             at += 2;
@@ -188,9 +201,8 @@ fn read_roaring32(bytes: &[u8], mut out: impl FnMut(u32)) -> Result<usize> {
                 .get(at..at + 8192)
                 .ok_or_else(|| invalid_input("deletion vector is truncated"))?;
             for (w, word) in words.chunks_exact(8).enumerate() {
-                let mut word = u64::from_le_bytes([
-                    word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
-                ]);
+                let mut word =
+                    u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]);
                 while word != 0 {
                     let bit = word.trailing_zeros();
                     out(high | (w as u32 * 64 + bit));

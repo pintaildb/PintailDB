@@ -111,6 +111,7 @@ impl Binder<'_> {
         let geoparquet = self.geoparquet_conversion();
         let mut utf8_validation = crate::execution::parquet::Utf8Validation::Strict;
         let mut schema_value = None;
+        let mut name_mapping: Option<String> = None;
         let mut bound_schema: Option<Vec<(String, LogicalType)>> = None;
         let mut column_statistics: Vec<GivenStatistics> = Vec::new();
         let mut allow_empty = false;
@@ -194,6 +195,10 @@ impl Binder<'_> {
                     can_have_nan = Some(is_true(&value, &option)?);
                 }
                 "schema" => schema_value = Some(value),
+                // what Iceberg's `schema.name-mapping.default` says: the names of the field ids, for files without
+                "name_mapping" => {
+                    name_mapping = (!value.is_null()).then(|| value.try_to_string()).transpose()?;
+                }
                 "bound_schema" => bound_schema = Some(self.parse_bound_schema(&value)?),
                 "column_statistics" => column_statistics = column_statistics_option(&option, &value)?,
                 // what COPY ... FROM passes on of the table it loads into
@@ -282,11 +287,18 @@ impl Binder<'_> {
                     try_cast: &try_cast,
                 }
                 .parse(value)?;
+                let mut columns = columns;
+                if let Some(text) = &name_mapping {
+                    crate::execution::parquet_schema::apply_name_mapping(&mut columns, text)?;
+                }
                 crate::execution::parquet::check_schema(&files[0], binary_as_string, int96_as, geoparquet, &columns)?;
                 Some(Arc::new(columns))
             }
             _ => None,
         };
+        if name_mapping.is_some() && schema.is_none() && !empty {
+            return Err(binder_error("'name_mapping' requires a 'schema' keyed by field id"));
+        }
         let (mut names, mut types) = match &schema {
             // `BindOptions`: the declared columns that are no generated or Hive column are the file's, read by name;
             // the first file is not asked for its schema

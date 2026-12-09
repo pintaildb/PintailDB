@@ -1118,7 +1118,7 @@ pub fn check_schema(
     let schema = builder.schema();
     let fields: Vec<&Field> = schema.fields().iter().map(|f| f.as_ref()).collect();
     for column in columns {
-        if let Some(index) = crate::execution::parquet_schema::find_field(&fields, &column.key) {
+        if let Some(index) = crate::execution::parquet_schema::find_column(&fields, column) {
             let file_type = column_type(schema.field(index), &int96, index, binary_as_string, int96_as)?;
             crate::execution::parquet_schema::build_transform(column, schema.field(index), &file_type)?;
         }
@@ -2308,7 +2308,7 @@ fn open_file(
     if let Some(columns) = &scan.schema {
         let fields: Vec<&Field> = schema.fields().iter().map(|f| f.as_ref()).collect();
         for column in columns.iter() {
-            let found = crate::execution::parquet_schema::find_field(&fields, &column.key);
+            let found = crate::execution::parquet_schema::find_column(&fields, column);
             let Some(index) = found else {
                 mapping.push(None);
                 file_types.push(LogicalType::SQLNULL);

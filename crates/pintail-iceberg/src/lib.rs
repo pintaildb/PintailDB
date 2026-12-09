@@ -66,7 +66,11 @@ pub fn register(functions: &UserFunctions) -> Result<()> {
     let without_snapshot = || options::named_parameters(false);
     functions.register_table(set("iceberg_scan", scan::named_parameters(), scan::function()))?;
     functions.register_table(set("iceberg_metadata", with_snapshot(), Arc::new(tables::Metadata)))?;
-    functions.register_table(set("iceberg_snapshots", without_snapshot(), Arc::new(tables::Snapshots)))?;
+    functions.register_table(set(
+        "iceberg_snapshots",
+        without_snapshot(),
+        Arc::new(tables::Snapshots),
+    ))?;
     functions.register_table(set("iceberg_history", without_snapshot(), Arc::new(tables::History)))?;
     functions.register_table(set("iceberg_refs", without_snapshot(), Arc::new(tables::Refs)))?;
     functions.register_table(set(

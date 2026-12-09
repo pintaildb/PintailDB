@@ -22,9 +22,9 @@ pub fn deserialize(bytes: &[u8], ty: &LogicalType) -> Value {
         LogicalTypeId::Integer => int(4).map(|v| Value::integer(v as i32)),
         // a long bound of an int promoted to long has 4 bytes
         LogicalTypeId::BigInt => (if bytes.len() == 4 { int(4) } else { int(8) }).map(Value::bigint),
-        LogicalTypeId::Float => (bytes.len() >= 4).then(|| {
-            Value::float(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-        }),
+        LogicalTypeId::Float => {
+            (bytes.len() >= 4).then(|| Value::float(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+        }
         LogicalTypeId::Double => {
             if bytes.len() == 4 {
                 Some(Value::double(f64::from(f32::from_le_bytes([

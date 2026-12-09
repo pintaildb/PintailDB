@@ -52,7 +52,10 @@ pub fn named_parameters(with_snapshot: bool) -> Vec<(String, LogicalType)> {
         ("version_name_format".to_string(), LogicalType::VARCHAR),
     ];
     if with_snapshot {
-        parameters.push(("snapshot_from_timestamp".to_string(), LogicalType::new(LogicalTypeId::Any)));
+        parameters.push((
+            "snapshot_from_timestamp".to_string(),
+            LogicalType::new(LogicalTypeId::Any),
+        ));
         parameters.push(("snapshot_from_id".to_string(), LogicalType::UBIGINT));
     }
     parameters
@@ -102,7 +105,8 @@ impl IcebergOptions {
                         ValueData::UInt64(id) => *id as i64,
                         _ => text(value)?
                             .parse::<u64>()
-                            .map_err(|_| invalid_input("Invalid snapshot_from_id"))? as i64,
+                            .map_err(|_| invalid_input("Invalid snapshot_from_id"))?
+                            as i64,
                     };
                     snapshot = Some(SnapshotLookup::Id(id));
                 }
@@ -112,10 +116,8 @@ impl IcebergOptions {
                             "Can't use 'snapshot_from_id' in combination with 'snapshot_from_timestamp'",
                         ));
                     }
-                    let ms = pintail_core::function::cast::cast_value(
-                        value,
-                        &LogicalType::new(LogicalTypeId::TimestampMs),
-                    )?;
+                    let ms =
+                        pintail_core::function::cast::cast_value(value, &LogicalType::new(LogicalTypeId::TimestampMs))?;
                     let ms = match ms.data() {
                         ValueData::Int64(ms) => *ms,
                         _ => return Err(invalid_input("snapshot_from_timestamp cannot be NULL")),

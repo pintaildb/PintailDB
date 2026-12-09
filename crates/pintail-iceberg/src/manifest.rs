@@ -230,7 +230,11 @@ pub fn read_manifest_list(
             length: int_of(field(&row, "manifest_length")).unwrap_or(0),
             spec_id: int_of(field(&row, "partition_spec_id")).unwrap_or(0) as i32,
             content: int_of(field(&row, "content")).unwrap_or(0) as i32,
-            sequence_number: if v1 { 0 } else { int_of(field(&row, "sequence_number")).unwrap_or(0) },
+            sequence_number: if v1 {
+                0
+            } else {
+                int_of(field(&row, "sequence_number")).unwrap_or(0)
+            },
             min_sequence_number: if v1 {
                 0
             } else {
@@ -257,7 +261,11 @@ pub fn read_manifest(table_path: &str, file: &ManifestFile, options: &IcebergOpt
     for row in rows {
         let data = field(&row, "data_file").cloned().unwrap_or_else(Value::sql_null);
         let equality_ids = match field(&data, "equality_ids").map(Value::data) {
-            Some(ValueData::List(ids)) => ids.iter().filter_map(|id| int_of(Some(id))).map(|id| id as i32).collect(),
+            Some(ValueData::List(ids)) => ids
+                .iter()
+                .filter_map(|id| int_of(Some(id)))
+                .map(|id| id as i32)
+                .collect(),
             _ => Vec::new(),
         };
         let data_file = DataFile {

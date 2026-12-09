@@ -147,7 +147,8 @@ fn parse_type(value: &Json) -> Result<IcebergType> {
                 "map" => Ok(IcebergType::Map {
                     key_id: int_member(value, "key-id").unwrap_or(0) as i32,
                     key: Box::new(parse_type(
-                        member(value, "key").ok_or_else(|| invalid_config("Encountered an invalid type in JSON schema"))?,
+                        member(value, "key")
+                            .ok_or_else(|| invalid_config("Encountered an invalid type in JSON schema"))?,
                     )?),
                     value_id: int_member(value, "value-id").unwrap_or(0) as i32,
                     value_required: matches!(member(value, "value-required"), Some(Json::Bool(true))),
@@ -230,7 +231,11 @@ fn primitive_type(name: &str) -> Result<LogicalType> {
             let mut digits = inner.split(',').map(|d| d.trim().parse::<u8>());
             match (digits.next(), digits.next()) {
                 (Some(Ok(width)), Some(Ok(scale))) => LogicalType::decimal(width, scale),
-                _ => return Err(invalid_config(format!("Encountered an invalid type in JSON schema: {name}"))),
+                _ => {
+                    return Err(invalid_config(format!(
+                        "Encountered an invalid type in JSON schema: {name}"
+                    )));
+                }
             }
         }
         _ if name.starts_with("geometry") || name.starts_with("geography") => {
@@ -376,10 +381,16 @@ pub struct TableMetadata {
 impl TableMetadata {
     /// `FromTableMetadata`.
     pub fn parse(text: &str) -> Result<TableMetadata> {
-        let root = json::parse(text)
-            .map_err(|e| invalid_config(format!("Could not parse Iceberg metadata: {}", json::parse_error_text(text, &e))))?;
+        let root = json::parse(text).map_err(|e| {
+            invalid_config(format!(
+                "Could not parse Iceberg metadata: {}",
+                json::parse_error_text(text, &e)
+            ))
+        })?;
         if !matches!(root, Json::Object(_)) {
-            return Err(invalid_config("Could not parse Iceberg metadata: the root is no JSON object"));
+            return Err(invalid_config(
+                "Could not parse Iceberg metadata: the root is no JSON object",
+            ));
         }
         let format_version = int_member(&root, "format-version")
             .ok_or_else(|| invalid_config("TableMetadata required property 'format-version' is missing"))?;
@@ -583,8 +594,8 @@ impl TableMetadata {
 /// `Value::TIMESTAMPMS(..).ToString()`
 pub fn format_timestamp_ms(timestamp_ms: i64) -> String {
     pintail_common::value::Value::timestamp(pintail_common::types::Timestamp(timestamp_ms.saturating_mul(1000)))
-    .try_to_string()
-    .unwrap_or_else(|_| timestamp_ms.to_string())
+        .try_to_string()
+        .unwrap_or_else(|_| timestamp_ms.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------------------------

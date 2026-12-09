@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use pintail_common::Result;
+use pintail_common::STANDARD_VECTOR_SIZE;
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::STANDARD_VECTOR_SIZE;
 use pintail_common::vector::{DataChunk, Vector};
-use pintail_common::Result;
 use pintail_core::function::udf::{TableUdf, TableUdfBindInput, TableUdfBinding, TableUdfRun, TableUdfScan};
 
 use crate::bounds;
@@ -128,8 +128,10 @@ impl TableUdf for Snapshots {
                 .map(|(k, v)| (k, v))
                 .collect();
             summary.sort();
-            let summary: Vec<(Value, Value)> =
-                summary.into_iter().map(|(k, v)| (Value::varchar(k), Value::varchar(v))).collect();
+            let summary: Vec<(Value, Value)> = summary
+                .into_iter()
+                .map(|(k, v)| (Value::varchar(k), Value::varchar(v)))
+                .collect();
             rows.push(vec![
                 Value::ubigint(snapshot.sequence_number as u64),
                 Value::ubigint(snapshot.snapshot_id as u64),
@@ -387,7 +389,8 @@ impl TableUdf for Manifests {
                     for (summary, spec_field) in items.iter().zip(&spec.fields) {
                         let (mut lower, mut upper) = (Value::null(varchar()), Value::null(varchar()));
                         if let Some(source) = source_field(&schema.fields, spec_field.source_id) {
-                            let ty = bounds::transform_serialized_type(&spec_field.transform, &logical_type(&source.ty)?);
+                            let ty =
+                                bounds::transform_serialized_type(&spec_field.transform, &logical_type(&source.ty)?);
                             let text = |bytes: Option<Vec<u8>>| match bytes {
                                 Some(bytes) => Value::varchar(bounds::partition_value_text(
                                     &spec_field.transform,
@@ -524,7 +527,9 @@ fn metrics_fields(name: &str, id: i32, ty: &IcebergType, prefix: &str, out: &mut
                 metrics_fields(&f.name, f.id, &f.ty, &name, out)?;
             }
         }
-        IcebergType::List { element_id, element, .. } => metrics_fields("element", *element_id, element, &name, out)?,
+        IcebergType::List {
+            element_id, element, ..
+        } => metrics_fields("element", *element_id, element, &name, out)?,
         IcebergType::Map {
             key_id,
             key,
@@ -564,9 +569,15 @@ fn field_id_map(map: &Value, value_type: &LogicalType) -> Result<Value> {
     let mut sorted: BTreeMap<i64, Value> = BTreeMap::new();
     for entry in entries {
         if let Some(key) = int_of(field(entry, "key")) {
-            let value = field(entry, "value").cloned().unwrap_or_else(|| Value::null(value_type.clone()));
+            let value = field(entry, "value")
+                .cloned()
+                .unwrap_or_else(|| Value::null(value_type.clone()));
             let value = if value.logical_type() == value_type || value.is_null() {
-                if value.is_null() { Value::null(value_type.clone()) } else { value }
+                if value.is_null() {
+                    Value::null(value_type.clone())
+                } else {
+                    value
+                }
             } else {
                 pintail_core::function::cast::cast_value(&value, value_type)?
             };
@@ -632,12 +643,8 @@ impl TableUdf for Files {
                 .map(|f| (f.name.clone(), f.ty.clone()))
                 .collect(),
         );
-        let readable_type = LogicalType::struct_type(
-            metrics
-                .iter()
-                .map(|m| (m.name.clone(), metrics_type(&m.ty)))
-                .collect(),
-        );
+        let readable_type =
+            LogicalType::struct_type(metrics.iter().map(|m| (m.name.clone(), metrics_type(&m.ty))).collect());
         let count_map = LogicalType::map(LogicalType::INTEGER, LogicalType::BIGINT);
         let bounds_map = LogicalType::map(LogicalType::INTEGER, LogicalType::BLOB);
         let mut rows = Vec::new();
@@ -782,7 +789,12 @@ impl TableUdf for Files {
 
 /// The value of partition field `pf` in the `partition` struct of a file of spec `spec_id`: the struct has the
 /// fields of that spec, in its order.
-fn partition_value(partition: &Value, pf: &FilesPartitionField, metadata: &TableMetadata, spec_id: i32) -> Option<Value> {
+fn partition_value(
+    partition: &Value,
+    pf: &FilesPartitionField,
+    metadata: &TableMetadata,
+    spec_id: i32,
+) -> Option<Value> {
     let ValueData::Struct(values) = partition.data() else {
         return None;
     };

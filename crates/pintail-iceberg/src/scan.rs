@@ -52,7 +52,10 @@ pub fn path_parameter(input: &TableUdfBindInput) -> Result<String> {
         .first()
         .ok_or_else(|| Error::new(ErrorKind::Binder, "the function needs the path of a table"))?;
     if value.is_null() {
-        return Err(Error::new(ErrorKind::InvalidInput, "the path of an Iceberg table cannot be NULL"));
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "the path of an Iceberg table cannot be NULL",
+        ));
     }
     value.try_to_string()
 }
@@ -118,7 +121,9 @@ fn children_of(ty: &IcebergType) -> Vec<(i32, String, IcebergType, Option<String
             .iter()
             .map(|f| (f.id, f.name.clone(), f.ty.clone(), f.initial_default.clone()))
             .collect(),
-        IcebergType::List { element_id, element, .. } => {
+        IcebergType::List {
+            element_id, element, ..
+        } => {
             vec![(*element_id, "element".to_string(), (**element).clone(), None)]
         }
         IcebergType::Map {
@@ -150,7 +155,9 @@ fn default_text(ty: &IcebergType, default: &str) -> Result<String> {
     if let Some(length) = name.strip_prefix("fixed[").and_then(|l| l.strip_suffix(']'))
         && length.parse::<usize>().ok() != Some(default.len() / 2)
     {
-        return Err(invalid_config(format!("Invalid default length for {name}: '{default}'")));
+        return Err(invalid_config(format!(
+            "Invalid default length for {name}: '{default}'"
+        )));
     }
     let mut text = String::with_capacity(default.len() * 2);
     for pair in default.as_bytes().chunks(2) {
@@ -182,7 +189,10 @@ fn definition(name: &str, ty: &IcebergType, default: Option<&str>, level: usize)
             let entries = children
                 .iter()
                 .map(|(id, name, ty, default)| {
-                    Ok((Value::integer(*id), definition(name, ty, default.as_deref(), level - 1)?))
+                    Ok((
+                        Value::integer(*id),
+                        definition(name, ty, default.as_deref(), level - 1)?,
+                    ))
                 })
                 .collect::<Result<_>>()?;
             map_value(LogicalType::INTEGER, child_type, entries)?
@@ -437,7 +447,9 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
                 Some(at) => names[at].clone(),
                 None => {
                     let field = metadata.find_field(*id).ok_or_else(|| {
-                        invalid_config(format!("Equality delete column with field id {id} is not in any schema"))
+                        invalid_config(format!(
+                            "Equality delete column with field id {id} is not in any schema"
+                        ))
                     })?;
                     if read_columns.iter().any(|(existing, ..)| existing == id) {
                         return Err(not_implemented(
@@ -453,6 +465,11 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
         }
     }
     let schema_parameter = query.parameter(schema_value(&read_columns)?);
+    // `IcebergTableMetadata::mappings`: files written without field ids (migrated tables) are read by name
+    let name_mapping = match metadata.property("schema.name-mapping.default") {
+        Some(mapping) => format!(", name_mapping={}", query.parameter(Value::varchar(mapping))),
+        None => String::new(),
+    };
     let position_files: Vec<&DeleteFile> = deletes
         .iter()
         .filter(|d| d.equality_ids.is_empty() && !d.is_puffin)
@@ -495,7 +512,7 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
         }
         let has_positions = !positional.is_empty() || !vector_files.is_empty();
         let mut sql = format!(
-            "SELECT {} FROM read_parquet({files_parameter}, schema={schema_parameter}",
+            "SELECT {} FROM read_parquet({files_parameter}, schema={schema_parameter}{name_mapping}",
             select.join(", ")
         );
         if has_positions {
@@ -536,14 +553,15 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
         for (ids, delete_indexes) in &group.equality {
             let mut delete_columns = Vec::new();
             for id in ids {
-                let field = metadata
-                    .find_field(*id)
-                    .ok_or_else(|| invalid_config(format!("Equality delete column with field id {id} is not in any schema")))?;
+                let field = metadata.find_field(*id).ok_or_else(|| {
+                    invalid_config(format!(
+                        "Equality delete column with field id {id} is not in any schema"
+                    ))
+                })?;
                 delete_columns.push((*id, format!("__iceberg_delete_{id}"), field.ty.clone(), None));
             }
             let delete_schema = query.parameter(schema_value(&delete_columns)?);
-            let delete_files =
-                query.parameter(varchar_list(delete_indexes.iter().map(|&i| deletes[i].path.clone()))?);
+            let delete_files = query.parameter(varchar_list(delete_indexes.iter().map(|&i| deletes[i].path.clone()))?);
             let mut matches = Vec::with_capacity(ids.len());
             for id in ids {
                 // a column an identity partition fixes compares with the partition's value
@@ -556,7 +574,9 @@ fn build(input: &TableUdfBindInput) -> Result<TableUdfReplacement> {
                     Some((_, value)) => query.parameter(value.clone()),
                     None => format!("__iceberg_data.{}", quote(&equality_column[id])),
                 };
-                matches.push(format!("__iceberg_equality.__iceberg_delete_{id} IS NOT DISTINCT FROM {data}"));
+                matches.push(format!(
+                    "__iceberg_equality.__iceberg_delete_{id} IS NOT DISTINCT FROM {data}"
+                ));
             }
             conditions.push(format!(
                 "NOT EXISTS (SELECT 1 FROM read_parquet({delete_files}, schema={delete_schema}) AS __iceberg_equality \
