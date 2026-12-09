@@ -5,6 +5,7 @@
   import { tick } from 'svelte';
   import Editor, { type RunMode } from './Editor.svelte';
   import ResultGrid from './ResultGrid.svelte';
+  import RunButton from './RunButton.svelte';
   import { ApiError, cancel, closeResult, explain, exportResult, formatSql, nextPage, refine as refineSql, run as runSql, type CellView, type ExportFormat, type RefineSpec, type SavedOutput, type SqlError } from './api.svelte';
   import type { ChartSpec } from './chart';
   import { SAVED_BYTES, SAVED_ROWS, cellName, cleanView, fromBase64, newId, toBase64 } from './notebook';
@@ -657,9 +658,9 @@
 <div class="sql" bind:this={root} onkeydown={formatKeys}>
   <div class="chead">
     {#if cell.kind === 'running' || cell.kind === 'queued'}
-      <button class="run stop" type="button" onclick={stop} aria-label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title={cell.kind === 'running' ? `Stop · running ${ms(now - cell.started)}` : 'Stop · queued'}>■</button>
+      <RunButton busy onclick={stop} label={cell.kind === 'queued' ? 'Take the cell out of the queue' : 'Stop the query'} title={cell.kind === 'running' ? `Stop · running ${ms(now - cell.started)}` : 'Stop · queued'} />
     {:else}
-      <button class="run" type="button" onclick={() => run()} aria-label="Run cell" title="Run (Shift+Enter)">▶</button>
+      <RunButton busy={false} onclick={() => run()} label="Run cell" title="Run (Shift+Enter)" />
     {/if}
     <button
       type="button"
@@ -885,10 +886,6 @@
   /* the query area: the SQL in a box of its own, a step off the cell */
   .query, .folded { margin: 0 10px 10px; width: auto; background: var(--code); border: 1px solid var(--code-line); border-radius: 8px; }
   .query[hidden] { display: none; }
-  /* the blue of the selected cell: one accent in the cell */
-  .run { width: 32px; height: 32px; border-radius: 50%; border: 0; background: var(--cell-on-bar); color: var(--on-accent); cursor: pointer; font-size: 12px; display: grid; place-items: center; flex: none; }
-  .run.stop { background: var(--ink); color: var(--bg); }
-  .run:focus-visible { outline: 2px solid var(--kw); outline-offset: 2px; }
   .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12px var(--mono); padding: 1px 8px; border-radius: 999px; cursor: pointer; }
   .name:hover { color: var(--ink); border-color: var(--mute); }
   .name.set { border-style: solid; color: var(--ink); background: var(--panel); }

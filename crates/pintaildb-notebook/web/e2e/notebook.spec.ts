@@ -1,5 +1,5 @@
 // The notebook from the browser: run, scroll, stop, save, explore, chart, export.
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cell, meta, open, runIn, write } from './helpers';
 
@@ -1449,7 +1449,7 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     await expect(region).toHaveAttribute('placeholder', 'north');
     await region.fill('south');
     await region.press('Tab');
-    await runner.getByRole('button', { name: 'Run', exact: true }).click();
+    await runner.getByRole('button', { name: 'Run the notebook' }).click();
     await expect(runner.getByRole('status')).toContainText('Ran 2 cells of e2e-prep.pnb');
     await expect(runner.getByRole('status')).toContainText('the cells below can read e2e_sales.');
 
@@ -1457,6 +1457,9 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     const reader = cell(page, 2);
     await runIn(reader, 'SELECT sum(n) AS total FROM e2e_sales');
     await expect(reader.locator('.row .td').first()).toHaveText('5');
+    // laid out as an SQL cell: the run buttons are in one line down the page
+    const left = async (button: Locator) => (await button.boundingBox())!.x;
+    expect(await left(runner.getByRole('button', { name: 'Run the notebook' }))).toBe(await left(reader.getByRole('button', { name: 'Run cell' })));
 
     // kept in the file: the path is the source, the values its args
     await expect
@@ -1475,8 +1478,8 @@ test('a run cell runs another notebook here: its inputs given, its views read af
     // Stop stops the cell of the notebook that is running, and says so
     bad.cells[2].source = 'SELECT count(*) FROM range(20000000000)';
     writeFileSync(prep, JSON.stringify(bad));
-    await runner.getByRole('button', { name: 'Run', exact: true }).click();
-    await runner.getByRole('button', { name: 'Stop', exact: true }).click();
+    await runner.getByRole('button', { name: 'Run the notebook' }).click();
+    await runner.getByRole('button', { name: 'Stop the notebook' }).click();
     await expect(runner.getByRole('status')).toContainText(/Stopped at cell \d of e2e-prep.pnb: Interrupted!/);
   } finally {
     rmSync(prep, { force: true });

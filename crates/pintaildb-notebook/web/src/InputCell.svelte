@@ -281,7 +281,6 @@
           onchange={commitDraft} />
       {/if}
     </span>
-    <span class="sep" aria-hidden="true"></span>
     <span class="users" title="SQL cells that read {label}, and the cells that read theirs: they run again when it changes">
       {#if !name}{:else if users === 0}No cell reads ${name} yet{:else}{users === 1 ? 'Runs 1 cell' : `Runs ${users} cells`} when it changes{/if}
     </span>
@@ -324,8 +323,9 @@
 <style>
   .input { font-size: 13px; }
   /* the right end stays clear of the cell's toolbar, which shows over it on hover */
-  .bar { display: flex; align-items: center; gap: 8px; padding: 7px 100px 7px 10px; flex-wrap: wrap; min-height: 40px; box-sizing: border-box; }
-  .icon { flex: none; color: var(--mute); }
+  .bar { display: flex; align-items: center; gap: 8px; padding: 6px 100px 6px 10px; flex-wrap: wrap; min-height: 44px; box-sizing: border-box; }
+  /* as wide as a run button, so the text of the cells starts in one line down the page */
+  .icon { flex: none; width: 32px; color: var(--mute); }
   .name { border: 1px dashed var(--line); background: none; color: var(--mute); font: 12.5px var(--mono); padding: 2px 10px; border-radius: 999px; cursor: pointer; }
   .name:hover { color: var(--ink); border-color: var(--mute); }
   .name.set { border-style: solid; border-color: var(--line); color: var(--type); background: var(--panel); }
@@ -342,20 +342,20 @@
   .pills { display: inline-flex; flex-wrap: wrap; gap: 6px; }
   .pill { font: 12.5px var(--mono); border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 2px 11px; cursor: pointer; }
   .pill:hover { border-color: var(--mute); }
-  .pill[aria-checked='true'] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .pill[aria-checked='true'] { background: var(--cell-on-bar); color: var(--on-accent); border-color: var(--cell-on-bar); }
   .switchwrap { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
   .switch { appearance: none; margin: 0; width: 30px; height: 17px; border-radius: 999px; background: var(--line); position: relative; cursor: pointer; transition: background 0.12s; }
   .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--bg); transition: transform 0.12s; }
   .switch:checked { background: var(--kw); }
   .switch:checked::after { transform: translateX(13px); }
   .mono { font: 12.5px var(--mono); color: var(--ink); }
-  .sep { width: 1px; height: 16px; background: var(--line); margin: 0 4px; }
   .users { font-size: 12px; color: var(--mute); }
   .type select { field-sizing: content; font: 12px Inter, system-ui, sans-serif; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--mute); padding: 2px 4px; cursor: pointer; }
   .type select:hover { border-color: var(--line); color: var(--ink); }
-  .problem { color: var(--err); font-size: 12px; margin: 0; padding: 0 12px 6px 34px; }
-  .from { display: flex; align-items: center; gap: 8px; padding: 6px 10px 8px 34px; border-top: 1px dashed var(--line); color: var(--mute); font-size: 12px; }
-  .sql { flex: 1; font: 12px var(--mono); border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); padding: 3px 8px; min-width: 0; }
+  .problem { color: var(--err); font-size: 12px; margin: 0; padding: 0 12px 8px 50px; }
+  /* the query of the choices, in a box as an SQL cell's */
+  .from { display: flex; align-items: center; gap: 8px; margin: 0 10px 10px; padding: 5px 6px 5px 12px; background: var(--code); border: 1px solid var(--code-line); border-radius: 8px; color: var(--mute); font-size: 12px; }
+  .sql { flex: 1; font: 13px var(--mono); border: 0; border-radius: 6px; background: none; color: var(--ink); padding: 3px 8px; min-width: 0; }
   .btn { font: 500 12px Inter, system-ui, sans-serif; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 6px; padding: 2px 10px; cursor: pointer; }
   .btn:disabled { opacity: 0.5; cursor: default; }
   .mute { color: var(--mute); font-size: 12px; }

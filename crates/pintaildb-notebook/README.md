@@ -141,6 +141,7 @@ The Rust and web sources, their tests, and the build files.
 | `web/src/main.ts` | Mounts `App.svelte` on the page. |
 | `web/src/App.svelte` | The notebook: its cells, the file it is saved in, Run all, the header and the sidebar and tables panels. |
 | `web/src/SqlCell.svelte` | A SQL cell: the editor, Run / Stop, and the result grid or error under it. |
+| `web/src/RunButton.svelte` | The round run / stop button at the left of a SQL cell and a run cell. |
 | `web/src/MarkdownCell.svelte` | A Markdown cell, shown rendered and edited on double-click or Enter. |
 | `web/src/InputCell.svelte` | An input cell: a value SQL cells read as `$name`; changing it runs the cells that read it. |
 | `web/src/RunCell.svelte` | A run cell: picks another notebook of the folder and its inputs, and runs it on this connection. |
