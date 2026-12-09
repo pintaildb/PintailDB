@@ -12,10 +12,10 @@ fn invalid_input(message: String) -> Error {
 }
 
 /// What [`SheetEvents`] gives: the rows and their cells, in the order of the sheet.
-pub enum SheetEvent {
+pub enum SheetEvent<'a> {
     BeginRow(u64),
     /// a cell: where it is, its type, its text (a shared string's index, for one of those) and its style
-    Cell(CellPos, CellType, Vec<u8>, u64),
+    Cell(CellPos, CellType, &'a [u8], u64),
     EndRow(u64),
     /// the end of `sheetData`, or of the document
     End,
@@ -57,7 +57,7 @@ impl SheetEvents {
     }
 
     /// The next row or cell event.
-    pub fn next(&mut self) -> Result<SheetEvent> {
+    pub fn next(&mut self) -> Result<SheetEvent<'_>> {
         if self.done {
             return Ok(SheetEvent::End);
         }
@@ -81,20 +81,18 @@ impl SheetEvents {
                         State::Row if match_tag(b"c", name) => {
                             self.state = State::Cell;
                             self.cell_data.clear();
-                            let mut cell_type = None;
+                            self.cell_type = CellType::Number;
+                            self.cell_style = 0;
                             let mut reference = None;
-                            let mut style = None;
                             for attr in start.attributes().with_checks(false) {
                                 let attr = attr.map_err(|e| invalid_input(format!("XML parse error: {e}")))?;
                                 match attr.key.as_ref() {
-                                    b"t" => cell_type = Some(attr.value.into_owned()),
-                                    b"r" => reference = Some(attr.value.into_owned()),
-                                    b"s" => style = Some(attr.value.into_owned()),
+                                    b"t" => self.cell_type = CellType::parse(&attr.value),
+                                    b"r" => reference = Some(attr.value),
+                                    b"s" => self.cell_style = leading_integer(&attr.value).max(0) as u64,
                                     _ => {}
                                 }
                             }
-                            self.cell_style = style.map_or(0, |s| leading_integer(&s).max(0) as u64);
-                            self.cell_type = cell_type.map_or(CellType::Number, |t| CellType::parse(&t));
                             match reference {
                                 None => self.pos.col += 1,
                                 Some(reference) => {
@@ -131,8 +129,12 @@ impl SheetEvents {
                     }
                     State::Cell if match_tag(b"c", &name) => {
                         self.state = State::Row;
-                        let data = std::mem::take(&mut self.cell_data);
-                        return Ok(SheetEvent::Cell(self.pos, self.cell_type, data, self.cell_style));
+                        return Ok(SheetEvent::Cell(
+                            self.pos,
+                            self.cell_type,
+                            &self.cell_data,
+                            self.cell_style,
+                        ));
                     }
                     State::V if match_tag(b"v", &name) => self.state = State::Cell,
                     State::Is if match_tag(b"is", &name) => self.state = State::Cell,
@@ -251,7 +253,8 @@ pub fn sniff_header(
                     ));
                     col += 1;
                 }
-                let data = String::from_utf8(data).map_err(|_| invalid_input("XLSX: invalid UTF-8".to_string()))?;
+                let data =
+                    String::from_utf8(data.to_vec()).map_err(|_| invalid_input("XLSX: invalid UTF-8".to_string()))?;
                 column_cells.push(Cell::new(ty, pos, data, style));
                 last_col = pos.col;
             }

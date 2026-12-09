@@ -593,7 +593,7 @@ impl ReadRun {
                     }
                     let column = &mut columns[col];
                     if ty == CellType::SharedString {
-                        let index = usize::try_from(leading_integer(&data)).unwrap_or(usize::MAX);
+                        let index = usize::try_from(leading_integer(data)).unwrap_or(usize::MAX);
                         let Some(string) = self.strings.get(index) else {
                             return Err(invalid_input(format!(
                                 "XLSX: shared string {index} of cell '{pos}' not found (is the file corrupted?)"
@@ -604,7 +604,7 @@ impl ReadRun {
                         // an empty cell that is no string is NULL
                         column.set_null(out, true);
                     } else {
-                        column.set_str(out, &data);
+                        column.set_str(out, data);
                     }
                     if !data.is_empty() {
                         self.is_row_empty = false;
