@@ -402,6 +402,19 @@ impl BoundWindow {
             .chain(self.end_expr.iter_mut())
             .collect()
     }
+
+    /// The expressions of this window, as `expressions_mut` gives them.
+    pub fn expressions(&self) -> Vec<&BoundExpr> {
+        self.children
+            .iter()
+            .chain(self.filter.iter())
+            .chain(self.partitions.iter())
+            .chain(self.orders.iter().map(|(expr, _)| expr))
+            .chain(self.arg_orders.iter().map(|(expr, _)| expr))
+            .chain(self.start_expr.iter())
+            .chain(self.end_expr.iter())
+            .collect()
+    }
 }
 
 /// The alias of a cast that compressed materialization added (`InternalCompressedMaterializationCastFun`).
@@ -637,6 +650,14 @@ impl BoundExpr {
             }
             _ => {}
         });
+    }
+
+    /// Visits this expression and all its descendants, parents first.
+    pub fn walk(&self, f: &mut impl FnMut(&BoundExpr)) {
+        f(self);
+        for child in self.children() {
+            child.walk(f);
+        }
     }
 
     /// Visits this expression and all its descendants, parents first.
