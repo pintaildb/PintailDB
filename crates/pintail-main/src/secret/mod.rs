@@ -1350,6 +1350,35 @@ fn write_private_file(path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `S3SecretConfig::CredentialMaterialKeys`: the keys a refresh that changes any of is logged for.
+const CREDENTIAL_MATERIAL_KEYS: [&str; 14] = [
+    "key_id",
+    "secret",
+    "session_token",
+    "region",
+    "endpoint",
+    "kms_key_id",
+    "url_style",
+    "use_ssl",
+    "url_compatibility_mode",
+    "requester_pays",
+    "bearer_token",
+    "user_project",
+    "account_id",
+    "sse_c_key",
+];
+
+/// `SecretCredentialMaterialChanged`: whether a key of [`CREDENTIAL_MATERIAL_KEYS`] was added, dropped or changed.
+fn credential_material_changed(old: &KeyValueSecret, new: &KeyValueSecret) -> bool {
+    CREDENTIAL_MATERIAL_KEYS
+        .iter()
+        .any(|key| match (old.map.get(*key), new.map.get(*key)) {
+            (None, None) => false,
+            (Some((_, old)), Some((_, new))) => old != new,
+            _ => true,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1402,33 +1431,4 @@ mod tests {
              extra_http_headers=redacted;verify_ssl=false"
         );
     }
-}
-
-/// `S3SecretConfig::CredentialMaterialKeys`: the keys a refresh that changes any of is logged for.
-const CREDENTIAL_MATERIAL_KEYS: [&str; 14] = [
-    "key_id",
-    "secret",
-    "session_token",
-    "region",
-    "endpoint",
-    "kms_key_id",
-    "url_style",
-    "use_ssl",
-    "url_compatibility_mode",
-    "requester_pays",
-    "bearer_token",
-    "user_project",
-    "account_id",
-    "sse_c_key",
-];
-
-/// `SecretCredentialMaterialChanged`: whether a key of [`CREDENTIAL_MATERIAL_KEYS`] was added, dropped or changed.
-fn credential_material_changed(old: &KeyValueSecret, new: &KeyValueSecret) -> bool {
-    CREDENTIAL_MATERIAL_KEYS
-        .iter()
-        .any(|key| match (old.map.get(*key), new.map.get(*key)) {
-            (None, None) => false,
-            (Some((_, old)), Some((_, new))) => old != new,
-            _ => true,
-        })
 }
