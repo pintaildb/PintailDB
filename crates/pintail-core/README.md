@@ -1,13 +1,110 @@
 # pintail-core
 
-`pintail-core` is the PintailDB engine: the catalog, the function library, the binder and planner,
-the optimizer, execution and storage. It takes the statements `pintail-parser` produces, binds them
-against the catalog into logical plans, optimizes those, and runs them as pipelines of physical
-operators over in-memory tables and database files. It builds on `pintail-common` and
-`pintail-parser` (plus `pintail-tpch` and `pintail-tpcds` for the benchmark generators), and is used
-by `pintail-main` (the client), `pintail`, `pintail-cli` and the extension crates.
+The PintailDB engine. Everything between a parsed statement and its result happens here: name resolution
+and typing, planning, optimization, parallel execution, memory management, transactions and the database
+file. The client (`pintail-main`) owns databases and connections and calls in; `pintail-common` supplies the
+vectors, types and row format the engine computes on, and `pintail-parser` the syntax tree it starts from.
+
+## How a statement runs
+
+```
+AST (pintail-parser)
+  │  planner::binder        resolve names against the catalog, type every expression
+  ▼
+LogicalOperator tree
+  │  optimizer              rewrite into a cheaper plan with the same result
+  ▼
+LogicalOperator tree
+  │  planner::column_binding_resolver   column references become input positions
+  │  execution::create_plan             pick physical operators
+  ▼
+PhysicalOperator tree ──► pipelines ──► worker threads ──► ColumnDataCollection / stream
+```
+
+Every stage after binding works on whole vectors of 2048 rows (`DataChunk`), never on one row at a time.
+
+## Design
+
+**Plans are enums.** Bound expressions (`BoundExprKind`) and logical operators (`LogicalOperatorKind`) are
+plain enums that the binder builds and the optimizer pattern-matches and rebuilds. Each operator reports its
+output types and column bindings, so a rewrite can check what it changes. Types are settled while binding:
+literals keep their literal type until they meet a column, implicit casts are chosen by a cost table
+(`function::cast_rules`), and the function binder picks the cheapest overload.
+
+**The optimizer is a list of passes.** `optimizer::optimize` runs about forty rewrites in a fixed order:
+filter pushdown and pullup, join ordering by estimated cardinality, statistics propagation, common
+subexpressions and subplans, Top-N, late materialization, unused columns, and more. Each pass has a name, so
+`disabled_optimizers` can turn one off and `EXPLAIN` / the profiler can time it. A pass may only rewrite
+the plan into one with the same result; the sqllogictest runner can rerun every statement with the optimizer off and compare the results.
+
+**Execution is push-based pipelines.** A physical operator can play three roles: a *source* that produces
+chunks, an *operator* that transforms chunks as they stream through, and a *sink* that consumes all its
+input (a hash table build, an aggregate, a sort). A plan is cut into pipelines at every sink, and pipelines
+run in dependency order. Inside a pipeline the source is split into *morsels* (a row group of a file, a
+range of rows); worker threads claim morsels, push them through the operators, and sink into a local state
+of their own, which the sink combines once the pipeline ends. The threads are started once per process
+(`execution::workers`) and shared by all queries; a thread that waits for its own tasks runs other tasks.
+
+**Memory has one budget.** A database instance has one `BufferPool`, which `memory_limit` bounds. The
+blocks cached from database files and the memory that operators reserve through `QueryMemory` both come out
+of it, for all connections. When a reservation is refused, an operator that can spill writes part of what
+it holds to a temporary file and carries on: ORDER BY writes sorted runs and merges them
+(`execution::external_sort`), aggregates and hash joins write partitions by hash, and cached file blocks are
+evicted least recently used first.
+
+**A transaction is a fork of the catalog.** Tables are columnar and shared through reference counts, so a
+transaction starts with its own copy of the catalog (`catalog::fork::Fork`) whose tables share their
+buffers with the database's. Everything that binds and runs a statement is handed that catalog, so a
+transaction sees a stable snapshot; rolling back is dropping the fork, and committing applies what changed.
+Write conflicts are found at the time they happen, by the row ids each transaction touched
+(`RowVersions`).
+
+**The database is one file.** A file is three 4 KiB headers followed by fixed-size blocks, each with a
+checksum (`storage::block_manager`). Tables are stored as row groups of compressed column segments
+(constant, RLE, bit-packing, dictionary, FSST, ALP and the other codecs in `storage::compression`). A commit
+appends the difference to a write-ahead log (`storage::log_writer`); a checkpoint writes the whole database
+into blocks the previous checkpoint doesn't use and then switches the header, so a crash at any point leaves
+a readable file. Files can be encrypted with AES-256 (`storage::encryption`). Scans read only the columns
+and row groups a query needs, skip row groups whose zone maps rule them out, and cache blocks in the buffer
+pool.
+
+**Functions are typed kernels.** Scalar functions take whole `DataChunk`s and write a result `Vector`,
+using the typed executors of `pintail-common` rather than per-row values. Aggregates keep a state per group;
+holistic aggregates (median, quantiles, mode) keep their inputs. Built-in functions are registered once per
+process; functions a client or an extension adds at run time go into the per-database `UserFunctions`
+registry (`function::udf`), which the binder consults after the built-ins.
+
+## Where to add things
+
+| To add | Start in |
+|---|---|
+| a scalar function | the matching file in `function/` (`strings.rs`, `math.rs`, `lists.rs`, ...) and its entry in the built-in registry in `function/mod.rs` |
+| an aggregate | `function/aggregates.rs`, or `function/holistic.rs` if it needs all its inputs |
+| a cast | `function/cast.rs`, its cost in `function/cast_rules.rs` |
+| a statement | its binder in `planner/binder/`, a logical operator in `planner/logical.rs`, and the physical operator in `execution/` |
+| an optimizer pass | a new file in `optimizer/`, run from `optimizer/mod.rs` under a name `disabled_optimizers` accepts |
+| a file reader or writer | `execution/` (see `csv.rs`, `json_scan.rs`, `parquet.rs`); readers usually go through `execution/multi_file.rs` |
+| a storage codec | `storage/compression.rs` to read it, `storage/writer.rs` (with `encode.rs` and the `dict_fsst_*` files) to write it |
+
+Two rules hold everywhere: code in a lower module never imports a higher one (`storage` doesn't use
+`optimizer`, nothing here uses `pintail-main`), and per-row work goes through typed vectors, not
+`Value`, which is for constants, binding and error messages.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `catalog/` | schemas, tables, views, sequences, types, macros and triggers; the transaction fork |
+| `function/` | built-in scalar, aggregate, window and table functions; casts and overload resolution; user-defined functions |
+| `planner/` | the binder, bound expressions, logical operators, subquery flattening, column binding resolution |
+| `optimizer/` | the rewrite passes and the cardinality and statistics estimates they use |
+| `execution/` | physical operators, pipelines and worker threads, joins, sorts, windows, readers and writers for CSV, JSON and Parquet, query memory and spilling |
+| `storage/` | the database file: blocks, buffer pool, compression, checkpoints, write-ahead log, encryption |
+| `logging.rs` | the per-database log and its loggers |
 
 ## Files
+
+Every source file, by module.
 
 ### Root
 
