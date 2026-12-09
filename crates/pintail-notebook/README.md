@@ -4,7 +4,7 @@ PintailDB Notebook: a local web app in which SQL is written in cells and each ce
 `pintail notebook [FILE]` opens the database, serves the page (built into the binary) on 127.0.0.1 behind a random
 token, and opens the browser; notebooks are saved as `.pnb` JSON files in one folder. The same code runs a notebook
 with no browser (`--run`) for scheduled reports and CI checks. It uses `pintail`, `pintail-parser` and
-`pintail-common`; `pintail-cli` uses it for its `notebook` subcommand. The user's guide is `docs/NOTEBOOK.md`.
+`pintail-common`; `pintail-cli` uses it for its `notebook` subcommand. The user's guide is [the notebook page of the manual](https://pintaildb.github.io/pintaildb/interfaces/notebook.html).
 
 ## Files
 

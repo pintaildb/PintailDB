@@ -1,0 +1,551 @@
+# The pintail shell
+
+`pintail` is the command-line shell of PintailDB. You type SQL and dot commands (such as `.mode` or `.tables`), and
+it prints each result as a table. It also runs SQL from the command line, from a file or from a pipe, so you can use it
+in scripts. To get it, see [Install](../getting-started/install.md).
+
+## Start the shell
+
+Run `pintail` with no arguments to open a database in memory. Everything in it is gone when you quit.
+
+```bash
+pintail
+```
+
+```text
+v1.0.0 (pintail)
+Enter ".help" for usage hints.
+```
+
+Type a statement and end it with a semicolon. A statement can span several lines: the shell runs it when you press
+Enter after the semicolon. Type `.quit` or `.exit`, or press Ctrl+D on an empty line, to leave.
+
+To work with a database file, give its name. The shell creates the file if it does not exist.
+
+```bash
+pintail shop.db
+```
+
+To open a file without changing it, add `-readonly`. Statements that write then fail:
+
+```bash
+pintail -readonly shop.db -c "INSERT INTO items VALUES (4, 'cup', 3.00)"
+```
+
+```text
+Invalid Input Error: Cannot execute statement of type "INSERT" on database "shop" which is attached in read-only mode!
+```
+
+## Run SQL without the prompt
+
+`-c` runs one command and exits. You can give `-c` more than once; the commands run in order. `-s` does the same as
+`-c`.
+
+```bash
+pintail shop.db -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
+                -c "INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
+pintail shop.db -c "SELECT * FROM items"
+```
+
+```text
+┌───────┬──────────┬──────────────┐
+│  id   │   name   │    price     │
+│ int32 │ varchar  │ decimal(6,2) │
+├───────┼──────────┼──────────────┤
+│     1 │ pen      │         1.50 │
+│     2 │ notebook │         4.25 │
+│     3 │ bag      │        19.99 │
+└───────┴──────────┴──────────────┘
+```
+
+A second argument after the database name is run as a command too:
+
+```bash
+pintail shop.db "SELECT max(price) FROM items"
+```
+
+```text
+┌──────────────┐
+│  max(price)  │
+│ decimal(6,2) │
+├──────────────┤
+│        19.99 │
+└──────────────┘
+```
+
+`-f FILE` runs the SQL and dot commands in a file and exits:
+
+```bash
+echo "SELECT name, price FROM items ORDER BY price;" > report.sql
+pintail shop.db -f report.sql
+```
+
+```text
+┌──────────┬──────────────┐
+│   name   │    price     │
+│ varchar  │ decimal(6,2) │
+├──────────┼──────────────┤
+│ pen      │         1.50 │
+│ notebook │         4.25 │
+│ bag      │        19.99 │
+└──────────┴──────────────┘
+```
+
+When the input is not a terminal, the shell reads SQL from it, so you can pipe SQL in or redirect a file:
+
+```bash
+echo "SELECT count(*) AS n FROM items;" | pintail shop.db
+pintail shop.db < report.sql
+```
+
+```text
+┌───────┐
+│   n   │
+│ int64 │
+├───────┤
+│     3 │
+└───────┘
+```
+
+### Errors and the exit code
+
+The exit code is 1 when a statement failed, and 0 otherwise. With `-f` (and `.read`) the shell stops at the first
+error. When it reads from a pipe it reports the error and goes on with the next statement, unless you give `-bail`:
+
+```bash
+printf "SELECT 1 AS a;\nSELEC 2;\nSELECT 3 AS c;\n" > bad.sql
+pintail < bad.sql
+```
+
+```text
+┌───────┐
+│   a   │
+│ int32 │
+├───────┤
+│     1 │
+└───────┘
+Parser Error: syntax error at or near "SELEC"
+
+LINE 1: SELEC 2;
+        ^^^^^
+┌───────┐
+│   c   │
+│ int32 │
+├───────┤
+│     3 │
+└───────┘
+```
+
+With `pintail -bail < bad.sql`, the output stops after the error.
+
+## Command-line options
+
+```text
+pintail [OPTIONS] [FILENAME [SQL]]
+```
+
+`FILENAME` is the database file; without it the database is in memory. An option can start with `-` or `--`.
+
+| Option | What it does |
+|---|---|
+| `-c COMMAND`, `-s COMMAND` | run COMMAND (SQL or a dot command) and exit |
+| `-f FILENAME` | run the commands in FILENAME and exit |
+| `-cmd COMMAND` | run COMMAND, then go on reading input |
+| `-init FILENAME` | run FILENAME in place of the init file |
+| `-no-init` | don't run the init file |
+| `-no-stdin` | exit after the options are processed, without reading input |
+| `-readonly` | open the database read-only |
+| `-safe` | start in safe mode (see [Safe mode](#safe-mode)) |
+| `-bail` | stop at the first error |
+| `-echo` | print each command before it runs |
+| `-batch` | read input as from a script, even at a terminal |
+| `-interactive` | read input as at a terminal, even from a pipe |
+| `-box`, `-csv`, `-json`, `-jsonlines`, `-markdown`, `-html`, `-line`, `-list`, `-column`, `-table`, `-quote`, `-ascii` | set the output mode (see [Output modes](#output-modes)) |
+| `-header`, `-noheader` | turn column headers on or off |
+| `-nullvalue TEXT` | print TEXT for NULL (default `NULL`) |
+| `-separator SEP` | the column separator in `list` mode (default `\|`) |
+| `-newline SEP` | the row separator (default `\n`) |
+| `-storage-version VER` | the storage compatibility version of the database file (default `v0.10.0`) |
+| `-version` | print the version and exit |
+| `-h`, `-help` | print the options and exit |
+
+`pintail -help` prints this list.
+
+## Dot commands
+
+A line that starts with a dot is a command to the shell, not SQL. It takes no semicolon. `.help` lists all of them;
+`.help PATTERN` shows the ones that match, and `.help -all PATTERN` adds the details of each.
+
+### Output
+
+| Command | What it does |
+|---|---|
+| `.mode MODE` | set the output mode (see [Output modes](#output-modes)) |
+| `.headers on\|off` | show or hide column headers |
+| `.nullvalue TEXT` | print TEXT for NULL |
+| `.separator COL ?ROW?` | the column and row separators of `list` and similar modes |
+| `.maxrows COUNT` | the most rows the default table shows (default 40; `-1` for all) |
+| `.maxwidth COUNT` | the widest the default table may be, in characters (`0`: the terminal's width) |
+| `.columns`, `.rows` | show each result with its columns as rows, or back to rows (the default) |
+| `.last` | show the last result again, in full |
+| `.thousand_sep SEP`, `.decimal_sep SEP` | separators for numbers in the default table |
+| `.large_number_rendering all\|footer\|off` | write large numbers in words ("1.23 billion") in the default table |
+| `.width NUM1 NUM2 ...` | minimum column widths in `column` mode |
+| `.output ?FILE?` | send output to FILE, or back to the screen with no FILE |
+| `.once FILE` | send the next result only to FILE |
+| `.excel` | open the next result in your spreadsheet program |
+| `.timer on\|off` | print how long each statement took |
+| `.changes on\|off` | print how many rows each statement changed |
+
+### Database and schema
+
+| Command | What it does |
+|---|---|
+| `.open ?OPTIONS? FILE` | close the database and open FILE (`--readonly`, `--new`) |
+| `.databases` | list the attached databases and their files |
+| `.tables ?PATTERN?` | draw the tables, with their columns and row counts |
+| `.schema ?PATTERN?` | print the `CREATE` statements |
+| `.indexes ?TABLE?` | list the indexes |
+| `.import FILE TABLE` | load a CSV, JSON or Parquet file into TABLE, creating it if needed |
+| `.dump ?TABLE?` | print the database (or a table) as SQL |
+
+### Scripts and the system
+
+| Command | What it does |
+|---|---|
+| `.read FILE` | run the commands in FILE |
+| `.print TEXT` | print TEXT |
+| `.echo on\|off` | print each command before it runs |
+| `.bail on\|off` | stop at the first error |
+| `.cd DIRECTORY` | change the working directory |
+| `.shell CMD ARGS...`, `.system CMD ARGS...` | run a command in the system shell |
+| `.safe_mode` | turn on safe mode |
+| `.show` | print the current settings |
+| `.version`, `.about` | print the version, or a short description |
+| `.help ?PATTERN?` | list commands; `.help shortcuts` lists the keys |
+| `.quit`, `.exit ?CODE?` | leave the shell |
+
+### Colors
+
+| Command | What it does |
+|---|---|
+| `.highlight on\|off` | syntax highlighting of what you type |
+| `.highlight_mode mixed\|dark\|light` | colors for a dark or light terminal |
+| `.highlight_errors on\|off` | color in error messages |
+| `.highlight_results on\|off` | color in results |
+| `.highlight_colors COMPONENT COLOR` | the color of one element (keywords, strings, ...) |
+| `.display_colors` | show the colors you can use and their names |
+
+`.help` also lists commands that the shell accepts but that do nothing yet, or that print "unsupported in the current
+version of the CLI": `.auto_format`, `.binary`, `.connect_command`, `.edit`, `.history`, `.log`, `.manual`,
+`.maxbytes`, `.maxcellwidth`, `.multiline`, `.pager`, `.progress_bar`, `.prompt`, `.read_line_version`,
+`.render_completion`, `.render_errors`, `.serve_command`, `.singleline`, `.startup_text`, `.ui_command` and `.web`.
+
+### Load a file into a table
+
+```bash
+printf "city,population\nOslo,709000\nBergen,291000\n" > cities.csv
+pintail shop.db
+```
+
+```sql
+.import cities.csv cities
+.tables
+```
+
+```text
+ ─────────────── shop ──────────────── 
+ ─────────────── main ──────────────── 
+┌───────────────┐┌────────────────────┐
+│     items     ││       cities       │
+│               ││                    │
+│ id    integer ││ city       varchar │
+│ name  varchar ││ population bigint  │
+│ price decimal ││                    │
+│               ││       2 rows       │
+│    3 rows     │└────────────────────┘
+└───────────────┘
+```
+
+```sql
+.schema cities
+```
+
+```text
+CREATE TABLE cities(
+    city VARCHAR,
+    population BIGINT
+);
+```
+
+`.import` picks the reader from the file's extension. `--csv`, `--json` or `--parquet` chooses it, and other
+`--name value` pairs are passed to the reader, as in `read_csv`.
+
+## Output modes
+
+The default mode, `duckbox`, draws a table with the column types under the names. A long result shows its first and
+last rows, with a count of the rows under the table; `.maxrows` sets how many it shows and `.last` shows the whole
+result. `.mode` with no match lists the modes:
+
+| Mode | Output |
+|---|---|
+| `duckbox` | a table with types; long results are cut in the middle (the default) |
+| `box` | a table drawn with box characters |
+| `table` | a table drawn with `+`, `-` and `\|` |
+| `column` | columns lined up, no borders |
+| `csv` | comma-separated values |
+| `tabs` | tab-separated values |
+| `list` | values separated by `\|` (see `.separator`) |
+| `line` | one value per line, `name = value` |
+| `json` | a JSON array of objects |
+| `jsonlines` | one JSON object per line |
+| `markdown` | a Markdown table |
+| `html` | an HTML `<table>` |
+| `latex` | a LaTeX `tabular` |
+| `insert` | `INSERT` statements (`.mode insert TABLE` names the table) |
+| `quote` | values quoted as SQL literals |
+| `ascii` | columns and rows separated by the 0x1F and 0x1E characters |
+| `tcl` | TCL list elements |
+| `trash` | no output (the query still runs) |
+
+Some examples:
+
+```bash
+pintail -csv shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+```
+
+```text
+id,name,price
+1,pen,1.50
+2,notebook,4.25
+```
+
+```bash
+pintail -markdown shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+```
+
+```text
+| id |   name   | price |
+|---:|----------|------:|
+| 1  | pen      | 1.50  |
+| 2  | notebook | 4.25  |
+```
+
+```bash
+pintail -line shop.db -c "SELECT id, name, price FROM items WHERE id <= 2"
+```
+
+```text
+   id = 1
+ name = pen
+price = 1.50
+
+   id = 2
+ name = notebook
+price = 4.25
+```
+
+In the shell:
+
+```sql
+.mode jsonlines
+SELECT id, name FROM items WHERE id <= 2;
+.mode insert items_copy
+SELECT * FROM items WHERE id = 1;
+```
+
+```text
+{"id":1,"name":"pen"}
+{"id":2,"name":"notebook"}
+INSERT INTO items_copy(id,name,price) VALUES(1,'pen',1.50);
+```
+
+In the default table, `.thousand_sep` groups digits, and `.large_number_rendering all` writes large numbers in words:
+
+```sql
+.thousand_sep ,
+SELECT 1234567.891 AS x, 9876543210 AS y;
+```
+
+```text
+┌───────────────┬───────────────┐
+│       x       │       y       │
+│ decimal(10,3) │     int64     │
+├───────────────┼───────────────┤
+│ 1,234,567.891 │ 9,876,543,210 │
+└───────────────┴───────────────┘
+```
+
+## Time a query
+
+`.timer on` prints the time each statement took: the wall-clock time (`real`) and the CPU time of the process
+(`user`, `sys`), in seconds. `.timer on DIGITS` sets how many decimals the real time has (default 3).
+
+```sql
+.timer on
+SELECT sum(range) AS total FROM range(10000000);
+```
+
+```text
+┌────────────────┐
+│     total      │
+│     int128     │
+├────────────────┤
+│ 49999995000000 │
+└────────────────┘
+Run Time (s): real 0.019 user 0.016261 sys 0.001403
+```
+
+## Run a file: `.read`
+
+`.read FILE` runs the SQL and dot commands in FILE, as if you had typed them. It stops at the first error in the
+file. A file may `.read` another, but not itself.
+
+```sql
+.read report.sql
+```
+
+```text
+┌──────────┬──────────────┐
+│   name   │    price     │
+│ varchar  │ decimal(6,2) │
+├──────────┼──────────────┤
+│ pen      │         1.50 │
+│ notebook │         4.25 │
+│ bag      │        19.99 │
+└──────────┴──────────────┘
+```
+
+## Write results to a file: `.output` and `.once`
+
+`.output FILE` sends every result after it to FILE, until `.output` with no file sends them back to the screen.
+`.once FILE` sends only the next result to FILE. The results are written in the current mode, so set the mode first:
+
+```sql
+.mode csv
+.once cheap.csv
+SELECT name, price FROM items WHERE price < 5;
+SELECT 'back on screen' AS msg;
+```
+
+```text
+msg
+back on screen
+```
+
+`cheap.csv` then holds:
+
+```text
+name,price
+pen,1.50
+notebook,4.25
+```
+
+A FILE that starts with `|` is a command, which gets the output on its standard input. `.once -e` opens the next
+result in a text editor (from `PINTAILDB_EDITOR`, `EDITOR` or `VISUAL`; `vi` when none is set), and `.once -x` (or
+`.excel`) opens it as CSV in your spreadsheet program. `--bom` puts a UTF-8 byte-order mark at the start of the
+file.
+
+## The init file
+
+When the shell starts, it first runs `~/.pintaildbrc`, if the file exists. Put the dot commands and SQL you want in
+every session there, for example:
+
+```text
+.mode markdown
+.nullvalue (null)
+```
+
+```bash
+pintail -c "SELECT 1 AS a, NULL::VARCHAR AS b"
+```
+
+```text
+| a |   b    |
+|--:|--------|
+| 1 | (null) |
+```
+
+`-init FILE` runs another file in its place, and `-no-init` runs none. Options on the command line, such as `-csv`,
+apply after the init file, so they win over it. When a statement in the init file fails, the shell stops there and
+exits.
+
+## Safe mode
+
+`-safe` or `.safe_mode` turns on safe mode, for running SQL you don't trust. The shell then refuses `.open`,
+`.read`, `.import`, `.output`, `.once`, `.excel`, `.cd` and `.log`, and SQL can't read or write files. Safe mode can't
+be turned off in the session.
+
+```bash
+pintail -safe -c "SELECT * FROM 'cities.csv'"
+```
+
+```text
+Permission Error: Cannot access file "cities.csv" - file system operations are disabled by configuration
+```
+
+## Editing, history and keys
+
+At a terminal, the shell has a line editor. The commands you type are kept in `~/.pintaildb_history` (set
+`PINTAILDB_HISTORY` to use another file), and Up and Down move through them. `.help shortcuts` lists the keys:
+
+| Keys | What they do |
+|---|---|
+| Enter, Ctrl+J | submit the input |
+| Ctrl+C | cancel the input, or stop the query that is running |
+| Ctrl+D | exit (on an empty line); otherwise delete the character under the cursor |
+| Ctrl+G | submit the input (in multi-line input) |
+| Ctrl+X | insert a newline |
+| Ctrl+L | clear the screen |
+| Ctrl+Z | suspend the shell |
+| Tab | complete |
+| Ctrl+A / Home, Ctrl+E / End | go to the start or end of the line |
+| Ctrl+B / Left, Ctrl+F / Right | move one character |
+| Alt+B / Alt+Left, Alt+F / Alt+Right | move one word |
+| Ctrl+H / Backspace | delete the character before the cursor |
+| Ctrl+K | delete to the end of the line |
+| Ctrl+U, Alt+R | delete the whole line |
+| Ctrl+W, Alt+Backspace | delete the word before the cursor |
+| Alt+D | delete the next word |
+| Ctrl+T | swap the character under the cursor with the one before |
+| Alt+T | swap the word with the one before |
+| Alt+C, Alt+L, Alt+U | capitalize, lowercase or uppercase the next word |
+| Alt+\\ | remove the spaces around the cursor |
+| Ctrl+P / Up, Ctrl+N / Down | the previous or next command in the history |
+| Ctrl+R, Ctrl+S | search the history backward or forward |
+| Ctrl+Up, Ctrl+Down | the first or last command in the history |
+
+### Completion
+
+Tab completes what you are typing. At the start of a line that begins with `.` it completes dot commands. In SQL it
+completes keywords, table and column names, functions, and file names inside quotes (`FROM 'ci` becomes
+`FROM 'cities.csv'`). When one choice is clearly best, Tab takes it. When several tie, Tab fills in what they have in
+common, and a second Tab lists them.
+
+The same suggestions come from the `sql_auto_complete` table function, which you can call yourself:
+
+```sql
+SELECT suggestion FROM sql_auto_complete('SELECT * FROM ''ci') LIMIT 3;
+```
+
+```text
+┌─────────────┐
+│ suggestion  │
+│   varchar   │
+├─────────────┤
+│ cities.csv' │
+│ cheap.csv'  │
+└─────────────┘
+```
+
+### Syntax highlighting
+
+As you type, the shell colors keywords, strings, numbers and comments. Error messages are colored too, with the
+place of the error marked. `.highlight off` turns highlighting off; `.highlight_mode dark` or `light` picks colors for
+your terminal's background. `.highlight_colors keyword red` changes the color of one element; with a wrong element
+name it lists the names. Set the `NO_COLOR` environment variable to turn highlighting off.
+
+## The notebook
+
+`pintail notebook` opens the PintailDB notebook in your browser: SQL in cells, with tables, charts and query plans.
+See [Notebook](notebook.md).
