@@ -20,10 +20,10 @@ export function stackWhy(plotted: Plotted | { error: string }): string {
   return '';
 }
 
-// The chart's own colours, the page's (app.css) in hex: the chart sits on the cell like the rest of it.
+// The chart's own colours, the page's (app.css) in hex: the chart sits on the result like the rest of it.
 const INK = {
   light: { bg: '#ffffff', ink: '#1c2024', mute: '#5f6670', axis: '#cdd2d9', grid: '#eceef1', hidden: '#b3b9c1', tip: '#ffffff', tipLine: '#e3e6ea' },
-  dark: { bg: '#1a1d23', ink: '#e6e8eb', mute: '#9aa1ab', axis: '#3a3f48', grid: '#262a31', hidden: '#5c636d', tip: '#1e2128', tipLine: '#2a2e36' },
+  dark: { bg: '#0d0d0d', ink: '#e6e8eb', mute: '#9aa1ab', axis: '#3a3f48', grid: '#262a31', hidden: '#5c636d', tip: '#1e2128', tipLine: '#2a2e36' },
 };
 function chartTheme(dark: boolean): ThemeInput {
   const c = dark ? INK.dark : INK.light;

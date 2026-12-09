@@ -37,6 +37,8 @@
   /* the query area: a box a step off the cell, the SQL in it */
   --code: light-dark(#f6f8fa, #14171c);
   --code-line: light-dark(#e6e9ee, #262a31);
+  /* a result: white by day, near-black at night */
+  --result: light-dark(#ffffff, #0d0d0d);
   /* the cells' faint shadow, none at night */
   --shadow: light-dark(rgb(16 24 40 / 0.07), transparent);
   --mono: ui-monospace, 'JetBrains Mono', SFMono-Regular, Menlo, monospace;

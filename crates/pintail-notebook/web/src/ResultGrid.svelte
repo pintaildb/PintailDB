@@ -882,7 +882,7 @@
   .td { line-height: 28px; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); }
   .td.right { text-align: right; }
   .td.null { color: var(--mute); font-style: italic; }
-  .num { line-height: 28px; color: var(--mute); text-align: right; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); position: sticky; left: 0; background: var(--bg); z-index: 1; }
+  .num { line-height: 28px; color: var(--mute); text-align: right; font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); position: sticky; left: 0; background: var(--result); z-index: 1; }
   .head .num { background: var(--panel); }
   .gap { flex: none; }
   .more { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--mute); padding: 6px 2px 0; }
