@@ -12,7 +12,7 @@
 // - fallible: `f(a) -> Result<Option<r>>`, which stops at the first error (casts that throw)
 
 use crate::Result;
-use crate::types::NativeType;
+use crate::types::{NativeType, StringT};
 use crate::vector::{SelectionVector, ValidityMask, Vector, VectorType};
 use std::convert::Infallible;
 
@@ -403,6 +403,58 @@ pub fn unary_str<R: NativeType>(input: &Vector, result: &mut Vector, count: usiz
     nulls.into_iter().for_each(|i| result.set_null(i, true));
 }
 
+/// [`unary_str`] where an inlined string (at most [`StringT::INLINE_LENGTH`] bytes) gives its result from its bytes
+/// as the words [`StringT::inlined_words`] reads, and its length, without a copy of any length: `short` for those,
+/// `long` for the bytes of the others (e.g. packing a string into an integer). A dictionary of fewer entries than
+/// rows works out each entry once.
+pub fn unary_short_str<R: NativeType>(
+    input: &Vector,
+    result: &mut Vector,
+    count: usize,
+    mut short: impl FnMut(u64, u32, usize) -> R,
+    mut long: impl FnMut(&[u8]) -> R,
+) {
+    if let Some((dictionary, child)) = input.dictionary()
+        && child.vector_type() == VectorType::Flat
+        && let Some(indices) = dictionary.indices()
+        && indices.len() >= count
+    {
+        let entries = indices[..count].iter().fold(0, |max, &index| max.max(index)) as usize + 1;
+        if count > 0 && entries <= count {
+            let mut values = Vector::new(result.logical_type().clone(), entries.max(1));
+            unary_short_str(child, &mut values, entries, short, long);
+            values.slice(dictionary, count);
+            *result = values;
+            return;
+        }
+    }
+    let u = input.to_unified(count);
+    let constant = input.vector_type() == VectorType::Constant;
+    let rows = if constant { 1 } else { count };
+    if constant {
+        prepare_constant(result);
+    } else {
+        result.prepare_flat(count);
+    }
+    let strings = u.data::<StringT>();
+    let mut nulls = Vec::new();
+    {
+        let out = result.data_mut::<R>();
+        for (i, slot) in out.iter_mut().enumerate().take(rows) {
+            if !u.is_valid(i) {
+                nulls.push(i);
+                continue;
+            }
+            let string = &strings[u.sel.get(i)];
+            *slot = match string.inlined_words() {
+                Some((low, high)) => short(low, high, string.len()),
+                None => long(u.str_at(i)),
+            };
+        }
+    }
+    nulls.into_iter().for_each(|i| result.set_null(i, true));
+}
+
 /// Applies `f` to every row, writing a string result. `f` appends the output bytes to the
 /// buffer it is given (e.g. `upper(s)`, or casts to VARCHAR).
 pub fn unary_to_str<A: NativeType>(
@@ -516,6 +568,44 @@ pub fn binary_str<R: NativeType>(
         }
     }
     nulls.into_iter().for_each(|i| result.set_null(i, true));
+}
+
+/// `=` of each string of `input` with `constant` (`<>` where `equal` is false), into a BOOLEAN `result`, NULL where
+/// the string is (`string_t::operator==`): of a constant short enough to be inlined, a string's length and inlined
+/// words decide it; of a longer one, its bytes are read only where its length and first four bytes match.
+pub fn equals_str(input: &Vector, constant: &[u8], result: &mut Vector, count: usize, equal: bool) {
+    let u = input.to_unified(count);
+    result.prepare_flat(count);
+    let strings = u.data::<StringT>();
+    let length = constant.len();
+    {
+        let out = result.data_mut::<bool>();
+        match (length <= StringT::INLINE_LENGTH)
+            .then(|| StringT::inlined(constant).inlined_words())
+            .flatten()
+        {
+            Some(words) => {
+                for (i, slot) in out[..count].iter_mut().enumerate() {
+                    let string = &strings[u.sel.get(i)];
+                    *slot = (string.len() == length && string.inlined_words() == Some(words)) == equal;
+                }
+            }
+            None => {
+                let prefix = [constant[0], constant[1], constant[2], constant[3]];
+                for (i, slot) in out[..count].iter_mut().enumerate() {
+                    let string = &strings[u.sel.get(i)];
+                    let same =
+                        string.len() == length && string.prefix() == prefix && u.is_valid(i) && u.str_at(i) == constant;
+                    *slot = same == equal;
+                }
+            }
+        }
+    }
+    if !u.validity.all_valid() {
+        (0..count)
+            .filter(|&i| !u.is_valid(i))
+            .for_each(|i| result.set_null(i, true));
+    }
 }
 
 /// [`binary_str`] for an `f` that can fail: the first error stops it and is returned.

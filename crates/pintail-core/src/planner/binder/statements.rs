@@ -3916,6 +3916,13 @@ impl Binder<'_> {
         let integral = arguments
             .iter()
             .all(|a| a.return_type.is_integral() || a.return_type.id() == LogicalTypeId::SqlNull);
+        // `TableFunctionBinder`: the constant inputs of a table function are values when it is bound, so an input
+        // that does not convert fails then, also under EXPLAIN
+        if !integral && arguments.iter().all(BoundExpr::is_foldable) {
+            for bound in &arguments {
+                evaluate_scalar(bound)?;
+            }
+        }
         for bound in arguments {
             if !bound.is_foldable() || !integral {
                 // what depends on the row around it, and dates: a list per row that unnests

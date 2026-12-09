@@ -61,8 +61,37 @@ pub(super) fn node_mut<'a>(root: &'a mut LogicalOperator, path: &[usize]) -> &'a
 
 /// `LogicalOperator::GetTableIndex`: the table indexes the operator's own columns have.
 fn defined_indexes(kind: &K) -> Vec<usize> {
-    let mut kind = kind.clone();
-    defined_indexes_mut(&mut kind).into_iter().map(|i| *i).collect()
+    // the same operators as `defined_indexes_mut`, read where they are rather than from a clone of the operator
+    match kind {
+        K::Get { table_index, .. }
+        | K::Range { table_index, .. }
+        | K::CsvScan { table_index, .. }
+        | K::JsonScan { table_index, .. }
+        | K::ParquetScan { table_index, .. }
+        | K::DummyScan { table_index }
+        | K::ChunkGet { table_index, .. }
+        | K::ExpressionGet { table_index, .. }
+        | K::Window { table_index, .. }
+        | K::MatchRecognize { table_index, .. }
+        | K::Unnest { table_index, .. }
+        | K::Union { table_index, .. }
+        | K::ExceptIntersect { table_index, .. }
+        | K::RecursiveCte { table_index, .. }
+        | K::WorkingTable { table_index, .. }
+        | K::DelimGet { table_index, .. }
+        | K::Projection { table_index, .. }
+        | K::MarkJoin { table_index, .. }
+        | K::MaterializedCte { table_index, .. }
+        | K::CteRef { table_index, .. } => vec![*table_index],
+        K::Aggregate {
+            group_index,
+            aggregate_index,
+            groupings_index,
+            ..
+        } => vec![*group_index, *aggregate_index, *groupings_index],
+        K::DelimJoin { mark_index, .. } => mark_index.iter().copied().collect(),
+        _ => Vec::new(),
+    }
 }
 
 pub(super) fn defined_indexes_mut(kind: &mut K) -> Vec<&mut usize> {
@@ -179,13 +208,41 @@ fn expression_any(expr: &BoundExpr, f: &impl Fn(&BoundExpr) -> bool) -> bool {
 
 /// The highest table index of the plan, of its subqueries too.
 pub(super) fn max_table_index(op: &LogicalOperator) -> usize {
+    // read in place: cloning each operator to walk it with `visit_bindings` copied the plans of its subqueries
+    // too, and those again for each operator under them
     let mut max = defined_indexes(&op.kind).into_iter().max().unwrap_or(0);
-    let mut kind = op.kind.clone();
-    visit_bindings(&mut kind, &mut |binding, _| max = max.max(binding.table_index));
-    let mut subqueries = Vec::new();
-    collect_subqueries(&op.kind, &mut subqueries);
-    for plan in subqueries {
-        max = max.max(max_table_index(&plan));
+    // the column references `visit_bindings` visits
+    if let K::ColumnSelect { keep } = &op.kind {
+        max = keep.iter().map(|binding| binding.table_index).fold(max, usize::max);
+    } else {
+        let mut note = |expr: &BoundExpr| {
+            expr.walk(&mut |e| {
+                if let BoundExprKind::ColumnRef { binding, .. } = &e.kind {
+                    max = max.max(binding.table_index);
+                }
+            })
+        };
+        if let K::Join { conditions, .. }
+        | K::DelimJoin { conditions, .. }
+        | K::MarkJoin { conditions, .. }
+        | K::AsOfJoin { conditions, .. } = &op.kind
+        {
+            for condition in conditions {
+                note(&condition.left);
+                note(&condition.right);
+            }
+        }
+        for expr in op.expressions() {
+            note(expr);
+        }
+    }
+    // and those of the plans of the subqueries in its expressions
+    for expr in op.expressions() {
+        expr.walk(&mut |e| {
+            if let BoundExprKind::Subquery { subquery, .. } = &e.kind {
+                max = max.max(max_table_index(&subquery.plan));
+            }
+        });
     }
     for child in &op.children {
         max = max.max(max_table_index(child));
@@ -194,19 +251,6 @@ pub(super) fn max_table_index(op: &LogicalOperator) -> usize {
         max = max.max(max_table_index(recursive));
     }
     max
-}
-
-fn collect_subqueries(kind: &K, plans: &mut Vec<LogicalOperator>) {
-    let mut kind = kind.clone();
-    with_operator(&mut kind, |op| {
-        for expr in op.expressions_mut() {
-            expr.walk_mut(&mut |e| {
-                if let BoundExprKind::Subquery { subquery, .. } = &e.kind {
-                    plans.push(subquery.plan.clone());
-                }
-            });
-        }
-    });
 }
 
 /// `CanShareSubplanExpression`.
@@ -445,6 +489,9 @@ impl Bindings {
             else {
                 unreachable!("a scan")
             };
+            // what the scan outputs before: every column without a projection
+            let was_output =
+                |p: usize, projection: &Option<Vec<usize>>| projection.as_ref().is_none_or(|kept| kept.contains(&p));
             let position = match column_ids.iter().position(|&c| c == binding.column_index) {
                 Some(position) => position,
                 None => {
@@ -453,13 +500,21 @@ impl Bindings {
                 }
             };
             // a projection prunes the columns of a scan; it does not reorder them. The binder's
-            // `rowid` stays out of it.
-            *projection = column_ids.contains(&COLUMN_IDENTIFIER_ROW_ID).then(|| {
-                (0..column_ids.len())
-                    .filter(|&p| column_ids[p] != COLUMN_IDENTIFIER_ROW_ID)
-                    .collect()
-            });
-            ColumnBinding::new(*table_index, position)
+            // `rowid` stays out of it, unless the scan output it already or it is the column asked for (a
+            // query that reads `rowid`), so the columns output before keep their places.
+            let kept: Vec<usize> = (0..column_ids.len())
+                .filter(|&p| {
+                    column_ids[p] != COLUMN_IDENTIFIER_ROW_ID
+                        || p == position
+                        || (p < column_ids.len() - 1 && was_output(p, projection))
+                })
+                .collect();
+            let output = kept
+                .iter()
+                .position(|&p| p == position)
+                .expect("the column asked for is kept");
+            *projection = (kept.len() != column_ids.len()).then_some(kept);
+            ColumnBinding::new(*table_index, output)
         } else {
             let source = self
                 .expression_sources

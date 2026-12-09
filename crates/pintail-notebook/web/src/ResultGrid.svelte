@@ -9,6 +9,7 @@
   import ColumnProfile from './ColumnProfile.svelte';
   import { profile } from './profile';
   import { markdownTable, tsv } from './copy';
+  import type { RefineSpec } from './api.svelte';
 
   interface Props {
     table: Table;
@@ -27,8 +28,14 @@
     /** drawn first in the toolbar (the cell's tabs), and last (its Export): one bar over the table */
     lead?: Snippet;
     trail?: Snippet;
+    /** filters and sorts on the server: the query runs again, and its rows come back as `table` (a query's result) */
+    onrefine?: (spec: RefineSpec | null) => void;
+    /** whether `table` is the query run again, filtered and sorted already; one is on its way; why one failed */
+    refined?: boolean;
+    refining?: boolean;
+    refineNote?: string | null;
   }
-  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0), hidden = [], onhidden, lead, trail }: Props = $props();
+  let { table, done, loading, onmore, label = 'Result', height: chosen = $bindable(null), hiddenRight = $bindable(0), hidden = [], onhidden, lead, trail, onrefine, refined = false, refining = false, refineNote = null }: Props = $props();
   // the Columns menu's search, with many columns
   let findColumn = $state('');
 
@@ -160,11 +167,26 @@
     return valueOf(column, row) ?? 'NULL';
   }
 
+  // Sorting and filtering on the server: when the page hasn't all the rows of a query's result, they would only
+  // look through the rows loaded, so the query runs again, filtered and sorted, and its rows are the ones shown.
+  // Once a result is that, it stays so (a filter that keeps few rows has all of them, and is still the server's).
+  const server = $derived(!!onrefine && (refined || !done));
+  function askServer() {
+    if (!server) return;
+    const columnsIn = filterColumn >= 0 && filterColumn < columns.length ? [filterColumn] : kept;
+    const spec: RefineSpec = {
+      filter: filter ? { text: filter, columns: columnsIn.map((ci) => columns[ci].name) } : null,
+      sort: sort && sort.column < columns.length ? { column: columns[sort.column].name, descending: sort.descending } : null,
+    };
+    if (grid) grid.scrollTop = 0;
+    onrefine!(spec.filter || spec.sort ? spec : null);
+  }
+
   // Sorting, in the page: the rows loaded so far, by one column; NULL last either way. `order` maps the row
   // shown at a place to the row of the result.
   let sort = $state<{ column: number; descending: boolean } | null>(null);
   const sortOrder = $derived.by((): number[] | null => {
-    if (!sort || sort.column >= columns.length) return null;
+    if (server || !sort || sort.column >= columns.length) return null;
     const { column, descending } = sort;
     const c = columns[column];
     const keys: Array<number | string | null> = new Array(rowCount);
@@ -204,17 +226,22 @@
   function typeFilter(value: string) {
     filterTyped = value;
     clearTimeout(filterTimer);
-    filterTimer = setTimeout(() => setFilter(value), value ? 150 : 0);
+    // the server runs the query again for each: the typing settles for longer first
+    filterTimer = setTimeout(() => setFilter(value), value ? (server ? 450 : 150) : 0);
   }
   function setFilter(value: string) {
     clearTimeout(filterTimer);
     filterTyped = value;
-    filter = value.trim().toLowerCase();
+    const next = value.trim().toLowerCase();
+    const changed = next !== filter;
+    filter = next;
     selected = null;
     if (grid) grid.scrollTop = 0;
+    if (changed) askServer();
   }
   const filtering = $derived(filter !== '');
   const order = $derived.by((): number[] | null => {
+    if (server) return null;
     if (!filter) return sortOrder;
     const wanted = filterColumn >= 0 && filterColumn < columns.length ? [filterColumn] : kept;
     const keep = new Uint8Array(rowCount);
@@ -245,6 +272,7 @@
     if (sort?.column !== column) sort = { column, descending: false };
     else if (!sort.descending) sort = { column, descending: true };
     else sort = null;
+    askServer();
   }
 
   // widths from the head and the first rows, in px; or as dragged by the header's edge, by column name, so a run
@@ -525,7 +553,7 @@
   $effect(() => {
     // a filter looks through the rows loaded: more are asked for with the button, not by scrolling, which could
     // read the whole result looking for rows that match
-    if (done || loading || filtering || last < rowCount - 400) return;
+    if (done || loading || (filtering && !server) || last < rowCount - 400) return;
     if (proportional && !scrolled) return;
     scrolled = false;
     onmore();
@@ -556,7 +584,7 @@
         }
       }} />
     <span class="divide" aria-hidden="true"></span>
-    <select aria-label="Filter in" value={filterColumn} onchange={(e) => ((filterColumn = Number(e.currentTarget.value)), (selected = null))}>
+    <select aria-label="Filter in" value={filterColumn} onchange={(e) => ((filterColumn = Number(e.currentTarget.value)), (selected = null), filter && askServer())}>
       <option value={-1}>in any column</option>
       {#each columns as c, i (i)}<option value={i}>in {c.name}</option>{/each}
     </select>
@@ -601,7 +629,8 @@
   </div>
   </div>
 {/if}
-<div class="frame">
+<!-- the rows shown wait for the query run again: dimmed until its rows come -->
+<div class="frame" class:refining aria-busy={refining}>
 <!-- the table scrolls itself: it takes focus so the keyboard can scroll it (arrows, Page Up/Down, Home/End), and
      moves the picked cell with the arrows; its cells are picked with a click and need no focus of their own -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -629,7 +658,7 @@
           <button
             type="button"
             class="sortby"
-            title="{c.name} {c.type} · sort the loaded rows ({sorted === 'none' ? 'up' : sorted === 'ascending' ? 'down' : 'back to the order of the result'})"
+            title="{c.name} {c.type} · sort {server ? 'all the rows: the query runs again' : 'the loaded rows'} ({sorted === 'none' ? 'up' : sorted === 'ascending' ? 'down' : 'back to the order of the result'})"
             onclick={() => sortBy(ci)}>
             <span class="name">{#if sorted !== 'none'}<span class="arrow" aria-hidden="true">{sorted === 'ascending' ? '↑' : '↓'}</span>{/if}{c.name}</span><span class="type">{c.type}</span>
           </button>
@@ -712,14 +741,26 @@
     onkeydown={handleKeys}></div>
 {/if}
 </div>
-{#if filtering}
+{#if server && (filtering || sort || refining || refineNote)}
+  <div class="more" role="status">
+    {#if refining}
+      <span class="spin" aria-hidden="true"></span> {filtering || sort ? 'Filtering and sorting all the rows: the query runs again…' : 'Reading the rows again…'}
+    {:else if refineNote}
+      <span class="bad">{refineNote}</span>
+    {:else}
+      {#if filtering}{done ? fmt.format(rowCount) : `${fmt.format(rowCount)} so far of the`} {rowCount === 1 && done ? 'row' : 'rows'} of the result {rowCount === 1 && done ? 'has' : 'have'} “{filterTyped.trim()}”{filterColumn >= 0 && filterColumn < columns.length ? ` in ${columns[filterColumn].name}` : ''}{sort && sort.column < columns.length ? `, sorted by ${columns[sort.column].name} ${sort.descending ? '↓' : '↑'}` : ''}{:else if sort && sort.column < columns.length}All the rows of the result, sorted by {columns[sort.column].name} {sort.descending ? '↓' : '↑'}{/if}: the query ran again, filtered and sorted.
+    {/if}
+    {#if filtering}<button type="button" onclick={() => setFilter('')}>Clear filter</button>{/if}
+    {#if sort}<button type="button" onclick={() => ((sort = null), (selected = null), askServer())}>Clear sort</button>{/if}
+  </div>
+{:else if filtering}
   <div class="more" role="status">
     {fmt.format(shownCount)} of {done ? `the ${fmt.format(rowCount)} rows` : `the ${fmt.format(rowCount)} rows loaded so far`} {shownCount === 1 ? 'has' : 'have'} “{filterTyped.trim()}”{filterColumn >= 0 && filterColumn < columns.length ? ` in ${columns[filterColumn].name}` : ''}.
     {#if !done}<button type="button" onclick={onmore} disabled={loading}>{loading ? 'Loading…' : 'Load more'}</button>{/if}
     <button type="button" onclick={() => setFilter('')}>Clear filter</button>
   </div>
 {/if}
-{#if sort && sortOrder}
+{#if !server && sort && sortOrder}
   <div class="more" role="status">
     Sorted by {columns[sort.column].name} {sort.descending ? '↓' : '↑'} in the page, {done ? `all ${fmt.format(rowCount)} rows` : `the ${fmt.format(rowCount)} rows loaded so far`}.
     <button type="button" onclick={() => ((sort = null), (selected = null))}>Clear sort</button>
@@ -758,6 +799,11 @@
 {/if}
 
 <style>
+  .more .spin { display: inline-block; width: 11px; height: 11px; border: 2px solid var(--line); border-top-color: var(--ink); border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .more .spin { animation: none; } }
+  .more .bad { color: var(--err); }
+  .frame.refining .grid { opacity: 0.5; transition: opacity 0.15s; }
   .wrap { width: fit-content; max-width: 100%; min-width: min(100%, 420px); }
   /* with the cell's tabs in its bar, the bar spans the cell; the table under it stays as wide as its columns */
   .wrap.full { width: auto; }

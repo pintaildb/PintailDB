@@ -12,6 +12,9 @@
 //! last, and bulk deletes (`POST /bucket/?delete`, whose `Content-MD5` must be its body's). A signed request's
 //! `x-amz-content-sha256` must be its body's.
 //!
+//! [`TestProxy`] is an HTTP proxy in front of it, as curl uses one: plain requests in absolute form, HTTPS through
+//! `CONNECT`, Basic authentication if asked for.
+//!
 //! [`TestServer::start_tls`] serves the same over TLS, with a certificate for `127.0.0.1` and `localhost` issued by
 //! [`TEST_CA_PEM`], which no client trusts unless told to.
 
@@ -78,6 +81,13 @@ pub struct Behaviour {
     pub list_page_size: AtomicUsize,
     /// the listings asked for
     pub lists: AtomicUsize,
+    /// the next this many listings of this prefix get 503 `SlowDown`
+    pub throttle_prefix: Mutex<Option<(String, usize)>>,
+    /// each listing waits this long before it answers
+    pub list_delay_ms: AtomicUsize,
+    /// the listings being answered, and the most there were at once
+    pub lists_in_flight: AtomicUsize,
+    pub most_lists_in_flight: AtomicUsize,
     /// HEAD is answered with 405
     pub refuse_head: AtomicBool,
     /// a GET with a range gets the whole file, as 200
@@ -121,6 +131,11 @@ pub struct Behaviour {
     pub fail_completions: AtomicUsize,
     /// each request's method and headers (names in lower case), in the order they came
     pub requests: Mutex<Vec<Request>>,
+    /// each request's path and query, in the same order
+    pub targets: Mutex<Vec<String>>,
+    /// every content each file has had, oldest first: version `vN` (`x-amz-version-id`), generation `N`
+    /// (`x-goog-generation`), and `versionId=vN` reads it
+    pub versions: Mutex<HashMap<String, Vec<Vec<u8>>>>,
 }
 
 /// A request's method and its headers.
@@ -194,7 +209,16 @@ impl TestServer {
     }
 
     pub fn put(&self, name: &str, data: Vec<u8>) {
-        self.files.lock().unwrap().insert(format!("/{name}"), data);
+        self.store(format!("/{name}"), data);
+    }
+
+    /// The file at `path` now has `data`, a new version of it; the number of that version.
+    fn store(&self, path: String, data: Vec<u8>) -> usize {
+        let mut versions = self.behaviour.versions.lock().unwrap();
+        let history = versions.entry(path.clone()).or_default();
+        history.push(data.clone());
+        self.files.lock().unwrap().insert(path, data);
+        history.len()
     }
 
     fn serve(&self, stream: impl std::io::Read + Write) {
@@ -208,6 +232,13 @@ impl TestServer {
             let (Some(method), Some(path)) = (parts.next().map(str::to_string), parts.next().map(str::to_string))
             else {
                 return;
+            };
+            // a request through a proxy names its target whole (absolute form)
+            let path = match path.split_once("://") {
+                Some((_, rest)) => rest
+                    .find('/')
+                    .map_or_else(|| "/".to_string(), |start| rest[start..].to_string()),
+                None => path,
             };
             let mut range = None;
             let mut headers = Vec::new();
@@ -243,6 +274,7 @@ impl TestServer {
                 .lock()
                 .unwrap()
                 .push((method.clone(), headers.clone()));
+            self.behaviour.targets.lock().unwrap().push(path.clone());
             let head = method == "HEAD";
             if head {
                 self.behaviour.heads.fetch_add(1, Ordering::SeqCst);
@@ -269,11 +301,22 @@ impl TestServer {
                     }
                     ("PUT" | "POST" | "DELETE", _) => self.write(&method, &path, &headers, body),
                     _ => {
-                        let if_match = headers
-                            .iter()
-                            .find(|(name, _)| name == "if-match")
-                            .map(|(_, value)| value.clone());
-                        self.answer(head, &percent_decode(&path), range, if_match.as_deref())
+                        let header = |wanted: &str| {
+                            headers
+                                .iter()
+                                .find(|(name, _)| name == wanted)
+                                .map(|(_, value)| value.as_str())
+                        };
+                        // a file's query string (a presigned URL's, say) is not part of its name; `versionId` picks
+                        // a version of it
+                        let (file, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+                        let version_id = query.split('&').find_map(|p| p.strip_prefix("versionId="));
+                        let conditions = Conditions {
+                            if_match: header("if-match"),
+                            generation_match: header("x-goog-if-generation-match"),
+                            version_id,
+                        };
+                        self.answer(head, &percent_decode(file), range, &conditions)
                     }
                 },
             };
@@ -375,9 +418,22 @@ impl TestServer {
         None
     }
 
-    /// `ListObjectsV2` of the bucket `bucket_path` (`/bucket/`): the keys under the prefix, a page at a time.
+    /// `ListObjectsV2` of the bucket `bucket_path` (`/bucket/`): the keys under the prefix, a page at a time; with
+    /// `delimiter=/`, the "directories" just below the prefix as common prefixes, in the same pages.
     fn list(&self, bucket_path: &str, query: &str) -> Vec<u8> {
-        self.behaviour.lists.fetch_add(1, Ordering::SeqCst);
+        let b = &self.behaviour;
+        b.lists.fetch_add(1, Ordering::SeqCst);
+        let in_flight = b.lists_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        b.most_lists_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(
+            b.list_delay_ms.load(Ordering::SeqCst) as u64
+        ));
+        let response = self.list_page(bucket_path, query);
+        b.lists_in_flight.fetch_sub(1, Ordering::SeqCst);
+        response
+    }
+
+    fn list_page(&self, bucket_path: &str, query: &str) -> Vec<u8> {
         let parameter = |name: &str| {
             query
                 .split('&')
@@ -387,8 +443,15 @@ impl TestServer {
         };
         let bucket = format!("{}/", bucket_path.trim_end_matches('/'));
         let prefix = parameter("prefix");
+        if let Some((throttled, left)) = &mut *self.behaviour.throttle_prefix.lock().unwrap()
+            && *throttled == prefix
+            && *left > 0
+        {
+            *left -= 1;
+            return Self::s3_error("503 Slow Down", "SlowDown", "", "");
+        }
         let start: usize = parameter("continuation-token").parse().unwrap_or(0);
-        let mut keys: Vec<(String, usize)> = self
+        let keys: Vec<(String, usize)> = self
             .files
             .lock()
             .unwrap()
@@ -396,6 +459,24 @@ impl TestServer {
             .filter_map(|(path, data)| Some((path.strip_prefix(&bucket)?.to_string(), data.len())))
             .filter(|(key, _)| key.starts_with(&prefix))
             .collect();
+        // a key, or (with no size) a common prefix
+        let mut keys: Vec<(String, Option<usize>)> = if parameter("delimiter") == "/" {
+            let mut entries: Vec<(String, Option<usize>)> = Vec::new();
+            for (key, size) in keys {
+                match key[prefix.len()..].find('/') {
+                    Some(slash) => {
+                        let directory = key[..prefix.len() + slash + 1].to_string();
+                        if !entries.iter().any(|(name, size)| size.is_none() && *name == directory) {
+                            entries.push((directory, None));
+                        }
+                    }
+                    None => entries.push((key, Some(size))),
+                }
+            }
+            entries
+        } else {
+            keys.into_iter().map(|(key, size)| (key, Some(size))).collect()
+        };
         keys.sort();
         let page = match self.behaviour.list_page_size.load(Ordering::SeqCst) {
             0 => keys.len(),
@@ -407,11 +488,14 @@ impl TestServer {
                                      xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
         );
         for (key, size) in &keys[start.min(end)..end] {
-            body += &format!(
-                "<Contents><Key>{}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified><Size>{size}</Size>\
-                 <ETag>&quot;v1&quot;</ETag></Contents>",
-                key.replace(' ', "%20")
-            );
+            let key = key.replace(' ', "%20");
+            body += &match size {
+                Some(size) => format!(
+                    "<Contents><Key>{key}</Key><LastModified>2015-10-21T07:28:00.000Z</LastModified>\
+                     <Size>{size}</Size><ETag>&quot;v1&quot;</ETag></Contents>"
+                ),
+                None => format!("<CommonPrefixes><Prefix>{key}</Prefix></CommonPrefixes>"),
+            };
         }
         if end < keys.len() {
             body += &format!("<IsTruncated>true</IsTruncated><NextContinuationToken>{end}</NextContinuationToken>");
@@ -507,10 +591,7 @@ impl TestServer {
                 if parts.values().rev().skip(1).any(|part| part.len() < 5 << 20) {
                     return Self::s3_error("400 Bad Request", "EntityTooSmall", "", "");
                 }
-                self.files
-                    .lock()
-                    .unwrap()
-                    .insert(object, parts.into_values().flatten().collect());
+                self.store(object, parts.into_values().flatten().collect());
                 b.completed_uploads.fetch_add(1, Ordering::SeqCst);
                 respond(
                     "200 OK",
@@ -527,8 +608,12 @@ impl TestServer {
             }
             ("PUT", None, None, None) => {
                 b.object_puts.fetch_add(1, Ordering::SeqCst);
-                self.files.lock().unwrap().insert(path, body);
-                respond("200 OK", "ETag: \"v1\"\r\n", "")
+                let version = self.store(path, body);
+                respond(
+                    "200 OK",
+                    &format!("ETag: \"v1\"\r\nx-amz-version-id: v{version}\r\n"),
+                    "",
+                )
             }
             ("DELETE", None, None, None) => {
                 b.deletes.fetch_add(1, Ordering::SeqCst);
@@ -609,7 +694,7 @@ impl TestServer {
         response
     }
 
-    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, if_match: Option<&str>) -> Vec<u8> {
+    fn answer(&self, head: bool, path: &str, range: Option<(usize, usize)>, conditions: &Conditions<'_>) -> Vec<u8> {
         let b = &self.behaviour;
         let status_only = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes();
         if b.fail_next
@@ -621,10 +706,31 @@ impl TestServer {
         if head && b.refuse_head.load(Ordering::SeqCst) {
             return status_only("405 Method Not Allowed");
         }
-        let files = self.files.lock().unwrap();
-        let Some(data) = files.get(path) else {
+        let Some(current) = self.files.lock().unwrap().get(path).cloned() else {
             return status_only("404 Not Found");
         };
+        let (version, data) = {
+            let versions = b.versions.lock().unwrap();
+            let history = versions.get(path);
+            match conditions.version_id {
+                None => (history.map_or(1, Vec::len), current),
+                Some(id) => {
+                    let wanted = id.strip_prefix('v').and_then(|number| number.parse::<usize>().ok());
+                    match wanted.and_then(|number| Some((number, history?.get(number.checked_sub(1)?)?.clone()))) {
+                        Some(found) => found,
+                        None => return Self::s3_error("404 Not Found", "NoSuchVersion", "", ""),
+                    }
+                }
+            }
+        };
+        let data = &data;
+        if conditions
+            .generation_match
+            .is_some_and(|wanted| wanted != version.to_string())
+        {
+            return status_only("412 Precondition Failed");
+        }
+        let if_match = conditions.if_match;
         let etag = b
             .etags
             .lock()
@@ -638,8 +744,10 @@ impl TestServer {
         {
             return status_only("412 Precondition Failed");
         }
-        let mut common =
-            format!("ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n");
+        let mut common = format!(
+            "ETag: {etag}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
+             x-amz-version-id: v{version}\r\nx-goog-generation: {version}\r\n"
+        );
         if let Some(cache_control) = &*b.cache_control.lock().unwrap() {
             common += &format!("Cache-Control: {cache_control}\r\n");
         }
@@ -670,6 +778,16 @@ impl TestServer {
     }
 }
 
+/// What a read asks of the version it gets.
+struct Conditions<'a> {
+    /// `If-Match`
+    if_match: Option<&'a str>,
+    /// `x-goog-if-generation-match`
+    generation_match: Option<&'a str>,
+    /// `versionId`
+    version_id: Option<&'a str>,
+}
+
 /// `%XX` decoded.
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -688,4 +806,100 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&result).into_owned()
+}
+
+/// An HTTP proxy for tests: it passes a plain request on as it came (the server takes the absolute form), opens a
+/// tunnel for `CONNECT`, and with [`TestProxy::credentials`] set refuses a connection whose first request lacks them
+/// (407). It keeps the head of the first request of each connection.
+#[derive(Debug, Clone)]
+pub struct TestProxy {
+    pub port: u16,
+    /// `user:password` a connection's first request must carry as Basic authentication
+    pub credentials: Arc<Mutex<Option<String>>>,
+    /// the head (request line and headers) of the first request of each connection
+    pub requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestProxy {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let proxy = Self {
+            port: listener.local_addr().unwrap().port(),
+            credentials: Arc::default(),
+            requests: Arc::default(),
+        };
+        let shared = proxy.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let shared = shared.clone();
+                std::thread::spawn(move || shared.serve(stream));
+            }
+        });
+        proxy
+    }
+
+    /// `http_proxy` for it.
+    pub fn address(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn serve(&self, client: std::net::TcpStream) {
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            head += &line;
+            if line == "\r\n" {
+                break;
+            }
+        }
+        self.requests.lock().unwrap().push(head.clone());
+        let mut client = client;
+        if let Some(credentials) = &*self.credentials.lock().unwrap() {
+            let expected = format!(
+                "proxy-authorization: basic {}",
+                crate::client::base64(credentials.as_bytes())
+            );
+            if !head.lines().any(|line| line.eq_ignore_ascii_case(&expected)) {
+                let _ = client.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                return;
+            }
+        }
+        let mut words = head.split_whitespace();
+        let (Some(method), Some(target)) = (words.next(), words.next()) else {
+            return;
+        };
+        let authority = if method == "CONNECT" {
+            target.to_string()
+        } else {
+            let Some((_, rest)) = target.split_once("://") else {
+                return;
+            };
+            rest.split('/').next().unwrap_or_default().to_string()
+        };
+        let Ok(server) = std::net::TcpStream::connect(&authority) else {
+            let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            return;
+        };
+        let mut upstream = server.try_clone().unwrap();
+        if method == "CONNECT" {
+            let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        } else {
+            let _ = upstream.write_all(head.as_bytes());
+        }
+        // what the client sends after, as it comes; and what the server sends, back
+        let mut downstream = client.try_clone().unwrap();
+        let mut server = server;
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut server, &mut downstream);
+            let _ = downstream.shutdown(std::net::Shutdown::Both);
+        });
+        let _ = std::io::copy(&mut reader, &mut upstream);
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+    }
 }

@@ -171,9 +171,19 @@ impl Connection for PintailConnection {
     }
 
     fn load_extension(&mut self, name: &str) -> bool {
+        // PINTAIL_EXTENSION_DIR: an extension with a file `name.pintail_extension` there is loaded from it (for a
+        // runner built without that extension linked in: `--no-default-features` leaves out excel)
+        if let Some(dir) = std::env::var_os("PINTAIL_EXTENSION_DIR") {
+            let path = std::path::Path::new(&dir).join(format!("{name}.pintail_extension"));
+            if path.is_file() {
+                let load = format!("LOAD '{}'", path.display().to_string().replace('\'', "''"));
+                return self.query("SET allow_unsigned_extensions = true").is_ok() && self.query(&load).is_ok();
+            }
+        }
         // what pintail has compiled in; ICU changes the database once loaded, as `LOAD icu` does
         match name {
-            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" | "azure" | "encodings" => true,
+            "parquet" | "json" | "tpch" | "tpcds" | "autocomplete" | "excel" | "azure" | "encodings" | "inet"
+            | "avro" | "fts" => true,
             "icu" => self.query("LOAD icu").is_ok(),
             // httpfs and aws are compiled in; loading them adds their settings (and aws its default secrets)
             "httpfs" => self.query("LOAD httpfs").is_ok(),

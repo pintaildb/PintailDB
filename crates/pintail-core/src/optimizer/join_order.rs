@@ -1224,6 +1224,20 @@ struct JoinOrderOptimizer {
     /// change while it is estimated, and each operator's statistics would otherwise be worked out again for every
     /// operator above it. Emptied when what a CTE or a DELIM join gives changes.
     memo: Option<std::cell::RefCell<HashMap<usize, RelationStats>>>,
+    /// the statistics of the operators below the one [`Self::stats`] was asked for, by address, while it works them
+    /// out: the plan does not change meanwhile, and the statistics of a join work out those of the relations of its
+    /// tree again ([`Self::tree_cardinality`]), which below nested joins would double at every level. Empty outside
+    /// of a call.
+    scope: std::cell::RefCell<Option<HashMap<usize, RelationStats>>>,
+}
+
+/// Empties [`JoinOrderOptimizer::scope`] when the call that started it ends, as by a panic.
+struct ScopeGuard<'a>(&'a std::cell::RefCell<Option<HashMap<usize, RelationStats>>>);
+
+impl Drop for ScopeGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.borrow_mut() = None;
+    }
 }
 
 /// A filter the statistics made from the keys of a join (`CreateFilterFromJoinStats`).
@@ -1340,14 +1354,27 @@ fn narrow_equality_classes(op: &LogicalOperator, stats: &mut RelationStats) {
 }
 
 impl JoinOrderOptimizer {
-    /// [`Self::stats_of`], from [`Self::memo`] when it has them.
+    /// [`Self::stats_of`], from [`Self::memo`] or [`Self::scope`] when they have them.
     fn stats(&self, op: &LogicalOperator) -> RelationStats {
+        let address = op as *const LogicalOperator as usize;
         if let Some(memo) = &self.memo
-            && let Some(stats) = memo.borrow().get(&(op as *const LogicalOperator as usize))
+            && let Some(stats) = memo.borrow().get(&address)
         {
             return stats.clone();
         }
-        self.stats_of(op)
+        let _guard = if self.scope.borrow().is_none() {
+            *self.scope.borrow_mut() = Some(HashMap::new());
+            Some(ScopeGuard(&self.scope))
+        } else if let Some(stats) = self.scope.borrow().as_ref().and_then(|scope| scope.get(&address)) {
+            return stats.clone();
+        } else {
+            None
+        };
+        let stats = self.stats_of(op);
+        if let Some(scope) = self.scope.borrow_mut().as_mut() {
+            scope.insert(address, stats.clone());
+        }
+        stats
     }
 
     /// [`Self::stats`] of an operator of the plan [`estimate_plan`] estimates, kept in [`Self::memo`]: only those, which
@@ -1548,6 +1575,7 @@ impl JoinOrderOptimizer {
                 let mut inner = self.clone();
                 // what reads the working table has other statistics in there
                 inner.memo = None;
+                inner.scope = Default::default();
                 inner.ctes.insert(
                     Arc::as_ptr(working) as *const () as usize,
                     (op.children[0].column_bindings(), anchor.clone()),
@@ -1556,25 +1584,7 @@ impl JoinOrderOptimizer {
                 let cardinality = anchor.cardinality + rounds.cardinality * 1000.0;
                 RelationStats::uniform(op.column_bindings(), cardinality)
             }
-            K::Filter { expressions } => {
-                // `ExtractFilterStats`
-                let child = self.stats(&op.children[0]);
-                let expressions: Vec<BoundExpr> = expressions
-                    .iter()
-                    .filter(|e| !is_join_stats_filter(e))
-                    .cloned()
-                    .collect();
-                let expressions = &expressions;
-                let cardinality = filter_cardinality(expressions, &child);
-                let mut stats = child.project(&op.column_bindings());
-                stats.apply_cardinality(cardinality);
-                for (binding, column) in stats.columns.iter_mut() {
-                    for expr in expressions {
-                        apply_direct_filter_domain(column, expr, *binding);
-                    }
-                }
-                stats
-            }
+            K::Filter { expressions } => self.filter_stats(&op.children[0], expressions),
             K::SecureView {
                 estimate: Some(rows), ..
             } => {
@@ -2088,7 +2098,11 @@ impl JoinOrderOptimizer {
     /// The estimate of a tree of inner joins from all its relations and predicates, as the join
     /// order optimizer has it for each set of relations (`EstimateCardinality`).
     fn tree_cardinality(&self, op: &LogicalOperator) -> Option<f64> {
-        fn collect(op: &LogicalOperator, relations: &mut Vec<LogicalOperator>, conjuncts: &mut Vec<BoundExpr>) {
+        fn collect<'a>(
+            op: &'a LogicalOperator,
+            relations: &mut Vec<&'a LogicalOperator>,
+            conjuncts: &mut Vec<BoundExpr>,
+        ) {
             match &op.kind {
                 K::Join {
                     conditions, predicate, ..
@@ -2107,7 +2121,7 @@ impl JoinOrderOptimizer {
                     }
                 }
                 _ => {
-                    relations.push(op.clone());
+                    relations.push(op);
                     return;
                 }
             }
@@ -2164,15 +2178,36 @@ impl JoinOrderOptimizer {
             .into_iter()
             .zip(on_relation)
             .map(|(relation, expressions)| {
+                // the relations themselves, not copies, whose statistics `scope` has
                 if expressions.is_empty() {
-                    self.stats(&relation)
+                    self.stats(relation)
                 } else {
-                    self.stats(&LogicalOperator::new(K::Filter { expressions }, vec![relation]))
+                    self.filter_stats(relation, &expressions)
                 }
             })
             .collect();
         let all = (1u64 << stats.len()) - 1;
         Some(Estimator::new(&stats, &predicates, &relation_of).estimate(all))
+    }
+
+    /// `ExtractFilterStats`: the statistics of the rows of `child` that pass `expressions`.
+    fn filter_stats(&self, child: &LogicalOperator, expressions: &[BoundExpr]) -> RelationStats {
+        let bindings = child.column_bindings();
+        let child = self.stats(child);
+        let expressions: Vec<BoundExpr> = expressions
+            .iter()
+            .filter(|e| !is_join_stats_filter(e))
+            .cloned()
+            .collect();
+        let cardinality = filter_cardinality(&expressions, &child);
+        let mut stats = child.project(&bindings);
+        stats.apply_cardinality(cardinality);
+        for (binding, column) in stats.columns.iter_mut() {
+            for expr in &expressions {
+                apply_direct_filter_domain(column, expr, *binding);
+            }
+        }
+        stats
     }
 
     /// Remembers the size of what `DelimGet`s of a `DelimJoin` read, once its left side is known.

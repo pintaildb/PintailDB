@@ -1,375 +1,401 @@
 # pintail-core
 
-`pintail-core` is the engine of pintail: the catalog, the built-in functions and casts, the binder and
-logical planner, the optimizer, physical execution (including the CSV, JSON and Parquet readers and
-writers) and the storage engine that reads and writes the C++ baseline database files. It ports most of the C++ baseline's
-`src/` apart from `common`, `parser` and `main`: `src/catalog`, `src/function`, `src/planner`,
-`src/optimizer`, `src/execution`, `src/parallel`, `src/storage`, `src/transaction` (in spirit) and
-`src/logging`, plus parts of `extension/core_functions`, `extension/json` and `extension/parquet`. It
-depends on `pintail-common` (types, vectors, values) and `pintail-parser` (the AST). It is used by
-`pintail-main` (the client: `ClientContext`, `DatabaseInstance`, settings, EXPLAIN), which the public
-facade `pintail` and the shell `pintail-cli` build on.
+The PintailDB engine. Everything between a parsed statement and its result happens here: name resolution
+and typing, planning, optimization, parallel execution, memory management, transactions and the database
+file. The client (`pintail-main`) owns databases and connections and calls in; `pintail-common` supplies the
+vectors, types and row format the engine computes on, and `pintail-parser` the syntax tree it starts from.
 
-## At a glance
+## How a statement runs
 
-| | |
-|---|---|
-| Lines of Rust | 172,914 (`find src -name '*.rs' \| xargs cat \| wc -l`) |
-| Per module | `execution` 39,772 · `optimizer` 33,898 · `planner` 32,524 · `function` 31,333 · `storage` 28,039 · `catalog` 5,930 · `logging.rs` 1,395 |
-| Entry points | `planner::binder::Binder::bind`, `optimizer::optimize` / `optimize_timed`, `planner::column_binding_resolver::resolve_column_bindings`, `execution::create_plan`, `execution::execute_plan_with`, `execution::run_plan`, `storage::load_database`, `storage::writer::write_checkpoint` |
-| C++ ported | `cpp-baseline/src/{catalog,function,planner,optimizer,execution,parallel,storage,logging}`, parts of `cpp-baseline/extension/{core_functions,json,parquet}` |
-
-## Dependencies
-
-| Crate | Used for |
-|---|---|
-| `pintail-common` | `LogicalType`, `Value`, `Vector`, `DataChunk`, `ColumnDataCollection`, the binary serializer, `Error` / `Result` |
-| `pintail-parser` | the AST (`ast::Statement`, `ast::Expr`) the binder works on; `parse_ast` where the engine parses SQL text itself (for example `CALL f()` is bound as `SELECT * FROM f()`) |
-| `arrow`, `parquet` | the Parquet reader in `execution/parquet.rs` (`ParquetRecordBatchReader`, file metadata and statistics) |
-| `flate2`, `zstd`, `brotli`, `snap`, `lz4_flex` | compressed files (`execution/file_system.rs`), Parquet page codecs (`parquet_writer`), ZSTD segments of database files (`storage/compression.rs`, `storage/writer.rs`) |
-| `twox-hash` | xxHash for Parquet Bloom filters (`parquet_writer/encoding.rs`) |
-| `ring` | AES-256-GCM and random nonces for encrypted database files (`storage/encryption.rs`) |
-| `sha1`, `sha2` | `sha1()` / `sha256()` functions (`function/extras.rs`); the key derivation of encrypted files |
-| `regex` | `regexp_*` functions (`function/regexp.rs`), regular expressions in `COLUMNS(...)` and star expressions in the binder |
-| `memchr` | byte search in the CSV reader and sniffer and in string functions |
-| `hashbrown` | hash tables in the hash join and in string dictionary compression |
-| `parking_lot` | `Mutex` / `RwLock` throughout (catalog, operator state) |
-| `libm` | math functions that need C's results (`function/math.rs`) |
-| `unicode-normalization`, `unicode-segmentation` | `nfc_normalize`, `strip_accents`, grapheme functions; Unicode normalization in the CSV sniffer |
-| `libc` (unix) | system memory size for the default `memory_limit` (`execution/temporary.rs`) |
-| `proptest` (dev) | property tests (ART, row ids, FSST, group table, list functions) |
-
-## Layout
-
-Every file starts with a header `// Ported from pintaildb/<path> @ rust-port-baseline` (or "Ported in
-spirit from", where the design differs). The tables below name the C++ source from those headers.
-
-### `catalog/` (5,930 lines): `src/catalog`, `src/transaction`
-
-| File | What it does | Ported from |
-|---|---|---|
-| [`mod.rs`](src/catalog/mod.rs) | `Catalog`, `SchemaCatalogEntry`, `TableCatalogEntry`, `ViewCatalogEntry`, `IndexCatalogEntry`, macros, sequences; the `TableSource` trait for rows that stay in a file; search path and temporary schema | `catalog.cpp`, `catalog_set.cpp`, `catalog_entry/*.cpp` |
-| [`fork.rs`](src/catalog/fork.rs) | Transactions: each one works on a `Fork`, a copy of the catalog whose tables share buffers with the database; rollback drops it, commit brings the changes back | in spirit, `transaction/duck_transaction*.cpp`, `commit_state.cpp` |
-| [`row_ids.rs`](src/catalog/row_ids.rs) | `RowIds`: row ids kept as runs, with gaps where rows were deleted | in spirit, `row_group_collection.cpp` |
-| [`trigger.rs`](src/catalog/trigger.rs) | `TriggerCatalogEntry` | `trigger_catalog_entry.cpp` |
-| [`defaults.rs`](src/catalog/defaults.rs), [`defaults_table.rs`](src/catalog/defaults_table.rs), [`default_types.rs`](src/catalog/default_types.rs) | Built-in views, macros and type aliases. `defaults_table.rs` is generated by `tools/generate_defaults.py` | `catalog/default/*.cpp` |
-
-### `function/` (31,333 lines): `src/function`, `extension/core_functions`, `extension/json`
-
-| File | What it does |
-|---|---|
-| [`mod.rs`](src/function/mod.rs) | `ScalarFunction`, `ScalarFunctionSet`, `BuiltinFunctions` (all built-ins by lowercase name, built once) |
-| [`binder.rs`](src/function/binder.rs) | Overload resolution: `select_function`, `bind_scalar_function`, `bind_aggregate_function` (`function_binder.cpp`) |
-| [`cast.rs`](src/function/cast.rs), [`cast_rules.rs`](src/function/cast_rules.rs), [`combine_types.rs`](src/function/combine_types.rs) | Vector casts (`cast_vector`, `cast_value`), implicit cast costs, type unification |
-| `bit_casts.rs`, `nested_casts.rs`, `time_casts.rs`, `string_nested.rs`, `variant.rs`, `geometry.rs` | Casts by type family (`function/cast/*.cpp`) |
-| [`operators.rs`](src/function/operators.rs) | Arithmetic operators, with DECIMAL handling |
-| `strings.rs`, `regexp.rs`, `printf.rs`, `strptime.rs`, `dates.rs`, `math.rs`, `lists.rs`, `nested.rs`, `generic.rs`, `bit_functions.rs`, `binning.rs`, `remap_struct.rs`, `extras.rs` | Scalar functions by area |
-| [`json.rs`](src/function/json.rs), [`json_serialize.rs`](src/function/json_serialize.rs) | The JSON type and functions, `json_serialize_sql` |
-| [`aggregates.rs`](src/function/aggregates.rs) | `AggregateFunction`, `AggregateKind`, `AggregateState`; count, min/max, sum, first/last and aggregate state export |
-| [`holistic.rs`](src/function/holistic.rs), [`holistic_states.rs`](src/function/holistic_states.rs) | Aggregates that keep their rows (quantiles, mode, `string_agg`, ...) |
-| `tdigest.rs`, `hyperloglog.rs`, `std_heap.rs` | Sketches for approximate aggregates; libc++'s heap algorithms so top-N aggregates return ties in C++'s order |
-| `test_all_types.rs`, `test_vector_types.rs` | The `test_all_types()` and `test_vector_types()` table functions |
-
-### `planner/` (32,524 lines): `src/planner`
-
-| File | What it does |
-|---|---|
-| [`binder/mod.rs`](src/planner/binder/mod.rs) | `Binder`, `BindContext`, `Binding`, `BoundStatement`, `BindOptions`, `SessionValues`; `Binder::bind` (`Planner::CreatePlan`) |
-| `binder/statements.rs` | SELECT, set operations, INSERT, UPDATE, DELETE, CREATE TABLE (`bind_select_node.cpp`, `plan_select_node.cpp`, ...) |
-| `binder/expression.rs` | Column references, comparisons, functions, subqueries, casts (`expression/bind_*.cpp`) |
-| `binder/join.rs`, `star.rs`, `window.rs`, `lambda.rs`, `macros.rs`, `pivot.rs`, `match_recognize.rs` | FROM-clause joins, `*` and `COLUMNS`, window expressions, lambdas, macro expansion, PIVOT, MATCH_RECOGNIZE |
-| `binder/copy.rs`, `parquet.rs`, `json.rs`, `read_pintaildb.rs`, `table_functions.rs` | COPY and the file table functions (`read_csv`, `read_parquet`, `read_json`, `read_pintaildb`, `query`) |
-| `binder/alter.rs`, `alter_fields.rs`, `create_index.rs`, `generated.rs`, `table_constraints.rs`, `on_conflict.rs`, `merge.rs`, `show.rs`, `index_key.rs` | DDL, constraints, generated columns, `ON CONFLICT`, `MERGE INTO`, `SHOW` / `DESCRIBE` / `SUMMARIZE` |
-| [`expression.rs`](src/planner/expression.rs) | Bound expressions: `BoundExpr`, `BoundExprKind` (`Constant`, `ColumnRef`, `Function`, `Cast`, `Comparison`, `Case`, `Subquery`, ...), `ColumnBinding`, `BoundAggregate`, `BoundWindow` |
-| [`logical.rs`](src/planner/logical.rs) | `LogicalOperator { kind, children }` and `LogicalOperatorKind` (`Get`, `Filter`, `Projection`, `Aggregate`, `Join`, `DelimJoin`, `Window`, `Order`, `TopN`, `Insert`, ...) (`planner/operator/*.cpp`) |
-| [`subquery.rs`](src/planner/subquery.rs) | `flatten_subqueries`: turns correlated subqueries into joins (`flatten_dependent_join.cpp`) |
-| [`column_binding_resolver.rs`](src/planner/column_binding_resolver.rs) | `resolve_column_bindings`: replaces `(table, column)` bindings by positions in the child's output |
-| [`collation.rs`](src/planner/collation.rs) | `nocase`, `noaccent`, `nfc` collations (no ICU) |
-| [`sql_export.rs`](src/planner/sql_export.rs) | `EXPLAIN (SQL)`: SQL text for an optimized plan |
-| `statement_names.rs`, `trigger_scope.rs` | Tables a statement names (for routing and trigger dependencies); the scope of a running trigger body |
-
-### `optimizer/` (33,898 lines): `src/optimizer`
-
-One file per pass, mostly named after the C++ file it ports (`filter_pushdown.rs` from
-`filter_pushdown.cpp`, `join_order.rs` from `join_order/*.cpp`, `statistics.rs` from
-`statistics_propagator.cpp`, `rewriter.rs` from `expression_rewriter.cpp`, and so on). Helpers that are
-not passes: `filter_combiner.rs`, `relation_statistics.rs`, `distinct_statistics.rs`,
-`variant_statistics.rs`, `scan_filters.rs` (`pushdown_get.cpp`), `index_scan.rs`. Each pass can be
-turned off through `disabled_optimizers` under the C++ baseline's name, and all of them with
-`PRAGMA disable_optimizer` (`OptimizerOptions::from_disabled`, `OptimizerOptions::none`).
-
-`optimize_timed` in [`optimizer/mod.rs`](src/optimizer/mod.rs) runs them in the C++ baseline's order. The names are
-the ones `run(...)` records for profiling:
-
-1. `expression_rewriter` (constant folding and the rules in `rewriter.rs`, `or_range_merge.rs`, `monotone_preimage.rs`)
-2. `cte_inlining`, `self_join_aggregate`, `scalar_aggregate_merge`, `aggregate_function_rewriter`, `redundant_order`
-3. `filter_pullup`, `filter_pushdown`; then, for filters over several tables, `statistics_propagation` (filter simplification) and `filter_pushdown` again
-4. `cte_filter_pusher`, `unnest_rewriter`, `deliminator`, conversion of MARK joins, `in_clause`, `grouping_sets`, `disjunctive_join_rewriter`, `cte_inlining` again, `empty_result_pullup`, `window_self_join`
-5. `projection_pullup`, `window_join_pushdown`, `outer_join_simplification`
-6. build/probe side choice (`build_side.rs`), then `join_order`
-7. `aggregate_reuse`, `partial_aggregate_pushdown`, `join_elimination`, `redundant_order_keys`, `duplicate_groups`
-8. filters put into table scans, then `statistics_propagation`, `sampling_pushdown`, `top_n` (limit pushdown and TopN)
-9. `unused_columns`, `late_materialization`, `unused_columns` again (extract pushdown)
-10. `compressed_materialization`, `projection_placement`, `common_subexpressions`, `topn_window_elimination`, `common_aggregate`
-11. build side by row width, `reorder_filter`, `partitioned_execution`, `common_subplan`, index scans, `row_number_rewriter`, `type_pushdown` (casts into CSV scans), `scalar_fn_pushdown` (`strlen` into Parquet scans)
-12. range joins planned last (`range_joins.rs`), which C++ does in the binder and planner
-
-### `execution/` (39,772 lines): `src/execution`, `src/parallel`, file readers and writers
-
-| File | What it does | Ported from |
-|---|---|---|
-| [`mod.rs`](src/execution/mod.rs) | `create_plan` (logical to physical), `Pipeline`, `build_pipelines`, `execute_plan_with`, `run_plan` | `physical_plan_generator.cpp`, `physical_plan/plan_*.cpp`, `parallel/{pipeline,meta_pipeline,pipeline_executor,executor}.cpp` |
-| [`physical.rs`](src/execution/physical.rs) | The `PhysicalOperator` trait and most operators: table scan, filter, projection, unnest, insert, create table, COPY TO, result collector, aggregates, order | `physical_operator.cpp`, `operator/**` |
-| [`expression_executor.rs`](src/execution/expression_executor.rs) | `execute` (expression over a chunk into a vector), `select` (filter into a selection vector), `evaluate_scalar` | `expression_executor.cpp` |
-| `join.rs`, `special_joins.rs`, `join_filter.rs` | Hash, cross-product, nested-loop and mark joins; ASOF and positional joins; join filters (min/max range and Bloom filter) pushed from a hash join into the scan below its probe side | `operator/join/*.cpp`, `join_filter_pushdown_optimizer.cpp` |
-| `group_table.rs` (+ `group_table/tests.rs`) | Hash table of aggregate groups over the row format | `aggregate_hashtable.cpp` |
-| `exchange/` (`mod.rs`, `memory.rs`, `operators.rs`, `tests.rs`) | Exchanges between plan fragments (`docs/DISTRIBUTED.md` §5): the `ExchangeTransport` trait with sequence-numbered, acknowledged frames and a byte cap; `InMemoryTransport`; `PhysicalExchangeSink` (hash, broadcast, gather) and `PhysicalExchangeSource`; `run_fragments`. A full exchange pauses the workers of a parallel pipeline at the end of their morsel (`pause_local`, `wait_resume`) | none (PintailDB's own) |
-| `window.rs`, `streaming_window.rs`, `match_recognize.rs` | Window operator (sorts per window, walks frames), streaming windows, MATCH_RECOGNIZE matcher | `physical_window.cpp`, `function/window/*.cpp` |
-| `external_sort.rs`, `temporary.rs` | Spilling sort; `QueryMemory` (memory accounting per query) and `SpillFile` | `common/sort/*.cpp`, `temporary_file_manager.cpp` |
-| [`art/`](src/execution/art) | The ART index (adaptive radix tree): `tree.rs` (nodes, prefixes, leaves), `key.rs`, `pointer.rs`, `allocator.rs` (`FixedSizeAllocator`) | `execution/index/art/*.cpp`, `fixed_size_allocator.cpp` |
-| `constraints.rs`, `upsert.rs`, `merge.rs`, `alter.rs` | PRIMARY KEY / UNIQUE / FOREIGN KEY checks via ART, `INSERT ... ON CONFLICT`, `MERGE INTO`, applying ALTER | `data_table.cpp`, `physical_insert.cpp`, `physical_merge_into.cpp` |
-| `csv.rs`, `csv_sniffer.rs`, `csv_state_machine.rs` | CSV reader, dialect and type sniffer, state machine | `operator/csv_scanner/**` |
-| `json_scan.rs` | `read_json` | `extension/json/json_scan.cpp` |
-| `parquet.rs`, `parquet_schema.rs`, `parquet_variant.rs` | Parquet reader on top of the `parquet` crate, its `schema` option, VARIANT decoding | `extension/parquet`, `common/types/variant/*.cpp` |
-| [`parquet_writer/`](src/execution/parquet_writer) | Parquet writer written from C++, with its encoders (RLE/bit-packing, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, Bloom filters) and written statistics | `parquet_writer.cpp`, `parquet_*_encoder.hpp` |
-| `multi_file.rs`, `file_system.rs` | Globs, hive partitions, compressed file I/O | `multi_file_reader.cpp`, `file_system.cpp` |
-| `zone_map.rs` | Min/max per row group, used to skip groups during filtered scans | `row_group.cpp` |
-| `profiler.rs`, `random_engine.rs` | Per-operator profiling (`OperatorProfiler`, `ProfileNode`); `random()` / `setseed` engine | `query_profiler.cpp`, `random_engine.cpp` |
-
-### `storage/` (28,039 lines): `src/storage`
-
-| File | What it does | Ported from |
-|---|---|---|
-| [`mod.rs`](src/storage/mod.rs) | `load_database`, `create_database`, `is_database_file`, `has_log`, `takes_checkpoints` | |
-| [`block_manager.rs`](src/storage/block_manager.rs) | `SingleFileBlockManager`: the main header, the two database headers, checksummed blocks | `single_file_block_manager.cpp` |
-| [`buffer_manager.rs`](src/storage/buffer_manager.rs) | `BufferManager`: blocks in memory up to `memory_limit`, LRU eviction of unpinned blocks | a small version of `standard_buffer_manager.cpp` |
-| `metadata.rs` | Metadata sub-block chains (64 per block) and the free list | `metadata/metadata_reader.cpp` |
-| [`checkpoint.rs`](src/storage/checkpoint.rs) | `read_catalog`: reads the catalog and row-group pointers of the last checkpoint | `checkpoint_manager.cpp`, `table_data_reader.cpp` |
-| [`writer.rs`](src/storage/writer.rs) | `write_checkpoint`; writes appends ahead of a checkpoint (`write_ahead`, `OptimisticDataWriter`) | `checkpoint_manager.cpp`, `metadata_writer.cpp`, `column_checkpoint_state.cpp` |
-| `table_data.rs`, `layered.rs`, `appended.rs` | Row groups of a file read as chunks (`DiskTable`); tables with some columns changed in memory; tables made of file rows, written-ahead groups and rows in memory | `column_data.cpp`, `row_group.cpp`, `local_storage.cpp` |
-| `wal.rs`, `log_writer.rs` | WAL replay; `WriteAheadLog`, which logs commits as C++'s records | `wal_replay.cpp`, `write_ahead_log.cpp` |
-| `compression.rs` | Segment scans for each codec, codec names and versions | `compression/*.cpp` |
-| `encode.rs`, `bitpacking.rs`, `roaring.rs`, `float_codecs.rs`, `fsst.rs`, `dict_fsst_analyze.rs`, `dict_fsst_compress.rs`, `old_string_analyze.rs` | Encoders and analyzers: RLE, bit-packing, Roaring, ALP / ALPRD, Chimp / Patas, FSST (libfsst port), DICT_FSST, the pre-v1.3.0 DICTIONARY and FSST | `compression/**`, `third_party/fsst` |
-| `statistics.rs`, `checksum.rs`, `encryption.rs`, `index_data.rs` | Segment statistics; block checksums; AES-256-GCM encrypted files; ARTs written at a checkpoint | `statistics/*.cpp`, `checksum.cpp`, `encryption_types.cpp`, `art.cpp` |
-| [`serialization/`](src/storage/serialization) | `generated.rs` (from the C++ baseline's serialization JSON specs by `tools/generate_serialization.py`), `custom.rs` (hand-read classes), `convert.rs` (stored objects to AST), `to_stored.rs` (AST to stored objects), `verify.rs` | `storage/serialization/*.json` |
-
-### `logging.rs` (1,395 lines): `src/logging`
-
-`LogManager`, loggers per database, connection and thread, the `memory` and `stdout` log storages, the
-`pintaildb_logs()` rows and `write_log`. Ported from `log_manager.cpp`, `logger.cpp`, `log_storage.cpp`,
-`log_types.cpp`.
-
-### `lib.rs`
-
-Declares the seven modules and defines `unported(what)`, the error for SQL that the C++ baseline supports and
-pintail does not run yet: `"<what> is not yet ported to pintail"`. Its wording is kept apart from the C++ baseline's
-messages so that a test expecting an error never passes because a feature is missing.
-
-## Key types and APIs
-
-| Item | Purpose |
-|---|---|
-| `catalog::Catalog` | A database's catalog (`DuckCatalog`): schemas, tables, views, sequences, macros, indexes. `Catalog::new(name)` creates one with a `main` schema |
-| `catalog::TableCatalogEntry`, `catalog::TableSource` | A table; `TableSource` is the trait for rows that stay in a database file and are read a row group at a time |
-| `catalog::Fork` | A transaction's copy of the catalog |
-| `function::BuiltinFunctions::get()` | All built-in scalar and aggregate function sets |
-| `function::ScalarFunction`, `function::aggregates::AggregateFunction` | One overload of a function and its kernel |
-| `planner::binder::Binder` | `Binder::new(&catalog)` / `with_options`; `bind(&Statement) -> Result<BoundStatement>` |
-| `planner::binder::BoundStatement` | `plan: LogicalOperator`, output `names` and `types`, `return_type` |
-| `planner::expression::BoundExpr` | A typed, bound expression (`kind: BoundExprKind`, `return_type`) |
-| `planner::logical::LogicalOperator` | A logical plan node: `kind` plus `children` |
-| `optimizer::{optimize, optimize_timed, OptimizerOptions}` | Runs the passes; `optimize_timed` also returns the time of each pass |
-| `execution::create_plan` | `LogicalOperator` to `Box<dyn PhysicalOperator>` |
-| `execution::physical::PhysicalOperator` | Source (`get_data`, `parallel_source`), operator (`execute`, `execute_stateful`), sink (`sink`, `sink_local`, `combine_local`, `finalize`) |
-| `execution::{execute_plan_with, run_plan}` | Builds the pipelines of a plan whose root is a sink and runs them; `run_plan` returns the rows as a `ColumnDataCollection` |
-| `execution::expression_executor::{execute, select, evaluate_scalar}` | Evaluates a bound expression over a chunk, as a filter, or as a constant |
-| `storage::{load_database, create_database}`, `storage::writer::write_checkpoint` | Open a C++ baseline file into a catalog; create one; write a checkpoint |
-| `storage::buffer_manager::BufferManager` | The blocks of an open file |
-
-The usual entry is the client in `pintail-main` or the `pintail` facade. The engine can also be driven
-directly. This program binds, optimizes and runs a query against an empty in-memory catalog:
-
-```rust
-use pintail_core::catalog::Catalog;
-use pintail_core::execution::run_plan;
-use pintail_core::optimizer::{OptimizerOptions, optimize};
-use pintail_core::planner::binder::Binder;
-use pintail_core::planner::column_binding_resolver::resolve_column_bindings;
-
-fn main() -> pintail_common::Result<()> {
-    let catalog = Catalog::new("memory");
-    let statement = pintail_parser::parse_ast("SELECT 40 + 2 AS answer")?.remove(0);
-    let mut binder = Binder::new(&catalog);
-    let bound = binder.bind(&statement)?;
-    let mut plan = optimize(bound.plan, OptimizerOptions::default());
-    resolve_column_bindings(&mut plan)?;
-    let rows = run_plan(plan)?;
-    assert_eq!(bound.names, ["answer"]);
-    assert_eq!(rows.get_value(0, 0).try_to_string()?, "42");
-    Ok(())
-}
+```
+AST (pintail-parser)
+  │  planner::binder        resolve names against the catalog, type every expression
+  ▼
+LogicalOperator tree
+  │  optimizer              rewrite into a cheaper plan with the same result
+  ▼
+LogicalOperator tree
+  │  planner::column_binding_resolver   column references become input positions
+  │  execution::create_plan             pick physical operators
+  ▼
+PhysicalOperator tree ──► pipelines ──► worker threads ──► ColumnDataCollection / stream
 ```
 
-## How it works
+Every stage after binding works on whole vectors of 2048 rows (`DataChunk`), never on one row at a time.
 
-### A query, from AST to result
+## Design
 
-The client (`pintail-main`, around `ClientContext` in `crates/pintail-main/src/lib.rs`) does these steps
-for a statement that returns rows.
+**Plans are enums.** Bound expressions (`BoundExprKind`) and logical operators (`LogicalOperatorKind`) are
+plain enums that the binder builds and the optimizer pattern-matches and rebuilds. Each operator reports its
+output types and column bindings, so a rewrite can check what it changes. Types are settled while binding:
+literals keep their literal type until they meet a column, implicit casts are chosen by a cost table
+(`function::cast_rules`), and the function binder picks the cheapest overload.
 
-1. **Parsed AST.** `pintail-parser` turns the SQL text into `ast::Statement` values.
-2. **Binder** ([`planner/binder`](src/planner/binder)). `Binder::with_options(&catalog, options)` gets
-   the catalog of the transaction (a `Fork`), the session values (settings, variables) and prepared
-   parameters. `bind_statement` dispatches on the statement kind (SELECT, INSERT, UPDATE, DELETE,
-   MERGE, CREATE TABLE, COPY, CALL; anything else is `unported`). Binding resolves names against the
-   catalog through a `BindContext` of `Binding`s (the columns each FROM entry makes visible), gives
-   each FROM entry a table index, and turns expressions into `BoundExpr`. A column is a
-   `ColumnBinding { table_index, column_index }`. Functions are resolved by
-   `function::binder`, which picks an overload and adds implicit casts. Constant expressions are
-   folded with the expression executor (`evaluate_scalar`).
-3. **Logical plan.** The binder plans as it binds: the result is a tree of `LogicalOperator`s in
-   `BoundStatement.plan`, for example `Projection` over `Aggregate` over `Filter` over `Get`. Before
-   returning, `bind` calls `subquery::flatten_subqueries`, which turns correlated subqueries into
-   joins (DELIM joins, as in C++), and keeps the plan's output columns as they were.
-4. **Optimizer.** `optimize_timed` rewrites the plan pass by pass in the order listed above. Plans
-   still use `ColumnBinding`s at this point, so passes can move operators without renumbering columns.
-5. **Column binding resolution.** `resolve_column_bindings` replaces each `ColumnBinding` by the
-   position of that column in the child operator's output.
-6. **Physical plan.** `execution::create_plan` first pushes join filters into scans
-   (`join_filter::push_join_filters`), then `create_physical` maps each `LogicalOperatorKind` to a
-   physical operator (for example `Join` with conditions to `join::PhysicalJoin`, `Insert` to
-   `PhysicalInsert`). The client puts a `PhysicalResultCollector` (a sink) at the root.
-7. **Pipelines.** `build_pipelines` walks down from each sink. A pipeline is a source, the streaming
-   operators above it, and a sink. A join is a sink for its build (right) side, so the build side's
-   pipeline is collected first and runs before the probe pipeline that streams through the join. An
-   operator that is both source and sink (an aggregate, an ORDER BY, an INSERT) ends one pipeline and
-   starts the next. RIGHT and FULL joins get an extra pipeline for their unmatched rows. Only the last
-   pipeline feeding a sink calls `finalize`.
-8. **Execution.** `execute_plan_with(root, threads)` runs the pipelines in order. A pipeline whose
-   source has `parallel_source` (for example a table scan, one row group per morsel), whose operators
-   are all `parallel_operator` and whose sink is `parallel_sink` runs on `std::thread::scope` threads:
-   each claims morsels from an atomic counter, sinks into a local state, and the states are joined in
-   `combine_local`. Other pipelines run on the calling thread: `get_data` until it returns `None`,
-   pushing each chunk through `execute_stateful` (which can return `HaveMoreOutput` to be called again)
-   and `final_execute` at the end. Data moves as `DataChunk`s of vectors from `pintail-common`.
-   Operators that can spill ask the query's `QueryMemory` (`temporary.rs`) before holding more bytes.
-9. **Result.** The collector holds the rows as a `ColumnDataCollection`, which the client returns with
-   the names and types of the `BoundStatement`.
+**The optimizer is a list of passes.** `optimizer::optimize` runs about forty rewrites in a fixed order:
+filter pushdown and pullup, join ordering by estimated cardinality, statistics propagation, common
+subexpressions and subplans, Top-N, late materialization, unused columns, and more. Each pass has a name, so
+`disabled_optimizers` can turn one off and `EXPLAIN` / the profiler can time it. A pass may only rewrite
+the plan into one with the same result; the sqllogictest runner can rerun every statement with the optimizer off and compare the results.
 
-### Reading and writing a C++ baseline file
+**Execution is push-based pipelines.** A physical operator can play three roles: a *source* that produces
+chunks, an *operator* that transforms chunks as they stream through, and a *sink* that consumes all its
+input (a hash table build, an aggregate, a sort). A plan is cut into pipelines at every sink, and pipelines
+run in dependency order. Inside a pipeline the source is split into *morsels* (a row group of a file, a
+range of rows); worker threads claim morsels, push them through the operators, and sink into a local state
+of their own, which the sink combines once the pipeline ends. The threads are started once per process
+(`execution::workers`) and shared by all queries; a thread that waits for its own tasks runs other tasks.
 
-- **Opening.** `storage::load_database(path, catalog, read_only, encryption)` opens a
-  `SingleFileBlockManager`. A file is three 4 KiB headers (one main header, then two database headers,
-  of which the one with the higher iteration counts) followed by blocks, each starting with a
-  checksum. A `BufferManager` caches blocks. `metadata::load_free_list` reads the free list,
-  `wal::read_records` reads the `.wal` file next to the database, and `checkpoint::read_catalog`
-  deserializes the catalog entries of the last checkpoint (through `serialization::generated` and
-  `convert.rs`, which produce the same AST the parser would). A `wal::Replay` adds the entries to the
-  catalog and then applies the committed log records. Records after the last `WAL_FLUSH`, or a record
-  cut halfway, are what a crash leaves and are ignored.
-- **Scanning.** Table rows stay in the file. A table's `TableSource` (`table_data.rs`) reads row groups
-  when a scan asks for them, decoding each column segment with the scan for its codec in
-  `compression.rs`. Zone maps and filters let a scan skip row groups and read other columns only for
-  rows that pass.
-- **Committing.** The engine has no undo log. `log_writer.rs` compares the catalog with what is durable
-  and writes the difference as C++'s WAL records. A commit that did more than append rows deletes all
-  rows of the table and inserts them again. Large appends are written to blocks before the commit
-  (`writer::write_ahead`, `OptimisticDataWriter` in C++), and the log records where those row groups
-  are.
-- **Checkpoint.** `writer::write_checkpoint` writes the whole database into blocks the last checkpoint
-  does not use, then writes a new database header. A crash before the header leaves the old
-  checkpoint intact. Each column segment gets the compression C++ would pick (`DetectBestCompressionMethod`
-  by analyze score: RLE, bit-packing, Roaring, DICT_FSST, ZSTD, and others by storage version), and the
-  segments are written as C++ lays them out. Indexes are rebuilt from the rows at each checkpoint
-  (`index_data.rs`) so that C++ can read them. pintail builds its own keys from the rows instead.
+**Memory has one budget.** A database instance has one `BufferPool`, which `memory_limit` bounds. The
+blocks cached from database files and the memory that operators reserve through `QueryMemory` both come out
+of it, for all connections. When a reservation is refused, an operator that can spill writes part of what
+it holds to a temporary file and carries on: ORDER BY writes sorted runs and merges them
+(`execution::external_sort`), aggregates and hash joins write partitions by hash, and cached file blocks are
+evicted least recently used first.
 
-### Module dependencies
+**A transaction is a fork of the catalog.** Tables are columnar and shared through reference counts, so a
+transaction starts with its own copy of the catalog (`catalog::fork::Fork`) whose tables share their
+buffers with the database's. Everything that binds and runs a statement is handed that catalog, so a
+transaction sees a stable snapshot; rolling back is dropping the fork, and committing applies what changed.
+Write conflicts are found at the time they happen, by the row ids each transaction touched
+(`RowVersions`).
 
-The modules inside `pintail-core` form one dependency cycle (this was measured). The binder evaluates
-constants with the executor (`planner/collation.rs` uses `execution::expression_executor`). The
-executor runs plans from the planner. `catalog` and `storage` call each other. `function` and
-`planner` use each other. Because of this the crate isn't split further yet; see `../CLAUDE.md` §1 and
-`RUST_PORT_PLAN.md` §3 for the planned crates. The client used to be the module `client`; it is now the
-crate `pintail-main`, and nothing in `pintail-core` uses it.
+**The database is one file.** A file is three 4 KiB headers followed by fixed-size blocks, each with a
+checksum (`storage::block_manager`). Tables are stored as row groups of compressed column segments
+(constant, RLE, bit-packing, dictionary, FSST, ALP and the other codecs in `storage::compression`). A commit
+appends the difference to a write-ahead log (`storage::log_writer`); a checkpoint writes the whole database
+into blocks the previous checkpoint doesn't use and then switches the header, so a crash at any point leaves
+a readable file. Files can be encrypted with AES-256 (`storage::encryption`). Scans read only the columns
+and row groups a query needs, skip row groups whose zone maps rule them out, and cache blocks in the buffer
+pool.
 
-## Status and gaps
+**Functions are typed kernels.** Scalar functions take whole `DataChunk`s and write a result `Vector`,
+using the typed executors of `pintail-common` rather than per-row values. Aggregates keep a state per group;
+holistic aggregates (median, quantiles, mode) keep their inputs. Built-in functions are registered once per
+process; functions a client or an extension adds at run time go into the per-database `UserFunctions`
+registry (`function::udf`), which the binder consults after the built-ins.
 
-The test numbers come from [`docs/REMAINING_WORK.md`](../../docs/REMAINING_WORK.md) (baseline
-`d4eea3f208d`): 4832 of 6367 sqllogictest files pass overall (79.9% of the 6044 that run). These open
-items there are about this crate:
+## Where to add things
 
-- **Storage** (`sql/storage`: 142 failing, 76.3%): the ALP and ALPRD analyze; `ATTACH`/`DETACH` and
-  multiple databases (`sql/attach`: 47 failing); `VACUUM`; crash-recovery fuzzing.
-- **File formats** (Phase 11): COPY (`sql/copy`: 162 failing), JSON (`sql/json`: 41 failing), Parquet
-  types, filter pushdown and delta encoding, Parquet VARIANT and shredding, GeoParquet, some
-  MultiFileReader options, streamed reads of compressed CSV and `read_csv`'s `schema` option.
-- **Optimizer** (Phase 7): filter pushdown and pullup (`optimizer/pushdown`: 19 failing), statistics
-  propagation, optimizer-dependent SQL tests (`sql/optimizer`: 62 failing).
-- **SQL surface** (Phase 6): MATCH_RECOGNIZE, triggers, recursive and materialized CTEs, subquery
-  flattening edge cases, ASOF / positional / lateral joins.
-- **Functions and types**: `sql/function` 51 failing, `sql/aggregate` 34, `sql/window` 14, GEOMETRY,
-  `sql/types` 39.
-- **Performance** (Phase 13): hash join probe (salted pointers, prefetching), group keys without a byte
-  key per row, aggregate states not behind an enum per row, morsels smaller than a row group.
-- **Design differences noted in module docs**: the window operator walks each frame row by row (only
-  frames from a fixed start are incremental); holistic aggregates gather values instead of keeping
-  C++'s states; the buffer manager does not spill (operators spill through `QueryMemory` instead);
-  the `file` log storage is not ported; ICU collations are not there.
+| To add | Start in |
+|---|---|
+| a scalar function | the matching file in `function/` (`strings.rs`, `math.rs`, `lists.rs`, ...) and its entry in the built-in registry in `function/mod.rs` |
+| an aggregate | `function/aggregates.rs`, or `function/holistic.rs` if it needs all its inputs |
+| a cast | `function/cast.rs`, its cost in `function/cast_rules.rs` |
+| a statement | its binder in `planner/binder/`, a logical operator in `planner/logical.rs`, and the physical operator in `execution/` |
+| an optimizer pass | a new file in `optimizer/`, run from `optimizer/mod.rs` under a name `disabled_optimizers` accepts |
+| a file reader or writer | `execution/` (see `csv.rs`, `json_scan.rs`, `parquet.rs`); readers usually go through `execution/multi_file.rs` |
+| a storage codec | `storage/compression.rs` to read it, `storage/writer.rs` (with `encode.rs` and the `dict_fsst_*` files) to write it |
 
-In the code, `grep -rn "unported(" src` finds 53 call sites, most in the binder
-(`planner/binder/expression.rs` 16, `copy.rs` 5, `binder/mod.rs` 5, `show.rs` 4). Examples: statement
-kinds other than those listed above, some COPY options and formats, some casts, struct field
-references, some correlated subqueries and LATERAL joins in certain places, `SHOW VARIABLES`, modifiers
-on macros, writing some types to Parquet, and ART leaves from before v1.2.0. `checkpoint.rs` stops a
-load with an error when a file holds something it cannot read, instead of skipping it.
+Two rules hold everywhere: code in a lower module never imports a higher one (`storage` doesn't use
+`optimizer`, nothing here uses `pintail-main`), and per-row work goes through typed vectors, not
+`Value`, which is for constants, binding and error messages.
 
-## Testing
+## Modules
 
-- Unit tests: 136 `#[test]` functions in 41 files with `#[cfg(test)]` modules, plus proptest
-  properties in `catalog/row_ids.rs`, `execution/art/`, `execution/group_table/tests.rs`,
-  `storage/fsst.rs` and `function/generic.rs`. Some storage tests read the fixtures in
-  `crates/pintail/tests/fixtures` (database files written by the C++ baseline).
+| Module | What it holds |
+|---|---|
+| `catalog/` | schemas, tables, views, sequences, types, macros and triggers; the transaction fork |
+| `function/` | built-in scalar, aggregate, window and table functions; casts and overload resolution; user-defined functions |
+| `planner/` | the binder, bound expressions, logical operators, subquery flattening, column binding resolution |
+| `optimizer/` | the rewrite passes and the cardinality and statistics estimates they use |
+| `execution/` | physical operators, pipelines and worker threads, joins, sorts, windows, readers and writers for CSV, JSON and Parquet, query memory and spilling |
+| `storage/` | the database file: blocks, buffer pool, compression, checkpoints, write-ahead log, encryption |
+| `logging.rs` | the per-database log and its loggers |
 
-  ```
-  cargo test -p pintail-core
-  ```
+## Files
 
-- Integration tests for engine behaviour live in [`crates/pintail/tests`](../pintail/tests) (for example
-  `read_database_file.rs`, `write_database_file.rs`, `damaged_database_file.rs`, `encryption.rs`,
-  `join_filter.rs`, `index_scans.rs`, `aggregate_spill.rs`): `cargo test -p pintail`.
-- The main check is the C++ baseline's sqllogictest corpus, run by `tools/sqllogictest`, with
-  `tools/sqllogictest/known_passing.txt` as a CI gate:
+Every source file, by module.
 
-  ```
-  cargo build --release -p sqllogictest
-  ./target/release/sqllogictest test/sql/select -v
-  ```
+### Root
 
-- Benchmarks are in `tools/benchmark` and `crates/pintail/benches`. This crate has no benches or examples
-  of its own.
+| File | What it does |
+| --- | --- |
+| `lib.rs` | Declares the top-level modules `catalog`, `execution`, `function`, `logging`, `optimizer`, `planner` and `storage`. |
+| `logging.rs` | Per-database log manager: `LogLevel`, `LogMode`, `LogConfig`, loggers per context (database, connection, thread) and the in-memory log storage that scans read. |
 
-## Notes for contributors
+### catalog/
 
-- **Layering** (`../CLAUDE.md` §1). Don't move files between the top-level modules (`catalog/`,
-  `execution/`, `function/`, `optimizer/`, `planner/`, `storage/`) and don't start the crate split on
-  your own. Put new code in the module that will become its crate, and don't add dependencies that
-  point upward in `common → parser → catalog → function → planner → optimizer → storage → execution →
-  main`. Where lower code needs higher code, pass a trait or a callback. Engine code must not use the
-  client (`pintail-main`).
-- **Typed kernels** (§2). Physical operators and scalar or aggregate kernels work on typed vector data
-  (`flat::<T>()`, `data_mut::<T>()`, the unary/binary executors, `UnifiedVectorFormat`), not
-  `Vector::get_value` / `set_value` per row. `Value` per row is fine for the catalog, binder, EXPLAIN and
-  errors. Don't add per-row `Value` code to operators that still have it (for example `PhysicalUnnest`).
-- **`unsafe`** (§3). New `unsafe` in this crate is allowed only under `src/storage/` (I/O and
-  compression kernels), with a `// SAFETY:` comment above each block. Existing `unsafe` elsewhere
-  (`optimizer/extract_pushdown.rs`, `execution/temporary.rs`, `execution/group_table.rs`) is not to be
-  extended.
-- **Port headers.** Start each file with `// Ported from pintaildb/<path> @ rust-port-baseline`, or
-  "Ported in spirit from" where the design differs. Doc comments name the C++ class or function in
-  backticks (`` `PhysicalHashJoin` ``).
-- **Errors.** Error messages are copied word for word from C++. For SQL the C++ baseline supports that is not
-  ported, return `crate::unported("...")` rather than a message of your own.
-- **Generated files.** `catalog/defaults_table.rs` (`tools/generate_defaults.py`) and
-  `storage/serialization/generated.rs` (`tools/generate_serialization.py`) are generated; edit the
-  generator instead.
-- **Gate.** `cargo clippy --workspace --all-targets -- -D warnings` must stay clean.
+| File | What it does |
+| --- | --- |
+| `catalog/mod.rs` | The in-memory catalog: `Catalog`, `SchemaCatalogEntry`, `TableCatalogEntry`, `ViewCatalogEntry`, `MacroCatalogEntry`, `SequenceCatalogEntry`, `IndexCatalogEntry`, `SearchPath`, column definitions, constraints and table statistics. |
+| `catalog/default_types.rs` | `BUILTIN_TYPES` and their modifier `Constructor` signatures, as `pintaildb_types()` lists them. |
+| `catalog/defaults.rs` | System views and macros of `information_schema`, `pg_catalog` and `main` (`default_view`, `default_macro`, `system_schemas`), found when no other entry has the name. |
+| `catalog/defaults_table.rs` | Generated tables of the default views, macros and table macros (schema, name, SQL text). |
+| `catalog/fork.rs` | Transactions: `Fork` (a transaction's own copy of the catalog sharing table buffers), `CatalogVersions`, `RowVersions` and commit handling. |
+| `catalog/row_ids.rs` | `RowIds` and `IdSet`: a table's row ids as runs, kept stable across deletes and never reused. |
+| `catalog/trigger.rs` | `TriggerCatalogEntry` with `TriggerTiming`, `TriggerEvent` and `TriggerForEach`, stored in the schema of its table. |
+
+### execution/
+
+| File | What it does |
+| --- | --- |
+| `execution/mod.rs` | Turns logical plans into physical operators and pipelines and runs them: `create_plan`, `check_plan`, `run_plan`, `run_plan_on_threads`, `execute_plan`. |
+| `execution/physical.rs` | `PhysicalOperator` with source, operator and sink roles, `OperatorResult`, and most physical operators (`PhysicalTableScan`, `PhysicalCsvScan`, projections, filters, aggregates, sorts, limits, unnest, inserts, ...). |
+| `execution/expression_executor.rs` | Evaluates bound expressions over a chunk a vector at a time: `execute`, `select` for filters, `evaluate_scalar`, `try_evaluate_scalar`. |
+| `execution/alter.rs` | `execute_alter` and `execute_create_index`: apply an ALTER by building the replacement entry, keeping the old one for rollback. |
+| `execution/art/mod.rs` | The Adaptive Radix Tree behind keys and indexes, with nodes in fixed-size buffers stored in the file as they are. |
+| `execution/art/allocator.rs` | `FixedSizeAllocator` and `StoredBuffer`: block-sized buffers of a bitmask plus equal-size segments. |
+| `execution/art/key.rs` | `ArtKey` and `Radix`: values encoded as byte strings that compare as the values do; `chunk_keys`. |
+| `execution/art/pointer.rs` | `IndexPointer`, `NodePtr` and `NodeType`: the 8-byte node pointer layout. |
+| `execution/art/tree.rs` | `Art`: insert, delete and lookup, `Slot` addressing inside node buffers, nested trees for duplicate keys, `UniqueKeys` and `Conflict`. |
+| `execution/asof_loop_join.rs` | `AsOfPlan`, `choose`, `rewrite`: plans an ASOF join with a small left side or an extra predicate as a nested loop join plus an aggregate picking the best match. |
+| `execution/catalog_scan.rs` | Applies identity-column filters to the rows of `pintaildb_tables()`, `pintaildb_views()` and `pintaildb_columns()`; `CatalogScanStats`. |
+| `execution/constraints.rs` | Constraint checks on writes: `verify_not_null`, `verify_checks`, `verify_append`, `verify_delete`, `verify_key_update`, `check_deferred_keys`, using ARTs for keys. |
+| `execution/copy_batch.rs` | `plan_batches`, `BatchLimits`, `PlannedBatch`, `RowSizer`, `FlushReason`: splits COPY TO output into batches and files by row and byte limits. |
+| `execution/csv.rs` | CSV reading and writing: `CsvReadOptions`, `CsvFile`, `read_csv_file`, streamed and parallel scans, hive partition values, external encodings. |
+| `execution/csv_sniffer.rs` | `sniff`: detects a CSV file's dialect, column types and header (`Sniffed`). |
+| `execution/csv_state_machine.rs` | The CSV `Machine` with its `State`s, `Transitions`, `Dialect` and `Sink`, and `detect_new_line`. |
+| `execution/cte_fanout.rs` | `Schedule`: how a materialized CTE hands rows to scans, streaming to direct consumers and storing for the rest. |
+| `execution/exchange/mod.rs` | Exchanges between plan fragments (`docs/DISTRIBUTED.md` §5): `ExchangeTransport` with sequence-numbered, acknowledged frames and a byte cap, `ExchangeSpec`, `Partitioning`, `run_fragments` (fragments on threads of their own). |
+| `execution/exchange/memory.rs` | `InMemoryTransport`: exchanges inside one process. |
+| `execution/exchange/operators.rs` | `PhysicalExchangeSink` (hash, broadcast, gather; pauses parallel workers at morsel ends when full) and `PhysicalExchangeSource`. |
+| `execution/exchange/forced.rs` | Forced exchanges, a test mode (`PINTAIL_FORCE_EXCHANGE=N`): hash aggregates and hash joins as N copies over hash exchanges, gathered by `PhysicalFragmentGather`. |
+| `execution/exchange/tests.rs` | Unit tests of the exchange protocol and operators. |
+| `execution/external_sort.rs` | `SortSpill`: ORDER BY beyond `memory_limit`, sorting runs to temporary files and merging them stably. |
+| `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
+| `execution/group_table.rs` | `GroupTable`: the hash table of an aggregate's groups over row-format rows, with salted entries and states kept by group id. |
+| `execution/group_table/tests.rs` | Unit tests of `GroupTable`. |
+| `execution/gzip_writer.rs` | `GzipWriter` and `compress`: gzip output for COPY to `.gz` files and GZIP Parquet pages. |
+| `execution/interrupt.rs` | Re-exports the per-thread interrupt flag and deadline of `pintail_common::interrupt`. |
+| `execution/join.rs` | `PhysicalJoin` (hash join with partitioned build side, all join types) and `PhysicalCrossProduct`; `JoinBuild`. |
+| `execution/join_filter.rs` | `JoinFilter` and `TopNFilter`: key ranges and Bloom filters pushed from a hash join's build side, or a Top-N bound, into the probe-side scan. |
+| `execution/json_inference.rs` | `infer` with `InferOptions`: the schema `read_json` derives from a sample of records. |
+| `execution/json_scan.rs` | `read_json` and related scans: `JsonFormat`, `JsonScanData`, `read_records`, `read_sample_records`, error handling. |
+| `execution/match_recognize.rs` | The MATCH_RECOGNIZE operator: `PatternNode`, `Slot`, `Navigation`, `MatchExpression`; sorts by partition, walks the pattern and emits ONE ROW or ALL ROWS PER MATCH. |
+| `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
+| `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
+| `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`. |
+| `execution/parquet.rs` | Parquet reading and writing through the `parquet` crate: `ParquetScanData`, schemas, page pruning, UTF-8 validation, INT96 handling, conversions between Arrow and vectors. |
+| `execution/parquet_int96.rs` | `Int96Columns`: rereads INT96 timestamp columns from their raw day and nanoseconds, detecting out-of-range values. |
+| `execution/parquet_page_index.rs` | `page_ranges`, `RowRange`: uses a file's ColumnIndex and OffsetIndex to skip pages a filter rules out. |
+| `execution/parquet_pages.rs` | Inspects the pages of a Parquet file the reader failed on, to give a precise error. |
+| `execution/parquet_prefetch.rs` | `ReadAhead`, `PrefetchOptions`, `CostModel`, `ThroughputEstimator`: merges a row group's byte ranges into fetches and serves the page reader from them. |
+| `execution/parquet_schema.rs` | The `schema` option of `read_parquet`: `SchemaParser`, `SchemaColumn`, `SchemaKey`, mapping columns by field id or name with defaults. |
+| `execution/parquet_typed.rs` | `typed_vector`, `dictionary_vector`: copies whole Arrow arrays of simple types (numbers, BOOLEAN, DATE, TIMESTAMP, DECIMAL, VARCHAR) into vectors. |
+| `execution/parquet_variant.rs` | Decodes and encodes the Parquet VARIANT encoding (metadata dictionary, binary values, shredded `typed_value`). |
+| `execution/parquet_writer/mod.rs` | `ParquetFileWriter`, `WriterOptions`, `Codec`, `FinishedFile`: the Parquet writer with its encodings, dictionaries, pages, statistics, bloom filters and footer. |
+| `execution/parquet_writer/encoding.rs` | Thrift compact protocol, `RleBpEncoder`, `DbpEncoder`, `DlbaEncoder` and other value/level encodings, split-block bloom filters. |
+| `execution/parquet_writer/geoparquet.rs` | `GeoParquetVersion`: GeoParquet `geo` metadata, GEOMETRY logical type CRS and geospatial statistics. |
+| `execution/parquet_writer/snappy.rs` | `compress`: Snappy compression of Parquet pages. |
+| `execution/parquet_writer/written_stats.rs` | `WrittenFileStats`: per-column statistics of a written file for `RETURN_STATS`. |
+| `execution/pivot.rs` | `PhysicalPivot`: spreads per-group lists of aggregate values into one column per pivot key and aggregate. |
+| `execution/profiler.rs` | The query profiler: `OperatorProfiler`, `OperatorMetrics`, counters and timings per operator and per query. |
+| `execution/random_engine.rs` | `RandomEngine`: the `pcg32` generator behind seeded sampling. |
+| `execution/result_collection.rs` | `ResultCollection`, `ResultChunks`, `Gatherer`: a materialized result kept in memory or spilled to a temporary file. |
+| `execution/result_stream.rs` | `result_stream`, `ResultSender`, `StreamItem`: streams result chunks to the reader through a bounded channel. |
+| `execution/scan_read_ahead.rs` | `ReadAhead` of scans: `TaskExecutor`, `MemoryGovernor`, `IoTask`, `Job`; reads row groups ahead on async threads within memory and file-descriptor budgets. |
+| `execution/special_joins.rs` | `PhysicalAsOfJoin`, `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
+| `execution/streaming_window.rs` | `PhysicalStreamingWindow` and `is_streaming`: windows over all rows in arrival order, computed as rows pass. |
+| `execution/temporary.rs` | `QueryMemory`, `OperatorMemory`, `SpillFile`: per-query memory reservations from the instance's `BufferPool` and spilling to temporary files. |
+| `execution/tpc_generate.rs` | `scan`: `dbgen(...)` and `dsdgen(...)` in FROM, creating and filling the benchmark tables. |
+| `execution/upsert.rs` | `upsert`: INSERT ... ON CONFLICT, deduplicating input keys and updating or inserting rows. |
+| `execution/user_copy.rs` | `PhysicalUserCopyTo`: COPY TO through a copy function a client registered. |
+| `execution/window.rs` | `PhysicalWindow`: gathers input, sorts per window and evaluates frames, incrementally for frames with a fixed start. |
+| `execution/workers.rs` | The shared worker threads for parallel query work: `install`, `run_all`, `scoped`. |
+| `execution/zone_map.rs` | Zone maps: `groups_to_scan`, `never_true`, `group_never_true`: skip row groups whose min/max rule out a filter. |
+
+### function/
+
+| File | What it does |
+| --- | --- |
+| `function/mod.rs` | `ScalarFunction` and `ScalarFunctionSet`, registration of the built-in functions, statistics propagation helpers. |
+| `function/aggregates.rs` | `AggregateFunction`, `AggregateFunctionSet`, `AggregateState`, `AggregateKind`: `count`, `sum`, `avg`, `min`, `max`, `first`, `last`, `any_value` and the state layout and combine logic. |
+| `function/binder.rs` | Overload resolution: `bind_scalar_function`, `bind_aggregate_function`, `select_function`, `expression_return_type`. |
+| `function/binning.rs` | `equi_width_bins`: bin boundaries of equal width, optionally rounded. |
+| `function/bit_casts.rs` | Casts of BIT and BIGNUM. |
+| `function/bit_functions.rs` | Functions and operators on BIT values and BIGNUM arithmetic. |
+| `function/cast.rs` | Vector casts between numeric types, BOOLEAN and VARCHAR: `CastMode`, `try_cast_string_to_integer`, `try_cast_string_to_double`, ... |
+| `function/cast_rules.rs` | `implicit_cast`: the cost of implicit casts between types, and registered casts. |
+| `function/combine_types.rs` | `try_max_logical_type`, `force_max_logical_type`, `normalize_type`: the common type of two types for comparisons, CASE, set operations and VALUES. |
+| `function/dates.rs` | Date and time functions: `bind_date_function`, `date_functions`, `date_part` and friends. |
+| `function/extras.rs` | Scalar functions bound by name whose argument types decide their result: `is_extra_function`, `bind_function`. |
+| `function/generic.rs` | Generic helpers such as `unnest` and type-inspection functions: `bind_generic_function`, `bind_unnest`. |
+| `function/geojson_copy.rs` | `FeatureLayout`, `feature`: rows as GeoJSON Features for `COPY ... (FORMAT GEOJSON)`. |
+| `function/geometry.rs` | Casts to and from GEOMETRY and the core `ST_` functions: `geometry_cast`, `geometry_functions`. |
+| `function/holistic.rs` | `Holistic`: aggregates that keep their rows (`string_agg`, `mode`, `median`, quantiles, `mad`, variance and moments, `entropy`, bit and bool aggregates, ...) and compute the result at the end. |
+| `function/holistic_states.rs` | Builds, validates, combines and finalizes the serialized states of holistic aggregates: `from_rows`, `combine`, `finalize`. |
+| `function/hyperloglog.rs` | `HyperLogLog`: the sketch of `approx_count_distinct`. |
+| `function/icu/mod.rs` | The ICU extension's TIMESTAMPTZ functions and casts in the session's time zone. |
+| `function/icu/calendared.rs` | TIMESTAMPTZ functions under a non-Gregorian `SET Calendar`: `extract`, `truncate_fields`, interval arithmetic. |
+| `function/icu/casts.rs` | `icu_cast`, `local_cast`: casts between TIMESTAMPTZ and zone-less types through the session's local time. |
+| `function/icu/functions.rs` | Typed kernels for TIMESTAMPTZ: `date_part`, `date_trunc`, `add`, `subtract`, with `Clock`. |
+| `function/icu/calendar/mod.rs` | `Calendar` and `Field`: a calendar system plus time zone converting instants to fields; `create`, `available_types`. |
+| `function/icu/calendar/field.rs` | `FieldCalendar` and the `System` trait: lazily computed fields and field resolution shared by all calendar systems. |
+| `function/icu/calendar/{astronomy,grego}.rs` | Shared helpers: sun and moon positions (`Astronomer`) and proleptic Gregorian arithmetic (`Grego`). |
+| `function/icu/calendar/{gregorian,japanese,chinese,coptic,hebrew,islamic,persian}.rs` | The calendar systems: Gregorian (with Buddhist, ROC, ISO 8601), Japanese, Chinese and Dangi, Coptic and Ethiopic, Hebrew, the Islamic variants, Persian and Indian. |
+| `function/icu/calendar/baseline.rs` | Generated reference values for the calendar tests. |
+| `function/icu/calendar/tests.rs` | Tests of the calendar systems against the reference values. |
+| `function/icu/collation/mod.rs` | The ICU collations: a Unicode Collation Algorithm with CLDR tailorings for 140 locales, carried as data. |
+| `function/icu/collation/collator.rs` | `Collator`, `Settings`, `Strength`, `CaseFirst`: builds the sort key of a string under a collation. |
+| `function/icu/collation/data.rs` | Loads the zstd-compressed units of `collation_data.bin` into collation tables on first use. |
+| `function/icu/collation/functions.rs` | `collation_functions`: `collate_<name>`, `icu_collate_<name>` and `icu_sort_key`. |
+| `function/icu/collation/index.rs` | Where each unit of `collation_data.bin` lies, and the collations by name. |
+| `function/icu/collation/normalizer.rs` | `Normalizer`: UTF-8 decoding and canonical decomposition for collation. |
+| `function/json.rs` | The JSON type and functions: `Json` parsing, `Path`, `value_to_json`, `transform`, `json_type`. |
+| `function/json_serialize.rs` | `json_serialize_sql`, `json_deserialize_sql`, `json_execute_serialized_sql`: statements as JSON and back. |
+| `function/lists.rs` | List functions: `is_list_function`, `bind_list_function`. |
+| `function/math.rs` | Math functions: `math_functions`, `bind_decimal_round`. |
+| `function/nested.rs` | Functions that build and take apart nested values: `bind_nested_function`, `bind_struct_pack`. |
+| `function/nested_casts.rs` | Casts of LIST, STRUCT, MAP, ARRAY and UNION values: `nested_cast`, `cast_value`. |
+| `function/operators.rs` | Arithmetic operators `+ - * / // %` over numeric and DECIMAL types with overflow checks: `arithmetic_operators`. |
+| `function/printf.rs` | `format` and `printf` (`format_callback`). |
+| `function/regexp.rs` | Regular expression functions over the `regex` crate, byte-matching: `regexp_functions`. |
+| `function/remap_struct.rs` | `remap_struct`: moves, renames and fills fields of a nested value to make a value of another type. |
+| `function/std_heap.rs` | `push_heap`, `pop_heap`, `sort_heap`: the heap the top-N aggregates (`min(x, n)`, `arg_max(x, by, n)`) keep rows in. |
+| `function/string_nested.rs` | Splits the VARCHAR text of a LIST, MAP or STRUCT into its parts. |
+| `function/strings.rs` | String functions: `string_functions`; lengths count characters, `_grapheme` variants count graphemes. |
+| `function/strptime.rs` | `StrpFormat`: parsing dates and times by a strftime format. |
+| `function/tdigest.rs` | `TDigest` and `Centroid`: the merging t-digest behind `approx_quantile`. |
+| `function/test_all_types.rs` | `test_all_types()`: the columns and values of the type-system test table (`TestColumn`). |
+| `function/test_vector_types.rs` | `test_vector_types(...)`: test values as flat, constant, dictionary and sequence vectors (`test_vector_chunks`). |
+| `function/time_casts.rs` | Casts between temporal types and from VARCHAR to temporal types, INTERVAL, UUID and BLOB: `temporal_cast`, `parse_date`. |
+| `function/udf.rs` | Client-registered functions: `ScalarUdf`, `AggregateUdf`, `UserAggregate`, the `UserFunctions` registry and the copy-function trait `UserCopyTo`. |
+| `function/variant.rs` | Casts from VARIANT and functions on it: `bind_variant_function`. |
+
+### optimizer/
+
+| File | What it does |
+| --- | --- |
+| `optimizer/mod.rs` | `optimize` and `OptimizerOptions`: runs the passes in order, each switchable with `disabled_optimizers`. |
+| `optimizer/aggregate_reuse.rs` | `reuse`: an aggregate joined to a SEMI join over the same grouped aggregate takes that aggregate's states instead of rescanning. |
+| `optimizer/aggregate_rewriter.rs` | `rewrite`: `avg` as `sum / count`, `sum(x + C)` as `sum(x) + C * count(x)`, ordered `list` as `list_sort(list(x))`. |
+| `optimizer/build_side.rs` | `choose_build_sides`: swaps SEMI and ANTI joins so the smaller side is built. |
+| `optimizer/common_aggregate.rs` | `optimize`: computes duplicate aggregates of one aggregate operator once. |
+| `optimizer/common_subplan.rs` | `optimize`: runs repeated subplans once as a materialized CTE. |
+| `optimizer/compressed_materialization.rs` | `compress`: narrows values before sorts and aggregates when statistics allow, restoring them above. |
+| `optimizer/cse.rs` | `optimize`: common subexpressions of a projection or aggregate computed once in a projection below. |
+| `optimizer/cte_filter_pusher.rs` | `push`: the OR of the filters on every scan of a CTE goes onto its definition. |
+| `optimizer/cte_inlining.rs` | `inline`: inlines materialized CTEs read once or cheap to recompute. |
+| `optimizer/deliminator.rs` | `deliminate`: removes the redundant join with `DelimGet` from flattened subqueries. |
+| `optimizer/disjunctive_join.rs` | `rewrite`: a join on an OR of equalities as one hash join per equality over CTEs. |
+| `optimizer/distinct_statistics.rs` | `DistinctState`, `table_column_distinct`: HyperLogLog distinct-count estimates of table columns for join ordering. |
+| `optimizer/duplicate_groups.rs` | `remove`: drops duplicate or derivable GROUP BY expressions. |
+| `optimizer/eager_aggregate.rs` | `try_execute`: answers ungrouped `count_star`/`min`/`max` from exact row-group statistics. |
+| `optimizer/empty_result_pullup.rs` | `pull_up`: operators over empty inputs become empty results. |
+| `optimizer/extract_pushdown.rs` | `push_down`: scans output only the STRUCT or VARIANT fields a query reads. |
+| `optimizer/filter_combiner.rs` | `FilterCombiner`: equivalence sets and constant bounds that simplify and derive filters. |
+| `optimizer/filter_pullup.rs` | `pull_up`: lifts filters above inner joins and cross products so pushdown can copy them to both sides. |
+| `optimizer/filter_pushdown.rs` | `push_down`: moves filters as far down as possible and turns filtered cross products into joins. |
+| `optimizer/grouping_sets.rs` | `optimize`: ROLLUP, CUBE and GROUPING SETS as a UNION ALL of per-set aggregates, cascading states where possible. |
+| `optimizer/in_clause_rewriter.rs` | `rewrite`: large `IN (constants)` lists as a MARK join with the constants. |
+| `optimizer/index_scan.rs` | `plan_index_scans`: uses an ART to fetch the rows matching a scan's filter when that is worth it. |
+| `optimizer/join_elimination.rs` | `eliminate`: removes outer joins whose inner side is unread and cannot duplicate rows. |
+| `optimizer/join_order.rs` | `reorder_joins`, `estimate_plan`: join ordering with DPhyp and a greedy fallback over cardinality estimates. |
+| `optimizer/late_materialization.rs` | `optimize`: Top-N, LIMIT and SAMPLE read few columns plus `rowid`, then fetch the rest by a `rowid` SEMI join. |
+| `optimizer/materialized_aggregate_reuse.rs` | Reads a grouped aggregate from a materialized CTE that already joins the same tables on the key. |
+| `optimizer/monotone_preimage.rs` | `monotone_preimage`: `f(col) OP c` for monotone `f` as a range on `col`. |
+| `optimizer/multi_stage_aggregate.rs` | `rewrite_distinct_aggregates`, `lower_mandatory_rewrites`: splits aggregates that need several stages (DISTINCT, frequency aggregates) into joined branches. |
+| `optimizer/or_range_merge.rs` | `or_range_merge`: merges overlapping or adjacent ranges joined by OR. |
+| `optimizer/outer_join_simplification.rs` | `simplify`: outer joins whose NULL rows are filtered become inner joins; `IS NULL` anti patterns become ANTI joins. |
+| `optimizer/partial_aggregate_pushdown.rs` | `push_down`: pre-aggregates one or both sides of a join below it. |
+| `optimizer/partitioned_execution.rs` | `optimize`: runs large aggregates, sorts and windows once per range of a column as a UNION ALL. |
+| `optimizer/projection_placement.rs` | `place`, `expression_cost`: moves computed expressions above or below inner joins by cost. |
+| `optimizer/projection_pullup.rs` | `pull_up`: lifts projections out of join runs so join ordering sees the joins together. |
+| `optimizer/range_joins.rs` | `plan_range_joins`: moves non-equality comparisons into join conditions and picks hash, IE, piecewise merge or nested loop joins. |
+| `optimizer/redundant_order_keys.rs` | `remove`: drops sort and partition keys determined by earlier keys or unique keys. |
+| `optimizer/relation_statistics.rs` | `RelationStats`, `ColumnStats`, `DistinctCount`: row counts and column domains used for cardinality estimates. |
+| `optimizer/remove_redundant_order.rs` | `remove`: drops ORDER BY whose order nothing above uses. |
+| `optimizer/reorder_filter.rs` | `reorder_filters`: runs the cheapest filter expressions first. |
+| `optimizer/rewriter.rs` | `rewrite_plan`: rules that simplify expressions without changing the plan's shape, plus `can_throw`. |
+| `optimizer/row_number_rewriter.rs` | `rewrite`: `row_number() OVER ()` over an unfiltered table scan as the scan's `row_number` column. |
+| `optimizer/sampling_pushdown.rs` | `push_down`: SYSTEM samples taken by the table scan. |
+| `optimizer/scalar_aggregate_merger.rs` | `merge`: sibling ungrouped aggregates over the same table become one aggregate with FILTERs over one scan. |
+| `optimizer/scalar_fn_pushdown.rs` | `push_down_scalar_functions`: `strlen`/`octet_length` of a Parquet column computed by the scan. |
+| `optimizer/scan_filters.rs` | `push_into_scans`: single-column filters become scan table filters. |
+| `optimizer/self_join_aggregate.rs` | `optimize`: a self-join on keys with `a.x <> b.x` as `GROUP BY K HAVING min(x) <> max(x)`. |
+| `optimizer/statistics.rs` | `propagate_statistics`, `StatisticsMap`: column statistics through the plan, deciding comparisons and pruning filters ahead of time. |
+| `optimizer/top_n.rs` | `push_limits`, `top_n`: LIMIT below projections and LIMIT over ORDER BY as Top-N. |
+| `optimizer/topn_window_elimination.rs` | `optimize`: `row_number() <= k` per partition as a grouped `arg_min`/`arg_max` of `k` values plus UNNEST. |
+| `optimizer/type_pushdown.rs` | `push_down_types`: casts of CSV columns done by the CSV scan. |
+| `optimizer/unnest_rewriter.rs` | `rewrite`: a LATERAL subquery that only unnests outer columns as an UNNEST over the outer table. |
+| `optimizer/unused_columns.rs` | `remove_unused_columns`: stops computing and scanning columns nothing reads. |
+| `optimizer/variant_statistics.rs` | Statistics of VARIANT columns: shredding and typed-part statistics. |
+| `optimizer/window_join_pushdown.rs` | `optimize`: moves a join below a window when it keeps partitions intact. |
+| `optimizer/window_self_join.rs` | `optimize`: whole-partition window aggregates as a join with a grouped aggregate. |
+
+### planner/
+
+| File | What it does |
+| --- | --- |
+| `planner/mod.rs` | Declares the binder, bound expressions and logical plan modules. |
+| `planner/expression.rs` | Bound expressions: `BoundExprKind`, `ColumnBinding`, `BoundOperator`, `BoundSubquery`, with resolved types, functions and casts. |
+| `planner/logical.rs` | Logical operators: `LogicalOperatorKind`, `JoinAlgorithm`, `CteKey`, output types and column bindings of each operator. |
+| `planner/collation.rs` | Collations (`nocase`, `noaccent`, `nfc`, ICU): `push_collation`, `apply_collations`, `CollationType`. |
+| `planner/column_binding_resolver.rs` | `resolve_column_bindings`: column bindings into positions in each operator's input chunk. |
+| `planner/delim_join_cte.rs` | `rewrite_delim_joins`: a flattened subquery's duplicate-eliminated join as materialized CTEs. |
+| `planner/sql_export.rs` | `export_plan`, `export_query`: `EXPLAIN (SQL)`, SQL that computes what an optimized plan computes. |
+| `planner/statement_names.rs` | `for_each_table_name`, `referenced_names`, `body_dependencies`: the table names a parsed statement refers to. |
+| `planner/subquery.rs` | `flatten_subqueries`: correlated subqueries as duplicate-eliminated joins with `DelimGet`. |
+| `planner/trigger_scope.rs` | `TriggerScope`, `TransitionTable`, `RowScope`: the transition tables and row a trigger body sees while it runs. |
+| `planner/binder/mod.rs` | The binder: `BindContext`, `Binding`, `BoundStatement`, `SessionValues`; resolves names against the catalog and plans statements. |
+| `planner/binder/statements.rs` | Binds SELECT (FROM, WHERE, select list, ORDER BY, LIMIT, DISTINCT), INSERT, CREATE TABLE and other statements. |
+| `planner/binder/expression.rs` | Binds parsed expressions into bound expressions. |
+| `planner/binder/alter.rs` | `BoundAlter`, `BoundTableAlter`: ALTER as a replacement entry with per-column row expressions. |
+| `planner/binder/alter_fields.rs` | ALTER of STRUCT fields (also inside LIST and MAP), rewriting rows with `remap_struct`. |
+| `planner/binder/autocomplete.rs` | Table functions `check_peg_parser`, `sql_tokenize` and `sql_auto_complete`. |
+| `planner/binder/copy.rs` | `read_csv` and COPY (FROM as INSERT from a scan, TO a file); `reader_hive_columns`. |
+| `planner/binder/create_index.rs` | Binds CREATE INDEX. |
+| `planner/binder/external_resources.rs` | `ExternalResourceTables`, `ExternalResourceRows`: binds the external resource table functions. |
+| `planner/binder/extract_names.rs` | `ExtractNames`: binds a statement only to collect the table names it reads, tolerating missing tables. |
+| `planner/binder/generated.rs` | Generated columns: a reference binds the column's expression. |
+| `planner/binder/index_key.rs` | `index_key(path, keys...)`: the ART key an index makes of key values. |
+| `planner/binder/join.rs` | Binds JOIN, including USING and NATURAL via `UsingColumnSet`. |
+| `planner/binder/json.rs` | Binds `read_json`, `read_ndjson`, `read_json_objects` and their `_auto` forms. |
+| `planner/binder/json_plan.rs` | `json_serialize_plan`: plans a constant SQL text while binding and folds to the JSON document. |
+| `planner/binder/lambda.rs` | `list_transform`, `list_filter`, `list_reduce`: binds lambda bodies and their captures. |
+| `planner/binder/macros.rs` | Macro expansion: substitutes arguments into the macro body and binds the result. |
+| `planner/binder/match_recognize.rs` | Binds MATCH_RECOGNIZE into slots and an input projection for the operator. |
+| `planner/binder/merge.rs` | Binds MERGE INTO and its actions. |
+| `planner/binder/on_conflict.rs` | Binds ON CONFLICT and INSERT OR REPLACE. |
+| `planner/binder/parquet.rs` | Binds `read_parquet` and COPY with FORMAT PARQUET. |
+| `planner/binder/pivot.rs` | PIVOT and UNPIVOT as filtered aggregates or a pivot operator over `list()` aggregates. |
+| `planner/binder/read_pintaildb.rs` | `read_pintaildb`: attaches matching database files read-only and scans their union (`ForeignDatabase`). |
+| `planner/binder/show.rs` | SHOW, DESCRIBE, SUMMARIZE and the `pintaildb_*` catalog listings as rows computed while binding. |
+| `planner/binder/star.rs` | `*`, `COLUMNS(...)` and `*COLUMNS(...)` expansion in select lists. |
+| `planner/binder/table_constraints.rs` | Binds the constraints of CREATE TABLE. |
+| `planner/binder/table_functions.rs` | Table functions that bind as subqueries; `named_argument`. |
+| `planner/binder/tpc.rs` | `tpch_queries`, `tpch_answers`, `tpcds_queries`, `tpcds_answers`; `TpcBenchmark`, `TpcGenerator`. |
+| `planner/binder/user_functions.rs` | Binds calls of client-registered functions. |
+| `planner/binder/window.rs` | Binds window expressions into a window operator after grouping. |
+
+### storage/
+
+| File | What it does |
+| --- | --- |
+| `storage/mod.rs` | The storage engine entry points: `load_database`, `create_database`, `is_database_file`, `has_log`, `takes_checkpoints`. |
+| `storage/appended.rs` | `AppendedTable`, `AppendedPart`: a table made of a source, row groups written ahead of a checkpoint, and in-memory rows. |
+| `storage/bitpacking.rs` | Bit-packing analysis and segmentation in groups of 2048 values (`Mode`, `Kind`, `Group`, `analyzed_size`, `segments`). |
+| `storage/block_manager.rs` | `SingleFileBlockManager`, `MainHeader`, `DatabaseHeader`: the file's headers and checksummed blocks. |
+| `storage/buffer_manager.rs` | `BufferManager`: caches file blocks in memory within the `BufferPool`, evicting unpinned blocks LRU. |
+| `storage/buffer_pool.rs` | `BufferPool`, `BufferPoolReservation`, `EvictableCache`: the instance memory bounded by `memory_limit`, by `MemoryTag`. |
+| `storage/checkpoint.rs` | `read_catalog`, `StoredCatalog`, `StoredTable`, `RowGroupPointer`: reads the catalog and row group locations of the last checkpoint. |
+| `storage/checksum.rs` | `checksum` of blocks and headers. |
+| `storage/column_scan.rs` | `ColumnReader`, `GroupReader`: reads a row group's columns a vector at a time from their segments. |
+| `storage/compression.rs` | Segment decoders for each compression method, and the compression names and availability (`compression_of_name`, `compression_supports`). |
+| `storage/dict_fsst_analyze.rs` | `final_analyze`: the size DICT_FSST estimates for a string column. |
+| `storage/dict_fsst_compress.rs` | `compress`: writes DICT_FSST segments, FSST-encoding the dictionary when it pays. |
+| `storage/encode.rs` | Segment encoders: `encode_rle`, `encode_roaring`, `encode_alp`, `encode_alprd`, `encode_old_dictionary`, `encode_old_fsst`, ... |
+| `storage/encryption.rs` | Encrypted database files: `derive_key`, `Cipher`, `Version`, AES-256 GCM/CTR of blocks with nonce and tag. |
+| `storage/external_file_cache.rs` | `CachedFile`, `CacheConfig`: caches byte ranges of read files (Parquet, remote files) in pool-managed blocks. |
+| `storage/file_limits.rs` | `file_descriptor_limit`, `file_descriptor_share`: how many files the process may hold open. |
+| `storage/file_lock.rs` | `FileLock`, `lock`: read or write locks on an open database file. |
+| `storage/float_codecs.rs` | `scan_chimp`, `scan_patas`: decoders of Chimp and Patas FLOAT/DOUBLE segments in older files. |
+| `storage/fsst.rs` | `SymbolTable`: FSST symbol table training and string compression. |
+| `storage/index_data.rs` | `TableIndex`: builds the ARTs of a table's indexes from its rows when writing a checkpoint. |
+| `storage/layered.rs` | `LayeredTable`, `Layer`: a file table whose columns are read from the source or held in memory after UPDATE, ALTER and DELETE. |
+| `storage/log_writer.rs` | `WriteAheadLog`, `log_size`: makes commits durable by writing the catalog's differences as WAL records. |
+| `storage/metadata.rs` | `MetaBlockPointer`, `MetadataChains`, `load_free_list`: chains of metadata sub-blocks. |
+| `storage/old_string_analyze.rs` | `dictionary_final_analyze`, `fsst_final_analyze`: scores of the DICTIONARY and FSST string compressions of older files. |
+| `storage/roaring.rs` | `final_analyze`: the size Roaring compression estimates for a validity or boolean column. |
+| `storage/statistics.rs` | `read_statistics`, `BaseStatistics`, `StringBounds`: reads segment and column statistics from the file. |
+| `storage/table_data.rs` | `DiskTable`: turns a stored table's row groups into chunks. |
+| `storage/temporary_memory_manager.rs` | `TemporaryMemoryManager`, `TemporaryMemoryState`: divides `memory_limit` among operators that can spill. |
+| `storage/wal.rs` | `ReplayedLog`: reads the write-ahead log and applies committed changes. |
+| `storage/writer.rs` | Writes checkpoints: `CheckpointOptions`, `write_ahead`, `encode_ahead`, catalog and table data into free blocks, then a new header. |
+| `storage/serialization/mod.rs` | Reads the serialized objects of the file format: parsed expressions, query nodes, table references, constraints and `CreateInfo`. |
+| `storage/serialization/generated.rs` | Generated readers of the serialization specs: `CreateInfo`, `ParseInfo`, `BlockPointer`, WAL records and more. |
+| `storage/serialization/custom.rs` | Hand-written readers: `QualifiedName`, `CastExpression`, `FunctionExpression`, `LambdaExpression`, `WindowExpression`. |
+| `storage/serialization/convert.rs` | Converts read objects into the parser's AST (`expression`, `query_node`, `select_statement`, `table_ref`, `constraint`). |
+| `storage/serialization/to_stored.rs` | Converts the AST back into storable objects (`expression`, `query_node`, `create_info`, ...). |
+| `storage/serialization/plan.rs` | `serialize_plan`, `PlanJsonOptions`: logical plans and bound expressions as JSON for `json_serialize_plan`. |
+| `storage/serialization/verify.rs` | `select_statement`: checks a deserialized statement for missing children and impossible values. |

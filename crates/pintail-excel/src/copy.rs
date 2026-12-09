@@ -3,10 +3,9 @@
 
 use pintail_common::types::{LogicalType, LogicalTypeId};
 use pintail_common::value::{Value, ValueData};
-use pintail_common::vector::{DataChunk, Vector};
+use pintail_common::vector::Vector;
 use pintail_common::{Error, ErrorKind, Result};
-use pintail_core::function::cast::{CastMode, cast_value, cast_vector};
-use pintail_core::function::udf::{CopyToBindInput, CopyToBound, CopyToSink, CopyToUdf};
+use pintail_extension::{Chunk, Column, CopyTo, CopyToBindInput, CopyToBound, CopyToSink, cast, cast_value};
 
 use crate::append::{Appender, StyleIndices};
 use crate::parts::{CellPos, MAX_CELL_ROWS};
@@ -242,12 +241,12 @@ fn parse_copy_to_options(options: &[(String, Vec<Value>)]) -> Result<(bool, Stri
 /// The copy function "xlsx" (`WriteXLSX`).
 pub struct WriteXlsx;
 
-impl CopyToUdf for WriteXlsx {
-    fn bind(&self, input: CopyToBindInput) -> Result<std::sync::Arc<dyn CopyToBound>> {
+impl CopyTo for WriteXlsx {
+    fn bind(&self, input: &CopyToBindInput) -> Result<Box<dyn CopyToBound>> {
         let (header, sheet_name, sheet_row_limit, mode) = parse_copy_to_options(&input.options)?;
-        Ok(std::sync::Arc::new(WriteData {
-            names: input.names,
-            types: input.types,
+        Ok(Box::new(WriteData {
+            names: input.names.clone(),
+            types: input.types.clone(),
             sheet_name,
             sheet_row_limit,
             header,
@@ -326,7 +325,7 @@ impl Drop for Writer {
 
 impl CopyToBound for WriteData {
     /// `InitGlobal`: the archive, the sheet begun, and its header.
-    fn initialize(&self, path: &str) -> Result<Box<dyn CopyToSink>> {
+    fn init(&self, path: &str) -> Result<Box<dyn CopyToSink>> {
         let rebuild = self.mode != Mode::Create;
         // the archive is rebuilt beside the workbook and moved in its place, which a remote file system cannot do
         if rebuild && pintail_common::file_system::is_remote(path) {
@@ -454,14 +453,12 @@ impl Writer {
 
     /// The column `col` of `chunk` as the text of its cells (the conversion expressions of `InitGlobal`): dates,
     /// times and timestamps as Excel serial numbers, booleans as 1 and 0, everything else cast to VARCHAR.
-    fn column_text(&self, column: &Vector, col: usize, count: usize) -> Result<Vector> {
+    fn column_text(&self, column: &Column<'_>, col: usize, count: usize) -> Result<Vector> {
         use LogicalTypeId as L;
         let ty = &self.types[col];
-        let cast = |source: &Vector, to: &LogicalType| -> Result<Vector> {
-            let mut result = Vector::new(to.clone(), count.max(1));
-            cast_vector(source, &mut result, count, CastMode::Strict)?;
-            result.flatten(count);
-            Ok(result)
+        // cast by the host, strictly: a value that does not cast is an error
+        let cast = |source: &Column<'_>, to: &LogicalType| -> Result<Vector> {
+            cast(source, count, to, false)?.column()?.to_vector(count)
         };
         let serials = |source: &Vector, convert: &dyn Fn(i64) -> f64| -> Vector {
             let mut doubles = Vector::new(LogicalType::DOUBLE, count.max(1));
@@ -480,9 +477,7 @@ impl Writer {
         let numbers = match ty.id() {
             L::Timestamp | L::TimestampTz | L::TimestampSec | L::TimestampMs | L::TimestampNs => {
                 let timestamps = if ty.id() == L::Timestamp {
-                    let mut flat = column.clone();
-                    flat.flatten(count);
-                    flat
+                    column.to_vector(count)?
                 } else {
                     cast(column, &LogicalType::TIMESTAMP)?
                 };
@@ -491,9 +486,7 @@ impl Writer {
             }
             L::Time | L::TimeTz => {
                 let times = if ty.id() == L::Time {
-                    let mut flat = column.clone();
-                    flat.flatten(count);
-                    flat
+                    column.to_vector(count)?
                 } else {
                     cast(column, &LogicalType::TIME)?
                 };
@@ -501,8 +494,7 @@ impl Writer {
                 serials(&times, &|micros| micros as f64 / 86_400_000_000.0)
             }
             L::Date => {
-                let mut dates = column.clone();
-                dates.flatten(count);
+                let dates = column.to_vector(count)?;
                 let mut doubles = Vector::new(LogicalType::DOUBLE, count.max(1));
                 let data = dates.data::<i32>();
                 let out = doubles.data_mut::<f64>();
@@ -517,20 +509,19 @@ impl Writer {
                 }
                 doubles
             }
-            L::Boolean => cast(column, &LogicalType::INTEGER)?,
-            _ => {
-                let mut flat = column.clone();
-                flat.flatten(count);
-                flat
+            L::Boolean => {
+                let integers = pintail_extension::cast(column, count, &LogicalType::INTEGER, false)?;
+                return cast(&integers.column()?, &LogicalType::VARCHAR);
             }
+            _ => return cast(column, &LogicalType::VARCHAR),
         };
-        cast(&numbers, &LogicalType::VARCHAR)
+        pintail_extension::cast_vector(&numbers, count, &LogicalType::VARCHAR, false)
     }
 }
 
 impl CopyToSink for Writer {
     /// `Sink`: the rows of `chunk`, as XML.
-    fn sink(&mut self, chunk: &DataChunk) -> Result<()> {
+    fn sink(&mut self, chunk: &Chunk<'_>) -> Result<()> {
         let count = chunk.len();
         let texts: Vec<Vector> = (0..chunk.column_count())
             .map(|col| self.column_text(chunk.column(col), col, count))

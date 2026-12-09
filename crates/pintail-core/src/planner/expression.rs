@@ -284,6 +284,63 @@ pub(crate) const CONSISTENT_WITHIN_QUERY_FUNCTIONS: &[&str] = &[
     "in_search_path",
 ];
 
+/// Whether an overload is `FunctionStability::CONSISTENT_WITHIN_QUERY`: one of
+/// [`CONSISTENT_WITHIN_QUERY_FUNCTIONS`], or, with ICU loaded (`icu`), an overload the ICU extension registers so,
+/// because its bind reads the session's `TimeZone` or `Calendar`: those of TIMESTAMPTZ (but not the epoch parts,
+/// `nanosecond`, `isinf`, `isfinite` and `strftime(format, ts)`), `timezone(zone, value)` and
+/// `make_timestamptz` of its parts.
+pub(crate) fn is_consistent_within_query(name: &str, arguments: &[pintail_common::types::LogicalType], icu: bool) -> bool {
+    use pintail_common::types::LogicalTypeId;
+    if CONSISTENT_WITHIN_QUERY_FUNCTIONS.contains(&name) {
+        return true;
+    }
+    if !icu {
+        return false;
+    }
+    let zoned = |t: &pintail_common::types::LogicalType| {
+        matches!(t.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs)
+    };
+    match name {
+        "epoch" | "epoch_ms" | "epoch_us" | "epoch_ns" | "nanosecond" | "isinf" | "isfinite" => false,
+        "strftime" => arguments.first().is_some_and(zoned),
+        "timezone" => {
+            (arguments.len() == 2 && arguments[0].id() == LogicalTypeId::Varchar) || arguments.iter().any(zoned)
+        }
+        "make_timestamptz" => arguments.len() >= 6,
+        _ => arguments.iter().any(zoned),
+    }
+}
+
+/// Whether ICU leaves the monotonicity of a call on TIMESTAMPTZ as the core function has it. ICU years are years of
+/// an era, which skip year 0 and count down in era 0 (the only era of some calendars): ICU registers `year`,
+/// `decade`, `century`, `millennium` and `yearweek` without `ArgProperties`, and its binds clear them for
+/// `date_trunc` to a decade, century, millennium or era, `date_diff` of decades, centuries and millennia, and
+/// `date_sub` of eras.
+pub(crate) fn icu_monotone(name: &str, children: &[BoundExpr], types: &[LogicalType]) -> bool {
+    let zoned = types
+        .iter()
+        .any(|t| matches!(t.id(), LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs));
+    // without ICU the parts of TIMESTAMPTZ are not used for pruning either way: the rule needs no session
+    if !zoned {
+        return true;
+    }
+    let part = || match children.first().map(|c| &c.kind) {
+        Some(BoundExprKind::Constant(value)) if !value.is_null() => value
+            .try_to_string()
+            .ok()
+            .and_then(|p| pintail_common::types::DatePart::parse(&p)),
+        _ => None,
+    };
+    use pintail_common::types::DatePart as P;
+    match name {
+        "year" | "decade" | "century" | "millennium" | "yearweek" => false,
+        "date_trunc" | "datetrunc" => !matches!(part(), Some(P::Decade | P::Century | P::Millennium | P::Era)),
+        "date_diff" | "datediff" => !matches!(part(), Some(P::Decade | P::Century | P::Millennium)),
+        "date_sub" | "datesub" => part() != Some(P::Era),
+        _ => true,
+    }
+}
+
 /// What a lambda function does with its lambda.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LambdaKind {
@@ -343,6 +400,19 @@ impl BoundWindow {
             .chain(self.arg_orders.iter_mut().map(|(expr, _)| expr))
             .chain(self.start_expr.iter_mut())
             .chain(self.end_expr.iter_mut())
+            .collect()
+    }
+
+    /// The expressions of this window, as `expressions_mut` gives them.
+    pub fn expressions(&self) -> Vec<&BoundExpr> {
+        self.children
+            .iter()
+            .chain(self.filter.iter())
+            .chain(self.partitions.iter())
+            .chain(self.orders.iter().map(|(expr, _)| expr))
+            .chain(self.arg_orders.iter().map(|(expr, _)| expr))
+            .chain(self.start_expr.iter())
+            .chain(self.end_expr.iter())
             .collect()
     }
 }
@@ -580,6 +650,14 @@ impl BoundExpr {
             }
             _ => {}
         });
+    }
+
+    /// Visits this expression and all its descendants, parents first.
+    pub fn walk(&self, f: &mut impl FnMut(&BoundExpr)) {
+        f(self);
+        for child in self.children() {
+            child.walk(f);
+        }
     }
 
     /// Visits this expression and all its descendants, parents first.

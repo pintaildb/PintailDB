@@ -47,17 +47,22 @@ mod map {
     /// in, a scan's buffers) cost a change to the process's mappings and a page fault for each of the new block's
     /// pages otherwise. A kept mapping's pages are marked reusable (`MADV_FREE_REUSABLE`, as macOS's malloc does
     /// with the large blocks it keeps), so that they don't count in the footprint while it is kept.
-    pub const KEPT_BYTES: usize = 4 << 20;
+    ///
+    /// Every worker of a scan frees and allocates a buffer of a megabyte or so per column and batch, so the kept
+    /// mappings have to cover them all: with 4 MiB, `SELECT *` of TPC-H SF10 lineitem (16 columns, 8 threads) mapped
+    /// most of its buffers anew, about 900k page faults and 3.4 s of system time; with 128 MiB, 590k and 2.7 s, and
+    /// its peak resident memory fell from about 5 GB to 3.5 GB.
+    pub const KEPT_BYTES: usize = 128 << 20;
 
     /// The mappings kept, as their addresses and lengths: at most [`KEPT_BYTES`] of them.
     struct Kept {
-        mappings: [(usize, usize); 32],
+        mappings: [(usize, usize); 512],
         count: usize,
         bytes: usize,
     }
 
     static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
-        mappings: [(0, 0); 32],
+        mappings: [(0, 0); 512],
         count: 0,
         bytes: 0,
     });

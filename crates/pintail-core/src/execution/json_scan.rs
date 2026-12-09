@@ -1231,6 +1231,7 @@ impl PhysicalJsonScan {
             path,
             file,
             virtual_rows,
+            None,
         )?;
         Ok(match &scan.projection {
             Some(columns) => {

@@ -1900,6 +1900,7 @@ impl Binder<'_> {
                     Value,
                 );
                 let mut functions: Vec<Row> = Vec::new();
+                let icu = crate::function::icu::current().is_some();
                 let builtin = |name: &str,
                                kind: &'static str,
                                catalog_type: u8,
@@ -1925,7 +1926,7 @@ impl Binder<'_> {
                         true,
                         text(if volatile {
                             "VOLATILE"
-                        } else if crate::planner::expression::CONSISTENT_WITHIN_QUERY_FUNCTIONS.contains(&name) {
+                        } else if crate::planner::expression::is_consistent_within_query(name, arguments, icu) {
                             "CONSISTENT_WITHIN_QUERY"
                         } else {
                             "CONSISTENT"
@@ -2152,6 +2153,34 @@ impl Binder<'_> {
                 ) in functions.into_iter().enumerate()
                 {
                     let comment = macro_comments.get(&(database.clone(), schema.clone(), name.clone(), kind));
+                    // `GetFunctionDescriptionIndex`: a built-in function's description of this overload
+                    let type_names: Vec<String> = match types.data() {
+                        pintail_common::value::ValueData::List(items) => {
+                            items.iter().map(Value::try_to_string).collect::<Result<_>>()?
+                        }
+                        _ => Vec::new(),
+                    };
+                    let description = if internal {
+                        crate::function::description::describe(&name, &type_names)
+                    } else {
+                        None
+                    };
+                    // `GetParameterNames`: the description names the parameters a signature leaves as col0, col1, ...
+                    let parameters = match (description, parameters.data()) {
+                        (Some(d), pintail_common::value::ValueData::List(items))
+                            if items
+                                .iter()
+                                .enumerate()
+                                .all(|(i, v)| v.try_to_string().is_ok_and(|s| s == format!("col{i}"))) =>
+                        {
+                            let names = (0..items.len())
+                                .map(|i| text(d.parameter_names.get(i).copied().unwrap_or(&format!("col{i}"))))
+                                .collect();
+                            strings(names)?
+                        }
+                        _ => parameters,
+                    };
+                    let list_of = |items: &[&str]| strings(items.iter().map(|s| text(s)).collect());
                     rows.push(vec![
                         text(&database),
                         text(&database_oid.to_string()),
@@ -2159,7 +2188,9 @@ impl Binder<'_> {
                         text(&name),
                         null_text(),
                         text(kind),
-                        null_text(),
+                        description
+                            .filter(|d| !d.description.is_empty())
+                            .map_or_else(null_text, |d| text(d.description)),
                         comment.map_or_else(null_text, |c| text(c)),
                         no_tags.clone(),
                         ret,
@@ -2171,9 +2202,9 @@ impl Binder<'_> {
                         Value::boolean(internal),
                         null_text(),
                         Value::bigint(oid as i64 + 1),
-                        strings(vec![])?,
+                        list_of(description.map_or(&[], |d| d.examples))?,
                         stability,
-                        strings(vec![])?,
+                        list_of(description.map_or(&[], |d| d.categories))?,
                     ]);
                 }
                 (

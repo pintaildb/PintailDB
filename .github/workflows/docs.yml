@@ -1,0 +1,46 @@
+name: Docs
+
+# Builds the user manual in docs/manual with mdBook. On main it also publishes it to GitHub Pages
+# (https://pintaildb.github.io/pintaildb/); pull requests only check that it builds.
+on:
+  push:
+    branches: [main]
+    paths: ["docs/manual/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["docs/manual/**", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.2
+      - run: mdbook build docs/manual
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        with:
+          path: docs/manual/book
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

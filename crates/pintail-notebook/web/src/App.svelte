@@ -20,11 +20,12 @@
     type Info,
     type Listed,
     type NotebookCell,
+    type SavedOutput,
   } from './api.svelte';
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -33,7 +34,7 @@
   import SchemaTree from './SchemaTree.svelte';
   import Sidebar from './Sidebar.svelte';
   import { refreshCatalog } from './catalog.svelte';
-  import { chooseTheme, theme, type ThemeChoice } from './theme.svelte';
+  import { choosePalette, chooseTheme, palettes, theme, type Palette, type ThemeChoice } from './theme.svelte';
   import SqlCell from './SqlCell.svelte';
 
   type Refs = {
@@ -48,6 +49,7 @@
     revealText?: (from: number, to: number) => Promise<void>;
     replaceText?: (from: number, to: number, text: string) => void;
     report?: () => Shown;
+    saved?: () => SavedOutput | null;
   };
   type Dialog =
     | { kind: 'new' | 'save-as' | 'rename'; name: string; error: string; inputs?: { id: string; name: string; value: string; type: string }[] }
@@ -112,6 +114,70 @@
   // the cells whose query runs (or waits to), whose bar pulses; and the cell whose ⋯ menu is open
   let runningCells = $state<Record<string, boolean>>({});
   let cellMenu = $state<string | null>(null);
+
+  // Out-of-date results. Each run takes a tick of the page's clock when it starts on the connection. A result
+  // remembers its tick and the SQL it ran; a named cell's view, and an input's value, remember the tick they last
+  // changed at. A result is out of date when its SQL was edited since, or when something it reads changed after it
+  // ran. A named cell run again with the same SQL changes nothing: its view reads the tables when it is read.
+  let clock = 0;
+  const started: Record<string, number> = {};
+  let ranWith = $state<Record<string, { at: number; sql: string } | null>>({});
+  let changedAt = $state<Record<string, number>>({});
+  let viewSql: Record<string, string> = {};
+  // a notebook opened (or read again) starts with no results
+  $effect.pre(() => {
+    void generation;
+    ranWith = {};
+    changedAt = {};
+    viewSql = {};
+  });
+  // Whether the file keeps each SQL cell's result; then a run is a change to save, as an edit is.
+  let keepResults = $state(false);
+  /** Each SQL cell's result as the file keeps it, by cell id; past SAVED_TOTAL_BYTES the later ones are left out. */
+  function outputs(): Record<string, SavedOutput | null> {
+    const out: Record<string, SavedOutput | null> = {};
+    let total = 0;
+    for (const c of cells) {
+      if (c.kind !== 'sql') continue;
+      const o = refs[c.id]?.saved?.() ?? null;
+      const size = o ? ('arrow' in o ? o.arrow.length : o.error.message.length) : 0;
+      if (!o || total + size > SAVED_TOTAL_BYTES) continue;
+      total += size;
+      out[c.id] = o;
+    }
+    return out;
+  }
+  function toggleResults() {
+    menuOpen = false;
+    keepResults = !keepResults;
+    changed();
+    showToast(keepResults ? 'The file keeps the results now, as they show.' : 'The file keeps no results now.');
+  }
+  function cellResult(id: string, result: { sql: string; view: boolean } | null) {
+    if (keepResults && path) changed();
+    if (!result) {
+      ranWith[id] = null;
+      return;
+    }
+    const at = started[id] ?? ++clock;
+    ranWith[id] = { at, sql: result.sql };
+    if (result.view && viewSql[id] !== result.sql) {
+      viewSql[id] = result.sql;
+      changedAt[id] = at;
+    }
+  }
+  /** Why cell `cell`'s result is out of date, or null. */
+  function staleWhy(cell: NotebookCell): string | null {
+    const ran = ranWith[cell.id];
+    if (!ran) return null;
+    if (ran.sql !== cell.source) return 'edited since it ran';
+    for (const source of sourcesOf(cells, cell.id)) {
+      const at = changedAt[source.id];
+      if (at !== undefined && at > ran.at) return source.kind === 'input' ? `$${source.name} changed since it ran` : `${source.name} changed since it ran`;
+    }
+    return null;
+  }
+  const staleCells = $derived(cells.filter((c) => c.kind === 'sql' && staleWhy(c) !== null));
   // deleted cells, newest last; they belong to the notebook open at `generation`
   let undos: { generation: number; undo: () => void }[] = [];
   let counter = 0;
@@ -368,6 +434,7 @@
     try {
       const read = await readNotebook(target);
       cells = read?.notebook.cells.length ? read.notebook.cells : [newCell()];
+      keepResults = !!read?.notebook.results;
       version = read?.version ?? null;
       recordedDb = read?.notebook.database ?? null;
       otherDb = read?.other_database ?? null;
@@ -449,7 +516,7 @@
     const target = path;
     saveState = 'saving';
     try {
-      const saved = await saveNotebook(target, toFile(cells, recordedDb), base);
+      const saved = await saveNotebook(target, toFile(cells, recordedDb, keepResults ? outputs() : null), base);
       if (path !== target) return;
       version = saved;
       retryMs = 2000;
@@ -604,7 +671,9 @@
     }
     const database = kind === 'new' ? null : recordedDb;
     try {
-      const saved = await saveNotebook(target, toFile(content, database), null);
+      // a copy keeps the results as this notebook does; a new notebook has none
+      const keep = kind !== 'new' && keepResults;
+      const saved = await saveNotebook(target, toFile(content, database, keep ? outputs() : null), null);
       if (kind === 'save-as' && !path) {
         untitledCells = null;
         keepUntitled(null);
@@ -878,6 +947,7 @@
   function inputChanged(id: string, value: string) {
     const cell = cells.find((c) => c.id === id);
     if (!cell) return;
+    if (cell.source !== value) changedAt[id] = ++clock;
     cell.source = value;
     changed();
     const ids = new Set(usersOf(cells, id));
@@ -973,10 +1043,14 @@
       { id: 'export', label: 'Export as a report (HTML or Markdown)…', group: 'Notebook', run: exportDialog },
       { id: 'save-as', label: 'Save as…', group: 'Notebook', run: () => nameDialog('save-as') },
       ...(path ? [{ id: 'rename', label: 'Rename…', group: 'Notebook', run: () => nameDialog('rename') }] : []),
+      ...(path ? [{ id: 'keep-results', label: keepResults ? 'Stop saving results in the file' : 'Save results in the file', group: 'Notebook', run: toggleResults }] : []),
       { id: 'add-sql', label: 'Add a SQL cell', group: 'Cells', run: () => addCell(after(), 'sql') },
       { id: 'add-md', label: 'Add a Markdown cell', group: 'Cells', run: () => addCell(after(), 'markdown') },
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
       { id: 'add-run', label: 'Add a cell that runs another notebook', group: 'Cells', run: () => addCell(after(), 'run') },
+      ...(staleCells.length
+        ? [{ id: 'run-stale', label: staleCells.length === 1 ? 'Run the cell that is out of date' : `Run the ${staleCells.length} cells that are out of date`, group: 'Cells', run: () => runList(staleCells) }]
+        : []),
       ...(cells.some((c) => c.kind === 'input')
         ? [{ id: 'run-inputs', label: 'Run the cells that read inputs', group: 'Cells', run: runInputUsers }]
         : []),
@@ -991,6 +1065,7 @@
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
       ...themes.map((t) => ({ id: `theme-${t}`, label: `Theme: ${themeName[t]}`, group: 'View', run: () => pickTheme(t) })),
+      ...palettes.map((p) => ({ id: `colours-${p}`, label: `Colours: ${paletteName[p]}`, group: 'View', run: () => pickPalette(p) })),
       { id: 'keys', label: 'Keyboard shortcuts', group: 'View', keys: '?', run: () => (dialog = { kind: 'keys' }) },
       ...outline.map((o, i) => ({ id: `go-${i}`, label: o.named ? `as ${o.text}` : o.text, group: 'Go to', run: () => jumpTo(o.id) })),
       ...notebooks
@@ -1168,6 +1243,13 @@
   const themes: ThemeChoice[] = ['system', 'light', 'dark'];
   const themeIcon = { system: '◐', light: '☀', dark: '☾' };
   const themeName = { system: 'System', light: 'Light', dark: 'Dark' };
+  const paletteName: Record<Palette, string> = { pintail: 'Pintail', paper: 'Paper', slate: 'Slate' };
+  // a dot of each set's accent, on its own page colour, beside its name
+  const paletteDot: Record<Palette, string> = { pintail: '#0f766e', paper: '#2563c9', slate: '#4f46e5' };
+  function pickPalette(palette: Palette) {
+    choosePalette(palette);
+    themeOpen = menuOpen = false;
+  }
   function pickTheme(choice: ThemeChoice) {
     chooseTheme(choice);
     themeOpen = menuOpen = false;
@@ -1297,6 +1379,9 @@
           <button type="button" role="menuitem" onclick={() => nameDialog('save-as')}>Save as…</button>
           <button type="button" role="menuitem" onclick={exportDialog}>Export as a report…</button>
           {#if path}
+            <button type="button" role="menuitemcheckbox" aria-checked={keepResults} onclick={toggleResults} title="Keep each cell's first rows (up to 1,000) in the notebook file, so it opens with them shown">
+              <span class="tick" aria-hidden="true">{keepResults ? '✓' : ''}</span>Save results in the file
+            </button>
             <button type="button" role="menuitem" onclick={() => nameDialog('rename')}>Rename…</button>
             <button type="button" role="menuitem" onclick={() => ((menuOpen = false), (dialog = { kind: 'delete', error: '' }))}>Delete…</button>
           {/if}
@@ -1305,6 +1390,12 @@
             {#each themes as t (t)}
               <button type="button" role="menuitemradio" aria-checked={theme.choice === t} onclick={() => pickTheme(t)}>
                 <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span>Theme: {themeName[t]}
+              </button>
+            {/each}
+            <hr />
+            {#each palettes as p (p)}
+              <button type="button" role="menuitemradio" aria-checked={theme.palette === p} onclick={() => pickPalette(p)}>
+                <span class="tick" aria-hidden="true">{theme.palette === p ? '✓' : ''}</span>Colours: {paletteName[p]}
               </button>
             {/each}
             <hr />
@@ -1331,6 +1422,15 @@
               <span class="tick" aria-hidden="true">{theme.choice === t ? '✓' : ''}</span><span class="glyph" aria-hidden="true">{themeIcon[t]}</span>{themeName[t]}
             </button>
           {/each}
+          <hr />
+          <p class="group" id="colours-label">Colours</p>
+          <div role="group" aria-labelledby="colours-label">
+            {#each palettes as p (p)}
+              <button type="button" role="menuitemradio" aria-checked={theme.palette === p} onclick={() => pickPalette(p)}>
+                <span class="tick" aria-hidden="true">{theme.palette === p ? '✓' : ''}</span><span class="glyph" aria-hidden="true"><span class="dot" style:background={paletteDot[p]}></span></span>{paletteName[p]}
+              </button>
+            {/each}
+          </div>
         </div>
       {/if}
     </div>
@@ -1462,6 +1562,10 @@
               namedCell={(n) => cells.some((c) => c.id !== cell.id && c.kind === 'sql' && c.name?.toLowerCase() === n.toLowerCase())}
               onrunnamed={(n) => runNamedThen(n, cell.id)}
               onaddinput={(n) => addInputFor(n, cell.id)}
+              stale={staleWhy(cell)}
+              output={cell.output}
+              onstart={() => (started[cell.id] = ++clock)}
+              onresult={(r) => cellResult(cell.id, r)}
               onrunning={(r) => {
                 runningCells[cell.id] = r;
                 // a cell may have made or dropped tables: the tree and the completions follow
@@ -1724,6 +1828,9 @@
   .menu.pop button span { font-size: 12px; color: var(--mute); }
   .menu .tick { display: inline-block; width: 16px; color: var(--kw); }
   .menu .glyph { display: inline-block; width: 20px; }
+  .menu .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: 0; }
+  .menu .group { margin: 2px 10px 2px; font-size: 12px; color: var(--mute); }
+  .menu [role='group'] { display: flex; flex-direction: column; }
   .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; width: auto; }
   .save { font-size: 13px; color: var(--mute); white-space: nowrap; }
   .save.warn { color: var(--err); }
@@ -1743,13 +1850,13 @@
   .menu button:hover, .menu button:focus-visible { background: var(--active); outline: none; }
   .conn { font-size: 13px; color: var(--mute); display: flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0; }
   .conn::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
-  .conn.ok::before { background: #14a35a; }
+  .conn.ok::before { background: var(--ok); }
   .conn.bad { color: var(--err); }
   .conn.bad::before { background: var(--err); }
   /* the server answers, but wants the new link: amber, not the red of a server gone */
-  .conn.warn { color: light-dark(#8a5a00, #ffc46b); }
-  .conn.warn::before { background: light-dark(#d18b00, #ffb02e); }
-  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; }
+  .conn.warn { color: var(--warn); }
+  .conn.warn::before { background: var(--warn-dot); }
+  .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; background: var(--page); }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
   .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
@@ -1784,7 +1891,7 @@
   .add button:hover { color: var(--ink); border-color: var(--ink); }
   .banner { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--errbg); color: var(--err); padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; overflow-wrap: anywhere; }
   .banner.info { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
-  .banner.warn { background: light-dark(#fff6e5, #2a2112); color: var(--ink); border: 1px solid light-dark(#f0d29a, #5a4520); }
+  .banner.warn { background: var(--warnbg); color: var(--ink); border: 1px solid var(--warnline); }
   .banner .link { display: flex; gap: 8px; flex: 1 1 340px; }
   .banner .link input { flex: 1; min-width: 0; font: 13px var(--mono); padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
   .banner .link input:focus { outline: 2px solid var(--kw); }
@@ -1796,7 +1903,7 @@
   .dropping p { margin: 0; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; font-size: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.12); }
   .toast { position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg); padding: 10px 16px; border-radius: 8px; display: flex; gap: 14px; align-items: center; font-size: 14px; z-index: 20; max-width: calc(100vw - 32px); }
   /* the accent on the toast's dark (light, in dark mode) background: kept readable in both */
-  .toast button { background: none; border: 0; color: light-dark(#7fe3b8, #0b6b45); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
+  .toast button { background: none; border: 0; color: var(--toast-link); text-decoration: underline; text-underline-offset: 3px; font: 600 14px Inter, sans-serif; cursor: pointer; }
   .scrim { position: fixed; inset: 0; background: rgb(0 0 0 / 0.35); display: grid; place-items: center; z-index: 30; padding: 16px; }
   .dialog { background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; width: min(460px, 100%); outline: none; }
   .dialog h2 { margin: 0 0 14px; font: 700 20px 'Space Grotesk', Inter, sans-serif; overflow-wrap: anywhere; }

@@ -159,6 +159,10 @@ pub fn monotone_preimage(expr: &mut BoundExpr, is_root: bool) -> bool {
     let Some(increasing) = crate::execution::zone_map::unary_monotonicity(&f.name) else {
         return false;
     };
+    // ICU's year parts of TIMESTAMPTZ count years of an era, down in era 0
+    if !crate::planner::expression::icu_monotone(&f.name, children, std::slice::from_ref(&column.return_type)) {
+        return false;
+    }
     if function.is_volatile() || !matches!(column.kind, BoundExprKind::ColumnRef { .. }) {
         return false;
     }

@@ -18,6 +18,7 @@ mod statement_type;
 pub use statement_type::{StatementProperties, StatementReturnType, StatementType};
 mod settings_table;
 mod tpc;
+mod user_pragma;
 
 use parking_lot::{Mutex, RwLock};
 use pintail_common::column_data::ColumnDataCollection;
@@ -142,6 +143,8 @@ pub struct DatabaseInstance {
     /// `DBConfig::replacement_scans`: those the client registered on the database, which every connection to it
     /// consults after its own
     replacement_scans: RwLock<pintail_core::planner::binder::ReplacementScans>,
+    /// the extension files `LOAD` loaded into it, in order
+    loaded_extensions: Mutex<Vec<pintail_ext_host::LoadedExtension>>,
     /// what the rows of its tables in memory take of `memory_limit` (IN_MEMORY_TABLE), as of the last statement
     table_memory: Mutex<Option<storage::buffer_pool::Offloadable>>,
 }
@@ -354,6 +357,8 @@ struct SettingsOpener {
     metadata_cache: Arc<pintail_common::file_system::MetadataCache>,
     /// `HTTPState`: the statement's whole-file downloads
     downloads: Arc<pintail_common::file_system::DownloadCache>,
+    /// `HTTPParams::logger`: the connection's, for the requests its statement sends
+    http_log: Arc<pintail_core::logging::HttpLog>,
 }
 
 impl pintail_common::file_system::FileOpener for SettingsOpener {
@@ -399,6 +404,10 @@ impl pintail_common::file_system::FileOpener for SettingsOpener {
 
     fn download_cache(&self) -> Option<Arc<pintail_common::file_system::DownloadCache>> {
         Some(self.downloads.clone())
+    }
+
+    fn http_logger(&self) -> Option<Arc<dyn pintail_common::file_system::HttpLogger>> {
+        Some(self.http_log.clone())
     }
 }
 
@@ -467,7 +476,7 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
             .register(Arc::new(pintail_httpfs::HttpFileSystem))
             .expect("a new file system has no HTTP file system yet");
         file_system
-            .register(Arc::new(pintail_httpfs::S3FileSystem))
+            .register(Arc::new(pintail_httpfs::S3FileSystem::default()))
             .expect("a new file system has no S3 file system yet");
     }
     #[cfg(feature = "azure")]
@@ -483,25 +492,64 @@ fn new_file_system() -> Arc<pintail_common::file_system::VirtualFileSystem> {
 }
 
 /// The functions of a new database that its extensions compiled in give: with the `excel` feature `read_xlsx`, with
-/// the `aws` feature `load_aws_credentials`, and with the `encodings` feature `pintaildb_encodings()` (and the
-/// encodings, for the CSV reader).
-fn new_user_functions() -> Arc<pintail_core::function::udf::UserFunctions> {
-    let functions = pintail_core::function::udf::UserFunctions::default();
+/// the `aws` feature `load_aws_credentials`, with the `encodings` feature `pintaildb_encodings()` (and the
+/// encodings, for the CSV reader), with the `inet` feature the INET type and its functions, with the `avro`
+/// feature `read_avro`, and with the `fts` feature `stem` and the PRAGMAs of full-text search indexes.
+///
+/// The extensions built on the extension SDK (excel) register through the extension ABI, as a loaded one does; the
+/// replacement scans they add come back with the functions.
+fn new_user_functions() -> (
+    Arc<pintail_core::function::udf::UserFunctions>,
+    Vec<pintail_core::planner::binder::ReplacementScan>,
+) {
+    let functions = Arc::new(pintail_core::function::udf::UserFunctions::default());
+    let scans = Arc::new(Mutex::new(Vec::new()));
+    let registrar = pintail_ext_host::Registrar {
+        functions: functions.clone(),
+        add_replacement_scan: Box::new({
+            let scans = scans.clone();
+            move |scan| scans.lock().push(scan)
+        }),
+        add_setting: Box::new(|setting: pintail_ext_host::ExtensionSetting| {
+            Err(Error::new(
+                ErrorKind::Internal,
+                format!("an extension linked in added the setting {}", setting.name),
+            ))
+        }),
+    };
     #[cfg(feature = "excel")]
-    pintail_excel::register(&functions).expect("a new database has no read_xlsx yet");
+    pintail_ext_host::load_static(pintail_excel::entry(), &registrar).expect("a new database has no read_xlsx yet");
+    drop(registrar);
     #[cfg(feature = "aws")]
     pintail_aws::functions::register(&functions).expect("a new database has no load_aws_credentials yet");
     #[cfg(feature = "encodings")]
     pintail_encodings::register(&functions).expect("a new database has no pintaildb_encodings yet");
-    Arc::new(functions)
+    #[cfg(feature = "inet")]
+    pintail_inet::register(&functions).expect("a new database has no INET yet");
+    #[cfg(feature = "avro")]
+    pintail_avro::register(&functions).expect("a new database has no read_avro yet");
+    #[cfg(feature = "fts")]
+    pintail_fts::register(&functions).expect("a new database has no stem yet");
+    let scans = std::mem::take(&mut *scans.lock());
+    (functions, scans)
 }
 
-/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx".
-fn new_replacement_scans() -> pintail_core::planner::binder::ReplacementScans {
+/// Whether `LOAD`'s name is the path of an extension file rather than an extension's name.
+fn is_extension_path(name: &str) -> bool {
+    name.contains('/')
+        || name.contains('\\')
+        || name.to_ascii_lowercase().ends_with(pintail_ext_host::FILE_SUFFIX)
+}
+
+/// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx";
+/// with `avro`, one ending in ".avro".
+fn new_replacement_scans(
+    extensions: Vec<pintail_core::planner::binder::ReplacementScan>,
+) -> pintail_core::planner::binder::ReplacementScans {
     #[allow(unused_mut)]
-    let mut scans = pintail_core::planner::binder::ReplacementScans::default();
-    #[cfg(feature = "excel")]
-    scans.0.push(pintail_excel::replacement_scan());
+    let mut scans = pintail_core::planner::binder::ReplacementScans(extensions);
+    #[cfg(feature = "avro")]
+    scans.0.push(pintail_avro::replacement_scan());
     scans
 }
 
@@ -533,6 +581,7 @@ impl DatabaseInstance {
         // `DBConfig::SetDefaultTempDirectory`: `.tmp` for a database in memory
         let mut settings = SettingValues::default();
         settings::set_database_default("temp_directory", Value::varchar(".tmp"), &mut settings);
+        let (user_functions, extension_scans) = new_user_functions();
         Self {
             catalog: Arc::new(Catalog::new(DEFAULT_CATALOG)),
             settings: Arc::new(RwLock::new(settings)),
@@ -563,8 +612,9 @@ impl DatabaseInstance {
             transaction_number: AtomicU64::new(0),
             hidden: false,
             attach_options: Vec::new(),
-            user_functions: new_user_functions(),
-            replacement_scans: RwLock::new(new_replacement_scans()),
+            user_functions,
+            replacement_scans: RwLock::new(new_replacement_scans(extension_scans)),
+            loaded_extensions: Mutex::new(Vec::new()),
             table_memory: Mutex::new(None),
         }
     }
@@ -618,6 +668,42 @@ impl DatabaseInstance {
             .lock()
             .map(|mut manager| manager.register_storage(name, storage))
             .unwrap_or(false)
+    }
+
+    /// The extension files `LOAD` loaded into the database, in order.
+    pub fn loaded_extensions(&self) -> Vec<pintail_ext_host::LoadedExtension> {
+        self.loaded_extensions.lock().clone()
+    }
+
+    /// Where an extension's registrations go: this database's functions, replacement scans and settings.
+    fn extension_registrar(self: &Arc<Self>) -> pintail_ext_host::Registrar {
+        let db = Arc::downgrade(self);
+        let settings = self.settings.clone();
+        pintail_ext_host::Registrar {
+            functions: self.user_functions.clone(),
+            add_replacement_scan: Box::new(move |scan| {
+                if let Some(db) = db.upgrade() {
+                    db.add_replacement_scan(scan);
+                }
+            }),
+            add_setting: Box::new(move |setting| {
+                settings::add_extension_option(
+                    settings::ExtensionOption {
+                        name: setting.name,
+                        description: setting.description,
+                        ty: setting.default_value.logical_type().clone(),
+                        default_value: setting.default_value,
+                        default_scope: if setting.global_default {
+                            pintail_parser::ast::SetScope::Global
+                        } else {
+                            pintail_parser::ast::SetScope::Automatic
+                        },
+                        on_set: None,
+                    },
+                    &mut settings.write(),
+                )
+            }),
+        }
     }
 
     /// Adds a replacement scan to the database (`DBConfig::replacement_scans.push_back`): every connection to it,
@@ -2158,8 +2244,8 @@ pub struct ClientContext {
     /// `ConnectionSecretStorage`: the secrets `CREATE SECRET ... IN connection` made, which only
     /// this connection sees
     connection_secrets: secret::ConnectionSecrets,
-    /// an internal connection an external resource callback runs on, within a statement of another connection:
-    /// that statement holds the locks of the database already
+    /// an internal connection an external resource callback runs on, within a statement of another connection,
+    /// or the statements an extension's PRAGMA runs: that statement holds the locks of the database already
     nested: bool,
     /// where a streaming call wants the result of its last statement (`ClientContext::PendingQuery` with
     /// `allow_stream_result`), until that statement starts
@@ -2541,7 +2627,10 @@ impl ClientContext {
     /// statement starts.
     fn file_opener(&self) -> SettingsOpener {
         #[cfg(feature = "httpfs")]
-        let names = pintail_httpfs::SETTINGS.iter().map(|setting| setting.name);
+        let names = pintail_httpfs::SETTINGS
+            .iter()
+            .map(|setting| setting.name)
+            .chain(pintail_httpfs::DATABASE_SETTINGS.iter().copied());
         #[cfg(not(feature = "httpfs"))]
         let names = std::iter::empty::<&str>();
         #[cfg(feature = "azure")]
@@ -2561,6 +2650,10 @@ impl ClientContext {
                 ))
             },
             downloads: Arc::default(),
+            http_log: Arc::new(pintail_core::logging::HttpLog {
+                target: self.log_target.clone(),
+                redact: self.setting_text("redact_http_logs") != "false",
+            }),
         }
     }
 
@@ -2580,11 +2673,12 @@ impl ClientContext {
                 "FLOAT" => LogicalType::FLOAT,
                 "BOOLEAN" => LogicalType::BOOLEAN,
                 "MAP(VARCHAR, VARCHAR)" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
+                "VARCHAR[]" => LogicalType::list(LogicalType::VARCHAR),
                 _ => LogicalType::VARCHAR,
             };
             let default_value = match default {
-                // a map starts empty (`extra_http_headers`)
-                None if setting.ty.starts_with("MAP") => {
+                // a map or a list starts empty (`extra_http_headers`, `s3_url_scheme_aliases`)
+                None if setting.ty.starts_with("MAP") || setting.ty.ends_with("[]") => {
                     Value::new(ty.clone(), pintail_common::value::ValueData::List(Vec::new()))?
                 }
                 None => Value::null(ty.clone()),
@@ -2595,16 +2689,16 @@ impl ClientContext {
                     _ => Value::varchar(text),
                 },
             };
-            let on_set: Option<fn(&Value) -> Result<Value>> = match setting.name {
+            let on_set: Option<fn(pintail_parser::ast::SetScope, &Value) -> Result<Value>> = match setting.name {
                 // `SetS3URLStyle`: a style C++ does not know is refused when it is set
-                "s3_url_style" => Some(|value| {
+                "s3_url_style" => Some(|_, value| {
                     if !value.is_null() {
                         pintail_httpfs::s3::auth::parse_url_style(&value.try_to_string()?)?;
                     }
                     Ok(value.clone())
                 }),
                 // `SetCACertFile`: not NULL, and a path is made absolute
-                "ca_cert_file" => Some(|value| {
+                "ca_cert_file" => Some(|_, value| {
                     if value.is_null() {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -2621,7 +2715,7 @@ impl ClientContext {
                     Ok(Value::varchar(absolute.to_string_lossy()))
                 }),
                 // `SetExtraHTTPHeaders`: not NULL, nor any header's value
-                "extra_http_headers" => Some(|value| {
+                "extra_http_headers" => Some(|_, value| {
                     use pintail_common::value::ValueData;
                     if value.is_null() {
                         return Err(Error::new(
@@ -2647,6 +2741,27 @@ impl ClientContext {
                     }
                     Ok(value.clone())
                 }),
+                // `s3_list_concurrency`: at least one listing at a time
+                "s3_list_concurrency" => Some(|_, value| {
+                    if value.is_null() || value.as_i128() == Some(0) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "s3_list_concurrency must be at least 1",
+                        ));
+                    }
+                    Ok(value.clone())
+                }),
+                // the scheme aliases are the database's, and checked (the routing reads what is stored)
+                "s3_url_scheme_aliases" => Some(|scope, value| {
+                    use pintail_parser::ast::SetScope;
+                    if matches!(scope, SetScope::Session | SetScope::Local) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "s3_url_scheme_aliases can only be set globally",
+                        ));
+                    }
+                    pintail_httpfs::s3::auth::normalize_aliases(value)
+                }),
                 _ => None,
             };
             self.add_extension_option(settings::ExtensionOption {
@@ -2654,8 +2769,12 @@ impl ClientContext {
                 description: setting.description.to_string(),
                 ty,
                 default_value,
-                // `extra_http_headers` is set for the database unless a scope is given (`SetScope::GLOBAL`)
-                default_scope: if setting.name == "extra_http_headers" {
+                // `extra_http_headers` and the URL parameters are set for the database unless a scope is given
+                // (`SetScope::GLOBAL`)
+                default_scope: if matches!(
+                    setting.name,
+                    "extra_http_headers" | "s3_enable_deprecated_url_parameters" | "s3_url_scheme_aliases"
+                ) {
                     pintail_parser::ast::SetScope::Global
                 } else {
                     pintail_parser::ast::SetScope::Session
@@ -2744,7 +2863,10 @@ impl ClientContext {
         if self.icu_loaded() {
             return Ok(());
         }
-        let option = |name: &str, description: &str, default: String, on_set: fn(&Value) -> Result<Value>| {
+        let option = |name: &str,
+                      description: &str,
+                      default: String,
+                      on_set: fn(pintail_parser::ast::SetScope, &Value) -> Result<Value>| {
             settings::ExtensionOption {
                 name: name.to_string(),
                 description: description.to_string(),
@@ -2755,7 +2877,7 @@ impl ClientContext {
             }
         };
         // `SetICUTimeZone` and `SetICUCalendar`: the name of a zone or calendar, as it is known
-        fn set_time_zone(value: &Value) -> Result<Value> {
+        fn set_time_zone(_: pintail_parser::ast::SetScope, value: &Value) -> Result<Value> {
             if value.is_null() {
                 return Err(Error::new(ErrorKind::InvalidInput, "TimeZone setting cannot be NULL"));
             }
@@ -2765,7 +2887,7 @@ impl ClientContext {
                     .clone(),
             ))
         }
-        fn set_calendar(value: &Value) -> Result<Value> {
+        fn set_calendar(_: pintail_parser::ast::SetScope, value: &Value) -> Result<Value> {
             if value.is_null() {
                 return Err(Error::new(ErrorKind::InvalidInput, "Calendar setting cannot be NULL"));
             }
@@ -2899,6 +3021,25 @@ impl ClientContext {
             || std::thread::available_parallelism().map_or(1, usize::from),
             |threads| threads.max(1) as usize,
         )
+    }
+
+    /// `LOAD` of an extension file: its footer is checked before any of its code runs, and what it registers goes
+    /// to the database. A file the database loaded already is not loaded again.
+    fn load_extension_file(&self, filename: &str) -> Result<()> {
+        let path = PathBuf::from(pintail_core::execution::file_system::expand_path(filename));
+        let canonical = path.canonicalize().ok();
+        let mut loaded = self.home.loaded_extensions.lock();
+        if canonical.is_some() && loaded.iter().any(|extension| extension.path == canonical) {
+            return Ok(());
+        }
+        let allow_unsigned = self.setting_text("allow_unsigned_extensions").eq_ignore_ascii_case("true");
+        let registrar = self.home.extension_registrar();
+        let extension = pintail_ext_host::load(&path, &registrar, allow_unsigned)?;
+        loaded.push(pintail_ext_host::LoadedExtension {
+            path: canonical.or(extension.path),
+            ..extension
+        });
+        Ok(())
     }
 
     fn setting_text(&self, name: &str) -> String {
@@ -3813,6 +3954,7 @@ impl ClientContext {
     fn prepare_statement(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {
         // `PragmaHandler::HandlePragmaStatements`: a PRAGMA is expanded, its function looked up, while preparing
         if let Statement::Pragma(PragmaInfo { name, .. }) = &statement
+            && self.home.user_functions.pragma(name).is_none()
             && let Some(error) = unknown_pragma(name)
         {
             return Err(error);
@@ -4589,14 +4731,27 @@ impl ClientContext {
                 .filter(|name| !name.is_empty())
                 .map(str::to_string),
         );
+        // what the file systems route by (`s3_url_scheme_aliases`), as the database's settings say now
+        let opener = Arc::new(self.file_opener());
+        pintail_common::file_system::FileSystem::apply_settings(&*self.db.file_system, &*opener);
         pintail_core::execution::file_system::set_file_system(Some(
             pintail_core::execution::file_system::StatementFiles {
                 file_system: self.db.file_system.clone(),
-                opener: Arc::new(self.file_opener()),
+                opener,
             },
         ));
         // secrets live in the secret manager of the database, not in a catalog
         match statement {
+            // a pragma function an extension registered is the statements it gives
+            // (`PragmaHandler::HandlePragmaStatements`), which run as statements of their own, each taking the locks
+            // of its database
+            Statement::Pragma(PragmaInfo {
+                name,
+                parameters,
+                named_parameters,
+            }) if let Some(pragma) = self.home.user_functions.pragma(name) => {
+                return self.run_user_pragma(&pragma, parameters, named_parameters, false);
+            }
             Statement::Create(info) if matches!(info.kind, CreateKind::Secret { .. }) => {
                 if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
                     return Err(Error::new(ErrorKind::Transaction, INVALIDATED_TRANSACTION));
@@ -5506,7 +5661,7 @@ impl ClientContext {
                 key,
                 cipher: encryption_cipher,
                 version,
-                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true",
+                writable: self.setting_text("debug_force_mbedtls_unsafe") == "true" || self.httpfs_crypto()?,
             });
         }
         let in_memory = path.is_empty() || path == ":memory:";
@@ -5634,7 +5789,11 @@ impl ClientContext {
         // `DatabaseFilePathManager::InsertDatabasePath`: one file, one read-write attachment
         if !in_memory {
             let canonical = std::fs::canonicalize(&path).ok();
-            let mut databases = vec![self.home.clone()];
+            // a detached database the connection was made to has let go of its file
+            let mut databases: Vec<Arc<DatabaseInstance>> = (!self.home.is_detached())
+                .then(|| self.home.clone())
+                .into_iter()
+                .collect();
             databases.extend(self.home.attached.read().values().cloned());
             for existing in databases {
                 let Some(file) = &existing.file else { continue };
@@ -5712,6 +5871,33 @@ impl ClientContext {
     }
 
     /// Whether an encrypted database is attached that takes writes.
+    /// `DatabaseInstance::GetEncryptionUtil`: without `force_mbedtls_unsafe`, encrypted files are written with the
+    /// crypto of httpfs, there once httpfs is loaded or autoloading may load it. Without it they are only read.
+    fn httpfs_crypto(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            if self.lookup_setting("http_timeout").is_some() {
+                return Ok(true);
+            }
+            if self.setting_text("autoload_known_extensions") == "true" {
+                return self.autoload_httpfs();
+            }
+        }
+        Ok(false)
+    }
+
+    /// `ExtensionHelper::TryAutoLoadExtension` of httpfs: it is compiled in, so loading it succeeds, unless this
+    /// build leaves it out.
+    fn autoload_httpfs(&self) -> Result<bool> {
+        #[cfg(feature = "httpfs")]
+        {
+            self.load_httpfs()?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "httpfs"))]
+        Ok(false)
+    }
+
     fn writable_encrypted_database(&self) -> bool {
         let mut databases = vec![self.home.clone()];
         databases.extend(self.home.attached.read().values().cloned());
@@ -5739,12 +5925,22 @@ impl ClientContext {
                 ),
             ));
         }
-        // the database the connection was made to keeps what is attached: it is only gone by name
+        // the database the connection was made to keeps what is attached: it is only gone by name, and closed
+        // (`AttachedDatabase::Close`), so that its file can be attached again
         if name.eq_ignore_ascii_case(&self.home.name)
             && !self.home.attached.read().contains_key(&name.to_lowercase())
             && !self.home.detached.swap(true, AtomicOrdering::SeqCst)
         {
-            return Ok(());
+            let abort = self.setting_text("debug_checkpoint_abort").to_lowercase();
+            return self.home.close_checkpoint(&abort).map_err(|error| {
+                Error::new(
+                    error.kind,
+                    format!(
+                        "Detached database '{}', but CHECKPOINT during DETACH failed. \n{}",
+                        self.home.name, error.message
+                    ),
+                )
+            });
         }
         let removed = self.home.attached.write().remove(&name.to_lowercase());
         let Some(database) = removed else {
@@ -6559,6 +6755,7 @@ impl ClientContext {
                     && !value.is_null()
                     && value.try_to_string()? == "false"
                     && self.writable_encrypted_database()
+                    && !self.autoload_httpfs()?
                 {
                     return Err(Error::new(
                         ErrorKind::InvalidConfiguration,
@@ -6769,6 +6966,15 @@ impl ClientContext {
                 ..
             }) if let Some(benchmark) = tpc::query_pragma(statement) => {
                 return self.run_query_pragma(benchmark, parameters, named_parameters);
+            }
+            // a pragma function an extension registered (`PragmaFunction::PragmaCall`)
+            Statement::Pragma(PragmaInfo {
+                name,
+                parameters,
+                named_parameters,
+            }) if let Some(pragma) = self.home.user_functions.pragma(name) => {
+                // as the statement of a prepared statement, which holds the locks of the database already
+                return self.run_user_pragma(&pragma, parameters, named_parameters, true);
             }
             Statement::Pragma(PragmaInfo {
                 name,
@@ -7086,6 +7292,9 @@ impl ClientContext {
                     .iter()
                     .chain(cfg!(feature = "excel").then_some(&"excel"))
                     .chain(cfg!(feature = "encodings").then_some(&"encodings"))
+                    .chain(cfg!(feature = "inet").then_some(&"inet"))
+                    .chain(cfg!(feature = "avro").then_some(&"avro"))
+                    .chain(cfg!(feature = "fts").then_some(&"fts"))
                     .any(|name| info.filename.eq_ignore_ascii_case(name)) =>
             {
                 return Ok(Self::success());
@@ -7113,6 +7322,13 @@ impl ClientContext {
                 };
                 access.check(&pintail_core::execution::file_system::expand_path(&directory), true)?;
                 return Err(pintail_core::unported("INSTALL statements"));
+            }
+            // an extension file: `LOAD 'path/to/name.pintail_extension'`
+            Statement::Load(info)
+                if info.load_type == pintail_parser::ast::LoadType::Load && is_extension_path(&info.filename) =>
+            {
+                self.load_extension_file(&info.filename)?;
+                return Ok(Self::success());
             }
             Statement::CopyDatabase { from, to, schema_only } => {
                 return self.copy_database(from, to, *schema_only);
@@ -7871,7 +8087,7 @@ impl ClientContext {
                 let dropped = match catalog.schema_for(schema.as_deref()) {
                     Ok(schema) => {
                         if schema.get_entry(&info.name.name).is_some() {
-                            self.drop_trigger_dependents(&catalog, &info.name.name, kind, info.cascade)?;
+                            self.drop_trigger_dependents(&catalog, &schema.name, &info.name.name, kind, info.cascade)?;
                             drop_view_dependents(&catalog, &schema.ident(), &info.name.name, kind, info.cascade)?;
                             drop_macro_dependents(
                                 &catalog,
@@ -8007,10 +8223,18 @@ impl ClientContext {
                 if let Some(first) = path.first()
                     && (path.len() > 1 || catalog.get_schema(first).is_none())
                 {
-                    if catalog_qualifier_only(&path[..1]) {
+                    if catalog_qualifier_only(&path[..1]) || first.eq_ignore_ascii_case(&self.db.name) {
                         path.remove(0);
-                    } else if !first.eq_ignore_ascii_case(&self.db.name) && self.find_database(first).is_some() {
-                        return Err(pintail_core::unported("DROP SCHEMA of another catalog"));
+                    } else if let Some(database) = self.find_database(first) {
+                        // `db.schema`: the schema of another database, dropped there
+                        let mut routed = info.clone();
+                        routed.name.qualification.remove(0);
+                        let previous = std::mem::replace(&mut self.db, database);
+                        let was_routed = self.routed_from.replace(previous.name.clone());
+                        let result = self.run_statement(&Statement::Drop(Box::new(routed)));
+                        self.routed_from = was_routed;
+                        self.db = previous;
+                        return result.map(|_| ());
                     }
                 }
                 path.push(info.name.name.clone());

@@ -91,28 +91,36 @@ fn substring(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let lengths = (args.column_count() > 2).then(|| args.column(2).to_unified(count));
     let integer_at = |format: &UnifiedFormat, row: usize| format.data::<i64>()[format.sel.get(row)];
     result.prepare_flat(count.max(1));
-    for row in 0..count {
-        if !input.is_valid(row) || !offsets.is_valid(row) || lengths.as_ref().is_some_and(|l| !l.is_valid(row)) {
-            result.set_null(row, true);
-            continue;
+    let mut failure = None;
+    result.write_strs(count, |row, out| {
+        if failure.is_some()
+            || !input.is_valid(row)
+            || !offsets.is_valid(row)
+            || lengths.as_ref().is_some_and(|l| !l.is_valid(row))
+        {
+            return false;
         }
         let bytes = input.str_at(row);
         let offset = integer_at(&offsets, row);
         let length = lengths.as_ref().map_or(i64::from(u32::MAX), |l| integer_at(l, row));
-        check_substring_range(bytes.len(), offset, length)?;
+        if let Err(error) = check_substring_range(bytes.len(), offset, length) {
+            failure = Some(error);
+            return false;
+        }
         if bytes.is_ascii() {
-            let part =
-                substring_bounds(bytes.len() as i64, offset, length).map_or(&[][..], |(from, to)| &bytes[from..to]);
-            result.set_str(row, part);
+            if let Some((from, to)) = substring_bounds(bytes.len() as i64, offset, length) {
+                out.extend_from_slice(&bytes[from..to]);
+            }
         } else {
             let text = String::from_utf8_lossy(bytes);
             let chars: Vec<char> = text.chars().collect();
-            let part: String = substring_bounds(chars.len() as i64, offset, length)
-                .map_or_else(String::new, |(from, to)| chars[from..to].iter().collect());
-            result.set_str(row, part.as_bytes());
+            if let Some((from, to)) = substring_bounds(chars.len() as i64, offset, length) {
+                out.extend(chars[from..to].iter().collect::<String>().bytes());
+            }
         }
-    }
-    Ok(())
+        true
+    });
+    failure.map_or(Ok(()), Err)
 }
 
 /// `SubstringGrapheme`.

@@ -132,11 +132,7 @@ impl Codec {
                     "Could not compress a Parquet page: it is 4 GiB or larger",
                 )
             })?,
-            Codec::Gzip => {
-                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-                encoder.write_all(&data).map_err(failed)?;
-                encoder.finish().map_err(failed)?
-            }
+            Codec::Gzip => crate::execution::gzip_writer::compress(&data).map_err(failed)?,
             Codec::Brotli => {
                 let mut out = Vec::new();
                 let params = brotli::enc::BrotliEncoderParams {

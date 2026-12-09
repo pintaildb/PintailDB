@@ -21,6 +21,31 @@ use pintail_common::{Error, ErrorKind, Result};
 use pintail_parser::ast::{CopyInfo, FunctionExpr, InsertStatement, InsertValues, TableRef};
 use std::sync::Arc;
 
+thread_local! {
+    /// The session of the call of a user-defined function that this thread binds, for [`current_setting`].
+    static BINDING_SESSION: std::cell::RefCell<Option<Arc<super::SessionValues>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `ClientContext::TryGetCurrentSetting` from the bind of a user-defined function (a loaded extension reads its
+/// settings so): the value of setting `name` for the query being bound, or `None` outside such a bind.
+pub fn current_setting(name: &str) -> Option<Result<Value>> {
+    let session = BINDING_SESSION.with(|current| current.borrow().clone())?;
+    Some((session.setting)(name))
+}
+
+/// Runs `bind`, the bind of a user-defined function, with `session` the one [`current_setting`] reads.
+fn with_binding_session<T>(session: Option<Arc<super::SessionValues>>, bind: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<super::SessionValues>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BINDING_SESSION.with(|current| *current.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(BINDING_SESSION.with(|current| current.replace(session)));
+    bind()
+}
+
 /// `MapCastFunction`: `child` cast to `target` by the registered `cast`, which runs on the vectors of the rows.
 pub(crate) fn user_cast_expression(
     child: BoundExpr,
@@ -137,6 +162,24 @@ impl Binder<'_> {
                 shown.join(", ")
             )));
         }
+        self.bind_user_scalar_call(set, children, function.is_operator)
+    }
+
+    /// Whether `ty` is a type a client or an extension registered (`pintaildb_register_logical_type`,
+    /// `ExtensionLoader::RegisterType`).
+    pub(super) fn is_user_type(&self, ty: &LogicalType) -> bool {
+        ty.alias().is_some_and(|name| self.user_type(name).as_ref() == Some(ty))
+    }
+
+    /// `FunctionBinder::BindScalarFunction` of a call of a user-defined scalar function whose arguments are bound:
+    /// the overload they match, then the function's own bind.
+    pub(super) fn bind_user_scalar_call(
+        &mut self,
+        set: &ScalarUdfSet,
+        children: Vec<BoundExpr>,
+        is_operator: bool,
+    ) -> Result<BoundExpr> {
+        let arguments: Vec<LogicalType> = children.iter().map(expression_return_type).collect();
         // each overload with as many parameters as there are arguments, its varargs repeated
         fn unbound(_: &DataChunk, _: &mut Vector) -> Result<()> {
             Err(Error::new(
@@ -180,10 +223,10 @@ impl Binder<'_> {
                 }
             })
             .collect();
-        let executor = overload.function.bind(&ScalarUdfBindInput {
+        let executor = with_binding_session(self.session.clone(), || overload.function.bind(&ScalarUdfBindInput {
             arguments: &children,
             connection_id: self.connection_id(),
-        })?;
+        }))?;
         let parameters = children.iter().map(|c| c.return_type.clone()).collect();
         let mut scalar = ScalarFunction::new(set.name.clone(), parameters, return_type.clone(), unbound);
         scalar.bound = Some(Arc::new(move |arguments, result| executor.execute(arguments, result)));
@@ -192,7 +235,7 @@ impl Binder<'_> {
             BoundExprKind::Function {
                 function: Arc::new(scalar),
                 children,
-                is_operator: false,
+                is_operator,
             },
             return_type,
         ))
@@ -290,13 +333,13 @@ impl Binder<'_> {
             };
             named_parameters.push((option.clone(), value));
         }
-        let binding = overload.function.bind(TableUdfBindInput {
+        let binding = with_binding_session(self.session.clone(), || overload.function.bind(TableUdfBindInput {
             parameters,
             named_parameters,
             connection_id: self.connection_id(),
             expected_names: Vec::new(),
             expected_types: Vec::new(),
-        })?;
+        }))?;
         if binding.types.is_empty() {
             return Err(binder_error(format!(
                 "Table function \"{name}\" did not return any columns"
@@ -337,12 +380,21 @@ impl Binder<'_> {
     }
 
     /// `Binder::BindCopyTo` and `Binder::BindCopyFrom` with a copy function a client registered under the FORMAT
-    /// of the COPY (`Catalog::GetEntry<CopyFunctionCatalogEntry>`); `None` when there is none.
+    /// of the COPY (`Catalog::GetEntry<CopyFunctionCatalogEntry>`); `None` when there is none. Without a FORMAT, the
+    /// file's extension (before that of a compression) names it, as `ExtractFormat` takes it.
     pub(super) fn bind_user_copy(&mut self, info: &CopyInfo) -> Option<Result<BoundStatement>> {
-        if info.format.is_empty() {
-            return None;
-        }
-        let function = self.user_functions()?.copy(&info.format)?;
+        let format = if info.format.is_empty() {
+            let lower = info.file_path.to_lowercase();
+            let lower = lower
+                .strip_suffix(".gz")
+                .or_else(|| lower.strip_suffix(".zst"))
+                .unwrap_or(&lower);
+            let name = lower.rsplit(['/', '\\']).next().unwrap_or(lower);
+            name.rsplit_once('.')?.1.to_string()
+        } else {
+            info.format.clone()
+        };
+        let function = self.user_functions()?.copy(&format)?;
         Some(if info.is_from {
             self.bind_user_copy_from(info, &function)
         } else {
@@ -399,7 +451,7 @@ impl Binder<'_> {
         let Some(copy_to) = &function.copy_to else {
             return Err(Error::not_implemented(format!(
                 "COPY TO is not supported for FORMAT \"{}\"",
-                info.format
+                function.name
             )));
         };
         let path = self.user_copy_path(info)?;
@@ -407,12 +459,12 @@ impl Binder<'_> {
         let bound = self.bind_select_statement(&select)?;
         let names = super::copy::unique_names(&bound.names);
         let options = self.user_copy_options(info)?;
-        let copy = copy_to.bind(CopyToBindInput {
+        let copy = with_binding_session(self.session.clone(), || copy_to.bind(CopyToBindInput {
             names: names.clone(),
             types: bound.types.clone(),
             options,
             connection_id: self.connection_id(),
-        })?;
+        }))?;
         let plan = LogicalOperator::new(
             LogicalOperatorKind::UserCopyTo {
                 names,
@@ -445,7 +497,7 @@ impl Binder<'_> {
         let Some(overload) = &function.copy_from else {
             return Err(Error::not_implemented(format!(
                 "COPY FROM is not supported for FORMAT \"{}\"",
-                info.format
+                function.name
             )));
         };
         let path = self.user_copy_path(info)?;
@@ -512,13 +564,13 @@ impl Binder<'_> {
             };
             named_parameters.push((parameter.clone(), value));
         }
-        let binding = overload.function.bind(TableUdfBindInput {
+        let binding = with_binding_session(self.session.clone(), || overload.function.bind(TableUdfBindInput {
             parameters: vec![Value::varchar(path)],
             named_parameters,
             connection_id: self.connection_id(),
             expected_names: names,
             expected_types: types.clone(),
-        })?;
+        }))?;
         // `FindCopySource`: the stand-in rows give way to the function's scan
         fn replace(
             op: &mut LogicalOperator,

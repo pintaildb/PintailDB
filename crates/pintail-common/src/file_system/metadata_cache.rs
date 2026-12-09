@@ -1,10 +1,19 @@
 // Ported from cpp-baseline-httpfs/src/include/http/http_metadata_cache.hpp (`HTTPMetadataCache`) @ rust-port-baseline
 
-//! What remote file systems learned of a file (its size, ETag and last-modified time) kept by its path, so that
-//! opening it again needs no HEAD request.
+//! What remote file systems learned of a file (its size, ETag, last-modified time and object version) kept by its
+//! path, so that opening it again needs no HEAD request.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+
+/// `HTTPObjectVersion`: which version of an object a store said it served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectVersion {
+    /// `S3_VERSION_ID`: `x-amz-version-id`, read with `versionId`
+    S3VersionId(String),
+    /// `GCS_GENERATION`: `x-goog-generation`, a positive decimal
+    GcsGeneration(String),
+}
 
 /// `HTTPMetadataCacheEntry`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +25,8 @@ pub struct CachedMetadata {
     /// `cache_valid_until`: until when the server said the answer is fresh, in microseconds since 1970 (exclusive);
     /// `None` where it said nothing of it
     pub valid_until: Option<i64>,
+    /// `object_version`: the version the store said it served, where the file system keeps one
+    pub object_version: Option<ObjectVersion>,
 }
 
 impl CachedMetadata {
@@ -108,6 +119,7 @@ mod tests {
             last_modified: Some(5),
             etag: "\"e\"".to_string(),
             valid_until,
+            object_version: None,
         }
     }
 

@@ -250,9 +250,20 @@ impl Parameters {
         };
         if let Ok(dict) = parameters.cast::<PyDict>() {
             let mut named = HashMap::with_capacity(dict.len());
+            let mut spelled: HashMap<String, String> = HashMap::with_capacity(dict.len());
             for (key, value) in dict.iter() {
                 let name: String = key.extract()?;
-                named.insert(name.to_lowercase(), params::to_value(t, &value)?);
+                let folded = name.to_lowercase();
+                if let Some(other) = spelled.insert(folded.clone(), name.clone()) {
+                    return Err(error::raise(
+                        t.py,
+                        "InvalidInputException",
+                        format!(
+                            "The parameters {other} and {name} differ only in case, and parameter names ignore case"
+                        ),
+                    ));
+                }
+                named.insert(folded, params::to_value(t, &value)?);
             }
             return Ok(Self::Named(named));
         }
@@ -604,7 +615,14 @@ impl PyConnection {
             }
         }
         let relation = pintail::Relation::from_sql(format!("SELECT * FROM {function}({})", arguments.join(", ")));
-        relation::bind(slf.py(), slf, relation, relation::unnamed(), HashMap::new())
+        relation::bind(
+            slf.py(),
+            slf,
+            relation,
+            relation::unnamed(),
+            HashMap::new(),
+            Default::default(),
+        )
     }
 }
 
@@ -852,14 +870,38 @@ impl PyConnection {
     /// Runs `query`. A query that returns rows (the last statement, when there are several) becomes a
     /// `Relation`, bound now and run when its rows are asked for, named `alias` if one is given; any other statement
     /// runs now, and gives `None`.
-    #[pyo3(signature = (query, *, alias = ""))]
-    fn sql(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
+    ///
+    /// `params` are values for its parameter markers, as for `execute`: they are converted now, and bound each time
+    /// the relation's rows are read, so a relation made from it reads them too.
+    #[pyo3(signature = (query, *, alias = "", params = None))]
+    fn sql(
+        slf: &Bound<'_, Self>,
+        query: &str,
+        alias: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<relation::PyRelation>> {
         let py = slf.py();
         let this = slf.get();
+        let parameters = Parameters::from_py(&PyTypes::new(py)?, params)?;
         let (outcome, _) = this.engine(py, None, |c| c.extract_statements(query))?;
         let mut statements = outcome.map_err(|e| error::engine(py, &e, Some(query)))?;
         let Some(last) = statements.pop() else {
             return Ok(None);
+        };
+        if !statements.is_empty() && !matches!(parameters, Parameters::None) {
+            return Err(error::raise(
+                py,
+                "InvalidInputException",
+                "params= can only be given with a single statement",
+            ));
+        }
+        let values = match parameters {
+            Parameters::None => relation::Values::None,
+            Parameters::Positional(values) => relation::Values::Positional {
+                values,
+                numbered: relation::has_numbered_marker(&last),
+            },
+            Parameters::Named(values) => relation::Values::Named(values),
         };
         for statement in &statements {
             this.run_ignoring(py, statement, None)?;
@@ -873,7 +915,12 @@ impl PyConnection {
             })
         );
         if !returns_rows {
-            this.run_ignoring(py, &last, None)?;
+            if values.is_none() {
+                this.run_ignoring(py, &last, None)?;
+            } else {
+                let (outcome, _) = this.engine(py, None, |c| values.run(c, &last).map(drop))?;
+                outcome.map_err(|e| error::engine(py, &e, Some(&last)))?;
+            }
             return Ok(None);
         }
         let relation = pintail::Relation::from_sql(last);
@@ -882,19 +929,29 @@ impl PyConnection {
         } else {
             alias.to_owned()
         };
-        relation::bind(py, slf, relation, alias, HashMap::new()).map(Some)
+        relation::bind(py, slf, relation, alias, HashMap::new(), values).map(Some)
     }
 
     /// The same as `sql`.
-    #[pyo3(signature = (query, *, alias = ""))]
-    fn query(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
-        Self::sql(slf, query, alias)
+    #[pyo3(signature = (query, *, alias = "", params = None))]
+    fn query(
+        slf: &Bound<'_, Self>,
+        query: &str,
+        alias: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query, alias, params)
     }
 
     /// The same as `sql`.
-    #[pyo3(signature = (query, *, alias = ""))]
-    fn from_query(slf: &Bound<'_, Self>, query: &str, alias: &str) -> PyResult<Option<relation::PyRelation>> {
-        Self::sql(slf, query, alias)
+    #[pyo3(signature = (query, *, alias = "", params = None))]
+    fn from_query(
+        slf: &Bound<'_, Self>,
+        query: &str,
+        alias: &str,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<relation::PyRelation>> {
+        Self::sql(slf, query, alias, params)
     }
 
     /// The table or view `table_name` (`schema.name` for one in another schema) as a relation.
@@ -903,7 +960,14 @@ impl PyConnection {
             Some((schema, name)) => (pintail::Relation::table_in(schema, name), name),
             None => (pintail::Relation::table(table_name), table_name),
         };
-        relation::bind(slf.py(), slf, relation, alias.to_owned(), HashMap::new())
+        relation::bind(
+            slf.py(),
+            slf,
+            relation,
+            alias.to_owned(),
+            HashMap::new(),
+            Default::default(),
+        )
     }
 
     /// The same as `table`.
@@ -923,7 +987,14 @@ impl PyConnection {
         }
         let alias = relation::unnamed();
         let objects = HashMap::from([(alias.clone(), arrow_object.unbind())]);
-        relation::bind(py, slf, pintail::Relation::table(&alias), alias, objects)
+        relation::bind(
+            py,
+            slf,
+            pintail::Relation::table(&alias),
+            alias,
+            objects,
+            Default::default(),
+        )
     }
 
     /// The same as `from_arrow`, for a pandas DataFrame.

@@ -394,3 +394,210 @@ fn extra_http_headers_on_s3_are_signed_and_may_not_take_httpfs_s_own() {
     );
     assert!(server.behaviour.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn requests_go_through_the_http_proxy() {
+    use pintail_httpfs::test_server::TestProxy;
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let query = format!("SELECT sum(i) FROM '{url}'");
+    let proxy = TestProxy::start();
+    let seen = |proxy: &TestProxy| std::mem::take(&mut *proxy.requests.lock().unwrap());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    // a connection a request at a time, for the proxy to see each
+    connection
+        .query("SET http_retries = 0; SET http_keep_alive = false")
+        .unwrap();
+    // plain HTTP: to the proxy, in absolute form
+    connection
+        .query(&format!("SET http_proxy = '{}'", proxy.address()))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    let heads = seen(&proxy);
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.starts_with(&format!("HEAD {url} HTTP/1.1"))),
+        "{heads:?}"
+    );
+    // a proxy that wants credentials: refused without them, with the setting's, Basic
+    *proxy.credentials.lock().unwrap() = Some("user:pass".to_string());
+    let message = error(&mut connection, &query);
+    assert!(message.contains("407"), "{message}");
+    connection
+        .query("SET http_proxy_username = 'user'; SET http_proxy_password = 'pass'")
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    // HTTPS: a CONNECT tunnel, the TLS inside it
+    let tls = TestServer::start_tls();
+    tls.put("t.csv", b"i\n4\n".to_vec());
+    connection
+        .query("SET enable_curl_server_cert_verification = false")
+        .unwrap();
+    seen(&proxy);
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM '{}'", tls.url("t.csv"))),
+        "4"
+    );
+    let heads = seen(&proxy);
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.starts_with(&format!("CONNECT 127.0.0.1:{} HTTP/1.1", tls.port))),
+        "{heads:?}"
+    );
+    assert!(
+        heads.iter().all(|head| head.contains("Proxy-Authorization: Basic")),
+        "{heads:?}"
+    );
+    // a secret's proxy and credentials, in place of the settings'
+    connection
+        .query("RESET http_proxy; RESET http_proxy_username; RESET http_proxy_password")
+        .unwrap();
+    let other = TestProxy::start();
+    *other.credentials.lock().unwrap() = Some("s:t".to_string());
+    connection
+        .query(&format!(
+            "CREATE SECRET p (TYPE http, HTTP_PROXY 'http://{}', HTTP_PROXY_USERNAME 's', HTTP_PROXY_PASSWORD 't')",
+            other.address()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, &query), "3");
+    assert!(!seen(&other).is_empty());
+    connection.query("DROP SECRET p").unwrap();
+    // no proxy now: straight to the server
+    assert_eq!(text(&mut connection, &query), "3");
+    assert!(seen(&other).is_empty() && seen(&proxy).is_empty());
+    // a proxy that does not parse
+    connection.query("SET http_proxy = 'a:b:c'").unwrap();
+    let message = error(&mut connection, &query);
+    assert!(
+        message.contains("Failed to parse http_proxy 'a:b:c' into a host and port"),
+        "{message}"
+    );
+}
+
+#[test]
+fn s3_requests_go_through_a_secret_s_proxy() {
+    use pintail_httpfs::test_server::TestProxy;
+    let server = TestServer::start();
+    *server.behaviour.credentials.lock().unwrap() = Some(pintail_httpfs::test_server::S3Credentials {
+        key_id: "key".into(),
+        secret: "secret".into(),
+        region: "eu-west-1".into(),
+    });
+    server.put("bucket/t.csv", b"i\n4\n5\n".to_vec());
+    let proxy = TestProxy::start();
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(&format!(
+            "CREATE SECRET s (TYPE s3, KEY_ID 'key', SECRET 'secret', REGION 'eu-west-1', \
+             ENDPOINT '127.0.0.1:{}', USE_SSL false, URL_STYLE 'path', HTTP_PROXY '{}')",
+            server.port,
+            proxy.address()
+        ))
+        .unwrap();
+    assert_eq!(text(&mut connection, "SELECT sum(i) FROM 's3://bucket/t.csv'"), "9");
+    let heads = proxy.requests.lock().unwrap().clone();
+    assert!(
+        heads
+            .iter()
+            .any(|head| head.contains(&format!("http://127.0.0.1:{}/bucket/t.csv", server.port))),
+        "{heads:?}"
+    );
+}
+
+#[test]
+fn requests_are_logged_with_their_headers_redacted() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let url = server.url("t.csv");
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query(
+            "CALL enable_logging('HTTP'); SET enable_http_metadata_cache = false; \
+             SET extra_http_headers = MAP {'Authorization': 'Bearer secret', 'Accept': 'text/csv'}",
+        )
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM read_csv('{url}?sig=x')")),
+        "3"
+    );
+    let rows = |connection: &mut pintail::Connection, sql: &str| text(connection, sql);
+    // every attempt is logged, a HEAD and the GETs, with their timings and the statuses' names
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT bool_and(request.duration_us // 1000 = request.duration_ms AND request.start_time IS NOT NULL) \
+             AND bool_or(request.type = 'HEAD') AND bool_or(response.status = 'OK_200') \
+             FROM pintaildb_logs_parsed('HTTP')"
+        ),
+        "true"
+    );
+    let header = "SELECT DISTINCT entry.value FROM pintaildb_logs_parsed('HTTP'), \
+                  UNNEST(map_entries(request.headers)) AS headers(entry) WHERE entry.key = ";
+    assert_eq!(rows(&mut connection, &format!("{header}'Authorization'")), "redacted");
+    assert_eq!(rows(&mut connection, &format!("{header}'Accept'")), "text/csv");
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT DISTINCT request.url FROM pintaildb_logs_parsed('HTTP')"
+        ),
+        format!("{url}?redacted")
+    );
+    // without redaction, as sent
+    connection
+        .query("SET redact_http_logs = false; CALL truncate_pintaildb_logs()")
+        .unwrap();
+    assert_eq!(
+        text(&mut connection, &format!("SELECT sum(i) FROM read_csv('{url}?sig=x')")),
+        "3"
+    );
+    assert_eq!(
+        rows(&mut connection, &format!("{header}'Authorization'")),
+        "Bearer secret"
+    );
+    // a request that gets no answer: `INVALID`, once per attempt
+    connection
+        .query("CALL truncate_pintaildb_logs(); SET http_retries = 2; SET http_retry_wait_ms = 1")
+        .unwrap();
+    error(&mut connection, "FROM 'http://127.0.0.1:1/none.csv'");
+    assert_eq!(
+        rows(
+            &mut connection,
+            "SELECT count(*) || ' ' || bool_and(response.status = 'INVALID' AND response.reason IS NOT NULL) \
+             FROM pintaildb_logs_parsed('HTTP') WHERE request.type = 'HEAD'"
+        ),
+        "3 true"
+    );
+}
+
+#[test]
+fn a_csv_file_is_asked_for_once() {
+    let server = TestServer::start();
+    server.put("t.csv", b"i\n1\n2\n".to_vec());
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection
+        .query("SET enable_http_metadata_cache = false; SET http_retries = 0")
+        .unwrap();
+    let heads = |server: &TestServer| server.behaviour.heads.swap(0, Ordering::SeqCst);
+    // a missing file: one HEAD, and the error of opening it
+    heads(&server);
+    let message = error(&mut connection, &format!("FROM '{}'", server.url("none.csv")));
+    assert!(message.contains("404"), "{message}");
+    assert_eq!(heads(&server), 1);
+    // a file that is there: one HEAD too
+    assert_eq!(
+        text(
+            &mut connection,
+            &format!("SELECT sum(i) FROM '{}'", server.url("t.csv"))
+        ),
+        "3"
+    );
+    assert_eq!(heads(&server), 1);
+}

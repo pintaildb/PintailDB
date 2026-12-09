@@ -19,9 +19,12 @@
 //!
 //! `extra_http_headers` (the setting, then a secret's) are added to every request.
 //!
-//! Differences from C++, for now: no object versions, no `http_proxy` or HTTP logging; the client is this crate's own (`client.rs`), not curl or httplib.
+//! Requests go through `http_proxy` (the setting, or a secret's) where one is set.
+//!
+//! Differences from C++, for now: the client is this crate's own (`client.rs`), not curl or httplib.
 
 pub mod client;
+mod log;
 pub mod s3;
 mod status;
 #[cfg(any(test, feature = "test-server"))]
@@ -31,7 +34,9 @@ use bytes::Bytes;
 use client::{HttpParams, Method, RequestError, Response};
 use parking_lot::Mutex;
 use pintail_common::file_system::metadata_cache::now_micros;
-use pintail_common::file_system::{CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, OpenFlags};
+use pintail_common::file_system::{
+    CachedMetadata, Download, FileHandle, FileOpener, FileStats, FileSystem, ObjectVersion, OpenFlags,
+};
 use pintail_common::{Error, ErrorKind, Result};
 pub use s3::S3FileSystem;
 pub use status::status_message;
@@ -59,9 +64,18 @@ const fn setting(
     }
 }
 
+/// The settings of the database (not of the extension) the file systems read: the proxy's (`HTTPParams::Initialize`).
+/// `async_threads` bounds how many listings a glob sends at once (`TaskScheduler::NumberOfAsyncThreads`).
+pub const DATABASE_SETTINGS: &[&str] = &[
+    "http_proxy",
+    "http_proxy_username",
+    "http_proxy_password",
+    "async_threads",
+];
+
 /// `HTTPSettings::Register` and `S3Settings::Register`: the settings of the extension, in the order C++ registers
 /// them. Those this crate reads are marked in [`HttpFileSystem::params`] and `s3::auth`; the S3 settings it has no
-/// use for yet (the uploader's, `s3_list_concurrency`, ...) come with the steps that use them.
+/// use for yet (the uploader's, ...) come with the steps that use them.
 pub const SETTINGS: &[Setting] = &[
     setting(
         "http_timeout",
@@ -143,6 +157,19 @@ pub const SETTINGS: &[Setting] = &[
         Some("true"),
         "Enable credential refresh for HTTPFS S3 secrets",
     ),
+    setting(
+        "s3_version_id_pinning",
+        "BOOLEAN",
+        Some("false"),
+        "Pin S3 reads to a specific object version for consistency",
+    ),
+    setting(
+        "s3_enable_deprecated_url_parameters",
+        "BOOLEAN",
+        None,
+        "Enable deprecated S3 URL parameters. NULL disables them by default; false permanently disables them for this \
+         database instance.",
+    ),
     setting("s3_region", "VARCHAR", None, "S3 Region"),
     setting("s3_access_key_id", "VARCHAR", None, "S3 Access Key ID"),
     setting("s3_secret_access_key", "VARCHAR", None, "S3 Access Key"),
@@ -175,6 +202,26 @@ pub const SETTINGS: &[Setting] = &[
         "VARCHAR",
         None,
         "GCS billing project for Requester Pays",
+    ),
+    setting(
+        "s3_url_scheme_aliases",
+        "VARCHAR[]",
+        None,
+        "Additional URL schemes routed to the S3-compatible filesystem (e.g. ['oss', 'cos']). Can only be set \
+         globally; secrets for aliased schemes need an explicit SCOPE.",
+    ),
+    setting(
+        "s3_allow_recursive_globbing",
+        "BOOLEAN",
+        Some("true"),
+        "Whether globs on S3-like storage are optimized with recursive strategy (alternative is listing)",
+    ),
+    setting(
+        "s3_list_concurrency",
+        "UBIGINT",
+        Some("256"),
+        "Maximum number of concurrent LIST requests issued while expanding an S3 glob. The window is also bounded by \
+         async_threads + 1 and shrinks automatically when the server throttles.",
     ),
     setting(
         "s3_uploader_max_filesize",
@@ -223,6 +270,7 @@ impl HttpFileSystem {
             params.verify_ssl = verify != "false";
         }
         params.stats = client::Stats(opener.remote_stats());
+        params.logger = client::Logger(opener.http_logger());
         params
     }
 
@@ -234,16 +282,51 @@ impl HttpFileSystem {
         if let Some(headers) = opener.setting("extra_http_headers") {
             merge_extra_headers(&mut params.extra_headers, &headers)?;
         }
-        let Some(secret) = opener.secret(path, types)? else {
-            return Ok(params);
+        // `HTTPParams::Initialize`: the database's proxy
+        let text = |name: &str| {
+            opener
+                .setting(name)
+                .filter(|value| !value.is_null())
+                .and_then(|value| value.try_to_string().ok())
+                .unwrap_or_default()
         };
+        let (mut proxy, mut username, mut password) = (
+            text("http_proxy"),
+            text("http_proxy_username"),
+            text("http_proxy_password"),
+        );
+        let secret = opener.secret(path, types)?;
         let key = |key: &str| {
-            secret
-                .values
-                .iter()
-                .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
-                .map(|(_, value)| value)
+            secret.as_ref().and_then(|secret| {
+                secret
+                    .values
+                    .iter()
+                    .find(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_null())
+                    .map(|(_, value)| value)
+            })
         };
+        // `ReadSecrets`: the secret's proxy, where it names one, and its credentials, where it has them
+        if let Some(secret_proxy) = key("http_proxy").and_then(|value| value.try_to_string().ok())
+            && !secret_proxy.is_empty()
+        {
+            proxy = secret_proxy;
+        }
+        if let Some(value) = key("http_proxy_username").and_then(|value| value.try_to_string().ok()) {
+            username = value;
+        }
+        if let Some(value) = key("http_proxy_password").and_then(|value| value.try_to_string().ok()) {
+            password = value;
+        }
+        if !proxy.is_empty() {
+            let (host, port) =
+                client::Proxy::parse(&proxy).map_err(|message| Error::new(ErrorKind::InvalidInput, message))?;
+            params.proxy = Some(client::Proxy {
+                host,
+                port,
+                username,
+                password,
+            });
+        }
         if let Some(verify) = key("verify_ssl").and_then(|value| value.try_to_string().ok()) {
             params.verify_ssl = !verify.eq_ignore_ascii_case("false");
         }
@@ -354,6 +437,8 @@ struct FileInfo {
     valid_until: Option<i64>,
     /// the whole file, where the server sent it all
     body: Option<Bytes>,
+    /// `object_version`: the version the store served, where it keeps them (S3 with `s3_version_id_pinning`, GCS)
+    object_version: Option<ObjectVersion>,
 }
 
 impl FileInfo {
@@ -370,6 +455,7 @@ impl FileInfo {
             last_modified,
             valid_until: response_valid_until(response, request_time, response_time),
             body: whole.then(|| response.body.clone()),
+            object_version: None,
         }
     }
 
@@ -381,6 +467,7 @@ impl FileInfo {
             last_modified: entry.last_modified,
             valid_until: entry.valid_until,
             body: None,
+            object_version: entry.object_version,
         }
     }
 
@@ -400,6 +487,7 @@ impl FileInfo {
             last_modified: self.last_modified,
             etag: self.etag.clone(),
             valid_until: self.valid_until,
+            object_version: self.object_version.clone(),
         }
     }
 }
@@ -556,7 +644,7 @@ fn file_info_through_cache(
 }
 
 /// A boolean setting of the opener, false where it has none.
-fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
+pub(crate) fn opener_flag(opener: &dyn FileOpener, name: &str) -> bool {
     opener
         .setting(name)
         .and_then(|value| value.try_to_string().ok())
@@ -778,7 +866,27 @@ impl ReadCheck {
         ))
     }
 
-    fn forget(&self, url: &str) {
+    /// `ApplyReadCondition` of a read that names its object version (`condition = {}`): it asks for no ETag, and
+    /// still checks the one it gets.
+    pub(crate) fn without_condition(self) -> Self {
+        Self {
+            condition: None,
+            ..self
+        }
+    }
+
+    /// A check whose object version is checked in place of the ETag (`validate_etag = false`): it only forgets the
+    /// file when that check fails.
+    pub(crate) fn without_etag(self) -> Self {
+        Self {
+            etag: String::new(),
+            condition: None,
+            ..self
+        }
+    }
+
+    /// `EraseGlobalCacheEntry`.
+    pub(crate) fn forget(&self, url: &str) {
         if let Some(cache) = &self.global_cache {
             cache.erase(url);
         }
@@ -1024,6 +1132,7 @@ mod tests {
             body: Bytes::new(),
             url: String::new(),
             reason: String::new(),
+            throttled_retries: 0,
         }
     }
 
@@ -1218,7 +1327,11 @@ mod tests {
         let url = server.url("f.bin");
         let fs = HttpFileSystem;
         // the Mozilla roots do not trust the test CA
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        let error = fs
+            .open(&url, OpenFlags::READ, &NoOpener)
+            .err()
+            .expect("the open fails")
+            .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         assert!(error.contains("UnknownIssuer"), "{error}");
         // `ca_cert_file` trusts it, and only it
@@ -1242,7 +1355,11 @@ mod tests {
             .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // a connection made with one trust is not used for a request of another
-        let error = fs.open(&url, OpenFlags::READ, &NoOpener).err().expect("the open fails").to_string();
+        let error = fs
+            .open(&url, OpenFlags::READ, &NoOpener)
+            .err()
+            .expect("the open fails")
+            .to_string();
         assert!(error.contains("SSL connection failed"), "{error}");
         // verification off: any certificate
         let off = Settings(vec![("enable_curl_server_cert_verification", "false")]);

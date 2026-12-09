@@ -985,8 +985,9 @@ fn default_value(setting: &SettingDefinition) -> Option<Value> {
         | "disabled_compression_methods"
         | "disabled_filesystems"
         | "disabled_optimizers"
-        | "http_proxy"
         | "profiling_output" => return Some(Value::varchar("")),
+        // `HTTPProxySetting::ResetGlobal`: the `HTTP_PROXY` environment variable
+        "http_proxy" => return Some(Value::varchar(std::env::var("HTTP_PROXY").unwrap_or_default())),
         "allowed_configs"
         | "allowed_directories"
         | "allowed_paths"
@@ -1052,8 +1053,10 @@ pub struct ExtensionOption {
     pub default_value: Value,
     /// The scope a SET without one uses (`default_scope`): anything but `Global` means the session
     pub default_scope: SetScope,
-    /// `set_function`: what checks a value SET gives it, after the cast, and the value it stores instead
-    pub on_set: Option<fn(&Value) -> Result<Value>>,
+    /// `set_function`: what checks a value SET gives it, after the cast, and the value it stores instead. It is
+    /// given the scope the statement named (`Automatic` if none); RESET calls it too, with the default and the scope
+    /// it resolves to.
+    pub on_set: Option<fn(SetScope, &Value) -> Result<Value>>,
 }
 
 /// Where a current value comes from (`SettingLookupResult::GetScope`).
@@ -1195,9 +1198,10 @@ pub fn set_variable(
             _ => error,
         })?;
         let value = match option.on_set {
-            Some(on_set) => on_set(&value)?,
+            Some(on_set) => on_set(scope, &value)?,
             None => value,
         };
+        check_disabled_for_good(&option.name, index, &value, global)?;
         let target = if is_global { global } else { session };
         target.0.insert(index, value);
         return Ok(());
@@ -1244,6 +1248,23 @@ pub fn set_variable(
     }
     let target = if is_global { global } else { session };
     target.0.insert(index, value);
+    Ok(())
+}
+
+/// `S3URLParametersOption::Set`: an option that, once set to false for the database, keeps it: NULL and true can be
+/// changed, an explicit false cannot.
+fn check_disabled_for_good(name: &str, index: usize, next: &Value, global: &SettingValues) -> Result<()> {
+    const DISABLED_FOR_GOOD: &[&str] = &["s3_enable_deprecated_url_parameters"];
+    if !DISABLED_FOR_GOOD.iter().any(|option| option.eq_ignore_ascii_case(name)) {
+        return Ok(());
+    }
+    let is_false = |value: &Value| matches!(value.data(), pintail_common::value::ValueData::Bool(false));
+    if global.0.get(&index).is_some_and(is_false) && !is_false(next) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{name} cannot be changed after being explicitly disabled"),
+        ));
+    }
     Ok(())
 }
 
@@ -1302,7 +1323,12 @@ pub fn reset_variable(
         // as the session's value
         let (index, option) = find_extension_option(name, global).ok_or_else(|| unrecognized(name))?;
         let default = option.default_value.clone();
-        if extension_scope(option, scope) {
+        let is_global = extension_scope(option, scope);
+        if let Some(on_set) = option.on_set {
+            on_set(if is_global { SetScope::Global } else { SetScope::Session }, &default)?;
+        }
+        check_disabled_for_good(&option.name, index, &default, global)?;
+        if is_global {
             if default.is_null() {
                 global.0.remove(&index);
             } else {
