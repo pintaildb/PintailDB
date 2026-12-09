@@ -19,6 +19,7 @@ pintail-encodings = { workspace = true, optional = true }
 pintail-excel = { workspace = true, optional = true }
 pintail-aws = { workspace = true, optional = true }
 pintail-azure = { workspace = true, optional = true }
+pintail-fts = { workspace = true, optional = true }
 pintail-inet = { workspace = true, optional = true }
 parking_lot.workspace = true
 
@@ -28,7 +29,7 @@ pintail-ext-demo = { path = "../../extensions/demo" }
 pintail-extension-abi.workspace = true
 
 [features]
-default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro"]
+default = ["httpfs", "excel", "aws", "azure", "encodings", "inet", "avro", "fts"]
 # the http(s):// file system (the C++ baseline's httpfs extension, built in)
 httpfs = ["dep:pintail-httpfs"]
 # read_xlsx (the C++ baseline's excel extension, built in)
@@ -44,6 +45,8 @@ encodings = ["dep:pintail-encodings"]
 inet = ["dep:pintail-inet"]
 # read_avro and COPY TO avro (the C++ baseline's avro extension, built in)
 avro = ["dep:pintail-avro"]
+# stem, create_fts_index, drop_fts_index and match_bm25 (the C++ baseline's fts extension, built in)
+fts = ["dep:pintail-fts"]
 
 [lints]
 workspace = true

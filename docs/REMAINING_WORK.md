@@ -1236,6 +1236,37 @@ the same ABI as a loaded one.
     baseline's `BindCopyOption` (which pintail follows) refuses a NULL COPY option first
   - [ ] the installed 2.0.1 extension is older than the source ported (4d95356): it writes schema fields as
     `{"name":..,"type":..}` without field ids first and has no `SANITIZE_FIELD_NAMES`; pintail follows the source
+- [x] 51c. fts (phase 423): `pintail-fts`, compiled in behind the default `fts` feature of `pintail-main` (and in
+  sqllogictest's `require fts`). Ported from the extension at 2266e67: `PRAGMA create_fts_index` with all its options
+  (stemmer, stopwords, ignore, strip_accents, lower, overwrite, tokenizer, incremental, cluster_terms,
+  layered_search), `drop_fts_index` and `create_fts_boolean_query_macros`. Like the extension, these pragmas give SQL
+  built from the extension's own templates (`src/sql`, unchanged): the `fts_<schema>_<table>` schema with its
+  tables, `match_bm25`, the field-scoring, layered and JSON boolean query macros, and the triggers that keep an
+  incremental index up to date. Also ported: `stem` with all 36 of Snowball's languages and their aliases, and
+  `fts_tokenize_opensearch_standard`. The stemmers are libstemmer's generated C, translated to safe Rust by
+  `tools/translate_snowball.py`, and stem byte for byte as the C++ baseline 2.0.1 with fts loaded does in every
+  language. Engine changes:
+  - extensions can register pragma functions (`UserPragma`, `PragmaUdf`, `PragmaContext` in `function/udf.rs`). The
+    statements a pragma gives run as statements of their own, each taking its database's locks and routed to the
+    attached database it names (`pintail-main/src/user_pragma.rs`).
+  - `common_subplan` keeps a `rowid` that an expression asks for in a scan's projection.
+  - DROP SCHEMA `db.schema` drops the schema in an attached database.
+  - DETACH of the database the connection opened checkpoints it and releases its file, so it can be attached again.
+  - trigger dependencies remember their schema, so dropping `s1.t` no longer counts triggers that read `s2.t`.
+  - join ordering keeps each operator's statistics while one `stats` call works them out. The statistics of a join
+    worked out those of its relations a second time, which doubled at every level of nesting: the JSON boolean
+    query macro took 88 s to plan in debug, and now takes 3 s.
+
+  Of the 20 upstream test files, 18 pass. The other 2 (`issue_12330`, `issue_13866`) `require noalternativeverify`,
+  a misspelling the C++ runner also skips. The known-passing files of the optimizer, join, cte, catalog, attach,
+  storage, pragma, index, alter, transaction and trigger directories still pass, except 2 that time out over HTTP.
+  Against 2.0.1 with fts loaded, `match_bm25` scores (with `fields`, `k`, `b` and `conjunctive`) and the dict,
+  docs, terms and stats tables of an index are the same. Left:
+  - [ ] the 2.0.1 build of fts is newer than the source ported (623ee80) and adds a `fts_<schema>_<table>.index_metadata`
+    table; pintail follows the source
+  - [ ] `EXECUTE` of a prepared PRAGMA that an extension registered runs its statements under the lock the EXECUTE
+    holds, and would wait on itself if one of them commits to a database file
+  - [ ] an unqualified table in a trigger body still counts as a dependency in every schema
 
 ## After v1: the C++ scheduler
 
