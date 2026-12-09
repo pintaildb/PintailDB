@@ -1197,6 +1197,9 @@ pub struct Binder<'a> {
     /// enclose this binder
     replacement_scope: Option<ReplacementScan>,
     replacement_depth: usize,
+    /// the WHERE of the SELECT whose only table is being bound, for a table UDF to leave data out by
+    /// ([`crate::function::udf::TableUdfBindInput::filters`]); a child binder has none
+    where_hint: Option<pintail_parser::ast::Expr>,
     /// RETURNING of a MERGE can read `merge_action`
     merge_action_column: bool,
     /// DELETE ... RETURNING: the statement gives the `rowid` of each row after its columns
@@ -1304,6 +1307,7 @@ impl<'a> Binder<'a> {
             working_tables: Vec::new(),
             replacement_scope: None,
             replacement_depth: 0,
+            where_hint: None,
             merge_action_column: false,
             returning_row_id: false,
             pending_outer_aggregate: None,

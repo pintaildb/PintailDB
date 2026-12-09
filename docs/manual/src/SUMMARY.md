@@ -29,6 +29,7 @@
 - [JSON](data/json.md)
 - [Parquet](data/parquet.md)
 - [Excel and Avro](data/excel-avro.md)
+- [Iceberg tables](data/iceberg.md)
 - [Remote files and secrets](data/remote.md)
 - [COPY, EXPORT and IMPORT DATABASE](data/copy.md)
 
@@ -90,6 +91,7 @@
 
 - [Built-in extensions](extensions/built-in.md)
 - [Writing an extension](extensions/writing.md)
+- [Tutorial: a file format extension](extensions/file-format.md)
 
 # More
 

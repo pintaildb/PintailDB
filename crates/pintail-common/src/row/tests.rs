@@ -400,3 +400,60 @@ fn cleared_rows_give_their_blocks_to_new_ones() {
     fill(&mut rows, 4, 400);
     assert_eq!(rows.scan().map(|chunk| chunk.len()).sum::<usize>(), 400);
 }
+
+/// Every pair of a chunk's value and a row's, NULLs on neither side, either or both: the rows that match are kept in
+/// order and the others given back in order, whether or not the chunk has NULLs.
+#[test]
+fn matches_with_and_without_nulls() {
+    let numbers = [None, Some(0i64), Some(1), Some(-7)];
+    let texts = [None, Some(""), Some("short"), Some("longer than an inlined string")];
+    let types = [LogicalType::BIGINT, LogicalType::VARCHAR];
+    let chunk_of = |pairs: &[(Option<i64>, Option<&str>)]| {
+        let mut chunk = DataChunk::with_capacity(&types, pairs.len());
+        for (row, (number, text)) in pairs.iter().enumerate() {
+            let number = number.map_or(Value::null(LogicalType::BIGINT), Value::bigint);
+            let text = text.map_or(Value::null(LogicalType::VARCHAR), Value::varchar);
+            chunk.column_mut(0).set_value(row, &number).unwrap();
+            chunk.column_mut(1).set_value(row, &text).unwrap();
+        }
+        chunk.set_len(pairs.len());
+        chunk
+    };
+    let all: Vec<_> = numbers
+        .iter()
+        .flat_map(|&n| texts.iter().map(move |&t| (n, t)))
+        .collect();
+    let layout = TupleDataLayout::new(types.to_vec(), Vec::new(), RowValidity::CanHaveNull);
+    let mut rows = TupleDataCollection::new(layout.clone()).unwrap();
+    let ptrs = rows.append(&chunk_of(&all));
+    for nulls in [true, false] {
+        let left: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|(n, t)| nulls || (n.is_some() && t.is_some()))
+            .collect();
+        let pairs: Vec<_> = left.iter().flat_map(|&l| (0..all.len()).map(move |r| (l, r))).collect();
+        let chunk = chunk_of(&pairs.iter().map(|&(l, _)| l).collect::<Vec<_>>());
+        let candidates: Vec<_> = pairs.iter().map(|&(_, r)| ptrs[r]).collect();
+        for predicate in [ComparisonType::Equal, ComparisonType::NotDistinctFrom] {
+            let matcher = RowMatcher::new(&layout, vec![predicate; 2]).unwrap();
+            let matches = |&row: &u32| {
+                let (l, r) = pairs[row as usize];
+                l == all[r] && (predicate == ComparisonType::NotDistinctFrom || (l.0.is_some() && l.1.is_some()))
+            };
+            let mut sel: Vec<u32> = (0..pairs.len() as u32).collect();
+            let (kept, others): (Vec<u32>, Vec<u32>) = sel.iter().partition(|&row| matches(row));
+            let mut missed = Vec::new();
+            // SAFETY: the candidates are rows of `rows`, which is alive.
+            unsafe { matcher.match_rows(&rows, &chunk, &candidates, &mut sel, Some(&mut missed)) };
+            assert_eq!(sel, kept, "{predicate:?}, NULLs in the chunk: {nulls}");
+            assert_eq!(missed, others);
+            // only rows that match: none is given back
+            missed.clear();
+            // SAFETY: as above.
+            unsafe { matcher.match_rows(&rows, &chunk, &candidates, &mut sel, Some(&mut missed)) };
+            assert_eq!(sel, kept);
+            assert!(missed.is_empty());
+        }
+    }
+}

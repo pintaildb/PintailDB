@@ -1268,6 +1268,56 @@ the same ABI as a loaded one.
     holds, and would wait on itself if one of them commits to a database file
   - [ ] an unqualified table in a trigger body still counts as a dependency in every schema
 
+- [x] 51d. iceberg (phase 422): `pintail-iceberg`, compiled in behind the default `iceberg` feature of
+  `pintail-main` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
+  at 4c0c087 (`third_party/cpp-baseline/LINKS.md`): `iceberg_scan`, `iceberg_metadata`, `iceberg_snapshots`, `iceberg_history`,
+  `iceberg_refs`, `iceberg_partition_specs`, `iceberg_manifests` and `iceberg_files`, with `version`,
+  `version_name_format`, `metadata_compression_codec`, `allow_moved_paths`, `snapshot_from_id` and
+  `snapshot_from_timestamp`, version-hint and guessed versions (`unsafe_enable_version_guessing`), format
+  versions 1 to 3. Manifest lists and manifests are read with `pintail_avro::AvroReader`; sequence numbers and
+  first row ids are inherited as the spec says. `iceberg_scan` becomes a query over `read_parquet` with a `schema`
+  keyed by field id, so schema evolution (renames, added columns with their initial defaults, type promotion) is
+  the parquet reader's; identity-partition columns come from the manifest when the files lack them; positional
+  deletes, Puffin deletion vectors (verified unless `iceberg_unsafe_skip_puffin_verification`) and equality deletes
+  are anti joins, with data files grouped by the equality deletes that apply to them. Engine change: a table UDF
+  can return the SQL it stands for (`TableUdf::bind_replace` in `function/udf.rs`), with typed `$name` parameters,
+  bound in its place (`planner/binder/user_functions.rs`); bind inputs can read settings (`try_setting`).
+  `read_parquet` takes a `name_mapping` (Iceberg's `schema.name-mapping.default` JSON) with a `schema` keyed by
+  field id: a file column without a field id is the column whose id the mapping gives its name, at each level
+  (`execution/parquet_schema.rs`); `iceberg_scan` passes the table's. Pruning: a branch of an identity partition
+  selects the partition's value as a constant, which a filter on it folds away; and a file given to `read_parquet`
+  as a STRUCT can have `column_statistics` (as the option of that name: min, max, null_count by column), which
+  leave the file out when the filters are pushed into the scan (`prune_files_by_zones` in
+  `optimizer/scan_filters.rs`; EXPLAIN shows `Scanning Files: n/m`). `iceberg_scan` gives each data file the
+  bounds and null counts of its manifest entry (not for floating point, binary, or columns a name mapping leaves
+  out). Where the call is the only table of a SELECT, the binder gives it the WHERE's conjuncts of the form
+  `column op constant` (comparisons, BETWEEN, IN; `TableUdfBindInput::filters`), and `iceberg_scan` leaves out
+  the data manifests whose partition summaries, and the data files whose partition values, they rule out, through
+  the identity, year, month, day, hour, truncate and bucket transforms (`prune.rs`); a constant is used only where
+  casting it to the column's type changes nothing the comparison gives. Of the 58 upstream files under
+  `test/sql/local` that need only local data, 39 pass, 4 are skipped by their `require` lines and 15 fail on what
+  is listed below. The comparison against the C++ baseline 2.0.1 with the extension
+  loaded was not run (installing the extension was not allowed here); the upstream expected results stand in for
+  it. Left:
+  - [ ] `ATTACH ... (TYPE iceberg)`: the REST, Glue and S3 Tables catalogs, and the catalog tests
+  - [ ] writes: INSERT, UPDATE, DELETE, CREATE TABLE, `rewrite_data_files`, rollback, the conversion to a lake catalog
+  - [ ] `iceberg_column_stats`, `iceberg_partition_stats`, `iceberg_scan_plan`, `iceberg_scan_tasks`, the table
+    properties functions, view metadata, the `bucket`/`truncate` scalars
+  - [ ] name mapping is applied to data files, not to equality delete files (as in the extension, which has a
+    TODO for it)
+  - [ ] manifests and files are left out by partition only for a WHERE of the SELECT whose only table the call
+    is: not in a join, a subquery or view over it, or for filters the optimizer pushes down later; the delete
+    manifests are all read; TIMESTAMPTZ columns, floating point and UUID partition sources are not pruned
+  - [ ] the `filename` virtual column of `iceberg_scan` (`equality_deletes.test:71`), and row lineage
+    (`_row_id`, `_last_updated_sequence_number`: `row_lineage_stored_columns.test`)
+  - [ ] the `ICEBERG_FIXED(n)` type (fixed reads as BLOB: `fixed_type.test`), the 'Iceberg' log type
+    (`uuid_type.test`), the `iceberg_equality_delete_fast_filter` setting
+  - [ ] errors when a file column cannot be mapped are raised at bind time by the extension and are not here
+    (`missing_map_keys.test`, `mapping_failure*.test`)
+  - [ ] `now()` as a table function argument: pintail does not fold functions that are consistent within a query
+    (`time_travel_after_last_snapshot.test:26`)
+  - [ ] the tests that read `s3://fake-bucket` need its mock server (`generated_bounds.test`,
+    `row_lineage_requires_v3.test`)
 ## After v1: the C++ scheduler
 
 - [ ] 55. C++'s event-driven executor, then the streaming CTE exchange on it. pintail runs its pipelines one after

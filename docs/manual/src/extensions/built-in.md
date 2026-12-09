@@ -1,8 +1,8 @@
 # Built-in extensions
 
 Features that many databases ship as separate extensions are part of PintailDB itself: reading files over HTTP
-and from cloud storage, Excel and Avro files, text encodings, network addresses, full-text search and the
-benchmark generators. They are compiled into the shell, the Python package and the libraries, so there is
+and from cloud storage, Excel and Avro files, Iceberg tables, text encodings, network addresses, full-text
+search and the benchmark generators. They are compiled into the shell, the Python package and the libraries, so there is
 nothing to download or install, and they work offline.
 
 This page lists them, and covers the three that have no page of their own elsewhere in the manual: full-text
@@ -20,6 +20,7 @@ search, the `INET` type and text encodings. To add features of your own, see
 | `azure` | `az://`, `azure://` and `abfss://` paths | [Azure Blob Storage](../data/remote.md#azure-blob-storage) |
 | `excel` | `read_xlsx`, `COPY ... (FORMAT xlsx)`, `text` | [Excel and Avro](../data/excel-avro.md) |
 | `avro` | `read_avro`, `COPY ... (FORMAT avro)` | [Excel and Avro](../data/excel-avro.md#avro) |
+| `iceberg` | `iceberg_scan` and the Iceberg metadata functions | [Iceberg tables](../data/iceberg.md) |
 | `encodings` | `read_csv` of files in about a thousand encodings | [Text encodings](#text-encodings) below |
 | `inet` | the `INET` type for IP addresses, `html_escape`, `html_unescape` | [IP addresses](#ip-addresses-inet) below |
 | `fts` | full-text search indexes and `stem` | [Full-text search](#full-text-search) below |
@@ -37,8 +38,8 @@ LOAD httpfs;
 LOAD fts;
 ```
 
-The one exception is `azure`: its settings, such as `azure_storage_connection_string`, appear once you run
-`LOAD azure`.
+There are two exceptions, `azure` and `iceberg`: their settings, such as `azure_storage_connection_string`, are
+listed in `pintaildb_settings()` only once you run `LOAD azure` or `LOAD iceberg`.
 
 A name that is not built in is an error: PintailDB does not download extensions. To load an extension of
 your own from a file, give the file's path:

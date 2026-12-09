@@ -1834,7 +1834,7 @@
   .conn.warn::before { background: var(--warn-dot); }
   .cells { padding: 14px clamp(12px, 3vw, 32px) 40px; overflow: auto; outline: none; background: var(--page); }
   .cells > * { max-width: 1240px; margin-left: auto; margin-right: auto; }
-  .cell { position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); box-shadow: 0 1px 2px var(--shadow); }
+  .cell { --line: var(--cell-line); position: relative; border: 1px solid var(--line); border-radius: 10px; background: var(--cell); box-shadow: 0 1px 2px var(--shadow); }
   .cell.on { border-color: var(--cell-on-line); background: var(--cell-on-tint); }
   /* a Markdown cell shown (not being edited) reads as part of the page: no border or tint until it is the cell picked */
   .cell.md:has(:global(.shown)):not(.on):not(.menu-open) { border-color: transparent; background: transparent; box-shadow: none; }

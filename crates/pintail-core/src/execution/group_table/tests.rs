@@ -482,3 +482,67 @@ fn entering_the_groups_stops_with_the_query() {
     table.reserve(groups * 4).unwrap();
     assert!(table.capacity() >= groups * 8);
 }
+
+/// One column of integers is looked up by its hashes alone: each value is one group, at any size of the table, the
+/// NULL is a group of its own, and so is the value that has the hash of the NULL.
+#[test]
+fn integers_are_found_by_their_hashes() {
+    /// the BIGINT whose `murmur64` is `NULL_HASH`
+    const LIKE_NULL: i64 = -2930909409056394622;
+    let mut numbers: Vec<Option<i64>> = (0..30_000).map(|i: i64| Some((i * 7919) % 10_007 - 5_000)).collect();
+    numbers.extend([Some(i64::MIN), Some(i64::MAX), Some(LIKE_NULL), Some(0)]);
+    numbers.extend([None, Some(LIKE_NULL), Some(1), None, Some(i64::MAX)]);
+    // the values again, and the NULL and the one like it each in a chunk without the other
+    numbers.resize(numbers.len().next_multiple_of(STANDARD_VECTOR_SIZE), Some(2));
+    numbers.extend([Some(LIKE_NULL); 10]);
+    numbers.resize(numbers.len().next_multiple_of(STANDARD_VECTOR_SIZE), Some(3));
+    numbers.extend([None; 10]);
+    let like_null = DataChunk::from_columns(vec![Vector::constant(&Value::bigint(LIKE_NULL))], 1);
+    assert_eq!(GroupTable::hash(&like_null).unwrap(), [NULL_HASH]);
+    for ty in [LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::SMALLINT] {
+        let mut table = GroupTable::new(vec![ty.clone()]).unwrap();
+        assert!(table.hash_is_key);
+        let mut expected: std::collections::HashMap<Option<i64>, usize> = std::collections::HashMap::new();
+        for values in numbers.chunks(STANDARD_VECTOR_SIZE) {
+            // the values that the type has; the others wrap to ones it has
+            let values: Vec<Option<i64>> = match ty.id() {
+                LogicalTypeId::Integer => values.iter().map(|v| v.map(|v| i64::from(v as i32))).collect(),
+                LogicalTypeId::SmallInt => values.iter().map(|v| v.map(|v| i64::from(v as i16))).collect(),
+                _ => values.to_vec(),
+            };
+            let mut column = Vector::new(ty.clone(), values.len());
+            for (row, value) in values.iter().enumerate() {
+                let value = match (value, ty.id()) {
+                    (None, _) => Value::null(ty.clone()),
+                    (Some(v), LogicalTypeId::Integer) => Value::integer(*v as i32),
+                    (Some(v), LogicalTypeId::SmallInt) => Value::smallint(*v as i16),
+                    (Some(v), _) => Value::bigint(*v),
+                };
+                column.set_value(row, &value).unwrap();
+            }
+            let chunk = DataChunk::from_columns(vec![column], values.len());
+            let hashes = GroupTable::hash(&chunk).unwrap();
+            let (ids, new_rows) = table.find_or_create(&chunk, &hashes).unwrap();
+            let before = expected.len();
+            for (row, value) in values.iter().enumerate() {
+                let next = expected.len();
+                assert_eq!(ids[row], *expected.entry(*value).or_insert(next), "{ty} {value:?}");
+            }
+            assert_eq!(new_rows.len(), expected.len() - before);
+        }
+        assert_eq!(table.len(), expected.len());
+        // the values of the groups, in the order of their ids
+        let mut id = 0;
+        for chunk in table.scan() {
+            let hashes = GroupTable::hash(&chunk).unwrap();
+            for found in table.hashes()[id..].iter().zip(&hashes) {
+                assert_eq!(found.0, found.1);
+            }
+            id += chunk.len();
+        }
+        assert_eq!(id, expected.len());
+    }
+    let two = GroupTable::new(vec![LogicalType::INTEGER, LogicalType::INTEGER]).unwrap();
+    let double = GroupTable::new(vec![LogicalType::DOUBLE]).unwrap();
+    assert!(!two.hash_is_key && !double.hash_is_key);
+}

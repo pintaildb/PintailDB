@@ -453,7 +453,8 @@ and decimals.
 
 ## File formats
 
-Three more kinds of registration let an extension read and write a file format of its own:
+Three more kinds of registration let an extension read and write a file format of its own.
+[Tutorial: a file format extension](file-format.md) builds one with all of them, step by step:
 
 - **`Extension::copy(Copy)`** adds a `COPY` format: `COPY t TO 'f.ext' (FORMAT name)` calls your `CopyTo`,
   which gets the columns and the options of the statement, then the rows a chunk at a time. `Copy::from`

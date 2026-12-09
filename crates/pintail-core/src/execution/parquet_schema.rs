@@ -23,6 +23,8 @@ pub struct SchemaColumn {
     /// of `ty`
     pub default: Value,
     pub children: Vec<SchemaColumn>,
+    /// with `name_mapping`: the names a column of a file that has no field id is this column by
+    pub mapped_names: Vec<String>,
 }
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -242,6 +244,7 @@ impl SchemaParser<'_> {
             ty,
             default,
             children: Vec::new(),
+            mapped_names: Vec::new(),
         };
         if let Some(children) = fields.get(3)
             && !children.is_null()
@@ -262,6 +265,70 @@ fn map_key_type(ty: &LogicalType) -> LogicalType {
 /// The field id of a column of a file, as arrow keeps it.
 pub fn field_id(field: &Field) -> Option<i32> {
     field.metadata().get("PARQUET:field_id").and_then(|id| id.parse().ok())
+}
+
+/// `name_mapping` (Iceberg's `schema.name-mapping.default`, `IcebergFieldMapping::ParseFieldMappings`): a JSON
+/// array of `{"field-id": .., "names": [..], "fields": [..]}`, nested as the columns are. Gives each column of
+/// `columns`, keyed by field id, the names of the entries of its level with its id, so a column of a file without
+/// field ids is found by name (`ApplyFieldMapping`).
+pub fn apply_name_mapping(columns: &mut [SchemaColumn], text: &str) -> Result<()> {
+    use pintail_common::json::{self, Json};
+    let root = json::parse(text).map_err(|e| {
+        invalid(format!(
+            "Could not parse 'name_mapping': {}",
+            json::parse_error_text(text, &e)
+        ))
+    })?;
+    fn member<'a>(entry: &'a Json, name: &str) -> Option<&'a Json> {
+        match entry {
+            Json::Object(members) => members.iter().find(|(key, _)| key == name).map(|(_, value)| value),
+            _ => None,
+        }
+    }
+    fn apply(columns: &mut [SchemaColumn], level: &Json) -> Result<()> {
+        let Json::Array(entries) = level else {
+            return Err(invalid("'name_mapping' expects an array of field mappings"));
+        };
+        for entry in entries {
+            let Some(Json::Array(names)) = member(entry, "names") else {
+                return Err(invalid("Corrupt 'name_mapping', a field mapping is missing names!"));
+            };
+            let id = match member(entry, "field-id") {
+                Some(Json::Int(id)) => i32::try_from(*id).ok(),
+                Some(Json::UInt(id)) => i32::try_from(*id).ok(),
+                _ => None,
+            };
+            let Some(column) = id.and_then(|id| columns.iter_mut().find(|c| c.key == SchemaKey::FieldId(id))) else {
+                continue;
+            };
+            column.mapped_names.extend(names.iter().filter_map(|name| match name {
+                Json::Str(name) => Some(name.clone()),
+                _ => None,
+            }));
+            if let Some(fields) = member(entry, "fields") {
+                apply(&mut column.children, fields)?;
+            }
+        }
+        Ok(())
+    }
+    apply(columns, &root)
+}
+
+/// The position of the field of `fields` that `column` reads: by its key, or for a file column without a field
+/// id, by a name `name_mapping` gives the column.
+pub fn find_column(fields: &[&Field], column: &SchemaColumn) -> Option<usize> {
+    find_field(fields, &column.key).or_else(|| {
+        if column.mapped_names.is_empty() {
+            return None;
+        }
+        fields.iter().position(|f| {
+            field_id(f).is_none()
+                && column
+                    .mapped_names
+                    .iter()
+                    .any(|name| f.name().eq_ignore_ascii_case(name))
+        })
+    })
 }
 
 /// The position of the field that `key` names, of `fields`.
@@ -338,7 +405,7 @@ pub fn build_transform(column: &SchemaColumn, field: &Field, file_type: &Logical
             let children = column
                 .children
                 .iter()
-                .map(|child| child_of(child, find_field(&file_children, &child.key)))
+                .map(|child| child_of(child, find_column(&file_children, child)))
                 .collect::<Result<_>>()?;
             Ok(Transform::Struct(children))
         }
@@ -347,6 +414,15 @@ pub fn build_transform(column: &SchemaColumn, field: &Field, file_type: &Logical
             // the element of a list is the child of its repeated group, by either name
             let found = match &child.key {
                 SchemaKey::Name(name) if matches!(name.as_str(), "list" | "element") => Some(0),
+                // a mapped element is the child of the list whatever the file calls it (`list` → `element`)
+                _ if !child.mapped_names.is_empty() => {
+                    find_column(&file_children, child).or_else(|| match file_children.first() {
+                        Some(f) if field_id(f).is_none() && child.mapped_names.iter().any(|n| n == "element") => {
+                            Some(0)
+                        }
+                        _ => None,
+                    })
+                }
                 key => find_field(&file_children, key),
             };
             Ok(Transform::List(Box::new(child_of(child, found)?)))
@@ -354,7 +430,7 @@ pub fn build_transform(column: &SchemaColumn, field: &Field, file_type: &Logical
         (LogicalTypeId::Map, LogicalTypeId::Map) => {
             let find = |child: &SchemaColumn, position: usize| match &child.key {
                 SchemaKey::Name(name) if matches!(name.as_str(), "key" | "value") => Some(position),
-                key => find_field(&file_children, key),
+                _ => find_column(&file_children, child),
             };
             let key = child_of(&column.children[0], find(&column.children[0], 0))?;
             let value = child_of(&column.children[1], find(&column.children[1], 1))?;
@@ -437,5 +513,53 @@ pub fn apply(
                 .collect::<Result<Vec<_>>>()?;
             Value::new(target.clone(), ValueData::List(values))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(id: i32, name: &str, children: Vec<SchemaColumn>) -> SchemaColumn {
+        SchemaColumn {
+            key: SchemaKey::FieldId(id),
+            name: name.to_string(),
+            ty: LogicalType::INTEGER,
+            default: Value::null(LogicalType::INTEGER),
+            children,
+            mapped_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn name_mapping_finds_columns_without_field_ids() {
+        let mut columns = vec![
+            column(1, "a", vec![]),
+            column(2, "s", vec![column(3, "x", vec![])]),
+            column(4, "gone", vec![]),
+        ];
+        apply_name_mapping(
+            &mut columns,
+            r#"[{"field-id": 1, "names": ["a", "old_a"]},
+                {"field-id": 2, "names": ["s"], "fields": [{"field-id": 3, "names": ["x"]}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(columns[0].mapped_names, ["a", "old_a"]);
+        assert_eq!(columns[1].children[0].mapped_names, ["x"]);
+        assert!(columns[2].mapped_names.is_empty());
+
+        let with_id = Field::new("other", DataType::Int32, true).with_metadata(std::collections::HashMap::from([(
+            "PARQUET:field_id".to_string(),
+            "1".to_string(),
+        )]));
+        let plain = Field::new("OLD_A", DataType::Int32, true);
+        // a file column without a field id is found by a mapped name, in any case
+        assert_eq!(find_column(&[&plain], &columns[0]), Some(0));
+        // a field id wins over a name
+        assert_eq!(find_column(&[&plain, &with_id], &columns[0]), Some(1));
+        // a column the mapping leaves out is not found by its name
+        let gone = Field::new("gone", DataType::Int32, true);
+        assert_eq!(find_column(&[&gone], &columns[2]), None);
+        assert!(apply_name_mapping(&mut columns, r#"[{"field-id": 1}]"#).is_err());
     }
 }

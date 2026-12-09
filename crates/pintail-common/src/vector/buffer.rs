@@ -113,6 +113,11 @@ impl StringBuffer {
         self.heap.add_all(strings)
     }
 
+    /// The buffer with its lock held, to add strings one after another ([`StringHeap::writer`]).
+    pub(crate) fn writer(&self) -> crate::types::StringHeapWriter<'_> {
+        self.heap.writer()
+    }
+
     /// Takes `bytes` into this buffer without copying them ([`StringHeap::adopt`]).
     pub fn adopt(&self, bytes: Vec<u8>) -> *const u8 {
         self.heap.adopt(bytes)

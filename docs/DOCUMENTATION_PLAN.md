@@ -59,7 +59,7 @@ Interfaces
   C API                      — libpintail_capi, header, linking, example program
   Server                     — Postgres wire protocol, Arrow Flight SQL, TLS, auth (OIDC), Docker
 Data import and export
-  CSV, JSON, Parquet, Excel, Avro
+  CSV, JSON, Parquet, Excel, Avro, Iceberg
   Remote files               — HTTP(S), S3 (incl. SSE-C), GCS, Azure; secrets
   COPY, EXPORT/IMPORT DATABASE
 SQL reference
@@ -76,8 +76,9 @@ Configuration
 Storage and performance
   File format, WAL and checkpoints, compression, indexes, spilling, performance tips
 Extensions
-  Built-in extensions (httpfs, aws, azure, excel, avro, inet, encodings, tpch, tpcds)
+  Built-in extensions (httpfs, aws, azure, excel, avro, iceberg, inet, encodings, fts, tpch, tpcds)
   Writing an extension       — the PintailDB C ABI and SDK
+  Tutorial: a file format extension — LTSV step by step, and Excel as the real example
 Benchmarks                   — dbgen/dsdgen, tpch_queries(), how to reproduce timings
 Release notes                — CHANGELOG.md
 Internals (for contributors) — links to docs/ARCHITECTURE.md and the other developer docs

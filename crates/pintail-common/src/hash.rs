@@ -198,8 +198,7 @@ pub fn hash_vector(input: &Vector, count: usize) -> Result<Vector> {
     }
     let constant = input.vector_type() == VectorType::Constant;
     let rows = if constant { 1 } else { count };
-    let values = row_hashes(input, rows)?;
-    hashes.data_mut::<u64>()[..rows].copy_from_slice(&values);
+    hash_rows(input, &mut hashes.data_mut::<u64>()[..rows], |slot, hash| *slot = hash)?;
     if constant {
         hashes.set_constant();
     }
@@ -230,11 +229,9 @@ pub fn combine_hash(hashes: &mut Vector, input: &Vector, count: usize) -> Result
         return Ok(());
     }
     hashes.flatten(count);
-    let other = row_hashes(input, count)?;
-    for (h, o) in hashes.data_mut::<u64>()[..count].iter_mut().zip(other) {
-        *h = combine_hash_scalar(*h, o);
-    }
-    Ok(())
+    hash_rows(input, &mut hashes.data_mut::<u64>()[..count], |slot, hash| {
+        *slot = combine_hash_scalar(*slot, hash);
+    })
 }
 
 /// Hashes LIST/ARRAY rows (`ListLoopHash`, `ArrayLoopHash`). Without `existing` this is the first
@@ -291,6 +288,15 @@ fn nested_hashes(input: &Vector, count: usize, existing: Option<&[u64]>) -> Resu
 
 /// The hash of each of the first `rows` rows of a non-nested vector.
 fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
+    let mut out = vec![0; rows];
+    hash_rows(input, &mut out, |slot, hash| *slot = hash)?;
+    Ok(out)
+}
+
+/// Puts the hash of each of the first `out.len()` rows of a non-nested vector in its place in `out` with `put`: in
+/// place of what is there, or combined with it, in the one pass over the rows.
+fn hash_rows(input: &Vector, out: &mut [u64], put: impl Fn(&mut u64, u64)) -> Result<()> {
+    let rows = out.len();
     if let Some((sel, child, cache)) = input.dictionary_hashes()
         && (cache.get().is_some() || cache.worth_filling(rows))
     {
@@ -301,64 +307,82 @@ fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
                 cache.get_or_init(|| computed)
             }
         };
-        return Ok(match sel.indices() {
-            Some(indices) => indices[..rows].iter().map(|&index| hashes[index as usize]).collect(),
-            None => (0..rows).map(|i| hashes[sel.get(i)]).collect(),
-        });
+        match sel.indices() {
+            Some(indices) => {
+                for (slot, &index) in out.iter_mut().zip(&indices[..rows]) {
+                    put(slot, hashes[index as usize]);
+                }
+            }
+            None => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    put(slot, hashes[sel.get(i)]);
+                }
+            }
+        }
+        return Ok(());
     }
     let u = input.to_unified(rows);
-    let mut out = Vec::with_capacity(rows);
-    macro_rules! hash_rows {
+    macro_rules! hash_values {
         ($t:ty) => {{
             let data = u.data::<$t>();
             // without NULLs, the values or their indices read as slices, not each row through the selection
             if u.validity.all_valid() {
                 match (&u.sel, u.sel.indices()) {
                     (crate::vector::SelectionVector::Identity, _) => {
-                        out.extend(data[..rows].iter().map(|value| value.hash_value()));
-                        return Ok(out);
+                        for (slot, value) in out.iter_mut().zip(&data[..rows]) {
+                            put(slot, value.hash_value());
+                        }
+                        return Ok(());
                     }
                     (_, Some(indices)) => {
-                        out.extend(indices[..rows].iter().map(|&index| data[index as usize].hash_value()));
-                        return Ok(out);
+                        for (slot, &index) in out.iter_mut().zip(&indices[..rows]) {
+                            put(slot, data[index as usize].hash_value());
+                        }
+                        return Ok(());
                     }
                     _ => {}
                 }
             }
-            for i in 0..rows {
+            for (i, slot) in out.iter_mut().enumerate() {
                 let idx = u.sel.get(i);
-                out.push(if u.validity.is_valid(idx) {
+                let hash = if u.validity.is_valid(idx) {
                     data[idx].hash_value()
                 } else {
                     NULL_HASH
-                });
+                };
+                put(slot, hash);
             }
         }};
     }
     match input.physical_type() {
-        PhysicalType::Bool => hash_rows!(bool),
-        PhysicalType::Int8 => hash_rows!(i8),
-        PhysicalType::Int16 => hash_rows!(i16),
-        PhysicalType::Int32 => hash_rows!(i32),
-        PhysicalType::Int64 => hash_rows!(i64),
-        PhysicalType::Int128 => hash_rows!(i128),
-        PhysicalType::UInt8 => hash_rows!(u8),
-        PhysicalType::UInt16 => hash_rows!(u16),
-        PhysicalType::UInt32 => hash_rows!(u32),
-        PhysicalType::UInt64 => hash_rows!(u64),
-        PhysicalType::UInt128 => hash_rows!(u128),
-        PhysicalType::Float => hash_rows!(f32),
-        PhysicalType::Double => hash_rows!(f64),
-        PhysicalType::Interval => hash_rows!(Interval),
+        PhysicalType::Bool => hash_values!(bool),
+        PhysicalType::Int8 => hash_values!(i8),
+        PhysicalType::Int16 => hash_values!(i16),
+        PhysicalType::Int32 => hash_values!(i32),
+        PhysicalType::Int64 => hash_values!(i64),
+        PhysicalType::Int128 => hash_values!(i128),
+        PhysicalType::UInt8 => hash_values!(u8),
+        PhysicalType::UInt16 => hash_values!(u16),
+        PhysicalType::UInt32 => hash_values!(u32),
+        PhysicalType::UInt64 => hash_values!(u64),
+        PhysicalType::UInt128 => hash_values!(u128),
+        PhysicalType::Float => hash_values!(f32),
+        PhysicalType::Double => hash_values!(f64),
+        PhysicalType::Interval => hash_values!(Interval),
         PhysicalType::Varchar => {
             // a window's strings, then the bytes of those not inlined, are asked for before any is hashed, so that
-            // their reads from memory overlap: rows of a join's build side are anywhere in it
+            // their reads from memory overlap: rows of a join's build side are anywhere in it. Strings read one after
+            // another need no asking, only the bytes they point to.
             const WINDOW: usize = 32;
             let strings = u.data::<crate::types::StringT>();
-            for start in (0..rows).step_by(WINDOW) {
-                let end = (start + WINDOW).min(rows);
-                for i in start..end {
-                    crate::prefetch(&strings[u.sel.get(i)]);
+            let in_order = matches!(u.sel, crate::vector::SelectionVector::Identity);
+            for (n, window) in out.chunks_mut(WINDOW).enumerate() {
+                let start = n * WINDOW;
+                let end = start + window.len();
+                if !in_order {
+                    for i in start..end {
+                        crate::prefetch(&strings[u.sel.get(i)]);
+                    }
                 }
                 for i in start..end {
                     let string = &strings[u.sel.get(i)];
@@ -367,12 +391,13 @@ fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
                         crate::prefetch(unsafe { string.as_bytes() });
                     }
                 }
-                for i in start..end {
-                    out.push(if u.is_valid(i) {
+                for (i, slot) in (start..end).zip(window) {
+                    let hash = if u.is_valid(i) {
                         hash_inlined(&strings[u.sel.get(i)]).unwrap_or_else(|| hash_bytes(u.str_at(i)))
                     } else {
                         NULL_HASH
-                    });
+                    };
+                    put(slot, hash);
                 }
             }
         }
@@ -383,7 +408,7 @@ fn row_hashes(input: &Vector, rows: usize) -> Result<Vec<u64>> {
             )));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
