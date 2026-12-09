@@ -20,6 +20,7 @@
 //! don't block: they stop at the end of their morsel and hand their state back, and the pipeline starts them again
 //! once the exchange can take rows (`Pipeline::run_parallel`).
 
+pub mod forced;
 mod memory;
 mod operators;
 #[cfg(test)]
@@ -150,16 +151,19 @@ pub fn run_fragments(
     let interrupt = interrupt::state();
     let file_system = super::file_system::current_file_system();
     let zone = crate::function::icu::current();
+    let profiler = super::profiler::current();
     let results: Vec<Result<()>> = std::thread::scope(|scope| {
         let handles: Vec<_> = fragments
             .into_iter()
             .map(|fragment| {
-                let (memory, interrupt, file_system, zone) =
-                    (memory.clone(), interrupt.clone(), file_system.clone(), zone.clone());
+                let (memory, interrupt, file_system, zone, profiler) =
+                    (memory.clone(), interrupt.clone(), file_system.clone(), zone.clone(), profiler.clone());
                 scope.spawn(move || {
                     let result = super::file_system::with_file_system(file_system, || {
                         crate::function::icu::with_zone(zone, || {
-                            interrupt::with_state(interrupt, || super::temporary::with_memory(memory, fragment))
+                            interrupt::with_state(interrupt, || {
+                                super::temporary::with_memory(memory, || super::profiler::with_profiler(profiler, fragment))
+                            })
                         })
                     });
                     if let Err(error) = &result {

@@ -646,11 +646,28 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 ))
             }
             None => {
-                let mut aggregate =
-                    PhysicalAggregate::new(types, groups, aggregates, &grouping_sets, &grouping_functions, children);
-                aggregate.perfect_hash = perfect_hash;
-                aggregate.partitioned = partitioned;
-                Box::new(aggregate)
+                let forced = exchange::forced::forced_partitions()
+                    .zip(exchange::forced::aggregate_keys(&groups, &grouping_sets, &grouping_functions));
+                let aggregate = |children| -> Box<dyn PhysicalOperator> {
+                    let mut aggregate = PhysicalAggregate::new(
+                        types.clone(),
+                        groups.clone(),
+                        aggregates.clone(),
+                        &grouping_sets,
+                        &grouping_functions,
+                        children,
+                    );
+                    aggregate.perfect_hash = perfect_hash.clone();
+                    aggregate.partitioned = partitioned;
+                    Box::new(aggregate)
+                };
+                match forced {
+                    // the test mode of forced exchanges: one aggregate for each partition of its groups
+                    Some((partitions, keys)) => exchange::forced::partitioned(children.remove(0), keys, partitions, |child| {
+                        aggregate(vec![child])
+                    }),
+                    None => aggregate(children),
+                }
             }
         },
         LogicalOperatorKind::Window { windows, .. } => window::plan(types, windows, children),
