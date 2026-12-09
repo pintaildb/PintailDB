@@ -1103,6 +1103,9 @@ fn url_parameters_override_secrets_and_choose_versions() {
 
 /// SSE-C: an S3 secret's `SSE_C_KEY` (or a URL's `s3_sse_c_key`) is sent, signed, with every request of an object's
 /// contents and with no listing or delete, is never shown or logged, and is checked before any request.
+/// A request the test server saw: its method, path and query, and headers.
+type Request = (String, String, Vec<(String, String)>);
+
 #[test]
 fn sse_c_keys_go_with_object_requests_only() {
     const KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -1188,7 +1191,7 @@ fn sse_c_keys_go_with_object_requests_only() {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
-    let check = |requests: &[(String, String, Vec<(String, String)>)], md5: Option<&str>| {
+    let check = |requests: &[Request], md5: Option<&str>| {
         let mut kinds = std::collections::BTreeSet::new();
         for (method, target, headers) in requests {
             let kind = match method.as_str() {
