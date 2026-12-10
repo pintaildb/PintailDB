@@ -438,6 +438,17 @@ pub(super) fn can_combine_aggregate(aggregate: &BoundAggregate) -> bool {
     }
 }
 
+/// Makes a scan output the columns at `positions` besides those it does. C++ clears the projection of the scan, whose
+/// columns are by then only those that are read; here a scan lists every column of its table, and its projection
+/// alone says which it reads. The columns have the same bindings with any projection.
+fn add_to_projection(projection: &mut Option<Vec<usize>>, positions: impl IntoIterator<Item = usize>) {
+    if let Some(kept) = projection {
+        kept.extend(positions);
+        kept.sort_unstable();
+        kept.dedup();
+    }
+}
+
 /// An expression whose operator can output more of them (`SubplanBindings::ExpressionSource`).
 struct ExpressionSource {
     path: Path,
@@ -489,32 +500,16 @@ impl Bindings {
             else {
                 unreachable!("a scan")
             };
-            // what the scan outputs before: every column without a projection
-            let was_output =
-                |p: usize, projection: &Option<Vec<usize>>| projection.as_ref().is_none_or(|kept| kept.contains(&p));
             let position = match column_ids.iter().position(|&c| c == binding.column_index) {
                 Some(position) => position,
                 None => {
                     column_ids.push(binding.column_index);
+                    // a scan without a projection outputs every column it had, and now this one
                     column_ids.len() - 1
                 }
             };
-            // a projection prunes the columns of a scan; it does not reorder them. The binder's
-            // `rowid` stays out of it, unless the scan output it already or it is the column asked for (a
-            // query that reads `rowid`), so the columns output before keep their places.
-            let kept: Vec<usize> = (0..column_ids.len())
-                .filter(|&p| {
-                    column_ids[p] != COLUMN_IDENTIFIER_ROW_ID
-                        || p == position
-                        || (p < column_ids.len() - 1 && was_output(p, projection))
-                })
-                .collect();
-            let output = kept
-                .iter()
-                .position(|&p| p == position)
-                .expect("the column asked for is kept");
-            *projection = (kept.len() != column_ids.len()).then_some(kept);
-            ColumnBinding::new(*table_index, output)
+            add_to_projection(projection, [position]);
+            ColumnBinding::new(*table_index, position)
         } else {
             let source = self
                 .expression_sources
@@ -1578,7 +1573,6 @@ impl CommonJoinFilters {
             let scan = node_mut(plan, &candidate.scans[differing]);
             let K::Get {
                 table_index,
-                column_ids,
                 filters,
                 projection,
                 ..
@@ -1587,7 +1581,7 @@ impl CommonJoinFilters {
                 unreachable!("a scan")
             };
             let own = *table_index;
-            let disjuncts: Vec<BoundExpr> = predicates
+            let mut disjuncts: Vec<BoundExpr> = predicates
                 .iter()
                 .zip(&table_indexes)
                 .map(|(predicate, &from)| {
@@ -1603,12 +1597,18 @@ impl CommonJoinFilters {
                 })
                 .collect();
             filters.clear();
-            // all its columns go on, but the row ids the binder reads for nothing
-            *projection = column_ids.contains(&COLUMN_IDENTIFIER_ROW_ID).then(|| {
-                (0..column_ids.len())
-                    .filter(|&p| column_ids[p] != COLUMN_IDENTIFIER_ROW_ID)
-                    .collect()
-            });
+            // the columns the filters read go on too: its own to the filter on top of the joins, all to the one here
+            let mut read = Vec::new();
+            for disjunct in &mut disjuncts {
+                disjunct.walk_mut(&mut |e| {
+                    if let BoundExprKind::ColumnRef { binding, depth: 0 } = &e.kind
+                        && binding.table_index == own
+                    {
+                        read.push(binding.column_index);
+                    }
+                });
+            }
+            add_to_projection(projection, read);
             let get = std::mem::replace(scan, LogicalOperator::new(K::CrossProduct, Vec::new()));
             *scan = LogicalOperator::new(
                 K::Filter {
