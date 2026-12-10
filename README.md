@@ -67,7 +67,7 @@ Q10, Q12 and Q16 (about 0.75×) and Q7 (0.8×). To run the queries yourself: `CA
 
 ## Status
 
-Version 0.1.1. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
+Version 0.1.2. 5,666 of the 6,090 files of the SQL test suite that run pass (**93.0%**); the numbers per
 directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md), and what changed in [`CHANGELOG.md`](CHANGELOG.md).
 
