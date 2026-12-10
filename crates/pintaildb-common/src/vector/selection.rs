@@ -78,6 +78,17 @@ impl SelectionVector {
         indices[i] = index;
     }
 
+    /// Whether both select by the same indices in memory, so that they select the same rows.
+    pub(super) fn shares_indices(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Explicit(a), Self::Explicit(b)) => Arc::ptr_eq(a, b),
+            (Self::Window { indices: a, start: at }, Self::Window { indices: b, start }) => {
+                Arc::ptr_eq(a, b) && at == start
+            }
+            _ => false,
+        }
+    }
+
     /// The explicit indices, if any, from the first row on.
     pub fn indices(&self) -> Option<&[u32]> {
         match self {

@@ -720,6 +720,47 @@ fn words_of(vector: &Vector, count: usize) -> Vec<Option<u64>> {
     }
 }
 
+/// The rows of an integer `vector` whose values are in an array of build rows plus one by value from `min` on
+/// ([`DenseKeys::rows`]), and the build row of each.
+fn unique_matches(vector: &Vector, count: usize, min: i64, build_rows: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let format = vector.to_unified(count);
+    let all_valid = format.validity.all_valid();
+    let (mut left, mut right) = (vec![0u32; count], vec![0u32; count]);
+    let mut matched = 0;
+    macro_rules! find {
+        ($t:ty) => {{
+            let data = format.data::<$t>();
+            for row in 0..count {
+                let index = format.sel.get(row);
+                let at = (data[index] as u64 as i64).wrapping_sub(min) as u64 as usize;
+                let mut build_row = build_rows.get(at).copied().unwrap_or(0);
+                if !all_valid && !format.validity.is_valid(index) {
+                    build_row = 0;
+                }
+                // written for every row, and kept for those that match
+                left[matched] = row as u32;
+                right[matched] = build_row.wrapping_sub(1);
+                matched += usize::from(build_row != 0);
+            }
+        }};
+    }
+    match vector.physical_type() {
+        PhysicalType::Bool => find!(bool),
+        PhysicalType::Int8 => find!(i8),
+        PhysicalType::Int16 => find!(i16),
+        PhysicalType::Int32 => find!(i32),
+        PhysicalType::Int64 => find!(i64),
+        PhysicalType::UInt8 => find!(u8),
+        PhysicalType::UInt16 => find!(u16),
+        PhysicalType::UInt32 => find!(u32),
+        PhysicalType::UInt64 => find!(u64),
+        other => unreachable!("{other} keys are not words"),
+    }
+    left.truncate(matched);
+    right.truncate(matched);
+    (left, right)
+}
+
 /// The key of the bytes of each string of `vector`, or `None` for a NULL. For one column, the bytes alone tell the
 /// keys apart. A string of up to 7 bytes is a [`JoinKey::Word`] of its length and bytes, and a longer one a
 /// [`JoinKey::Row`]: equal strings have the same length, so both sides make the same kind of key of them, and a short
@@ -1159,6 +1200,8 @@ struct DenseKeys {
     min: i64,
     /// per value from `min` on, its partition (the top [`DENSE_PARTITION_BITS`]) and group plus one, or 0
     slots: Vec<u32>,
+    /// of at most [`CACHED_KEYS`] keys with one build row each, per value from `min` on, its build row plus one, or 0
+    rows: Option<Vec<u32>>,
 }
 
 /// The most rows of a build side whose strings are given as dictionaries (`MAX_DICTIONARY_SIZE_THRESHOLD`, to which C++
@@ -1267,7 +1310,25 @@ impl DenseKeys {
                 slots[(*word as i64).wrapping_sub(min) as usize] = ((index as u32) << group_bits) | (group as u32 + 1);
             }
         }
-        Some(Self { min, slots })
+        Some(Self { min, slots, rows: None })
+    }
+
+    /// Fills [`Self::rows`] from the `partitions` of `keys` keys, if each key has one build row.
+    fn find_unique_rows(&mut self, partitions: &[Partition], keys: usize) {
+        if keys > CACHED_KEYS
+            || partitions
+                .iter()
+                .any(|partition| partition.rows.len() != partition.keys.len())
+        {
+            return;
+        }
+        let mut rows = vec![0u32; self.slots.len()];
+        for partition in partitions {
+            for (group, word) in partition.keys.words().unwrap_or_default().iter().enumerate() {
+                rows[(*word as i64).wrapping_sub(self.min) as usize] = partition.rows(group)[0] + 1;
+            }
+        }
+        self.rows = Some(rows);
     }
 
     /// Whether a build row has `word` as its key.
@@ -1965,14 +2026,15 @@ impl PhysicalJoin {
         let keys = std::mem::take(&mut build.keys);
         let segments = std::mem::replace(&mut build.segments, (0..PARTITIONS).map(|_| Vec::new()).collect());
         let lists: Vec<PartitionKeys> = keys.into_iter().zip(segments).collect();
-        let (partitions, dense) = match DenseKeys::range(&lists) {
+        let (partitions, mut dense) = match DenseKeys::range(&lists) {
             Some((min, span)) => {
                 let slots: Vec<AtomicU32> = (0..span).map(|_| AtomicU32::new(0)).collect();
                 let partitions = Self::partitions(lists, threads, |index, keys| {
                     Partition::new_dense(keys, index, min, &slots)
                 });
                 let slots = slots.into_iter().map(AtomicU32::into_inner).collect();
-                (partitions, Some(DenseKeys { min, slots }))
+                let dense = DenseKeys { min, slots, rows: None };
+                (partitions, Some(dense))
             }
             None => {
                 let partitions = Self::partitions(lists, threads, |_, keys| Partition::new(keys));
@@ -1981,6 +2043,9 @@ impl PhysicalJoin {
             }
         };
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
+        if let Some(dense) = &mut dense {
+            dense.find_unique_rows(&partitions, keys);
+        }
         let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
         let dictionaries = match count {
@@ -2220,6 +2285,32 @@ impl PhysicalJoin {
                 }
             };
             return Ok((result, OperatorResult::NeedMoreInput));
+        }
+        // an INNER join on one integer key that each has one build row: a row gives at most one, so the pairs of the
+        // chunk are found at once, and where every row has one, the chunk's columns stay as they are
+        if slot.is_none()
+            && kept.is_none()
+            && self.join_type == JoinType::Inner
+            && self.predicate.is_none()
+            && build.range.is_none()
+            && kind == KeyKind::Word
+            && let Some(dense) = &build.dense
+            && let Some(build_rows) = &dense.rows
+            && !(defer && build.spilled.iter().any(|&spilled| spilled))
+        {
+            let keys = execute(&self.conditions[0].left, input)?;
+            let (left, right) = unique_matches(&keys, input.len(), dense.min, build_rows);
+            let count = left.len();
+            if count == 0 {
+                return Ok((empty_chunk(), OperatorResult::NeedMoreInput));
+            }
+            let mut columns = if count == input.len() {
+                input.columns().to_vec()
+            } else {
+                Self::rows_of(input, left).columns().to_vec()
+            };
+            columns.extend_from_slice(build.build_rows(right).columns());
+            return Ok((DataChunk::from_columns(columns, count), OperatorResult::NeedMoreInput));
         }
         let probe = match slot {
             Some(probe) => probe,

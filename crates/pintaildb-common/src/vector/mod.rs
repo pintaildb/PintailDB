@@ -501,6 +501,26 @@ impl Vector {
         }
     }
 
+    /// [`Self::slice`] of one of several vectors by the same `sel` and `count`: `composed` has the selections of the
+    /// dictionaries before it, each with what it became.
+    pub(super) fn slice_sharing(
+        &mut self,
+        sel: &SelectionVector,
+        count: usize,
+        composed: &mut Vec<(SelectionVector, SelectionVector)>,
+    ) {
+        let Repr::Dictionary { sel: current, .. } = &mut self.repr else {
+            self.slice(sel, count);
+            return;
+        };
+        if let Some((_, result)) = composed.iter().find(|(before, _)| before.shares_indices(current)) {
+            *current = result.clone();
+            return;
+        }
+        let result = current.compose(sel, count);
+        composed.push((std::mem::replace(current, result.clone()), result));
+    }
+
     /// Rows `start..start + count` as a vector of their own, sharing what it can: a dictionary keeps
     /// its child, and a flat vector of fixed-width values or strings copies only its values (the
     /// strings stay in this vector's buffer).

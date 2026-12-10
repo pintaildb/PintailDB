@@ -95,16 +95,23 @@ struct DirectIndex {
     ids: Vec<u32>,
 }
 
-/// The groups of a table by the row of a join's build side that their values come from, which all columns of the groups
-/// select by the same indices (`AggregateDictionaryState`, of one column): the group of a build row is looked up the
-/// first time a row has it. It has only ids the table gave out.
+/// The groups of a table by the rows of the build sides of joins that their values come from
+/// (`AggregateDictionaryState`, of one column): the group of a build row, or of a combination of rows of several build
+/// sides, is looked up the first time a row has it. It has only ids the table gave out.
 #[derive(Debug)]
 struct JoinedIndex {
     /// the dictionaries of the columns, held so that no other can take their place
     caches: Vec<Arc<DictionaryHashes>>,
-    /// by build row, the id of its group plus one; 0 for a row that has none yet
+    /// per column, the first one that selects by the same indices, itself if none before it does: the columns that are
+    /// their own stand for the build sides
+    sides: Vec<usize>,
+    /// by build row, the id of its group plus one; 0 for a row that has none yet. Of several build sides, by the
+    /// combination of their rows, the last side's running fastest.
     ids: Vec<u32>,
 }
+
+/// The most combinations of rows of several build sides that a [`JoinedIndex`] has ids for.
+const MAX_COMBINATIONS: usize = 1 << 16;
 
 /// No slot: groups of types the ranges do not fit.
 const NO_SLOT: u32 = u32::MAX;
@@ -542,47 +549,75 @@ impl GroupTable {
         Ok((ids, new_rows))
     }
 
-    /// [`Self::find_or_create`] of groups whose columns all come from the same rows of a join's build side: only build
-    /// rows that no row had before are hashed and looked up. `None` for other groups, with nothing done, and for those
-    /// of one integer, which are found by their hash alone.
+    /// [`Self::find_or_create`] of groups whose columns all come from the build sides of joins: only build rows, or
+    /// combinations of those of a few small build sides, that no row had before are hashed and looked up. `None` for
+    /// other groups, with nothing done, and for those of one integer, which are found by their hash alone.
     pub fn find_or_create_joined(&mut self, groups: &DataChunk) -> Result<Option<(Vec<usize>, Vec<u32>)>> {
         let count = groups.len();
         if self.hash_is_key || self.len() + count >= u32::MAX as usize {
             return Ok(None);
         }
-        let mut caches: Vec<&Arc<DictionaryHashes>> = Vec::with_capacity(groups.column_count());
-        let mut build_rows: &[u32] = &[];
+        let mut columns: Vec<(&Arc<DictionaryHashes>, &[u32])> = Vec::with_capacity(groups.column_count());
         for column in groups.columns() {
             let Some((sel, _, cache)) = column.dictionary_hashes() else {
                 return Ok(None);
             };
-            let Some(indices) = sel.indices().map(|indices| &indices[..count]) else {
+            let Some(indices) = sel.indices() else {
                 return Ok(None);
             };
-            match caches.first() {
-                None => build_rows = indices,
-                Some(first) => {
-                    let same = std::ptr::eq(build_rows, indices) || build_rows == indices;
-                    if first.rows() != cache.rows() || !same {
-                        return Ok(None);
-                    }
-                }
-            }
-            caches.push(cache);
+            columns.push((cache, &indices[..count]));
         }
-        let Some(rows) = caches.first().map(|cache| cache.rows()) else {
+        if columns.is_empty() {
             return Ok(None);
+        }
+        let same = |a: usize, b: usize| {
+            let ((a, a_rows), (b, b_rows)) = (columns[a], columns[b]);
+            a.rows() == b.rows() && (std::ptr::eq(a_rows, b_rows) || a_rows == b_rows)
         };
+        // columns that select by the same indices in one chunk may not in the next
         let known = self.joined.as_ref().is_some_and(|joined| {
-            joined.caches.len() == caches.len() && joined.caches.iter().zip(&caches).all(|(a, b)| Arc::ptr_eq(a, b))
+            joined.caches.len() == columns.len()
+                && joined.caches.iter().zip(&columns).all(|(a, (b, _))| Arc::ptr_eq(a, b))
+                && joined
+                    .sides
+                    .iter()
+                    .enumerate()
+                    .all(|(at, &side)| at == side || same(at, side))
         });
         if !known {
+            let mut sides: Vec<usize> = Vec::with_capacity(columns.len());
+            let mut combinations = 1usize;
+            for at in 0..columns.len() {
+                let side = (0..at).find(|&before| sides[before] == before && same(at, before));
+                sides.push(side.unwrap_or(at));
+                if side.is_none() {
+                    combinations = combinations.saturating_mul(columns[at].0.rows());
+                }
+            }
+            if combinations > MAX_COMBINATIONS && sides.iter().any(|&side| side != 0) {
+                return Ok(None);
+            }
             self.joined = Some(JoinedIndex {
-                caches: caches.into_iter().cloned().collect(),
-                ids: vec![0; rows],
+                caches: columns.iter().map(|(cache, _)| Arc::clone(cache)).collect(),
+                sides,
+                ids: vec![0; combinations],
             });
         }
         let mut joined = self.joined.take().expect("set above");
+        let combined: Vec<u32>;
+        let build_rows = if joined.sides.iter().all(|&side| side == 0) {
+            columns[0].1
+        } else {
+            let mut slots = vec![0u32; count];
+            for (_, &(cache, indices)) in columns.iter().enumerate().filter(|&(at, _)| joined.sides[at] == at) {
+                let rows = cache.rows() as u32;
+                for (slot, &index) in slots.iter_mut().zip(indices) {
+                    *slot = *slot * rows + index;
+                }
+            }
+            combined = slots;
+            &combined[..]
+        };
         // the first row of each build row that has no group yet, marked until it gets one
         let mut firsts: Vec<u32> = Vec::new();
         for (row, &build_row) in build_rows.iter().enumerate() {
