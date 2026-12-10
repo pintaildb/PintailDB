@@ -8,11 +8,11 @@
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::physical::{PhysicalOperator, SourceState};
-use crate::function::aggregates::{AggregateKind, AggregateState, value_keys};
+use crate::function::aggregates::{AggregateKind, AggregateState, value_key_buffer};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
-use pintaildb_common::sort_key::{OrderModifiers, create_sort_keys};
+use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, UnifiedFormat, Vector};
@@ -83,7 +83,7 @@ impl std::hash::Hasher for KeyHasher {
 }
 
 /// The place of each row's key among the different keys in their order.
-fn key_ranks(keys: &[Vec<u8>]) -> Vec<u32> {
+fn key_ranks(keys: &SortKeys) -> Vec<u32> {
     let mut ids: HashMap<&[u8], u32, std::hash::BuildHasherDefault<KeyHasher>> = HashMap::default();
     let mut distinct: Vec<&[u8]> = Vec::new();
     let mut ranks: Vec<u32> = keys
@@ -265,7 +265,7 @@ impl PhysicalOperator for PhysicalWindow {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.data.lock().append(chunk);
+        self.data.lock().append_dense(chunk);
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
@@ -462,11 +462,11 @@ fn evaluate(expr: &BoundExpr, chunks: &[&DataChunk]) -> Result<Vec<Value>> {
 }
 
 /// The sort key of each row in `orders`, by row.
-fn order_keys(orders: &[(&BoundExpr, OrderModifiers)], chunks: &[&DataChunk], count: usize) -> Result<Vec<Vec<u8>>> {
+fn order_keys(orders: &[(&BoundExpr, OrderModifiers)], chunks: &[&DataChunk], count: usize) -> Result<SortKeys> {
     if orders.is_empty() {
-        return Ok(vec![Vec::new(); count]);
+        return Ok(SortKeys::empty(count));
     }
-    let mut keys = Vec::with_capacity(count);
+    let mut keys = SortKeys::default();
     for chunk in chunks {
         crate::execution::interrupt::check()?;
         let columns = orders
@@ -474,7 +474,7 @@ fn order_keys(orders: &[(&BoundExpr, OrderModifiers)], chunks: &[&DataChunk], co
             .map(|(expr, _)| execute(expr, chunk))
             .collect::<Result<Vec<Vector>>>()?;
         let columns: Vec<(&Vector, OrderModifiers)> = columns.iter().zip(orders).map(|(c, (_, m))| (c, *m)).collect();
-        keys.extend(create_sort_keys(&columns, chunk.len())?);
+        keys.append(&columns, chunk.len())?;
     }
     Ok(keys)
 }
@@ -485,7 +485,7 @@ struct Sorted {
     /// position -> row
     rows: Vec<usize>,
     /// the sort keys of the order, by row
-    order_keys: Vec<Vec<u8>>,
+    order_keys: SortKeys,
     /// where each partition is
     partitions: Vec<(usize, usize)>,
     /// the first and the end of the peers of each position
@@ -503,11 +503,13 @@ impl Sorted {
         let orders: Vec<(&BoundExpr, OrderModifiers)> = window.orders.iter().map(|(e, m)| (e, *m)).collect();
         let keys = order_keys(&orders, chunks, count)?;
         // Most comparisons are decided by 16 bytes: the two keys after each other, or where a partition's key would
-        // take most of them, its place among the partitions and the key of the order.
+        // take most of them, its place among the partitions and the key of the order. What all keys start with is left out:
+        // of a 128-bit sum, that is most of its bytes.
         let ranks = partition_keys
             .iter()
             .any(|key| key.len() > 8)
             .then(|| key_ranks(&partition_keys));
+        let (partition_common, common) = (partition_keys.common_prefix(), keys.common_prefix());
         let prefix = |row: usize| {
             let mut bytes = [0u8; 16];
             let mut taken = 0;
@@ -518,9 +520,9 @@ impl Sorted {
             };
             match &ranks {
                 Some(ranks) => take(&ranks[row].to_be_bytes()),
-                None => take(&partition_keys[row]),
+                None => take(&partition_keys[row][partition_common..]),
             }
-            take(&keys[row]);
+            take(&keys[row][common..]);
             u128::from_be_bytes(bytes)
         };
         let compare_partitions = |a: usize, b: usize| match &ranks {
@@ -588,8 +590,8 @@ struct Evaluation<'a> {
     input: Option<Vector>,
     /// `input`, to read a row at a time
     unified: Option<UnifiedFormat>,
-    /// `value_keys` of `input`, for what compares it: DISTINCT, `min` and `max`
-    input_keys: Option<Vec<Vec<u8>>>,
+    /// `value_key_buffer` of `input`, for what compares it: DISTINCT, `min` and `max`
+    input_keys: Option<SortKeys>,
     /// by position: whether FILTER lets the row in
     filtered_in: Vec<bool>,
     arg_keys: Option<Vec<Vec<u8>>>,
@@ -622,7 +624,7 @@ impl<'a> Evaluation<'a> {
                 .as_ref()
                 .is_some_and(|f| matches!(f.kind, AggregateKind::Min | AggregateKind::Max));
         let input_keys = match &input {
-            Some(input) if compares => Some(value_keys(input, count)?),
+            Some(input) if compares => Some(value_key_buffer(input, count)?),
             _ => None,
         };
         let filtered_in = match &window.filter {
@@ -637,7 +639,7 @@ impl<'a> Evaluation<'a> {
         } else {
             let orders: Vec<(&BoundExpr, OrderModifiers)> = window.arg_orders.iter().map(|(e, m)| (e, *m)).collect();
             let keys = order_keys(&orders, chunks, count)?;
-            Some(sorted.rows.iter().map(|r| keys[*r].clone()).collect())
+            Some(sorted.rows.iter().map(|r| keys[*r].to_vec()).collect())
         };
         let is_range = |b: WindowBoundary| {
             matches!(
@@ -793,9 +795,9 @@ impl<'a> Evaluation<'a> {
                 valid_begin
                     + rows.partition_point(|&row| {
                         if after_equals {
-                            keys[row] <= *key
+                            &keys[row] <= key.as_slice()
                         } else {
-                            keys[row] < *key
+                            &keys[row] < key.as_slice()
                         }
                     })
             };
@@ -868,10 +870,10 @@ impl<'a> Evaluation<'a> {
         let key = values[position].as_ref();
         if let Some(key) = key {
             let own = &self.sorted.order_keys[self.sorted.rows[position]];
-            if preceding && key > own {
+            if preceding && key.as_slice() > own {
                 return Err(out_of_range("Invalid RANGE PRECEDING value"));
             }
-            if !preceding && key < own {
+            if !preceding && key.as_slice() < own {
                 return Err(out_of_range("Invalid RANGE FOLLOWING value"));
             }
         }
@@ -1085,7 +1087,7 @@ impl<'a> Evaluation<'a> {
         let count = self.sorted.rows.len();
         let input = self.input.as_ref();
         let input_type = window.children.first().map(|c| &c.return_type);
-        let keys = self.input_keys.as_deref();
+        let keys = self.input_keys.as_ref();
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();
         let mut states = [function.kind.initial_state()];
         let mut previous: Option<(usize, usize)> = None;

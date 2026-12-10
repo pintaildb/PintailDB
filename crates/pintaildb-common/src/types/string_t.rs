@@ -161,6 +161,10 @@ impl StringT {
         if self.len != other.len || self.prefix() != other.prefix() {
             return false;
         }
+        // inlined strings are their two words: no call for a few bytes
+        if let Some(words) = self.inlined_words() {
+            return other.inlined_words() == Some(words);
+        }
         // SAFETY: forwarded to the caller.
         unsafe { self.as_bytes() == other.as_bytes() }
     }
