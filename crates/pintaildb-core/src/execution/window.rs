@@ -8,7 +8,7 @@
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::physical::{PhysicalOperator, SourceState};
-use crate::function::aggregates::{AggregateKind, AggregateState, value_keys};
+use crate::function::aggregates::{AggregateKind, AggregateState, value_key_buffer};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
@@ -590,8 +590,8 @@ struct Evaluation<'a> {
     input: Option<Vector>,
     /// `input`, to read a row at a time
     unified: Option<UnifiedFormat>,
-    /// `value_keys` of `input`, for what compares it: DISTINCT, `min` and `max`
-    input_keys: Option<Vec<Vec<u8>>>,
+    /// `value_key_buffer` of `input`, for what compares it: DISTINCT, `min` and `max`
+    input_keys: Option<SortKeys>,
     /// by position: whether FILTER lets the row in
     filtered_in: Vec<bool>,
     arg_keys: Option<Vec<Vec<u8>>>,
@@ -624,7 +624,7 @@ impl<'a> Evaluation<'a> {
                 .as_ref()
                 .is_some_and(|f| matches!(f.kind, AggregateKind::Min | AggregateKind::Max));
         let input_keys = match &input {
-            Some(input) if compares => Some(value_keys(input, count)?),
+            Some(input) if compares => Some(value_key_buffer(input, count)?),
             _ => None,
         };
         let filtered_in = match &window.filter {
@@ -1087,7 +1087,7 @@ impl<'a> Evaluation<'a> {
         let count = self.sorted.rows.len();
         let input = self.input.as_ref();
         let input_type = window.children.first().map(|c| &c.return_type);
-        let keys = self.input_keys.as_deref();
+        let keys = self.input_keys.as_ref();
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();
         let mut states = [function.kind.initial_state()];
         let mut previous: Option<(usize, usize)> = None;

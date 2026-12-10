@@ -8,7 +8,7 @@
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::physical::{OperatorResult, OperatorState, PhysicalOperator};
-use crate::function::aggregates::{AggregateKind, AggregateState, value_keys};
+use crate::function::aggregates::{AggregateKind, AggregateState, value_key_buffer};
 use crate::function::holistic::Holistic;
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
 use pintaildb_common::types::{LogicalType, PhysicalType};
@@ -322,7 +322,7 @@ impl PhysicalStreamingWindow {
                     };
                     let compares = window.distinct || matches!(function.kind, AggregateKind::Min | AggregateKind::Max);
                     let keys = match &argument {
-                        Some(argument) if compares => Some(value_keys(argument, count)?),
+                        Some(argument) if compares => Some(value_key_buffer(argument, count)?),
                         _ => None,
                     };
                     let input_type = window.children.first().map(|c| &c.return_type);
@@ -333,16 +333,10 @@ impl PhysicalStreamingWindow {
                             && window.distinct
                             && let (Some(argument), Some(keys)) = (&argument, &keys)
                         {
-                            add = !argument.get_value(row).is_null() && seen.insert(keys[row].clone());
+                            add = !argument.get_value(row).is_null() && seen.insert(keys[row].to_vec());
                         }
                         if add {
-                            function.update_keyed(
-                                argument.as_ref(),
-                                count,
-                                &[(row, 0)],
-                                &mut states,
-                                keys.as_deref(),
-                            )?;
+                            function.update_keyed(argument.as_ref(), count, &[(row, 0)], &mut states, keys.as_ref())?;
                         }
                         column.push(Some(function.finalize(&states[0], &window.return_type, input_type)?));
                     }
