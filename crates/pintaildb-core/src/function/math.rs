@@ -8,7 +8,8 @@ use super::nested::bound_function;
 use super::{ScalarCallback, ScalarFunction, ScalarFunctionSet};
 use crate::execution::expression_executor::evaluate_scalar;
 use crate::planner::expression::BoundExpr;
-use pintaildb_common::types::{LogicalType, LogicalTypeId};
+use pintaildb_common::executor;
+use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
@@ -177,40 +178,12 @@ fn is_finite(args: &DataChunk, result: &mut Vector) -> Result<()> {
     strict_rows(args, result, |row| Ok(Value::boolean(float(&row[0]).is_finite())))
 }
 
-/// Rounds half away from zero by the exact value of `input`, which a product with a power of ten
-/// can land on a midpoint it isn't on: the stored 2.675 lies below it.
+/// Which way a DECIMAL goes to fewer digits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecimalRounding {
     Round,
     RoundEven,
     Trunc,
-}
-
-fn round_exact(input: f64, precision: usize) -> f64 {
-    let text = format!("{:.*}", precision + 1100, input.abs());
-    let point = text.find('.').expect("a fraction was asked for");
-    let cut = point + 1 + precision;
-    let mut digits: Vec<u8> = text.as_bytes()[..cut].to_vec();
-    if text.as_bytes()[cut] >= b'5' {
-        let mut at = digits.len();
-        loop {
-            if at == 0 {
-                digits.insert(0, b'1');
-                break;
-            }
-            at -= 1;
-            match digits[at] {
-                b'.' => {}
-                b'9' => digits[at] = b'0',
-                digit => {
-                    digits[at] = digit + 1;
-                    break;
-                }
-            }
-        }
-    }
-    let rounded: f64 = String::from_utf8_lossy(&digits).parse().unwrap_or(input.abs());
-    rounded.copysign(input)
 }
 
 /// `ProductError`: the error of the rounded product `a * b`, by Dekker's algorithm.
@@ -258,11 +231,18 @@ fn round_half_even(value: f64) -> f64 {
 }
 
 fn round_precision(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (input, precision) = (args.column(0), args.column(1));
+    if input.physical_type() == PhysicalType::Double
+        && precision.physical_type() == PhysicalType::Int32
+        && result.physical_type() == PhysicalType::Double
+    {
+        executor::binary::<f64, i32, f64>(input, precision, result, args.len(), |input, precision| {
+            round_double(input, precision.into(), f64::round, true)
+        });
+        return Ok(());
+    }
     strict_rows(args, result, |row| {
         let (input, precision) = (float(&row[0]), row[1].as_i128().expect("an INTEGER"));
-        if (1..=22).contains(&precision) && input.is_finite() {
-            return Ok(Value::double(round_exact(input, precision as usize)));
-        }
         Ok(Value::double(round_double(input, precision, f64::round, true)))
     })
 }
@@ -684,4 +664,65 @@ pub fn math_functions() -> Vec<ScalarFunctionSet> {
         }
     }
     sets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_double;
+
+    /// `input` rounded half away from zero on the digits of its exact value.
+    fn round_exact(input: f64, precision: usize) -> f64 {
+        let text = format!("{:.*}", precision + 1100, input.abs());
+        let point = text.find('.').expect("a fraction was asked for");
+        let cut = point + 1 + precision;
+        let mut digits: Vec<u8> = text.as_bytes()[..cut].to_vec();
+        if text.as_bytes()[cut] >= b'5' {
+            let mut at = digits.len();
+            loop {
+                if at == 0 {
+                    digits.insert(0, b'1');
+                    break;
+                }
+                at -= 1;
+                match digits[at] {
+                    b'.' => {}
+                    b'9' => digits[at] = b'0',
+                    digit => {
+                        digits[at] = digit + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        let rounded: f64 = String::from_utf8_lossy(&digits).parse().unwrap_or(input.abs());
+        rounded.copysign(input)
+    }
+
+    /// The midpoints decide by the exact value: the stored 2.675 lies below the one its product with 100 is on.
+    #[test]
+    fn rounds_by_the_exact_value() {
+        let mut state = 1u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 11
+        };
+        let mut inputs = vec![0.0, 2.675, 1.005, 0.5, 0.125, 2.5, 1e-9, 4_503_599_627.370_495_5];
+        for _ in 0..2000 {
+            // decimals that end in 5, those just beside them, and any others
+            let decimal = (random() % 2_000_000) as f64 * 10.0 + 5.0;
+            let near = decimal / 10f64.powi((random() % 8) as i32);
+            inputs.extend([near, near.next_up(), near.next_down(), random() as f64 / 2f64.powi(40)]);
+        }
+        for input in inputs {
+            for precision in 1..=6 {
+                for input in [input, -input] {
+                    let rounded = round_double(input, precision, f64::round, true);
+                    let exact = round_exact(input, precision as usize);
+                    assert_eq!(rounded.to_bits(), exact.to_bits(), "{input:?} to {precision}");
+                }
+            }
+        }
+    }
 }

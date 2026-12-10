@@ -944,15 +944,17 @@ fn compress_string<R: Packed>(args: &DataChunk, result: &mut Vector) -> Result<(
         && (cache.get().is_some() || cache.worth_filling(count))
     {
         let ty = result.logical_type().clone();
-        let (values, cache) = cache.derived(std::any::type_name::<R>(), || {
+        let derived = cache.derived(std::any::type_name::<R>().as_bytes(), || {
             let mut values = Vector::new(ty, cache.rows().max(1));
             compress_strings::<R>(child, &mut values, cache.rows());
             Ok(values)
         })?;
-        *result = values;
-        result.slice(sel, count);
-        result.set_dictionary_hashes(cache);
-        return Ok(());
+        if let Some((values, cache)) = derived {
+            *result = values;
+            result.slice(sel, count);
+            result.set_dictionary_hashes(cache);
+            return Ok(());
+        }
     }
     compress_strings::<R>(input, result, count);
     Ok(())

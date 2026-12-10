@@ -82,11 +82,14 @@ pub struct DictionaryHashes {
     /// the rows hashed without the cache so far
     asked: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Vec<u64>>,
-    /// what functions gave for every row of the child, by the name of the function, each with a cache of its own
-    derived: std::sync::Mutex<Vec<(&'static str, Vector, Arc<DictionaryHashes>)>>,
+    /// what functions gave for every row of the child, by what tells the function, each with a cache of its own
+    derived: std::sync::Mutex<Vec<(Box<[u8]>, Vector, Arc<DictionaryHashes>)>>,
 }
 
 impl DictionaryHashes {
+    /// The most vectors [`Self::derived`] keeps, which are looked through one by one.
+    const MAX_DERIVED: usize = 64;
+
     /// A cache for a child of `rows` rows.
     pub fn new(rows: usize) -> Arc<Self> {
         Arc::new(DictionaryHashes {
@@ -99,19 +102,22 @@ impl DictionaryHashes {
 
     /// The flat vector that `compute` gives for the rows of the child, which it is asked for once per `name`, and the
     /// cache that stands for it (`ExecuteFunctionState::output_dictionary`). `compute` must depend on nothing but the
-    /// child and `name`.
+    /// child and `name`. `None` for another `name` once there are [`Self::MAX_DERIVED`].
     pub fn derived(
         &self,
-        name: &'static str,
+        name: &[u8],
         compute: impl FnOnce() -> crate::Result<Vector>,
-    ) -> crate::Result<(Vector, Arc<DictionaryHashes>)> {
+    ) -> crate::Result<Option<(Vector, Arc<DictionaryHashes>)>> {
         let mut derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, values, cache)) = derived.iter().find(|(known, ..)| *known == name) {
-            return Ok((values.clone(), cache.clone()));
+        if let Some((_, values, cache)) = derived.iter().find(|(known, ..)| **known == *name) {
+            return Ok(Some((values.clone(), cache.clone())));
+        }
+        if derived.len() >= Self::MAX_DERIVED {
+            return Ok(None);
         }
         let (values, cache) = (compute()?, Self::new(self.rows));
-        derived.push((name, values.clone(), cache.clone()));
-        Ok((values, cache))
+        derived.push((name.into(), values.clone(), cache.clone()));
+        Ok(Some((values, cache)))
     }
 
     /// The number of rows of the child.

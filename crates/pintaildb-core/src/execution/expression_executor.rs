@@ -147,8 +147,52 @@ fn compare_dictionary(
     Ok(true)
 }
 
+/// [`compare_dictionary`] of strings of the rows of a join's build side with a constant, which are compared once for
+/// all the chunks that have them: the result is a dictionary of booleans by build row.
+fn compare_joined_strings(
+    left: &Vector,
+    right: &Vector,
+    result: &mut Vector,
+    count: usize,
+    op: ComparisonType,
+) -> Result<bool> {
+    let (input, constant, left_is_input) = match (left.dictionary_hashes(), right.dictionary_hashes()) {
+        (Some(input), None) if right.vector_type() == VectorType::Constant => (input, right, true),
+        (None, Some(input)) if left.vector_type() == VectorType::Constant => (input, left, false),
+        _ => return Ok(false),
+    };
+    let (sel, child, cache) = input;
+    let value = constant.to_unified(1);
+    if child.logical_type().id() != LogicalTypeId::Varchar
+        || constant.logical_type().id() != LogicalTypeId::Varchar
+        || !value.is_valid(0)
+        || !(cache.get().is_some() || cache.worth_filling(count))
+    {
+        return Ok(false);
+    }
+    // the operator and the side, in a byte no name of a type starts with, then the constant
+    let mut name = vec![(op as u8) << 1 | u8::from(left_is_input)];
+    name.extend_from_slice(value.str_at(0));
+    let derived = cache.derived(&name, || {
+        let mut values = Vector::new(LogicalType::BOOLEAN, cache.rows().max(1));
+        if left_is_input {
+            compare_strings(child, constant, &mut values, cache.rows(), op);
+        } else {
+            compare_strings(constant, child, &mut values, cache.rows(), op);
+        }
+        Ok(values)
+    })?;
+    let Some((values, cache)) = derived else {
+        return Ok(false);
+    };
+    *result = values;
+    result.slice(sel, count);
+    result.set_dictionary_hashes(cache);
+    Ok(true)
+}
+
 fn compare(left: &Vector, right: &Vector, result: &mut Vector, count: usize, op: ComparisonType) -> Result<()> {
-    if compare_dictionary(left, right, result, count, op)? {
+    if compare_joined_strings(left, right, result, count, op)? || compare_dictionary(left, right, result, count, op)? {
         return Ok(());
     }
     match left.physical_type() {
