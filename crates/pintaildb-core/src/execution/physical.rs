@@ -4997,6 +4997,17 @@ impl PhysicalAggregate {
             }
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
+        if let Some(table) = state.table.as_mut().filter(|_| self.perfect_hash.is_none()) {
+            let groups = DataChunk::from_columns(columns.iter().map(|&column| column.clone()).collect(), count);
+            if let Some((ids, new_rows)) = table.find_or_create_joined(&groups)? {
+                state.group_count = table.len();
+                self.add_groups(set, vectors, count, new_rows, state)?;
+                if state.group_count <= usize::from(u8::MAX) {
+                    return Ok(RowGroups::narrow(ids.into_iter().map(|id| id as u8).collect()));
+                }
+                return Ok(RowGroups::wide(ids));
+            }
+        }
         if let Some(ids) = self.find_dictionary_groups(set, vectors, &columns, count, state)? {
             return Ok(ids);
         }

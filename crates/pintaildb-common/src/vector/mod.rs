@@ -82,6 +82,8 @@ pub struct DictionaryHashes {
     /// the rows hashed without the cache so far
     asked: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Vec<u64>>,
+    /// what functions gave for every row of the child, by the name of the function, each with a cache of its own
+    derived: std::sync::Mutex<Vec<(&'static str, Vector, Arc<DictionaryHashes>)>>,
 }
 
 impl DictionaryHashes {
@@ -91,7 +93,25 @@ impl DictionaryHashes {
             rows,
             asked: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
+            derived: std::sync::Mutex::default(),
         })
+    }
+
+    /// The flat vector that `compute` gives for the rows of the child, which it is asked for once per `name`, and the
+    /// cache that stands for it (`ExecuteFunctionState::output_dictionary`). `compute` must depend on nothing but the
+    /// child and `name`.
+    pub fn derived(
+        &self,
+        name: &'static str,
+        compute: impl FnOnce() -> crate::Result<Vector>,
+    ) -> crate::Result<(Vector, Arc<DictionaryHashes>)> {
+        let mut derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, values, cache)) = derived.iter().find(|(known, ..)| *known == name) {
+            return Ok((values.clone(), cache.clone()));
+        }
+        let (values, cache) = (compute()?, Self::new(self.rows));
+        derived.push((name, values.clone(), cache.clone()));
+        Ok((values, cache))
     }
 
     /// The number of rows of the child.
@@ -564,7 +584,7 @@ impl Vector {
     }
 
     /// The hash cache of a dictionary vector, with its child ([`Self::set_dictionary_hashes`]).
-    pub fn dictionary_hashes(&self) -> Option<(&SelectionVector, &Vector, &DictionaryHashes)> {
+    pub fn dictionary_hashes(&self) -> Option<(&SelectionVector, &Vector, &Arc<DictionaryHashes>)> {
         match &self.repr {
             Repr::Dictionary {
                 sel,

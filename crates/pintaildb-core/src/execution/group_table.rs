@@ -8,13 +8,15 @@
 //! An entry is C++'s `ht_entry_t`: the upper 16 bits of the hash as a salt, and here the group's id plus one in
 //! the lower 48 bits, where C++ has a pointer to the row; 0 is an empty entry.
 
+use std::sync::Arc;
+
 use pintaildb_common::Result;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::comparison::ComparisonType;
 use pintaildb_common::hash::{NULL_HASH, combine_hash, hash_vector};
 use pintaildb_common::row::{RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{DataChunk, SelectionVector};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector};
 
 use crate::planner::logical::PerfectHashGroup;
 
@@ -50,6 +52,8 @@ pub struct GroupTable {
     scratch: Scratch,
     /// for groups of small integer ranges, the groups by the slot their values make
     direct: Option<DirectIndex>,
+    /// for groups that are columns of a join's build rows, the groups by build row
+    joined: Option<JoinedIndex>,
     /// Whether no group is in `entries` yet: every group so far came from [`Self::find_or_create_runs`] with a
     /// value above those before it, so that no lookup was needed to tell it was new. The first chunk that is not
     /// in that order puts the groups in the entries ([`Self::index`]), and lookups go on from there.
@@ -88,6 +92,17 @@ struct Stretch {
 struct DirectIndex {
     ranges: Vec<PerfectHashGroup>,
     /// by slot, the id of its group plus one; 0 for a slot that has none yet
+    ids: Vec<u32>,
+}
+
+/// The groups of a table by the row of a join's build side that their values come from, which all columns of the groups
+/// select by the same indices (`AggregateDictionaryState`, of one column): the group of a build row is looked up the
+/// first time a row has it. It has only ids the table gave out.
+#[derive(Debug)]
+struct JoinedIndex {
+    /// the dictionaries of the columns, held so that no other can take their place
+    caches: Vec<Arc<DictionaryHashes>>,
+    /// by build row, the id of its group plus one; 0 for a row that has none yet
     ids: Vec<u32>,
 }
 
@@ -208,6 +223,7 @@ impl GroupTable {
             hash_is_key,
             scratch: Scratch::default(),
             direct: None,
+            joined: None,
             unindexed: true,
             last_key: 0,
             ordered: Vec::new(),
@@ -371,6 +387,9 @@ impl GroupTable {
         if let Some(direct) = &mut self.direct {
             direct.ids.fill(0);
         }
+        if let Some(joined) = &mut self.joined {
+            joined.ids.fill(0);
+        }
     }
 
     /// How many entries it has: twice the groups it holds before it grows.
@@ -521,6 +540,76 @@ impl GroupTable {
         }
         self.scratch = scratch;
         Ok((ids, new_rows))
+    }
+
+    /// [`Self::find_or_create`] of groups whose columns all come from the same rows of a join's build side: only build
+    /// rows that no row had before are hashed and looked up. `None` for other groups, with nothing done, and for those
+    /// of one integer, which are found by their hash alone.
+    pub fn find_or_create_joined(&mut self, groups: &DataChunk) -> Result<Option<(Vec<usize>, Vec<u32>)>> {
+        let count = groups.len();
+        if self.hash_is_key || self.len() + count >= u32::MAX as usize {
+            return Ok(None);
+        }
+        let mut caches: Vec<&Arc<DictionaryHashes>> = Vec::with_capacity(groups.column_count());
+        let mut build_rows: &[u32] = &[];
+        for column in groups.columns() {
+            let Some((sel, _, cache)) = column.dictionary_hashes() else {
+                return Ok(None);
+            };
+            let Some(indices) = sel.indices().map(|indices| &indices[..count]) else {
+                return Ok(None);
+            };
+            match caches.first() {
+                None => build_rows = indices,
+                Some(first) => {
+                    let same = std::ptr::eq(build_rows, indices) || build_rows == indices;
+                    if first.rows() != cache.rows() || !same {
+                        return Ok(None);
+                    }
+                }
+            }
+            caches.push(cache);
+        }
+        let Some(rows) = caches.first().map(|cache| cache.rows()) else {
+            return Ok(None);
+        };
+        let known = self.joined.as_ref().is_some_and(|joined| {
+            joined.caches.len() == caches.len() && joined.caches.iter().zip(&caches).all(|(a, b)| Arc::ptr_eq(a, b))
+        });
+        if !known {
+            self.joined = Some(JoinedIndex {
+                caches: caches.into_iter().cloned().collect(),
+                ids: vec![0; rows],
+            });
+        }
+        let mut joined = self.joined.take().expect("set above");
+        // the first row of each build row that has no group yet, marked until it gets one
+        let mut firsts: Vec<u32> = Vec::new();
+        for (row, &build_row) in build_rows.iter().enumerate() {
+            let id = &mut joined.ids[build_row as usize];
+            if *id == 0 {
+                *id = u32::MAX;
+                firsts.push(row as u32);
+            }
+        }
+        let mut new_rows = Vec::new();
+        if !firsts.is_empty() {
+            let mut values = groups.clone();
+            values.slice(&SelectionVector::from_vec(firsts.clone()), firsts.len());
+            // an error leaves no index behind, so none of the marks
+            let hashes = Self::hash(&values)?;
+            let (ids, new) = self.find_or_create(&values, &hashes)?;
+            for (&row, id) in firsts.iter().zip(ids) {
+                joined.ids[build_rows[row as usize] as usize] = id as u32 + 1;
+            }
+            new_rows.extend(new.into_iter().map(|at| firsts[at as usize]));
+        }
+        let ids = build_rows
+            .iter()
+            .map(|&build_row| joined.ids[build_row as usize] as usize - 1)
+            .collect();
+        self.joined = Some(joined);
+        Ok(Some((ids, new_rows)))
     }
 
     /// Rows `added` of `groups`, in ascending order, as the rows of the next groups.

@@ -938,10 +938,31 @@ packed!(u8, u16, u32, u64, u128);
 
 /// `StringCompress`: the bytes from the most significant byte down, the length in the lowest.
 fn compress_string<R: Packed>(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let (input, count) = (args.column(0), args.len());
+    // strings of the rows of a join's build side: each of those is compressed once, however many rows have it
+    if let Some((sel, child, cache)) = input.dictionary_hashes()
+        && (cache.get().is_some() || cache.worth_filling(count))
+    {
+        let ty = result.logical_type().clone();
+        let (values, cache) = cache.derived(std::any::type_name::<R>(), || {
+            let mut values = Vector::new(ty, cache.rows().max(1));
+            compress_strings::<R>(child, &mut values, cache.rows());
+            Ok(values)
+        })?;
+        *result = values;
+        result.slice(sel, count);
+        result.set_dictionary_hashes(cache);
+        return Ok(());
+    }
+    compress_strings::<R>(input, result, count);
+    Ok(())
+}
+
+fn compress_strings<R: Packed>(input: &Vector, result: &mut Vector, count: usize) {
     executor::unary_short_str::<R>(
-        args.column(0),
+        input,
         result,
-        args.len(),
+        count,
         |low, high, length| {
             // an inlined string's bytes as they are, zero past its length, so that the byte the length goes in is
             // zero too: two copies of fixed size rather than one of the string's
@@ -956,7 +977,6 @@ fn compress_string<R: Packed>(args: &DataChunk, result: &mut Vector) -> Result<(
         },
         pack_string::<R>,
     );
-    Ok(())
 }
 
 /// `StringCompress` of one string: its bytes, the length in the last of the type's bytes, read big-endian (`BSwap`).

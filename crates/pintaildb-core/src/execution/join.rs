@@ -50,13 +50,13 @@ use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
 use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::ComparisonOp;
 use pintaildb_parser::ast::JoinType;
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// A chunk without rows, for when an operator has nothing to output this time.
 fn empty_chunk() -> DataChunk {
@@ -1124,6 +1124,9 @@ struct FinishedBuild {
     /// the build rows, in one chunk
     data: DataChunk,
     count: usize,
+    /// per column of a build side of at most [`DICTIONARY_ROWS`] rows, what stands for it in the dictionaries it is
+    /// given as; empty for a larger one
+    dictionaries: Vec<Arc<DictionaryHashes>>,
     partitions: Vec<Partition>,
     /// whether the keys are in the partitions of their hash, which threads sinking does
     partitioned: bool,
@@ -1157,6 +1160,10 @@ struct DenseKeys {
     /// per value from `min` on, its partition (the top [`DENSE_PARTITION_BITS`]) and group plus one, or 0
     slots: Vec<u32>,
 }
+
+/// The most rows of a build side whose strings are given as dictionaries (`MAX_DICTIONARY_SIZE_THRESHOLD`, to which C++
+/// looks groups and join keys up by dictionary entry): they stay in the caches, and few enough to have many rows each.
+const DICTIONARY_ROWS: usize = 20_000;
 
 /// The most distinct keys of a build that [`FinishedBuild::few`] holds.
 const FEW_KEYS: usize = 16;
@@ -1288,13 +1295,19 @@ impl DenseKeys {
 const CACHED_KEYS: usize = 1 << 16;
 
 impl FinishedBuild {
-    /// Rows `rows` of the build side. Its VARCHAR columns are gathered into vectors of their own
-    /// (`TupleDataCollection::Gather`), so that what reads the strings above, such as a grouping that hashes,
-    /// matches and copies them, reads them in order rather than all over the build side; the other columns stay
-    /// dictionaries of the build columns, which cost less where they are read as they are.
+    /// Rows `rows` of the build side, as dictionaries of the build columns. Of a small build side those have a cache,
+    /// by which what reads them above works once per build row. The VARCHAR columns of a larger one are gathered into
+    /// vectors of their own (`TupleDataCollection::Gather`), so that what reads the strings, such as a grouping that
+    /// hashes, matches and copies them, reads them in order rather than all over the build side.
     fn build_rows(&self, rows: Vec<u32>) -> DataChunk {
         let mut chunk = PhysicalJoin::rows_of(&self.data, rows);
         let count = chunk.len();
+        if !self.dictionaries.is_empty() {
+            for (column, cache) in chunk.columns_mut().iter_mut().zip(&self.dictionaries) {
+                column.set_dictionary_hashes(cache.clone());
+            }
+            return chunk;
+        }
         for column in chunk.columns_mut() {
             if column.physical_type() == PhysicalType::Varchar {
                 column.flatten(count);
@@ -1970,9 +1983,17 @@ impl PhysicalJoin {
         let keys: usize = partitions.iter().map(|partition| partition.keys.len()).sum();
         let few = few_words(&partitions);
         let data = DataChunk::from_columns(std::mem::take(&mut build.columns), count);
+        let dictionaries = match count {
+            // a cache stands for the rows of a dictionary's child, so the columns must be those themselves
+            1..=DICTIONARY_ROWS if data.columns().iter().all(|c| c.vector_type() == VectorType::Flat) => {
+                data.columns().iter().map(|_| DictionaryHashes::new(count)).collect()
+            }
+            _ => Vec::new(),
+        };
         FinishedBuild {
             data,
             count,
+            dictionaries,
             partitions,
             cached: keys <= CACHED_KEYS,
             partitioned: build.partitioned,
