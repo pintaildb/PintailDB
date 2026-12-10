@@ -72,7 +72,10 @@ fn in_path(bytes: &[u8], start: usize, end: usize) -> bool {
 fn compound_prefix(word: &str) -> Option<String> {
     static PREFIX: OnceLock<Option<(&'static str, &'static str)>> = OnceLock::new();
     let (from_product, to_product) = (*PREFIX.get_or_init(|| {
-        names().iter().find(|(_, to)| **to == "pintaildb").map(|(from, to)| (*from, *to))
+        names()
+            .iter()
+            .find(|(_, to)| **to == "pintaildb")
+            .map(|(from, to)| (*from, *to))
     }))?;
     let rest = word.strip_prefix(from_product)?.strip_prefix('_')?;
     let full = names().iter().find(|(from, to)| {
@@ -145,10 +148,12 @@ pub fn translate(text: &str, words: Words) -> Cow<'_, str> {
 /// literals.
 pub fn reads_user_name(sql: &str) -> bool {
     sql.split('\'').step_by(2).any(|outside| {
-        outside.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
-            let word = word.to_ascii_lowercase();
-            matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
-        })
+        outside
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| {
+                let word = word.to_ascii_lowercase();
+                matches!(word.as_str(), "user" | "current_user" | "session_user") || word.ends_with("owner")
+            })
     })
 }
 
@@ -177,7 +182,9 @@ pub fn translate_result(line: &str, user_name: bool) -> Cow<'_, str> {
 /// quote, `before`, ends in that name, perhaps quoted, then perhaps `=` or `:`.
 fn is_storage_type(before: &str, literal: &str) -> bool {
     let body = literal.strip_suffix('\'').unwrap_or(literal);
-    let to = names().get(body).or_else(|| names().get(body.to_ascii_lowercase().as_str()));
+    let to = names()
+        .get(body)
+        .or_else(|| names().get(body.to_ascii_lowercase().as_str()));
     if !to.is_some_and(|to| to.eq_ignore_ascii_case("pintaildb")) {
         return false;
     }
@@ -222,7 +229,11 @@ mod tests {
 
     /// The baseline's spelling of a PintailDB name, from the map itself, so this file names none.
     fn baseline(pintail: &str) -> &'static str {
-        names().iter().find(|(_, to)| **to == pintail).map(|(from, _)| *from).unwrap()
+        names()
+            .iter()
+            .find(|(_, to)| **to == pintail)
+            .map(|(from, _)| *from)
+            .unwrap()
     }
 
     #[test]
@@ -248,7 +259,10 @@ mod tests {
         let tables = baseline("pintaildb_tables");
         let product = baseline("PintailDB");
         let text = format!("{product} version 1\t{tables}");
-        assert_eq!(translate(&text, Words::Compound), format!("{product} version 1\tpintaildb_tables"));
+        assert_eq!(
+            translate(&text, Words::Compound),
+            format!("{product} version 1\tpintaildb_tables")
+        );
         assert_eq!(translate(&text, Words::All), "PintailDB version 1\tpintaildb_tables");
     }
 
@@ -286,7 +300,9 @@ mod tests {
     fn user_names_in_results() {
         let product = baseline("pintaildb");
         assert!(reads_user_name("SELECT CURRENT_USER"));
-        assert!(reads_user_name("SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"));
+        assert!(reads_user_name(
+            "SELECT viewname, viewowner FROM pg_views WHERE viewname='v1'"
+        ));
         assert!(!reads_user_name("SELECT 'user', name FROM t"));
         let line = format!("v1\t{product}");
         assert_eq!(translate_result(&line, true), "v1\tpintaildb");
@@ -300,7 +316,10 @@ mod tests {
     fn starts_of_compound_names() {
         let types = baseline("pintaildb_types");
         let start = &types[..types.len() - 3];
-        assert_eq!(translate_sql(&format!("SELECT * FROM f('call {start}')")), "SELECT * FROM f('call pintaildb_ty')");
+        assert_eq!(
+            translate_sql(&format!("SELECT * FROM f('call {start}')")),
+            "SELECT * FROM f('call pintaildb_ty')"
+        );
         // a word that starts no listed name stays as it is
         let product = baseline("pintaildb");
         let other = format!("{product}_zzz");
@@ -310,6 +329,9 @@ mod tests {
     #[test]
     fn names_in_capitals() {
         let types = baseline("pintaildb_types").to_ascii_uppercase();
-        assert_eq!(translate(&format!("Function: {types}"), Words::Compound), "Function: PINTAILDB_TYPES");
+        assert_eq!(
+            translate(&format!("Function: {types}"), Words::Compound),
+            "Function: PINTAILDB_TYPES"
+        );
     }
 }

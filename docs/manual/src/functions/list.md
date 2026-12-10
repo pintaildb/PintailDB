@@ -128,7 +128,9 @@ array_cross_product(array1 FLOAT[3], array2 FLOAT[3]) → FLOAT[3]
 The cross product of two arrays of length 3, returned as another array of length 3. A `NULL` element in either array is an error.
 
 ```sql
-SELECT array_cross_product(array_value(1.0, 0.0, 0.0), array_value(0.0, 1.0, 0.0));
+SELECT array_cross_product(
+    array_value(1.0, 0.0, 0.0), array_value(0.0, 1.0, 0.0)
+);
 ```
 
 ```text
@@ -183,7 +185,9 @@ The dot product of `array1` and `array2`: the sum of the products of matching el
 Also: `array_dot_product`.
 
 ```sql
-SELECT array_inner_product(array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0));
+SELECT array_inner_product(
+    array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0)
+);
 ```
 
 ```text
@@ -202,7 +206,9 @@ The dot product of `array1` and `array2` with its sign flipped, useful where a s
 Also: `array_negative_dot_product`.
 
 ```sql
-SELECT array_negative_inner_product(array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0));
+SELECT array_negative_inner_product(
+    array_value(1.0, 2.0, 3.0), array_value(4.0, 0.5, 2.0)
+);
 ```
 
 ```text

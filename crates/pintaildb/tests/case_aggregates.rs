@@ -57,3 +57,37 @@ fn one_condition_gives_what_two_give() {
         }
     }
 }
+
+/// `min` and `max` of more groups than are compared as numbers, which compare keys: of columns and of constants, with
+/// NULLs, against the first row of an order.
+#[test]
+fn extremes_of_many_groups() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    rows(
+        &mut connection,
+        "CREATE TABLE m AS SELECT i % 5000 AS g, i, \
+           CASE WHEN i % 3 = 0 THEN NULL ELSE (i * 7919 % 10007 - 5000)::DECIMAL(38, 2) END AS d, \
+           CASE WHEN i % 4 = 0 THEN NULL ELSE 'value ' || (i * 31 % 997) END AS s, \
+           CASE WHEN i % 5 = 0 THEN NULL ELSE (TIME '00:00:00' + INTERVAL (i * 13 % 80000) SECOND)::TIMETZ END AS t \
+           FROM range(40000) r(i)",
+    );
+    for column in ["d", "s", "t"] {
+        for (function, order) in [("min", "ASC"), ("max", "DESC")] {
+            let actual = rows(
+                &mut connection,
+                &format!("SELECT g, {function}({column}) FROM m GROUP BY g ORDER BY g"),
+            );
+            let expected = format!(
+                "SELECT g, {column} FROM (SELECT g, {column}, row_number() OVER \
+                 (PARTITION BY g ORDER BY {column} {order} NULLS LAST) AS n FROM m) WHERE n = 1 ORDER BY g"
+            );
+            assert_eq!(actual.len(), 5000);
+            assert_eq!(actual, rows(&mut connection, &expected), "{function}({column})");
+        }
+    }
+    let constants = "SELECT count(*) FROM (SELECT g, max(c) AS c, min(n) AS n FROM m, \
+                     (SELECT max(d) AS c, NULL::DECIMAL(38, 2) AS n FROM m) GROUP BY g) \
+                     WHERE c = (SELECT max(d) FROM m) AND n IS NULL";
+    assert_eq!(rows(&mut connection, constants), [["5000"]]);
+}

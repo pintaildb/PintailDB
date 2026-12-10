@@ -113,9 +113,8 @@ unsafe fn match_column(
     };
     let can_have_null = layout.can_have_null();
     let equality = matches!(predicate, ComparisonType::Equal | ComparisonType::NotDistinctFrom);
-    // whether a pair with a NULL matches: for `IS NOT DISTINCT FROM`, when both are
-    let null_match =
-        |lhs_null: bool, rhs_null: bool| predicate == ComparisonType::NotDistinctFrom && lhs_null == rhs_null;
+    // whether two NULLs match: for `IS NOT DISTINCT FROM`. One NULL never does
+    let nulls_match = predicate == ComparisonType::NotDistinctFrom;
     // without NULLs in the chunk, a row matches when the other has a value too and they are equal
     let equal_values = equality && u.validity.all_valid();
     macro_rules! typed {
@@ -135,20 +134,28 @@ unsafe fn match_column(
                 });
                 return;
             }
+            if equality {
+                keep(sel, |i| {
+                    let lhs_idx = u.sel.get(i);
+                    let lhs_null = !u.validity.is_valid(lhs_idx);
+                    // SAFETY: as above.
+                    let (rhs_null, rhs): (bool, $t) = unsafe {
+                        (
+                            can_have_null && !row_is_valid(rows[i].as_ptr(), col),
+                            load(layout, rows[i], col),
+                        )
+                    };
+                    let equal = data[lhs_idx].duck_eq(&rhs);
+                    (!lhs_null & !rhs_null & equal) | (nulls_match & lhs_null & rhs_null)
+                });
+                return;
+            }
             sel.retain(|&idx| {
                 let i = idx as usize;
                 let lhs_idx = u.sel.get(i);
                 let lhs_null = !u.validity.is_valid(lhs_idx);
                 // SAFETY: the caller guarantees the row is alive and laid out with `layout`.
                 let rhs_null = can_have_null && !unsafe { row_is_valid(rows[i].as_ptr(), col) };
-                if equality {
-                    if lhs_null || rhs_null {
-                        return null_match(lhs_null, rhs_null);
-                    }
-                    // SAFETY: the column stores $t values, and the row is alive.
-                    let rhs: $t = unsafe { load(layout, rows[i], col) };
-                    return data[lhs_idx].duck_eq(&rhs);
-                }
                 predicate.evaluate(lhs_null, rhs_null, || {
                     // SAFETY: as above.
                     let rhs: $t = unsafe { load(layout, rows[i], col) };
@@ -174,6 +181,24 @@ unsafe fn match_column(
         PhysicalType::Interval => typed!(Interval),
         PhysicalType::Varchar => {
             let data = u.data::<StringT>();
+            if equality {
+                keep(sel, |i| {
+                    let lhs_idx = u.sel.get(i);
+                    let lhs_null = !u.validity.is_valid(lhs_idx);
+                    // SAFETY: the caller guarantees the row is alive and laid out with `layout`.
+                    let rhs_null = can_have_null && !unsafe { row_is_valid(rows[i].as_ptr(), col) };
+                    if lhs_null || rhs_null {
+                        return nulls_match && lhs_null && rhs_null;
+                    }
+                    // SAFETY: the column stores strings, and the row is alive; the LHS string's bytes live in the
+                    // format's buffer, and the row's long strings in its collection's buffer, alive with the row.
+                    unsafe {
+                        let rhs: StringT = load(layout, rows[i], col);
+                        data[lhs_idx].equals(&rhs)
+                    }
+                });
+                return;
+            }
             sel.retain(|&idx| {
                 let i = idx as usize;
                 let lhs_idx = u.sel.get(i);
@@ -185,13 +210,9 @@ unsafe fn match_column(
                 }
                 // SAFETY: the column stores strings, and the row is alive.
                 let rhs: StringT = unsafe { load(layout, rows[i], col) };
-                if equality {
+                predicate.evaluate(false, false, || {
                     // SAFETY: the LHS string's bytes live in the format's buffer, and the row's long strings in its
                     // collection's buffer, alive with the row.
-                    return unsafe { data[lhs_idx].equals(&rhs) };
-                }
-                predicate.evaluate(false, false, || {
-                    // SAFETY: as above.
                     let (left, right) = unsafe { (data[lhs_idx].as_bytes(), rhs.as_bytes()) };
                     left.cmp(right)
                 })

@@ -1200,21 +1200,43 @@ fn decimal_scale_up(source: &Vector, result: &mut Vector, count: usize) -> Resul
             let values = data.data::<$source>();
             let out = result.data_mut::<$target>();
             let mut fits = true;
-            for (row, slot) in out.iter_mut().enumerate().take(rows) {
+            if unchecked {
+                // what a NULL row holds is multiplied too, for a loop without a branch; nobody reads it
+                let scaled = |value: $source| i128::from(value).wrapping_mul(factor) as $target;
+                match data.sel.indices() {
+                    _ if data.sel.is_identity() && factor == 1 => {
+                        for (slot, &value) in out[..rows].iter_mut().zip(&values[..rows]) {
+                            *slot = i128::from(value) as $target;
+                        }
+                    }
+                    _ if data.sel.is_identity() => {
+                        for (slot, &value) in out[..rows].iter_mut().zip(&values[..rows]) {
+                            *slot = scaled(value);
+                        }
+                    }
+                    Some(indices) => {
+                        for (slot, &index) in out[..rows].iter_mut().zip(&indices[..rows]) {
+                            *slot = scaled(values[index as usize]);
+                        }
+                    }
+                    None => {
+                        for (row, slot) in out[..rows].iter_mut().enumerate() {
+                            *slot = scaled(values[data.sel.get(row)]);
+                        }
+                    }
+                }
+            }
+            for (row, slot) in out.iter_mut().enumerate().take(if unchecked { 0 } else { rows }) {
                 let index = data.sel.get(row);
                 if !all_valid && !data.validity.is_valid(index) {
                     continue;
                 }
                 let value = i128::from(values[index]);
-                if unchecked {
-                    *slot = (value * factor) as $target;
-                } else {
-                    match value.checked_mul(factor) {
-                        Some(value) if value.abs() < limit => *slot = value as $target,
-                        _ => {
-                            fits = false;
-                            break;
-                        }
+                match value.checked_mul(factor) {
+                    Some(value) if value.abs() < limit => *slot = value as $target,
+                    _ => {
+                        fits = false;
+                        break;
                     }
                 }
             }
@@ -1342,18 +1364,17 @@ fn string_to_decimal_vector(source: &Vector, result: &mut Vector, count: usize) 
     true
 }
 
-/// A DECIMAL as a DOUBLE: its integer over a power of ten (`DecimalToDouble`), which is the
-/// nearest DOUBLE where both are exact. False, with nothing done, where one is not.
+/// A DECIMAL as a DOUBLE: its integer over a power of ten (`TryCastDecimalToFloatingPoint`), which is the nearest
+/// DOUBLE where both are exact; of the other values, their digits are read. False, with nothing done, for other casts.
 fn decimal_to_double(source: &Vector, result: &mut Vector, count: usize) -> bool {
-    let Some((_, scale)) = source.logical_type().decimal_properties() else {
+    let Some((width, scale)) = source.logical_type().decimal_properties() else {
         return false;
     };
     let physical = source.physical_type();
     if result.logical_type().id() != LogicalTypeId::Double
-        || scale > 22
         || !matches!(
             physical,
-            PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64
+            PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64 | PhysicalType::Int128
         )
     {
         return false;
@@ -1361,26 +1382,27 @@ fn decimal_to_double(source: &Vector, result: &mut Vector, count: usize) -> bool
     let constant = source.vector_type() == pintaildb_common::vector::VectorType::Constant;
     let rows = if constant { 1 } else { count };
     let data = source.to_unified(rows);
+    let all_valid = data.validity.all_valid();
     let divisor = 10f64.powi(i32::from(scale));
-    let mut values = Vec::with_capacity(rows);
-    for row in 0..rows {
+    result.prepare_flat(rows.max(1));
+    for (row, slot) in result.data_mut::<f64>()[..rows].iter_mut().enumerate() {
         let index = data.sel.get(row);
-        if !data.validity.is_valid(index) {
-            values.push(None);
+        if !all_valid && !data.validity.is_valid(index) {
             continue;
         }
         let value = decimal_at(&data, physical, index);
-        if value.unsigned_abs() >= 1 << 53 {
-            return false;
-        }
-        values.push(Some(value as f64 / divisor));
+        *slot = if scale <= 22 && value.unsigned_abs() < 1 << 53 {
+            // both fit, so the integer can be read as the 64-bit one it is
+            value as i64 as f64 / divisor
+        } else {
+            let text = pintaildb_common::string_cast::format_decimal(value, width, scale);
+            text.parse().expect("a decimal rendering")
+        };
     }
-    result.prepare_flat(rows.max(1));
-    for (row, value) in values.iter().enumerate() {
-        match value {
-            Some(value) => result.data_mut::<f64>()[row] = *value,
-            None => result.set_null(row, true),
-        }
+    if !all_valid {
+        (0..rows)
+            .filter(|&row| !data.validity.is_valid(data.sel.get(row)))
+            .for_each(|row| result.set_null(row, true));
     }
     if constant {
         result.set_constant();

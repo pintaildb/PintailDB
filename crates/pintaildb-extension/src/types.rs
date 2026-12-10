@@ -295,7 +295,12 @@ impl OwnedStrs {
 ///
 /// `ty` and all it points to are valid for the call, as the ABI says.
 pub unsafe fn logical_type(ty: &PtType) -> Result<LogicalType> {
-    let invalid = || Error::new(ErrorKind::Internal, format!("the type id {} is not one of the ABI", ty.id));
+    let invalid = || {
+        Error::new(
+            ErrorKind::Internal,
+            format!("the type id {} is not one of the ABI", ty.id),
+        )
+    };
     let count = ty.child_count as usize;
     let children = || -> Result<Vec<LogicalType>> {
         if count == 0 || ty.children.is_null() {
@@ -402,9 +407,10 @@ pub fn type_to_bytes(ty: &LogicalType) -> Result<Vec<u8>> {
         out.extend_from_slice(&raw.array_size.to_le_bytes());
         put_str(out, ty.alias().unwrap_or(""));
         let (names, children): (Vec<String>, Vec<LogicalType>) = match ty.id() {
-            LogicalTypeId::List | LogicalTypeId::Array => {
-                (vec![String::new()], vec![ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL)])
-            }
+            LogicalTypeId::List | LogicalTypeId::Array => (
+                vec![String::new()],
+                vec![ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL)],
+            ),
             LogicalTypeId::Map => ty
                 .child_type()
                 .map(|entry| entry.struct_children().iter().cloned().unzip())
@@ -502,7 +508,10 @@ mod tests {
                 ("a".into(), LogicalType::INTEGER),
                 ("b".into(), LogicalType::list(LogicalType::DATE)),
             ]),
-            LogicalType::union_type(vec![("n".into(), LogicalType::INTEGER), ("s".into(), LogicalType::VARCHAR)]),
+            LogicalType::union_type(vec![
+                ("n".into(), LogicalType::INTEGER),
+                ("s".into(), LogicalType::VARCHAR),
+            ]),
             LogicalType::enum_type(vec!["x".into(), "y".into()]),
             LogicalType::VARCHAR.with_alias("my_text"),
             LogicalType::new(LogicalTypeId::TimestampTz),

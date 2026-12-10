@@ -343,7 +343,10 @@ From Python, with psycopg:
 import psycopg
 
 with psycopg.connect("host=127.0.0.1 port=5433 user=alice password=secret dbname=sales sslmode=require") as conn:
-    rows = conn.execute("SELECT name, population FROM cities WHERE population > %s", (1_000_000,)).fetchall()
+    rows = conn.execute(
+        "SELECT name, population FROM cities WHERE population > %s",
+        (1_000_000,),
+    ).fetchall()
     print(rows)
 ```
 

@@ -108,7 +108,8 @@ fn invalid_charref(code: u32) -> Option<&'static str> {
 
 /// `ReturnInvalidCodepoints`: the code points a numeric reference drops: controls, noncharacters and 0x0b.
 fn is_invalid_codepoint(code: u32) -> bool {
-    matches!(code, 0x1..=0x8 | 0xb | 0xe..=0x1f | 0x7f | 0xfdd0..=0xfdef) || (code & 0xfffe == 0xfffe && code <= 0x10ffff)
+    matches!(code, 0x1..=0x8 | 0xb | 0xe..=0x1f | 0x7f | 0xfdd0..=0xfdef)
+        || (code & 0xfffe == 0xfffe && code <= 0x10ffff)
 }
 
 /// `Blob::HEX_MAP`: the value of a hex digit.

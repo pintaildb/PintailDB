@@ -271,9 +271,19 @@ label, and `cast_into` turns the text into the column's type.
 
 ```sql,no-run
 LOAD 'ltsv.pintaildb_extension';
-CREATE TABLE requests (time TIMESTAMP, host VARCHAR, path VARCHAR, status INTEGER, ms INTEGER, "user" VARCHAR);
+CREATE TABLE requests (
+    time TIMESTAMP,
+    host VARCHAR,
+    path VARCHAR,
+    status INTEGER,
+    ms INTEGER,
+    "user" VARCHAR
+);
 COPY requests FROM 'access.ltsv' (FORMAT ltsv);
-SELECT host, count(*) AS requests, max(ms) AS slowest FROM requests GROUP BY host ORDER BY host;
+SELECT host, count(*) AS requests, max(ms) AS slowest
+FROM requests
+GROUP BY host
+ORDER BY host;
 ```
 
 ```text,no-check
@@ -378,9 +388,17 @@ fn init(ext: &mut Extension) -> Result<()> {
 
 ```sql,no-run
 LOAD 'ltsv.pintaildb_extension';
-CREATE TABLE requests (time TIMESTAMP, host VARCHAR, path VARCHAR, status INTEGER, ms INTEGER, "user" VARCHAR);
+CREATE TABLE requests (
+    time TIMESTAMP,
+    host VARCHAR,
+    path VARCHAR,
+    status INTEGER,
+    ms INTEGER,
+    "user" VARCHAR
+);
 COPY requests FROM 'access.ltsv' (FORMAT ltsv);
-COPY (SELECT time, path, ms FROM requests WHERE status <> 200) TO 'problems.ltsv' (FORMAT ltsv);
+COPY (SELECT time, path, ms FROM requests WHERE status <> 200)
+TO 'problems.ltsv' (FORMAT ltsv);
 FROM 'problems.ltsv';
 ```
 

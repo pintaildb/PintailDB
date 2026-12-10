@@ -539,9 +539,7 @@ fn new_user_functions() -> (
 
 /// Whether `LOAD`'s name is the path of an extension file rather than an extension's name.
 fn is_extension_path(name: &str) -> bool {
-    name.contains('/')
-        || name.contains('\\')
-        || name.to_ascii_lowercase().ends_with(pintaildb_ext_host::FILE_SUFFIX)
+    name.contains('/') || name.contains('\\') || name.to_ascii_lowercase().ends_with(pintaildb_ext_host::FILE_SUFFIX)
 }
 
 /// `DBConfig::replacement_scans` of a new database: with the `excel` feature, a file ending in ".xlsx";
@@ -2802,7 +2800,10 @@ impl ClientContext {
     #[cfg(feature = "aws")]
     fn load_aws(&self) -> Result<()> {
         self.load_httpfs()?;
-        if self.lookup_setting(pintaildb_aws::DEFAULT_CREDENTIALS_SETTING).is_some() {
+        if self
+            .lookup_setting(pintaildb_aws::DEFAULT_CREDENTIALS_SETTING)
+            .is_some()
+        {
             return Ok(());
         }
         let flag = |name: &str, description: &str, default: bool, default_scope| settings::ExtensionOption {
@@ -2872,7 +2873,10 @@ impl ClientContext {
     /// autoloads the extension for them.
     #[cfg(feature = "iceberg")]
     fn load_iceberg(&self) -> Result<()> {
-        if self.lookup_setting(pintaildb_iceberg::VERSION_GUESSING_SETTING).is_some() {
+        if self
+            .lookup_setting(pintaildb_iceberg::VERSION_GUESSING_SETTING)
+            .is_some()
+        {
             return Ok(());
         }
         for setting in pintaildb_iceberg::SETTINGS {
@@ -3063,7 +3067,9 @@ impl ClientContext {
         if canonical.is_some() && loaded.iter().any(|extension| extension.path == canonical) {
             return Ok(());
         }
-        let allow_unsigned = self.setting_text("allow_unsigned_extensions").eq_ignore_ascii_case("true");
+        let allow_unsigned = self
+            .setting_text("allow_unsigned_extensions")
+            .eq_ignore_ascii_case("true");
         let registrar = self.home.extension_registrar();
         let extension = pintaildb_ext_host::load(&path, &registrar, allow_unsigned)?;
         loaded.push(pintaildb_ext_host::LoadedExtension {
@@ -3173,12 +3179,14 @@ impl ClientContext {
             prepared_statements: self
                 .prepared_statements
                 .iter()
-                .map(|(name, prepared)| pintaildb_core::planner::binder::PreparedStatementRow {
-                    name: name.clone(),
-                    statement: prepared.statement.to_string(),
-                    parameter_count: prepared.parameters.len(),
-                    result_types: prepared.result_types.clone(),
-                })
+                .map(
+                    |(name, prepared)| pintaildb_core::planner::binder::PreparedStatementRow {
+                        name: name.clone(),
+                        statement: prepared.statement.to_string(),
+                        parameter_count: prepared.parameters.len(),
+                        result_types: prepared.result_types.clone(),
+                    },
+                )
                 .collect(),
             open_database: {
                 let home = self.home.clone();
@@ -3686,9 +3694,10 @@ impl ClientContext {
                 ));
             }
         };
-        let Some(Statement::Select(select)) = pintaildb_parser::parse_ast("SELECT * FROM __internal_appender_chunks()")?
-            .into_iter()
-            .next()
+        let Some(Statement::Select(select)) =
+            pintaildb_parser::parse_ast("SELECT * FROM __internal_appender_chunks()")?
+                .into_iter()
+                .next()
         else {
             return Err(Error::new(ErrorKind::Internal, "the appender's CTE does not parse"));
         };
@@ -3831,7 +3840,11 @@ impl ClientContext {
         if call
             .args
             .iter()
-            .filter(|argument| pintaildb_core::planner::binder::named_argument(argument).name.is_empty())
+            .filter(|argument| {
+                pintaildb_core::planner::binder::named_argument(argument)
+                    .name
+                    .is_empty()
+            })
             .count()
             > 1
         {
@@ -5091,7 +5104,9 @@ impl ClientContext {
                         .deferred_tables()
                         .iter()
                         .try_for_each(|table| {
-                            pintaildb_core::execution::constraints::check_deferred_keys(table, &*table.rows()?, |_| true)
+                            pintaildb_core::execution::constraints::check_deferred_keys(table, &*table.rows()?, |_| {
+                                true
+                            })
                         })
                         .err()
                         .map(pintaildb_core::catalog::failed_commit)
@@ -5293,7 +5308,10 @@ impl ClientContext {
             if !catalog.is_empty()
                 && self
                     .catalog()
-                    .get_schema(&pintaildb_core::catalog::schema_key(&[catalog.as_str(), schema.as_str()]))
+                    .get_schema(&pintaildb_core::catalog::schema_key(&[
+                        catalog.as_str(),
+                        schema.as_str(),
+                    ]))
                     .is_some()
             {
                 return Err(Error::new(
@@ -6691,7 +6709,9 @@ impl ClientContext {
                 }
                 return Ok(Self::success());
             }
-            Statement::SetVariable { name, value, scope, .. } if *scope == pintaildb_parser::ast::SetScope::Variable => {
+            Statement::SetVariable { name, value, scope, .. }
+                if *scope == pintaildb_parser::ast::SetScope::Variable =>
+            {
                 // a query, because the value can be a subquery
                 let query = pintaildb_parser::parse_ast(&format!("SELECT {value}"))?.remove(0);
                 let result = self.execute_statement(&query)?;
@@ -7557,7 +7577,9 @@ impl ClientContext {
         let analyze_start = std::time::Instant::now();
         let mut operator_profiler = profiling.and_then(|_| pintaildb_core::execution::profiler::current());
         if analyzed.is_some() && operator_profiler.is_none() {
-            operator_profiler = Some(Arc::new(pintaildb_core::execution::profiler::OperatorProfiler::default()));
+            operator_profiler = Some(Arc::new(
+                pintaildb_core::execution::profiler::OperatorProfiler::default(),
+            ));
         }
         if let Some(profiler) = &operator_profiler {
             profiler.clear_operators();
@@ -8304,7 +8326,11 @@ impl ClientContext {
                     }
                 }
                 path.push(info.name.name.clone());
-                catalog.drop_schema(&pintaildb_core::catalog::schema_key(&path), info.if_exists, info.cascade)?;
+                catalog.drop_schema(
+                    &pintaildb_core::catalog::schema_key(&path),
+                    info.if_exists,
+                    info.cascade,
+                )?;
                 // a dropped schema leaves the search path (`CatalogSearchPath::RefreshSetPaths`)
                 let database = self.db.name.clone();
                 let dropped = pintaildb_core::catalog::schema_key(&path);

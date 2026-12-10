@@ -2,22 +2,19 @@
 
 ## Unreleased
 
-### Release archives
+### Installing
 
+- One command installs the shell on Linux and macOS:
+  `wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash`. It downloads the latest release and checks its
+  SHA-256.
 - The archives are smaller: the one for macOS on Apple silicon is about 20 MB, where it was 193 MB. The binaries have no
   line tables, and the archives for Linux and macOS are `.tar.xz` files.
 - The static C library is in an archive of its own, whose name ends in `-static`.
 
-## 0.1.1
-
 ### Python
 
-- `df()` gives HUGEINT and UHUGEINT columns to pandas as `float64`, where they were `decimal.Decimal` objects. This
-  includes `sum()` of an integer column. Integers beyond 2^53 are rounded: for exact ones, cast in the query
-  (`sum(amount)::BIGINT`) or use `fetchall()`. DECIMAL columns, `arrow()` and `pl()` are as before.
 - The notebook starts from Python: `pintaildb.notebook("sales.db")` and `con.notebook()` serve it in the background,
   the second on the connection's own database, and `python -m pintaildb notebook` is the shell's command.
-- The package's page on PyPI is written for its users: features, examples, supported platforms and links.
 
 ### Files
 
@@ -27,13 +24,16 @@
 
 ### Performance
 
+- `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
+  into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
+  the time. Rows with equal keys keep the order they came in, as before.
 - `COPY ... TO` a CSV file writes typed columns and works on all threads: 7 million rows of 17 columns, 1 GB of CSV, are
   written in about 1 s, where they took 16 s. JSON files take about a quarter of the time they took. The files are the
   same as before.
 - `COPY ... TO` a Parquet file works on whole columns and on all threads, and takes about a twentieth of the time: 7
   million rows of 17 columns are written in about 1 to 1.5 s, where they took 28 s. Partitioned files gain as much. The
   files are the same as before, whatever the number of threads.
-- `read_xlsx` takes 60 to 70% less time on large sheets.
+- `read_xlsx` takes 60 to 70% less time on large sheets than in 0.1.0; in 0.1.1 it took about 40% less.
 - `read_csv` on several threads waits less for memory on files of many columns: counting the rows of a 5 GB file of 17
   columns takes about 20% less time.
 - `read_csv` of a large compressed file on several threads no longer looks through the rest of the file for each part of
@@ -42,6 +42,24 @@
   Parquet files reads no column of them.
 - `pintaildb -c` keeps only the rows it prints of the last query's result: `SELECT *` of a 5 GB CSV file takes about
   140 MB of memory, where it took 9 GB, and about 25% less time.
+- Window functions, and aggregates of a `CASE` expression, are faster: several TPC-DS queries take 20 to 50% fewer CPU
+  cycles.
+- Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
+  less time next to 8 busy processes.
+- `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
+
+## 0.1.1
+
+### Python
+
+- `df()` gives HUGEINT and UHUGEINT columns to pandas as `float64`, where they were `decimal.Decimal` objects. This
+  includes `sum()` of an integer column. Integers beyond 2^53 are rounded: for exact ones, cast in the query
+  (`sum(amount)::BIGINT`) or use `fetchall()`. DECIMAL columns, `arrow()` and `pl()` are as before.
+- The package's page on PyPI is written for its users: features, examples, supported platforms and links.
+
+### Performance
+
+- `read_xlsx` takes about 40% less time on large sheets.
 - Grouping on several threads waits less for memory when the machine is busy, and grouping by a few
   dictionary-compressed columns is a little faster.
 
@@ -55,7 +73,7 @@ suite.
 
 - The project is PintailDB. While it was being ported it was called duckrs; the crates are now
   `pintaildb-*`, the shell is `pintaildb` and the C library is `libpintaildb_capi`. The C API keeps
-  The C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
+  the C++ baseline's `pintaildb_*` functions and `pintaildb.h`.
 
 ### SQL
 
@@ -74,7 +92,7 @@ suite.
 - Parquet, CSV (with the C++ baseline's sniffer) and JSON reading and writing.
 - TPC-H and TPC-DS: `dbgen` / `dsdgen` (as `CALL` and in a FROM clause), `PRAGMA tpch(n)` /
   `PRAGMA tpcds(n)`, and their queries and answers. TPC-H at scale factor 10 ran at 0.58× of
-  C++ baseline's time in the last measurement.
+  the C++ baseline's time in the last measurement.
 
 ### Extensions
 

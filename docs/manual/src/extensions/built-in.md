@@ -102,8 +102,11 @@ ORDER BY score DESC;
 | `b` | `0.75` | how much a long text is penalised against a short one, from 0 (none) to 1 |
 
 ```sql
-SELECT id, title FROM articles
-WHERE fts_main_articles.match_bm25(id, 'dog run', conjunctive := true) IS NOT NULL;
+SELECT id, title
+FROM articles
+WHERE fts_main_articles.match_bm25(
+    id, 'dog run', conjunctive := true
+) IS NOT NULL;
 ```
 
 ```text
@@ -155,7 +158,10 @@ CREATE TABLE notes (id INTEGER NOT NULL, body VARCHAR);
 INSERT INTO notes VALUES (1, 'Buy milk and eggs');
 PRAGMA create_fts_index('notes', 'id', 'body', incremental = true);
 INSERT INTO notes VALUES (2, 'Eggs for the cake');
-SELECT id, body FROM notes WHERE fts_main_notes.match_bm25(id, 'egg') IS NOT NULL ORDER BY id;
+SELECT id, body
+FROM notes
+WHERE fts_main_notes.match_bm25(id, 'egg') IS NOT NULL
+ORDER BY id;
 ```
 
 ```text
@@ -175,7 +181,8 @@ SELECT id, body FROM notes WHERE fts_main_notes.match_bm25(id, 'egg') IS NOT NUL
 `stem(word, stemmer)` gives the stem of one word, with any of the stemmers above:
 
 ```sql
-SELECT stem('running', 'english') AS english, stem('connections', 'porter') AS porter,
+SELECT stem('running', 'english') AS english,
+       stem('connections', 'porter') AS porter,
        stem('Häuser', 'german') AS german;
 ```
 
@@ -236,7 +243,8 @@ The same extension adds `html_escape(text)` and `html_unescape(text)`, which con
 are special in HTML to and from their entities. `html_escape(text, false)` leaves quotes as they are.
 
 ```sql
-SELECT html_escape('<b>Fish & "Chips"</b>') AS escaped, html_unescape('&lt;i&gt; &amp; &copy;') AS plain;
+SELECT html_escape('<b>Fish & "Chips"</b>') AS escaped,
+       html_unescape('&lt;i&gt; &amp; &copy;') AS plain;
 ```
 
 ```text

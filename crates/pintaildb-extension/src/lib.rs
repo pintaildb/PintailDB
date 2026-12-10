@@ -33,23 +33,23 @@
 mod column;
 mod files;
 mod function;
-mod local;
 pub mod host;
+mod local;
 pub mod types;
 
 pub use column::{Chunk, ChunkMut, Column, ColumnMut, OwnedColumn, cast, cast_into, cast_value};
-pub use local::cast_vector;
-pub use pintaildb_common::vector::Vector;
 pub use files::{InputFile, OutputFile, file_size, glob, keyword_categories};
 pub use function::{
     Aggregate, AggregateFunction, Copy, CopyTo, CopyToBindInput, CopyToBound, CopyToSink, Extension, Replacement,
     Scalar, ScalarBindInput, ScalarFunction, Setting, Table, TableBindInput, TableBinding, TableFunction, TableRun,
     TableScan, current_setting,
 };
+pub use local::cast_vector;
 pub use pintaildb_common::types::{
     Date, Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, Time, Timestamp,
 };
 pub use pintaildb_common::value::{Value, ValueData};
+pub use pintaildb_common::vector::Vector;
 pub use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 pub use pintaildb_extension_abi as abi;
 
@@ -77,9 +77,7 @@ pub unsafe fn run_init(
     // SAFETY: the info's error is the host's sink for the entry point.
     unsafe {
         host::guard(error, || {
-            if !abi::compatible(host.abi_version, abi::ABI_VERSION)
-                || (host.size as usize) < size_of::<HostApi>()
-            {
+            if !abi::compatible(host.abi_version, abi::ABI_VERSION) || (host.size as usize) < size_of::<HostApi>() {
                 let (major, minor) = abi::split_abi_version(host.abi_version);
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
@@ -126,10 +124,7 @@ macro_rules! export_extension {
 #[macro_export]
 macro_rules! static_extension {
     (name: $name:expr, version: $version:expr, init: $init:path $(,)?) => {{
-        unsafe extern "C" fn entry(
-            host: *const $crate::abi::HostApi,
-            info: *mut $crate::abi::ExtensionInfo,
-        ) -> bool {
+        unsafe extern "C" fn entry(host: *const $crate::abi::HostApi, info: *mut $crate::abi::ExtensionInfo) -> bool {
             // SAFETY: the host's pointers, passed on.
             unsafe { $crate::run_init(host, info, $name, $version, $init) }
         }

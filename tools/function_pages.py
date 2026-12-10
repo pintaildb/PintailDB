@@ -16,6 +16,7 @@ from collections import OrderedDict
 
 from doccheck import ERROR, Session
 from function_docs import DATA, PAGES, ROOT
+from sql_format import format_statement
 
 # group -> (file, title, opening sentence); in the order of the manual
 GROUPS = [
@@ -89,7 +90,7 @@ def run_examples(pintail, functions):
     session.run('.headers off')
     for f in functions.values():
         for e in f['examples']:
-            sql = statement(e) + ';'
+            sql = format_statement(statement(e) + ';')
             output, error = session.run(sql)
             if error:
                 session = Session(pintail, ':memory:', folder, env)

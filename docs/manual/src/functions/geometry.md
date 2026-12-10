@@ -34,7 +34,9 @@ SELECT st_asgeojson(st_geomfromgeojson('{"type":"Point","coordinates":[1,2]}'));
 ```
 
 ```sql
-SELECT st_asgeojson(st_geomfromgeojson('{"type":"LineString","coordinates":[[0,0],[1,1]]}'));
+SELECT st_asgeojson(
+    st_geomfromgeojson('{"type":"LineString","coordinates":[[0,0],[1,1]]}')
+);
 ```
 
 ```text
@@ -126,7 +128,9 @@ st_intersects_extent(geom1 GEOMETRY, geom2 GEOMETRY) → BOOLEAN
 True when the bounding boxes of `geom1` and `geom2` overlap or touch. Only the boxes are compared, not the shapes, so it is a cheap pre-filter for an exact test.
 
 ```sql
-SELECT st_intersects_extent('POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))'::GEOMETRY, 'POINT(4 2)'::GEOMETRY);
+SELECT st_intersects_extent(
+    'POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))'::GEOMETRY, 'POINT(4 2)'::GEOMETRY
+);
 ```
 
 ```text

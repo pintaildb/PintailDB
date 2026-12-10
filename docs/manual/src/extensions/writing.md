@@ -435,7 +435,10 @@ impl AggregateFunction for GeoMean {
 ```
 
 ```sql,no-run
-SELECT g, geo_mean(x) FROM (VALUES (1, 2.0), (1, 8.0), (2, NULL)) t(g, x) GROUP BY g ORDER BY g;
+SELECT g, geo_mean(x)
+FROM (VALUES (1, 2.0), (1, 8.0), (2, NULL)) t(g, x)
+GROUP BY g
+ORDER BY g;
 ```
 
 ```text,no-check

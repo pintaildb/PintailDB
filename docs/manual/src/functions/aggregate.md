@@ -90,7 +90,8 @@ approx_count_distinct(any ANY) → BIGINT
 Estimates how many distinct non-`NULL` values the input has, using a HyperLogLog sketch. Fast and memory-light, but not exact on large inputs.
 
 ```sql
-SELECT approx_count_distinct(color) FROM (VALUES ('red'), ('blue'), ('red'), ('green'), (NULL)) t(color);
+SELECT approx_count_distinct(color)
+FROM (VALUES ('red'), ('blue'), ('red'), ('green'), (NULL)) t(color);
 ```
 
 ```text
@@ -106,7 +107,8 @@ approx_quantile(x ANY, pos ANY) → ANY
 Estimates the `pos` quantile of `x` with a T-Digest sketch; `pos` is between 0 and 1. A `LIST` of positions gives a `LIST` of estimates.
 
 ```sql
-SELECT approx_quantile(x, 0.9), approx_quantile(x, [0.1, 0.5]) FROM range(1, 201) t(x);
+SELECT approx_quantile(x, 0.9), approx_quantile(x, [0.1, 0.5])
+FROM range(1, 201) t(x);
 ```
 
 ```text
@@ -122,7 +124,8 @@ approx_top_k(val ANY, k ANY) → ANY
 Returns a `LIST` of the `k` values of `val` that appear most often, most frequent first. The counts are estimated, so on large inputs the list may be approximate.
 
 ```sql
-SELECT approx_top_k(lang, 2) FROM (VALUES ('go'), ('rust'), ('go'), ('c'), ('rust'), ('go')) t(lang);
+SELECT approx_top_k(lang, 2)
+FROM (VALUES ('go'), ('rust'), ('go'), ('c'), ('rust'), ('go')) t(lang);
 ```
 
 ```text
@@ -141,7 +144,8 @@ Returns `arg` from the row where `val` is largest. Rows where `val` is `NULL` ar
 Also: `argmax`, `max_by`.
 
 ```sql
-SELECT arg_max(city, pop), arg_max(city, pop, 2) FROM (VALUES ('Oslo', 709), ('Bergen', 291), ('Trondheim', 212)) c(city, pop);
+SELECT arg_max(city, pop), arg_max(city, pop, 2)
+FROM (VALUES ('Oslo', 709), ('Bergen', 291), ('Trondheim', 212)) c(city, pop);
 ```
 
 ```text
@@ -157,7 +161,8 @@ arg_max_null(arg ANY, val ANY) → ANY
 Returns `arg` from the row where `val` is largest. Unlike `arg_max`, a `NULL` `arg` on that row is returned as `NULL` rather than skipped.
 
 ```sql
-SELECT arg_max_null(tag, hits) FROM (VALUES ('home', 40), (NULL, 95), ('faq', 12)) pages(tag, hits);
+SELECT arg_max_null(tag, hits)
+FROM (VALUES ('home', 40), (NULL, 95), ('faq', 12)) pages(tag, hits);
 ```
 
 ```text
@@ -174,7 +179,8 @@ arg_max_nulls_last(arg ANY, val ANY, N ANY) → ANY
 Returns `arg` from the row with the largest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. With `N`, returns a `LIST` of `arg` from the `N` highest rows in that order.
 
 ```sql
-SELECT arg_max_nulls_last(item, rank, 3) FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
+SELECT arg_max_nulls_last(item, rank, 3)
+FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
 ```
 
 ```text
@@ -193,7 +199,8 @@ Returns `arg` from the row where `val` is smallest. Rows where `val` is `NULL` a
 Also: `argmin`, `min_by`.
 
 ```sql
-SELECT arg_min(runner, seconds), arg_min(runner, seconds, 2) FROM (VALUES ('Ana', 251), ('Ben', 238), ('Cy', 262)) race(runner, seconds);
+SELECT arg_min(runner, seconds), arg_min(runner, seconds, 2)
+FROM (VALUES ('Ana', 251), ('Ben', 238), ('Cy', 262)) race(runner, seconds);
 ```
 
 ```text
@@ -209,7 +216,8 @@ arg_min_null(arg ANY, val ANY) → ANY
 Returns `arg` from the row where `val` is smallest. Unlike `arg_min`, a `NULL` `arg` on that row is returned as `NULL` rather than skipped.
 
 ```sql
-SELECT arg_min_null(note, qty) FROM (VALUES ('restock', 2), (NULL, 0), ('ok', 9)) inv(note, qty);
+SELECT arg_min_null(note, qty)
+FROM (VALUES ('restock', 2), (NULL, 0), ('ok', 9)) inv(note, qty);
 ```
 
 ```text
@@ -226,7 +234,8 @@ arg_min_nulls_last(arg ANY, val ANY, N ANY) → ANY
 Returns `arg` from the row with the smallest `val`, keeping rows whose `arg` is `NULL` and sorting `NULL` values of `val` after all others. With `N`, returns a `LIST` of `arg` from the `N` lowest rows in that order.
 
 ```sql
-SELECT arg_min_nulls_last(item, rank, 3) FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
+SELECT arg_min_nulls_last(item, rank, 3)
+FROM (VALUES ('tea', 2), ('jam', NULL), (NULL, 1), ('oats', 3)) t(item, rank);
 ```
 
 ```text
@@ -321,7 +330,8 @@ bitstring_agg(arg ANY, min ANY, max ANY) → BIT
 Builds a `BIT` string with one bit per possible integer value, setting the bits of the values that occur in `arg`. The range runs from `min` to `max`; without them it is the smallest to the largest value seen.
 
 ```sql
-SELECT bitstring_agg(day), bitstring_agg(day, 0, 7) FROM (VALUES (3), (1), (4)) t(day);
+SELECT bitstring_agg(day), bitstring_agg(day, 0, 7)
+FROM (VALUES (3), (1), (4)) t(day);
 ```
 
 ```text
@@ -370,7 +380,14 @@ combine_aggr(arg ANY, multiplicities BIGINT) → ANY
 Merges aggregate states (as produced with `EXPORT_STATE`) into one state of the same aggregate. When `multiplicities` is given, each state is counted that many times. Apply `finalize` to the result to get the plain value.
 
 ```sql
-SELECT finalize(combine_aggr(st)) FROM (SELECT sum(x) EXPORT_STATE AS st FROM range(4) t(x) UNION ALL SELECT sum(x) EXPORT_STATE FROM range(10, 12) t(x)) parts;
+SELECT finalize(combine_aggr(st))
+FROM (
+    SELECT sum(x) EXPORT_STATE AS st
+    FROM range(4) t(x)
+    UNION ALL
+    SELECT sum(x) EXPORT_STATE
+    FROM range(10, 12) t(x)
+) parts;
 ```
 
 ```text
@@ -386,7 +403,8 @@ corr(y DOUBLE, x DOUBLE) → DOUBLE
 Pearson's correlation coefficient of `y` and `x`, from -1 to 1, computed over the rows where both are non-`NULL`.
 
 ```sql
-SELECT corr(sales, ads) FROM (VALUES (10, 1), (19, 2), (32, 3), (38, 4)) t(sales, ads);
+SELECT corr(sales, ads)
+FROM (VALUES (10, 1), (19, 2), (32, 3), (38, 4)) t(sales, ads);
 ```
 
 ```text
@@ -403,7 +421,8 @@ count() → BIGINT
 The number of rows in which `arg` is not `NULL`. Use `count(*)` to count every row.
 
 ```sql
-SELECT count(amount) FROM (VALUES ('mon', 12), ('tue', NULL), ('wed', 30)) sales(day, amount);
+SELECT count(amount)
+FROM (VALUES ('mon', 12), ('tue', NULL), ('wed', 30)) sales(day, amount);
 ```
 
 ```text
@@ -421,7 +440,8 @@ The number of rows where the `BOOLEAN` `arg` is `TRUE`; `FALSE` and `NULL` are n
 Also: `countif`.
 
 ```sql
-SELECT count_if(amount > 100) FROM (VALUES (40), (150), (220), (NULL)) t(amount);
+SELECT count_if(amount > 100)
+FROM (VALUES (40), (150), (220), (NULL)) t(amount);
 ```
 
 ```text
@@ -476,7 +496,8 @@ decimal_average(arg DECIMAL) → DECIMAL
 Averages a `DECIMAL` input exactly, with integer arithmetic, rounding half to even. The result keeps the input's width and scale.
 
 ```sql
-SELECT decimal_average(price) FROM (VALUES (4.25::DECIMAL(10,2)), (3.50), (2.00)) p(price);
+SELECT decimal_average(price)
+FROM (VALUES (4.25::DECIMAL(10,2)), (3.50), (2.00)) p(price);
 ```
 
 ```text
@@ -518,7 +539,10 @@ Returns `arg` from the first row of the group, even when that value is `NULL`. W
 Also: `arbitrary`.
 
 ```sql
-SELECT first(city ORDER BY visited) FROM (VALUES (DATE '2024-03-02', 'Lyon'), (DATE '2024-01-15', 'Porto')) trips(visited, city);
+SELECT first(city ORDER BY visited)
+FROM (
+    VALUES (DATE '2024-03-02', 'Lyon'), (DATE '2024-01-15', 'Porto')
+) trips(visited, city);
 ```
 
 ```text
@@ -578,7 +602,8 @@ histogram_exact(arg ANY, bins ANY) → ANY
 Counts the values of `arg` that equal each entry of `bins` and returns a `MAP` from bin to count. Values matching no bin are counted in an extra bucket keyed by the type's maximum value.
 
 ```sql
-SELECT histogram_exact(code, [200, 404]) FROM (VALUES (200), (404), (200), (500)) t(code);
+SELECT histogram_exact(code, [200, 404])
+FROM (VALUES (200), (404), (200), (500)) t(code);
 ```
 
 ```text
@@ -628,7 +653,8 @@ last(arg ANY) → ANY
 Returns `arg` from the last row of the group, `NULL` included. The row order is not fixed unless the call has its own `ORDER BY`.
 
 ```sql
-SELECT last(status ORDER BY step) FROM (VALUES (1, 'queued'), (2, 'running'), (3, 'done')) jobs(step, status);
+SELECT last(status ORDER BY step)
+FROM (VALUES (1, 'queued'), (2, 'running'), (3, 'done')) jobs(step, status);
 ```
 
 ```text
@@ -646,7 +672,8 @@ Gathers every value of `arg`, `NULL`s included, into a `LIST`. Add `ORDER BY` in
 Also: `array_agg`.
 
 ```sql
-SELECT list(fruit ORDER BY fruit) FROM (VALUES ('plum'), ('fig'), ('pear')) t(fruit);
+SELECT list(fruit ORDER BY fruit)
+FROM (VALUES ('plum'), ('fig'), ('pear')) t(fruit);
 ```
 
 ```text
@@ -684,7 +711,8 @@ max(arg ANY, n BIGINT) → ANY
 The largest value of `arg` in the group, ignoring `NULL`s. With `n`, returns a `LIST` of the `n` largest values, biggest first.
 
 ```sql
-SELECT max(score), max(score, 2) FROM (VALUES (64), (91), (NULL), (78)) r(score);
+SELECT max(score), max(score, 2)
+FROM (VALUES (64), (91), (NULL), (78)) r(score);
 ```
 
 ```text
@@ -717,7 +745,8 @@ min(arg ANY, n BIGINT) → ANY
 The smallest value of `arg` in the group, ignoring `NULL`s. With `n`, returns a `LIST` of the `n` smallest values in ascending order.
 
 ```sql
-SELECT min(temp), min(temp, 2) FROM (VALUES (18.5), (11.0), (NULL), (23.2)) w(temp);
+SELECT min(temp), min(temp, 2)
+FROM (VALUES (18.5), (11.0), (NULL), (23.2)) w(temp);
 ```
 
 ```text
@@ -758,7 +787,8 @@ quantile_cont(x ANY, quantile ANY) → ANY
 The `quantile` of `x` (a fraction from 0 to 1), interpolated linearly between the two nearest input values. Pass a `LIST` of fractions to get a `LIST` of results.
 
 ```sql
-SELECT quantile_cont(wait, 0.75), quantile_cont(wait, [0.25, 0.5]) FROM (VALUES (4), (9), (2), (15)) t(wait);
+SELECT quantile_cont(wait, 0.75), quantile_cont(wait, [0.25, 0.5])
+FROM (VALUES (4), (9), (2), (15)) t(wait);
 ```
 
 ```text
@@ -777,7 +807,8 @@ The exact `quantile` of `x` (a fraction from 0 to 1), taken as an actual input v
 Also: `quantile`.
 
 ```sql
-SELECT quantile_disc(wait, 0.75), quantile_disc(wait, [0.2, 0.8]) FROM (VALUES (4), (9), (2), (15), (7)) t(wait);
+SELECT quantile_disc(wait, 0.75), quantile_disc(wait, [0.2, 0.8])
+FROM (VALUES (4), (9), (2), (15), (7)) t(wait);
 ```
 
 ```text
@@ -809,7 +840,8 @@ regr_count(y DOUBLE, x DOUBLE) → UINTEGER
 How many rows have both `y` and `x` non-`NULL`.
 
 ```sql
-SELECT regr_count(y, x) FROM (VALUES (1, 10), (2, NULL), (NULL, 30), (4, 40)) t(x, y);
+SELECT regr_count(y, x)
+FROM (VALUES (1, 10), (2, NULL), (NULL, 30), (4, 40)) t(x, y);
 ```
 
 ```text
@@ -825,7 +857,8 @@ regr_intercept(y DOUBLE, x DOUBLE) → DOUBLE
 The point where the least-squares line fitted to (`x`, `y`) crosses the y axis, using only rows where both are non-`NULL`.
 
 ```sql
-SELECT regr_intercept(y, x) FROM (VALUES (0, 3), (1, 5), (2, 7), (3, 9)) t(x, y);
+SELECT regr_intercept(y, x)
+FROM (VALUES (0, 3), (1, 5), (2, 7), (3, 9)) t(x, y);
 ```
 
 ```text
@@ -988,7 +1021,8 @@ Joins the non-`NULL` strings of `str` into one `VARCHAR`, putting `arg` between 
 Also: `group_concat`, `listagg`.
 
 ```sql
-SELECT string_agg(tag, '; ' ORDER BY tag) FROM (VALUES ('sql'), ('rust'), (NULL), ('db')) t(tag);
+SELECT string_agg(tag, '; ' ORDER BY tag)
+FROM (VALUES ('sql'), ('rust'), (NULL), ('db')) t(tag);
 ```
 
 ```text
@@ -1071,7 +1105,8 @@ variant_group_object(key VARCHAR, value VARIANT) → VARIANT
 Builds one `VARIANT` object from the group, using each row's `key` as a field name and its `VARIANT` `value` as the field's value.
 
 ```sql
-SELECT variant_group_object(k, v::VARIANT) FROM (VALUES ('lang', 'en'), ('tz', 'UTC')) t(k, v);
+SELECT variant_group_object(k, v::VARIANT)
+FROM (VALUES ('lang', 'en'), ('tz', 'UTC')) t(k, v);
 ```
 
 ```text

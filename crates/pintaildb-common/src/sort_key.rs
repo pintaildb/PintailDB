@@ -649,6 +649,83 @@ pub fn create_raw_sort_keys(columns: &[(&Vector, OrderModifiers)], count: usize)
     sort_keys_of(columns, count, true)
 }
 
+/// The keys of [`create_sort_keys`], one after another in one buffer rather than each in its own; `keys[row]` is a row's.
+#[derive(Debug, Default)]
+pub struct SortKeys {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl SortKeys {
+    /// `count` empty keys: those of an order by nothing.
+    pub fn empty(count: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            ends: vec![0; count],
+        }
+    }
+
+    /// Adds the keys of the first `count` rows of `columns`.
+    pub fn append(&mut self, columns: &[(&Vector, OrderModifiers)], count: usize) -> Result<()> {
+        let prepared = columns
+            .iter()
+            .map(|(v, m)| {
+                Ok((
+                    KeyColumn::new_with(v, count, *m, false)?,
+                    m.order == OrderType::Descending,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.ends.reserve(count);
+        for row in 0..count {
+            for (column, flip) in &prepared {
+                column.encode(row, *flip, &mut self.bytes);
+            }
+            self.ends.push(self.bytes.len());
+        }
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(|row| &self[row])
+    }
+
+    /// How many bytes every key starts with that are the same in all of them, and so decide no comparison.
+    pub fn common_prefix(&self) -> usize {
+        let mut keys = self.iter();
+        let Some(first) = keys.next() else {
+            return 0;
+        };
+        let mut common = first.len();
+        for key in keys {
+            if key.get(..common) != Some(&first[..common]) {
+                common = key.iter().zip(first).take_while(|(a, b)| a == b).count();
+            }
+            if common == 0 {
+                break;
+            }
+        }
+        common
+    }
+}
+
+impl std::ops::Index<usize> for SortKeys {
+    type Output = [u8];
+
+    fn index(&self, row: usize) -> &[u8] {
+        let start = if row == 0 { 0 } else { self.ends[row - 1] };
+        &self.bytes[start..self.ends[row]]
+    }
+}
+
 fn sort_keys_of(columns: &[(&Vector, OrderModifiers)], count: usize, raw_interval: bool) -> Result<Vec<Vec<u8>>> {
     let prepared = columns
         .iter()

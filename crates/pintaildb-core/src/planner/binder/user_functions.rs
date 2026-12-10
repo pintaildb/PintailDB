@@ -223,10 +223,12 @@ impl Binder<'_> {
                 }
             })
             .collect();
-        let executor = with_binding_session(self.session.clone(), || overload.function.bind(&ScalarUdfBindInput {
-            arguments: &children,
-            connection_id: self.connection_id(),
-        }))?;
+        let executor = with_binding_session(self.session.clone(), || {
+            overload.function.bind(&ScalarUdfBindInput {
+                arguments: &children,
+                connection_id: self.connection_id(),
+            })
+        })?;
         let parameters = children.iter().map(|c| c.return_type.clone()).collect();
         let mut scalar = ScalarFunction::new(set.name.clone(), parameters, return_type.clone(), unbound);
         scalar.bound = Some(Arc::new(move |arguments, result| executor.execute(arguments, result)));
@@ -637,12 +639,14 @@ impl Binder<'_> {
         let bound = self.bind_select_statement(&select)?;
         let names = super::copy::unique_names(&bound.names);
         let options = self.user_copy_options(info)?;
-        let copy = with_binding_session(self.session.clone(), || copy_to.bind(CopyToBindInput {
-            names: names.clone(),
-            types: bound.types.clone(),
-            options,
-            connection_id: self.connection_id(),
-        }))?;
+        let copy = with_binding_session(self.session.clone(), || {
+            copy_to.bind(CopyToBindInput {
+                names: names.clone(),
+                types: bound.types.clone(),
+                options,
+                connection_id: self.connection_id(),
+            })
+        })?;
         let plan = LogicalOperator::new(
             LogicalOperatorKind::UserCopyTo {
                 names,
@@ -742,15 +746,17 @@ impl Binder<'_> {
             };
             named_parameters.push((parameter.clone(), value));
         }
-        let binding = with_binding_session(self.session.clone(), || overload.function.bind(TableUdfBindInput {
-            parameters: vec![Value::varchar(path)],
-            named_parameters,
-            connection_id: self.connection_id(),
-            expected_names: names,
-            expected_types: types.clone(),
-            setting: self.setting_lookup(),
-            filters: Vec::new(),
-        }))?;
+        let binding = with_binding_session(self.session.clone(), || {
+            overload.function.bind(TableUdfBindInput {
+                parameters: vec![Value::varchar(path)],
+                named_parameters,
+                connection_id: self.connection_id(),
+                expected_names: names,
+                expected_types: types.clone(),
+                setting: self.setting_lookup(),
+                filters: Vec::new(),
+            })
+        })?;
         // `FindCopySource`: the stand-in rows give way to the function's scan
         fn replace(
             op: &mut LogicalOperator,

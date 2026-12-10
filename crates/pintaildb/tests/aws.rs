@@ -18,7 +18,11 @@ fn rows(connection: &mut pintaildb::Connection, sql: &str) -> Vec<Vec<String>> {
             (0..result.column_count())
                 .map(|column| {
                     let value = result.value(column, row);
-                    if value.is_null() { "NULL".to_string() } else { value.try_to_string().unwrap() }
+                    if value.is_null() {
+                        "NULL".to_string()
+                    } else {
+                        value.try_to_string().unwrap()
+                    }
                 })
                 .collect()
         })
@@ -74,7 +78,10 @@ impl Drop for Home {
 fn credential_chain_secrets() {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = Home::new("secrets");
-    home.write(".aws/config", "[default]\nregion = eu-central-1\n[profile dev]\nregion = ap-south-1\n");
+    home.write(
+        ".aws/config",
+        "[default]\nregion = eu-central-1\n[profile dev]\nregion = ap-south-1\n",
+    );
     home.write(
         ".aws/credentials",
         "[dev]\naws_access_key_id = AKDEV\naws_secret_access_key = dev-secret\n",
@@ -164,8 +171,11 @@ fn credential_chain_secrets() {
 
     // the errors of C++
     assert!(
-        error(&mut connection, "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, CHAIN 'sts')")
-            .starts_with("Invalid Configuration Error: Chain value 'STS' is only supported with an ASSUME_ROLE_ARN")
+        error(
+            &mut connection,
+            "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, CHAIN 'sts')"
+        )
+        .starts_with("Invalid Configuration Error: Chain value 'STS' is only supported with an ASSUME_ROLE_ARN")
     );
     assert_eq!(
         error(
@@ -179,12 +189,18 @@ fn credential_chain_secrets() {
         )
     );
     assert_eq!(
-        error(&mut connection, "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, CHAIN 'sso')"),
+        error(
+            &mut connection,
+            "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, CHAIN 'sso')"
+        ),
         "Invalid Configuration Error: Secret Validation Failure: during `generate` using the following:\nProfile: \
          'default'\nCredential Chain: 'sso'\n"
     );
     assert_eq!(
-        error(&mut connection, "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, VALIDATION 'x')"),
+        error(
+            &mut connection,
+            "CREATE SECRET x (TYPE s3, PROVIDER credential_chain, VALIDATION 'x')"
+        ),
         "Invalid Input Error: Unknown AWS validation mode: `x`"
     );
     assert_eq!(
@@ -241,7 +257,10 @@ fn default_secrets_after_load_aws() {
         ]
     );
     assert_eq!(
-        rows(&mut connection, "SELECT name, storage FROM which_secret('s3://bucket/file.csv', 's3')"),
+        rows(
+            &mut connection,
+            "SELECT name, storage FROM which_secret('s3://bucket/file.csv', 's3')"
+        ),
         vec![vec!["__aws_default_s3", "aws_default"]]
     );
     assert_eq!(
@@ -271,23 +290,43 @@ fn default_secrets_after_load_aws() {
         .query("CREATE SECRET explicit (TYPE s3, KEY_ID 'a', SECRET 'b', SCOPE '')")
         .unwrap();
     assert_eq!(
-        rows(&mut connection, "SELECT name FROM which_secret('s3://bucket/file.csv', 's3')"),
+        rows(
+            &mut connection,
+            "SELECT name FROM which_secret('s3://bucket/file.csv', 's3')"
+        ),
         vec![vec!["explicit"]]
     );
-    connection.query("DROP SECRET explicit; SET s3_endpoint = 'localhost:9000'").unwrap();
-    assert!(rows(&mut connection, "SELECT name FROM which_secret('s3://bucket/file.csv', 's3')").is_empty());
+    connection
+        .query("DROP SECRET explicit; SET s3_endpoint = 'localhost:9000'")
+        .unwrap();
+    assert!(
+        rows(
+            &mut connection,
+            "SELECT name FROM which_secret('s3://bucket/file.csv', 's3')"
+        )
+        .is_empty()
+    );
     connection
         .query("SET s3_endpoint = ''; SET aws_default_credentials = false")
         .unwrap();
     assert!(rows(&mut connection, "SELECT name FROM which_secret('', 'aws')").is_empty());
     connection.query("RESET aws_default_credentials").unwrap();
     assert_eq!(
-        error(&mut connection, "CREATE SECRET other IN aws_default (TYPE s3, PROVIDER none)"),
+        error(
+            &mut connection,
+            "CREATE SECRET other IN aws_default (TYPE s3, PROVIDER none)"
+        ),
         "Invalid Input Error: Secrets cannot be created in the 'aws_default' secret storage"
     );
     // dropping one drops both
     connection.query("DROP SECRET __aws_default_s3").unwrap();
-    assert!(rows(&mut connection, "SELECT name FROM pintaildb_secrets() WHERE storage = 'aws_default'").is_empty());
+    assert!(
+        rows(
+            &mut connection,
+            "SELECT name FROM pintaildb_secrets() WHERE storage = 'aws_default'"
+        )
+        .is_empty()
+    );
     assert!(rows(&mut connection, "SELECT name FROM which_secret('', 'aws')").is_empty());
 }
 
@@ -296,7 +335,10 @@ fn refreshes_a_secret_s3_refuses() {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = Home::new("refresh");
     // the credentials credential_process gives are those of the file it prints
-    let keys = home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#);
+    let keys = home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#,
+    );
     home.write(".aws/config", &format!("[default]\ncredential_process = cat {keys}\n"));
     home.use_environment(&[]);
     let server = TestServer::start();
@@ -318,15 +360,27 @@ fn refreshes_a_secret_s3_refuses() {
     };
     // without REFRESH, the refused credentials are an error
     connection.query(&create("")).unwrap();
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#);
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#,
+    );
     let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");
     assert!(message.contains("403"), "{message}");
 
     // with it, the secret is made again from its options, and the request sent again
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#);
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#,
+    );
     connection.query(&create(", REFRESH 'auto'")).unwrap();
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#);
-    assert_eq!(rows(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"), vec![vec!["3"]]);
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#,
+    );
+    assert_eq!(
+        rows(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'"),
+        vec![vec!["3"]]
+    );
     assert_eq!(
         rows(
             &mut connection,
@@ -336,15 +390,26 @@ fn refreshes_a_secret_s3_refuses() {
     );
 
     // switched off, nothing is refreshed
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#);
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#,
+    );
     connection.query(&create(", REFRESH 'auto'")).unwrap();
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#);
-    connection.query("SET httpfs_enable_credential_refresh = false").unwrap();
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "new", "SecretAccessKey": "new-secret"}"#,
+    );
+    connection
+        .query("SET httpfs_enable_credential_refresh = false")
+        .unwrap();
     assert!(error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'").contains("403"));
 
     // a refresh that fails says which secret
     connection.query("RESET httpfs_enable_credential_refresh").unwrap();
-    home.write("keys.json", r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#);
+    home.write(
+        "keys.json",
+        r#"{"Version": 1, "AccessKeyId": "old", "SecretAccessKey": "old-secret"}"#,
+    );
     connection.query(&create(", REFRESH 'auto'")).unwrap();
     std::fs::remove_file(&keys).unwrap();
     let message = error(&mut connection, "SELECT sum(i) FROM 's3://bucket/a.csv'");

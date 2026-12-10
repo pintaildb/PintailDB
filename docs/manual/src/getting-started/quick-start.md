@@ -48,7 +48,9 @@ The rest of this page assumes you opened `pintaildb ducks.db`.
 <!-- doccheck: db ducks.db -->
 ```sql
 CREATE TABLE ducks (id INTEGER, name VARCHAR, weight DOUBLE);
-INSERT INTO ducks VALUES (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35), (4, 'Eider', 2.2);
+INSERT INTO ducks VALUES
+    (1, 'Mallard', 1.1), (2, 'Pintail', 0.9), (3, 'Teal', 0.35),
+    (4, 'Eider', 2.2);
 SELECT * FROM ducks;
 ```
 
@@ -157,7 +159,10 @@ PintailDB found the header, the delimiter and the column types on its own: `date
 The same file through the `read_csv` function, which you can use anywhere a table can go:
 
 ```sql
-SELECT species, sum(count) AS total FROM read_csv('sightings.csv') GROUP BY species ORDER BY total DESC;
+SELECT species, sum(count) AS total
+FROM read_csv('sightings.csv')
+GROUP BY species
+ORDER BY total DESC;
 ```
 
 ```text
@@ -176,8 +181,13 @@ yourself:
 
 ```sql
 SELECT *
-FROM read_csv('sightings.csv',
-              columns = {'date': 'DATE', 'place': 'VARCHAR', 'species': 'VARCHAR', 'count': 'INTEGER'})
+FROM read_csv(
+    'sightings.csv',
+    columns = {
+        'date': 'DATE', 'place': 'VARCHAR', 'species': 'VARCHAR',
+        'count': 'INTEGER'
+    }
+)
 WHERE place = 'River Bend';
 ```
 
@@ -220,7 +230,8 @@ ORDER BY seen DESC;
 most data tools read:
 
 ```sql
-COPY (SELECT * FROM sightings WHERE species = 'Pintail') TO 'pintails.parquet' (FORMAT parquet);
+COPY (SELECT * FROM sightings WHERE species = 'Pintail')
+TO 'pintails.parquet' (FORMAT parquet);
 ```
 
 Query the new file just as you queried the CSV file:
@@ -243,7 +254,10 @@ SELECT * FROM 'pintails.parquet';
 Or with the `read_parquet` function:
 
 ```sql
-SELECT place, sum(count) AS pintails FROM read_parquet('pintails.parquet') GROUP BY place ORDER BY place;
+SELECT place, sum(count) AS pintails
+FROM read_parquet('pintails.parquet')
+GROUP BY place
+ORDER BY place;
 ```
 
 ```text

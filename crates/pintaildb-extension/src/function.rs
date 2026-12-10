@@ -555,7 +555,10 @@ unsafe extern "C" fn aggregate_update<A: AggregateFunction>(
                     .collect()
             };
             if rows.iter().any(|&r| r >= states.len()) {
-                return Err(Error::new(ErrorKind::Internal, "a row of an aggregate without its state"));
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "a row of an aggregate without its state",
+                ));
             }
             function.update(&input, &mut states, &rows)
         })
@@ -986,7 +989,11 @@ impl Extension {
             scan: Some(replacement_scan),
             destroy: Some(destroy_box::<Box<ReplacementFn>>),
         };
-        self.register("a replacement scan", crate::host::host().register_replacement_scan, &raw)
+        self.register(
+            "a replacement scan",
+            crate::host::host().register_replacement_scan,
+            &raw,
+        )
     }
 
     /// Registers a setting.

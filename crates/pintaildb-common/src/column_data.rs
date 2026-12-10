@@ -92,12 +92,27 @@ impl ColumnDataCollection {
         self.count += chunk.len();
     }
 
+    /// [`Self::append`] of a chunk that an operator passes on and nobody writes to again: shared, where that keeps
+    /// little alive that is not a row of it. A chunk with few rows, or whose vectors select from others, is copied:
+    /// it can be what a filter left of much larger buffers.
+    pub fn append_dense(&mut self, chunk: &DataChunk) {
+        let flat = |column: &crate::vector::Vector| column.vector_type() == crate::vector::VectorType::Flat;
+        if chunk.len() >= STANDARD_VECTOR_SIZE / 2 && chunk.columns().iter().all(flat) {
+            self.append_shared(chunk);
+        } else {
+            self.append(chunk);
+        }
+    }
+
     /// The last chunk, if it is partial, made one that rows can be copied into: [`Self::append_shared`] keeps a chunk
     /// as it came, with the capacity it had, which may be its rows only, and with vectors that need not be flat. Its
     /// rows then go into a chunk of a full vector's capacity, their strings still where they are, and its vectors are
     /// made flat.
     fn partial_last(&mut self) -> Option<&mut DataChunk> {
-        let last = self.chunks.last_mut().filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
+        let last = self
+            .chunks
+            .last_mut()
+            .filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
         let filled = last.len();
         if last.capacity() < STANDARD_VECTOR_SIZE {
             let mut full = DataChunk::new(&self.types);
@@ -311,6 +326,47 @@ mod tests {
             chunk.append_row(&[Value::integer(v), text]).unwrap();
         }
         chunk
+    }
+
+    /// Dense chunks are shared and sparse or selected ones copied; either way the rows are those of the chunks, and a
+    /// chunk written to later does not change them.
+    #[test]
+    fn dense_appends_keep_their_rows() {
+        let mut dense = ColumnDataCollection::new(vec![LogicalType::INTEGER, LogicalType::VARCHAR]);
+        let mut copied = dense.clone();
+        let mut start = 0;
+        for (n, sliced) in [
+            (2048, false),
+            (1500, false),
+            (10, false),
+            (2048, true),
+            (1024, false),
+            (2048, false),
+        ] {
+            let mut chunk = chunk_of(start, n);
+            if sliced {
+                let sel = SelectionVector::from_vec((0..n as u32).rev().collect());
+                chunk.slice(&sel, n);
+            }
+            dense.append_dense(&chunk);
+            copied.append(&chunk);
+            if !sliced {
+                chunk.columns_mut()[0].set_value(0, &Value::integer(-1)).unwrap();
+                chunk.columns_mut()[1]
+                    .set_value(0, &Value::varchar("overwritten"))
+                    .unwrap();
+            }
+            start += n as i32;
+        }
+        assert_eq!(dense.len(), copied.len());
+        let rows = |collection: &ColumnDataCollection| -> Vec<(Value, Value)> {
+            let of = |chunk: &DataChunk| -> Vec<(Value, Value)> {
+                let value = |column: usize, row: usize| chunk.column(column).get_value(row);
+                (0..chunk.len()).map(|row| (value(0, row), value(1, row))).collect()
+            };
+            collection.chunks().flat_map(of).collect()
+        };
+        assert_eq!(rows(&dense), rows(&copied));
     }
 
     #[test]
