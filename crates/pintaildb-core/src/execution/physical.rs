@@ -38,6 +38,7 @@ use pintaildb_common::sort_key::{
     NullOrder, OrderModifiers, OrderType, RowKey, RowKeyMap, RowKeySet, create_row_key_buffer, create_row_keys,
     create_sort_keys, sort_collection,
 };
+use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -737,7 +738,7 @@ impl PhysicalTableScan {
         let shared = if parts > 1 {
             (0..groups)
                 .map(|_| SharedGroup {
-                    chunks: Mutex::default(),
+                    chunks: SleepingMutex::default(),
                     left: AtomicUsize::new(parts),
                 })
                 .collect()
@@ -1567,7 +1568,7 @@ struct ParallelFileScan {
 /// The chunks of a group of a file that its morsels share ([`ParallelFileScan::parts`]).
 #[derive(Debug, Default)]
 struct SharedGroup {
-    chunks: Mutex<GroupChunks>,
+    chunks: SleepingMutex<GroupChunks>,
     left: AtomicUsize,
 }
 

@@ -11,9 +11,9 @@ use super::metadata::{MetaBlockPointer, MetadataChains, take};
 use super::statistics::{BaseStatistics, read_statistics};
 use crate::catalog::{ColumnStatistics, ColumnZone, RowIds, SegmentInfo, TableSource};
 use crate::optimizer::statistics::{compare_values, has_ordered_statistics};
-use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::serializer::{BinaryDeserializer, Deserialize};
+use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, Vector};
@@ -862,7 +862,7 @@ pub(super) fn column_segments(
 pub struct DiskTable {
     buffer: Arc<BufferManager>,
     table: StoredTable,
-    chains: Mutex<MetadataChains>,
+    chains: SleepingMutex<MetadataChains>,
     /// Per group with deletes, its rows that are left. Those aren't many bytes, and the number of
     /// rows of a table is known without reading any.
     alive: Vec<Option<Vec<u32>>>,
@@ -923,7 +923,7 @@ impl DiskTable {
         Ok(Self {
             buffer,
             table,
-            chains: Mutex::new(chains),
+            chains: SleepingMutex::new(chains),
             alive,
             rows: count,
             loaded,
