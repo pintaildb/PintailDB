@@ -20,26 +20,26 @@ ring = "0.17"
 arrow = { version = "60", default-features = false }
 parquet = { version = "60", features = ["arrow_canonical_extension_types"] }
 bytes = "1"
-pintaildb = { path = "crates/pintaildb", version = "0.1.1" }
-pintaildb-aws = { path = "crates/pintaildb-aws", version = "0.1.1" }
-pintaildb-azure = { path = "crates/pintaildb-azure", version = "0.1.1" }
-pintaildb-common = { path = "crates/pintaildb-common", version = "0.1.1" }
-pintaildb-core = { path = "crates/pintaildb-core", version = "0.1.1" }
-pintaildb-avro = { path = "crates/pintaildb-avro", version = "0.1.1" }
-pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "0.1.1" }
-pintaildb-excel = { path = "crates/pintaildb-excel", version = "0.1.1" }
-pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "0.1.1" }
-pintaildb-extension = { path = "crates/pintaildb-extension", version = "0.1.1" }
-pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "0.1.1" }
-pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "0.1.1" }
-pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "0.1.1" }
-pintaildb-fts = { path = "crates/pintaildb-fts", version = "0.1.1" }
-pintaildb-inet = { path = "crates/pintaildb-inet", version = "0.1.1" }
-pintaildb-main = { path = "crates/pintaildb-main", version = "0.1.1" }
-pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "0.1.1" }
-pintaildb-parser = { path = "crates/pintaildb-parser", version = "0.1.1" }
-pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "0.1.1" }
-pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "0.1.1" }
+pintaildb = { path = "crates/pintaildb", version = "=0.1.1" }
+pintaildb-aws = { path = "crates/pintaildb-aws", version = "=0.1.1" }
+pintaildb-azure = { path = "crates/pintaildb-azure", version = "=0.1.1" }
+pintaildb-common = { path = "crates/pintaildb-common", version = "=0.1.1" }
+pintaildb-core = { path = "crates/pintaildb-core", version = "=0.1.1" }
+pintaildb-avro = { path = "crates/pintaildb-avro", version = "=0.1.1" }
+pintaildb-encodings = { path = "crates/pintaildb-encodings", version = "=0.1.1" }
+pintaildb-excel = { path = "crates/pintaildb-excel", version = "=0.1.1" }
+pintaildb-ext-host = { path = "crates/pintaildb-ext-host", version = "=0.1.1" }
+pintaildb-extension = { path = "crates/pintaildb-extension", version = "=0.1.1" }
+pintaildb-extension-abi = { path = "crates/pintaildb-extension-abi", version = "=0.1.1" }
+pintaildb-httpfs = { path = "crates/pintaildb-httpfs", version = "=0.1.1" }
+pintaildb-iceberg = { path = "crates/pintaildb-iceberg", version = "=0.1.1" }
+pintaildb-fts = { path = "crates/pintaildb-fts", version = "=0.1.1" }
+pintaildb-inet = { path = "crates/pintaildb-inet", version = "=0.1.1" }
+pintaildb-main = { path = "crates/pintaildb-main", version = "=0.1.1" }
+pintaildb-notebook = { path = "crates/pintaildb-notebook", version = "=0.1.1" }
+pintaildb-parser = { path = "crates/pintaildb-parser", version = "=0.1.1" }
+pintaildb-tpch = { path = "crates/pintaildb-tpch", version = "=0.1.1" }
+pintaildb-tpcds = { path = "crates/pintaildb-tpcds", version = "=0.1.1" }
 parking_lot = "0.13"
 rayon = "1.12"
 proptest = "1.12"
