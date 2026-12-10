@@ -16,6 +16,7 @@ use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
 use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 
 use super::copy_batch::{BatchLimits, RowSizer, plan_batches};
+use super::morsel_order::MorselOrder;
 use super::parquet::{OutputFiles, ParquetWriteOptions, Partitioning, WrittenFile, WrittenFiles, append_rows};
 use super::parquet_writer::{BloomMemory, EncodedRowGroup, Layout, ParquetFileWriter, RowGroupRows};
 use super::physical::{LocalSinkState, PhysicalOperator, SourceState};
@@ -26,9 +27,6 @@ const SMALL_CHUNK: usize = STANDARD_VECTOR_SIZE / 2;
 
 /// The rows of a morsel a thread keeps as they came before it copies them to their partitions.
 const GATHER_ROWS: usize = 256 * 1024;
-
-/// What the bits of a batch index above the morsels of a pipeline are: which pipeline it is of.
-const PIPELINE_SHIFT: usize = 40;
 
 /// `PhysicalCopyToFile` with FORMAT PARQUET.
 pub struct PhysicalCopyToParquet {
@@ -58,10 +56,8 @@ pub struct PhysicalCopyToParquet {
 /// The rows that came and are in no row group yet.
 #[derive(Default)]
 struct Incoming {
-    /// the morsel whose rows go next
-    next: usize,
-    /// the rows of morsels finished before `next` was
-    ready: BTreeMap<usize, MorselRows>,
+    /// the rows of morsels that wait for those before them
+    morsels: MorselOrder<MorselRows>,
     /// by the directory of a partition, or `""` without partitions
     targets: HashMap<String, Buffer>,
     /// the directories, in the order their first rows came
@@ -809,6 +805,7 @@ impl PhysicalOperator for PhysicalCopyToParquet {
         !self.has_variants() && self.options.partitioning.as_ref().is_none_or(|p| p.order.is_empty())
     }
     fn local_sink_state(&self) -> LocalSinkState {
+        self.incoming.lock().morsels.start_thread();
         Box::new(LocalRows::default())
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
@@ -833,7 +830,7 @@ impl PhysicalOperator for PhysicalCopyToParquet {
             // a morsel of many row groups: those of the one that is next don't have to wait for the rest of it
             local.rows = 0;
             let mut incoming = self.incoming.lock();
-            if incoming.next == batch {
+            if incoming.morsels.is_next(batch) {
                 self.add_morsel(&mut incoming, std::mem::take(&mut local.morsel))?;
                 drop(incoming);
                 self.run_row_groups()?;
@@ -847,25 +844,7 @@ impl PhysicalOperator for PhysicalCopyToParquet {
         let morsel = std::mem::take(&mut local.morsel);
         {
             let mut incoming = self.incoming.lock();
-            if batch >> PIPELINE_SHIFT != incoming.next >> PIPELINE_SHIFT {
-                // the first rows of another pipeline
-                let rest = std::mem::take(&mut incoming.ready);
-                rest.into_values()
-                    .try_for_each(|morsel| self.add_morsel(&mut incoming, morsel))?;
-                incoming.next = batch >> PIPELINE_SHIFT << PIPELINE_SHIFT;
-            }
-            if batch < incoming.next {
-                // of a pipeline that counts its morsels from 0 again: the rows a join found no match for
-                self.add_morsel(&mut incoming, morsel)?;
-            } else {
-                incoming.ready.insert(batch, morsel);
-            }
-            loop {
-                let next = incoming.next;
-                let Some(morsel) = incoming.ready.remove(&next) else {
-                    break;
-                };
-                incoming.next += 1;
+            for morsel in incoming.morsels.done(batch, morsel) {
                 self.add_morsel(&mut incoming, morsel)?;
             }
         }
@@ -874,15 +853,15 @@ impl PhysicalOperator for PhysicalCopyToParquet {
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         // `batch_done_local` took the rows of every morsel
+        self.incoming.lock().morsels.end_thread();
         self.run_row_groups()
     }
     fn finalize(&self) -> Result<()> {
         {
             let mut incoming = self.incoming.lock();
-            let ready = std::mem::take(&mut incoming.ready);
-            ready
-                .into_values()
-                .try_for_each(|morsel| self.add_morsel(&mut incoming, morsel))?;
+            for morsel in incoming.morsels.rest() {
+                self.add_morsel(&mut incoming, morsel)?;
+            }
             match &self.options.partitioning {
                 Some(partitioning) => {
                     for directory in std::mem::take(&mut incoming.order) {

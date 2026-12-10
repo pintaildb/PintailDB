@@ -27,6 +27,9 @@
 
 ### Performance
 
+- `COPY ... TO` a CSV file writes typed columns and works on all threads: 7 million rows of 17 columns, 1 GB of CSV, are
+  written in about 1 s, where they took 16 s. JSON files take about a quarter of the time they took. The files are the
+  same as before.
 - `COPY ... TO` a Parquet file works on whole columns and on all threads, and takes about a twentieth of the time: 7
   million rows of 17 columns are written in about 1 to 1.5 s, where they took 28 s. Partitioned files gain as much. The
   files are the same as before, whatever the number of threads.

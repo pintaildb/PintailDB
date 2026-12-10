@@ -2602,7 +2602,6 @@ pub struct CsvWriteOptions {
     pub timestamp_format: Option<String>,
     /// rows go out as JSON objects of these columns, a `new_line` between them
     pub json_names: Option<Vec<String>>,
-    pub json_rows: Arc<std::sync::atomic::AtomicU64>,
     pub null_str: String,
     pub new_line: String,
     pub prefix: String,
@@ -2630,7 +2629,6 @@ impl Default for CsvWriteOptions {
             date_format: None,
             timestamp_format: None,
             json_names: None,
-            json_rows: Arc::default(),
             header: true,
             null_str: String::new(),
             new_line: "\n".to_string(),
@@ -2700,7 +2698,7 @@ impl CsvWriteOptions {
     }
 
     /// A value as text: with the format of its type, if there is one.
-    fn formatted(&self, value: &Value) -> Result<String> {
+    pub(super) fn formatted(&self, value: &Value) -> Result<String> {
         match self.formatted_temporal(value)? {
             Some(text) => Ok(text),
             None => value.try_to_string(),
@@ -2788,70 +2786,53 @@ impl CsvWriteOptions {
         })
     }
 
-    pub fn write_chunk(&self, out: &mut Vec<u8>, chunk: &DataChunk) -> Result<()> {
-        let rows: Vec<usize> = (0..chunk.len()).collect();
-        let columns: Vec<usize> = (0..chunk.column_count()).collect();
-        self.write_rows(out, chunk, &rows, &columns, &self.json_rows)
+    /// What goes in front of each row but the first of a file: JSON has something between its objects only.
+    pub(super) fn separator(&self) -> &[u8] {
+        if self.json_names.is_some() {
+            self.new_line.as_bytes()
+        } else {
+            b""
+        }
     }
 
-    /// Writes `columns` of `rows` of `chunk`; `json_rows` counts the JSON objects of the file so far.
-    pub fn write_rows(
+    /// Appends `columns` of `rows` of `chunk`, each with the [`Self::separator`] in front of it.
+    pub(super) fn write_rows(
         &self,
         out: &mut Vec<u8>,
         chunk: &DataChunk,
         rows: &[usize],
         columns: &[usize],
-        json_rows: &std::sync::atomic::AtomicU64,
     ) -> Result<()> {
         if self.raw_blob {
+            let blobs = chunk.column(columns[0]).to_unified(chunk.len());
             for &row in rows {
-                if let ValueData::Bytes(bytes) = chunk.get_value(columns[0], row).data() {
-                    out.extend_from_slice(bytes);
+                if blobs.is_valid(row) {
+                    out.extend_from_slice(blobs.str_at(row));
                 }
             }
             return Ok(());
         }
-        if let (Some(names), Some(layout)) = (&self.json_names, &self.geojson) {
+        let Some(names) = &self.json_names else {
+            return self.write_csv_rows(out, chunk, rows, columns);
+        };
+        if let Some(layout) = &self.geojson {
             let written: Vec<String> = columns.iter().map(|&column| names[column].clone()).collect();
             for &row in rows {
                 let values: Vec<Value> = columns.iter().map(|&column| chunk.get_value(column, row)).collect();
                 let feature = crate::function::geojson_copy::feature(&values, &written, layout)?;
-                if json_rows.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
-                    out.extend_from_slice(self.new_line.as_bytes());
-                }
+                out.extend_from_slice(self.separator());
                 out.extend_from_slice(feature.text().as_bytes());
             }
             return Ok(());
         }
-        if let Some(names) = &self.json_names {
-            for &row in rows {
-                let mut items = Vec::with_capacity(columns.len());
-                for &column in columns {
-                    let value = chunk.get_value(column, row);
-                    items.push((names[column].clone(), self.formatted_json(&value)?));
-                }
-                if json_rows.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
-                    out.extend_from_slice(self.new_line.as_bytes());
-                }
-                out.extend_from_slice(Json::Object(items).text().as_bytes());
-            }
-            return Ok(());
-        }
         for &row in rows {
-            for (i, &column) in columns.iter().enumerate() {
-                if i > 0 {
-                    out.extend_from_slice(&self.delimiter);
-                }
+            let mut items = Vec::with_capacity(columns.len());
+            for &column in columns {
                 let value = chunk.get_value(column, row);
-                if value.is_null() {
-                    out.extend_from_slice(self.null_str.as_bytes());
-                } else {
-                    let force = self.force_quote.get(column).copied().unwrap_or(false);
-                    let text = self.formatted(&value)?;
-                    self.write_value(out, text.as_bytes(), force);
-                }
+                items.push((names[column].clone(), self.formatted_json(&value)?));
             }
-            out.extend_from_slice(self.new_line.as_bytes());
+            out.extend_from_slice(self.separator());
+            out.extend_from_slice(Json::Object(items).text().as_bytes());
         }
         Ok(())
     }
