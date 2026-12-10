@@ -10,10 +10,10 @@ use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
-use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
+use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::fmt;
 use std::sync::Arc;
@@ -3493,32 +3493,35 @@ impl AggregateFunction {
                 }
             }
             Min | Max => {
-                let encoded;
-                let keys = match keys {
-                    Some(keys) => keys,
-                    None => {
-                        encoded = value_keys(input, count)?;
-                        &encoded
-                    }
-                };
                 let u = input.to_unified(count);
-                for &(row, group) in rows {
-                    if !u.is_valid(row) {
-                        continue;
-                    }
+                let mut take = |row: usize, group: usize, key: &[u8]| {
                     let AggregateState::Extreme(current) = &mut states[group] else {
                         unreachable!("a min/max state");
                     };
                     let better = current.as_ref().is_none_or(|extreme| {
                         if self.kind == Min {
-                            keys[row] < extreme.0
+                            key < extreme.0.as_slice()
                         } else {
-                            keys[row] > extreme.0
+                            key > extreme.0.as_slice()
                         }
                     });
                     if better {
-                        *current = Some(Box::new((keys[row].clone(), input.get_value(row))));
+                        *current = Some(Box::new((key.to_vec(), input.get_value(row))));
                     }
+                };
+                let valid = rows.iter().filter(|&&(row, _)| u.is_valid(row));
+                if let Some(keys) = keys {
+                    valid.for_each(|&(row, group)| take(row, group, &keys[row]));
+                } else if input.logical_type().id() == LogicalTypeId::TimeTz {
+                    let keys = value_keys(input, count)?;
+                    valid.for_each(|&(row, group)| take(row, group, &keys[row]));
+                } else {
+                    // the rows of a constant have one key
+                    let constant = input.vector_type() == VectorType::Constant;
+                    let mut keys = SortKeys::default();
+                    let keyed = if constant { count.min(1) } else { count };
+                    keys.append(&[(input, OrderModifiers::ASC_NULLS_LAST)], keyed)?;
+                    valid.for_each(|&(row, group)| take(row, group, &keys[if constant { 0 } else { row }]));
                 }
             }
             First | Last | AnyValue => {

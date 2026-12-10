@@ -3188,7 +3188,7 @@ impl PhysicalOperator for PhysicalMaterializedCte {
         self.take_batches(input);
         self.buffered.add_chunk(chunk);
         let mut data = self.target(input).lock();
-        data.append(chunk);
+        data.append_dense(chunk);
         check_buffered(&data)
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
@@ -3217,7 +3217,7 @@ impl PhysicalOperator for PhysicalMaterializedCte {
             local.push((batch, ColumnDataCollection::new(self.children[input].types().to_vec())));
         }
         self.buffered.add_chunk(chunk);
-        local.last_mut().expect("just pushed").1.append(chunk);
+        local.last_mut().expect("just pushed").1.append_dense(chunk);
         let rows = self.parallel_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
         check_buffered_rows(self.children[input].types(), rows)
     }
@@ -3466,7 +3466,7 @@ impl PhysicalOperator for PhysicalUnion {
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         self.buffered.add_chunk(chunk);
         let mut data = self.data.lock();
-        data.append(chunk);
+        data.append_dense(chunk);
         check_buffered(&data)
     }
     fn is_source(&self) -> bool {
