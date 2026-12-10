@@ -81,7 +81,8 @@ engine gets a `.difftest` suffix so the two never share one. Differences go to s
 lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.
 Only files that ran are checked, so a run of one directory checks only that directory's entries. After a change that
 makes more files pass, regenerate the list with `--passing-out` (the command is in the header of
-`known_passing.txt`).
+`known_passing.txt`). A file whose result depends on the speed of the network is left out of the list: name it in
+`NETWORK_DEPENDENT` in `src/report.rs`. It still runs and is counted.
 
 ## Where to add things
 
