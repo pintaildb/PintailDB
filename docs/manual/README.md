@@ -65,6 +65,12 @@ cargo build --release -p pintaildb-cli
 python3 tools/function_docs.py pages --pintail target/release/pintaildb  # the pages, with each example's result
 ```
 
+## The release notes
+
+`src/more/release-notes.md` takes its text from `CHANGELOG.md` at the top of the repository, with an
+`<!-- include: CHANGELOG.md -->` line. Write changes there, under `## Unreleased`; the section of a version stays
+as it was released. A release renames `## Unreleased` to its version.
+
 ## The settings page
 
 `src/config/settings.md` is generated from `pintaildb_settings()` too. The descriptions of the core settings

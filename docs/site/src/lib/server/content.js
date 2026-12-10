@@ -9,6 +9,7 @@ import { createHighlighter } from 'shiki';
 import { base } from '$app/paths';
 
 const SOURCE = path.resolve(process.cwd(), '../manual/src');
+const ROOT = path.resolve(process.cwd(), '../..');
 const REPOSITORY = 'https://github.com/pintaildb/pintaildb';
 const LANGUAGES = ['sql', 'bash', 'rust', 'toml', 'python', 'c', 'json'];
 
@@ -134,10 +135,23 @@ function markdown(fromFile, toc) {
 	return md;
 }
 
+const INCLUDE = /^<!-- include: (\S+) -->$/m;
+
+/** The text of a file at the top of the repository, for a page with an `<!-- include: FILE -->` line: without its
+ * title, as the page has its own, and with its links to other files of the repository going to GitHub. */
+function included(file) {
+	return fs
+		.readFileSync(path.join(ROOT, file), 'utf8')
+		.replace(/^# .*\n/, '')
+		.replace(/\]\((?![a-z]+:|#)([^)]+)\)/gi, `](${REPOSITORY}/blob/main/$1)`);
+}
+
 /** A page of the manual, rendered, with what the layout around it needs. */
 export function page(route) {
 	const file = files.get(route);
-	const source = fs.readFileSync(path.join(SOURCE, file), 'utf8');
+	const text = fs.readFileSync(path.join(SOURCE, file), 'utf8');
+	const include = text.match(INCLUDE)?.[1];
+	const source = text.replace(INCLUDE, (_, name) => included(name));
 	const toc = [];
 	const html = markdown(file, toc).render(source);
 	const title = source.match(/^#\s+(.+)$/m)?.[1] ?? summary.order.find((p) => p.route === route)?.title ?? 'PintailDB';
@@ -152,7 +166,7 @@ export function page(route) {
 		toc,
 		prev: neighbour(summary.order[index - 1]),
 		next: neighbour(summary.order[index + 1]),
-		editUrl: `${REPOSITORY}/edit/main/docs/manual/src/${file}`
+		editUrl: `${REPOSITORY}/edit/main/${include ?? `docs/manual/src/${file}`}`
 	};
 }
 
