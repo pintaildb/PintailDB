@@ -9,7 +9,32 @@ pip install pintaildb
 Then `import pintaildb`. Wheels are published for Linux, macOS and Windows, for every CPython from 3.9 on.
 pyarrow, pandas and Polars are optional; install the ones you use.
 
-## The shell and the C library
+## The shell
+
+On Linux and macOS, one command downloads the latest release and installs the `pintaildb` shell:
+
+```bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
+```
+
+or with curl, which macOS has already:
+
+```bash
+curl -fsSL https://pintaildb.github.io/pintaildb/install.sh | bash
+```
+
+It goes to `~/.local/bin`, or to `/usr/local/bin` when run as root (`| sudo bash`). If that directory is not on your
+`PATH`, the script prints the line to add to your shell's startup file. Run the command again to update. To install
+to another directory, or another release, set these for `bash`:
+
+```bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | PINTAILDB_INSTALL_DIR=~/bin PINTAILDB_VERSION=0.1.1 bash
+```
+
+To uninstall, delete the `pintaildb` file. On Linux the shell needs glibc 2.35 or later (Ubuntu 22.04, Debian 12);
+on older systems and on Alpine, build it [from source](#from-source). On Windows, use the archive below.
+
+## Archives, with the C library
 
 Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux (x86_64 and
 aarch64), macOS (Apple silicon and Intel) and Windows (x64), with the `pintaildb` shell in `bin/` and the C library

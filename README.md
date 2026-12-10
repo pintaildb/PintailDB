@@ -73,7 +73,16 @@ directory are in [`docs/STATUS.md`](docs/STATUS.md). What is left is in
 
 ## Install
 
-Build from source with Rust 1.95 or later (`rust-toolchain.toml` selects it):
+The shell, on Linux and macOS:
+
+```bash
+wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
+```
+
+or, with curl, `curl -fsSL https://pintaildb.github.io/pintaildb/install.sh | bash`. It installs `pintaildb` to `~/.local/bin`
+([options, Windows and the C library](https://pintaildb.github.io/pintaildb/getting-started/install/)).
+
+Or build from source with Rust 1.95 or later (`rust-toolchain.toml` selects it):
 
 ```bash
 cargo build --release -p pintaildb-cli
