@@ -13,6 +13,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # No line tables, which Cargo.toml's release profile keeps for profiling: they are most of the static C library, and on
+  # Linux they are in the shell and the shared library too. Backtraces keep their function names.
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
   # FacetViz (the notebook's charts), as in ci.yml's notebook-e2e job: web/package.json takes it from a checkout
   # next to this one's folder (file:../../../../../facetviz)
   FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
