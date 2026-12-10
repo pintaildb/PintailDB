@@ -144,6 +144,7 @@ Every source file, by module.
 | `src/serializer.rs` | `BinarySerializer` and its deserializer, the `Serialize`, `Deserialize` and `EnumNames` traits, and `SerializationOptions`, for binary and JSON serialization of plans and storage metadata. |
 | `src/serializer/tests.rs` | Tests of the serializer. |
 | `src/sort_key.rs` | `OrderModifiers` (`OrderType`, `NullOrder`) and `RowKey`, the byte-comparable sort and group keys of rows, with `RowKeyMap`, `RowKeySet` and `RowKeyBuffer`. |
+| `src/sort_key/sorted_rows.rs` | `SortedRows`: the rows of chunks in the order of their sort keys, gathered as they are asked for. |
 | `src/sort_key/tests.rs` | Tests of the sort keys. |
 | `src/storage_version.rs` | `StorageVersion`: the version of a database file's format, looked up by release name (`from_name`) or serialization number. |
 | `src/string_cast.rs` | Text of values: `format_double`, `format_float`, `format_decimal`, `format_blob` and `escape_nested_string`. |
@@ -208,6 +209,7 @@ Every source file, by module.
 | `src/vector/cache.rs` | `VectorCache`: reuses the buffer of a scan's last vector for its next one. |
 | `src/vector/chunk.rs` | `DataChunk`: a set of equally long column vectors, the unit operators pass between them. |
 | `src/vector/copy.rs` | `StringCopy` and the `copy_from` / `copy_range_from` routines that copy rows between vectors. |
+| `src/vector/gather.rs` | `ChunkRows`: gathers rows of many chunks in any order. |
 | `src/vector/selection.rs` | `SelectionVector`: maps output rows to source rows; `compose` and `window`. |
 | `src/vector/validity.rs` | `ValidityMask`: one bit per row for NULLs, with no bitmap when all rows are valid. |
 | `src/vector/tests.rs` | Tests of vectors. |
