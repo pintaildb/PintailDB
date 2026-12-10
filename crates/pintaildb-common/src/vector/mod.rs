@@ -74,6 +74,9 @@ enum Repr {
     },
 }
 
+/// What tells a function, what it gave for the rows of a dictionary's child, and the cache that stands for that.
+type Derived = (Box<[u8]>, Vector, Arc<DictionaryHashes>);
+
 /// The hashes of the rows of a dictionary's child, computed the first time they are asked for and shared by
 /// every slice of the dictionary (`DictionaryVector::GetCachedHashes`).
 #[derive(Debug)]
@@ -85,7 +88,7 @@ pub struct DictionaryHashes {
     asked: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Vec<u64>>,
     /// what functions gave for every row of the child, by what tells the function, each with a cache of its own
-    derived: std::sync::Mutex<Vec<(Box<[u8]>, Vector, Arc<DictionaryHashes>)>>,
+    derived: std::sync::Mutex<Vec<Derived>>,
 }
 
 impl DictionaryHashes {

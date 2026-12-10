@@ -708,7 +708,7 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             state >> 11
         };
-        let mut inputs = vec![0.0, 2.675, 1.005, 0.5, 0.125, 2.5, 1e-9, 4_503_599_627.370_495_5];
+        let mut inputs = vec![0.0, 2.675, 1.005, 0.5, 0.125, 2.5, 1e-9, 4_503_599_627.370_495];
         for _ in 0..2000 {
             // decimals that end in 5, those just beside them, and any others
             let decimal = (random() % 2_000_000) as f64 * 10.0 + 5.0;
