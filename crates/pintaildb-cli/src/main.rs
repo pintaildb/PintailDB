@@ -530,6 +530,12 @@ impl Shell {
 
     /// `ShellState::ExecuteSQL`: runs each statement of `sql`, stopping at the first that fails.
     pub fn execute_sql(&mut self, sql: &str) -> bool {
+        self.execute_sql_then(sql, false)
+    }
+
+    /// [`Self::execute_sql`], with whether the shell exits after it (`exits`): nothing reads the result of the last
+    /// statement again then.
+    fn execute_sql_then(&mut self, sql: &str, exits: bool) -> bool {
         let statements = match pintaildb_parser::parse_ast_with_text(sql, &Default::default()) {
             Ok(statements) => statements,
             Err(error) => {
@@ -540,21 +546,37 @@ impl Shell {
                 return false;
             }
         };
-        for (statement, text) in statements {
+        let last = statements.len().saturating_sub(1);
+        for (index, (statement, text)) in statements.into_iter().enumerate() {
             let text = text.trim_start().to_string();
             if self.echo {
                 let shown = if text.is_empty() { sql.to_string() } else { text.clone() };
                 self.print(&format!("{shown}\n"));
             }
-            if !self.execute_statement(&statement, &text) {
+            if !self.execute_statement(&statement, &text, exits && index == last) {
                 return false;
             }
         }
         true
     }
 
-    /// `ShellState::ExecuteStatement`.
-    fn execute_statement(&mut self, statement: &Statement, text: &str) -> bool {
+    /// How many rows at each end of the result of `statement` are enough to draw it, if it is drawn as a box that
+    /// leaves out the rows between: a box shows all of a result of up to three rows more than its limit.
+    fn shown_ends(&self, statement: &Statement) -> Option<usize> {
+        if !matches!(statement, Statement::Select(_))
+            || !matches!(self.mode, RenderMode::DuckBox | RenderMode::Pretty)
+            || describe_table_name(statement).is_some()
+        {
+            return None;
+        }
+        let keep = self.box_config(false).max_rows.checked_add(3)?;
+        // (more than a few rows are gathered as any result, which may go to a temporary file)
+        (keep <= pintaildb_common::STANDARD_VECTOR_SIZE).then_some(keep)
+    }
+
+    /// `ShellState::ExecuteStatement`. With `exits`, it is the last one the shell runs, and only the rows it shows are
+    /// kept: C++ keeps them all, for `.last` and `_`, which can't follow.
+    fn execute_statement(&mut self, statement: &Statement, text: &str, exits: bool) -> bool {
         if !matches!(statement, Statement::Prepare { .. }) && has_anonymous_parameters(text) {
             self.print_error(
                 "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use \
@@ -562,7 +584,12 @@ impl Shell {
             );
             return false;
         }
-        let result = match self.conn().query(text) {
+        let ends = if exits { self.shown_ends(statement) } else { None };
+        let result = match ends {
+            Some(keep) => self.conn().query_ends(text, keep),
+            None => self.conn().query(text),
+        };
+        let result = match result {
             Ok(result) => result,
             Err(error) => {
                 let message = format_error(&error, text);
@@ -869,8 +896,8 @@ impl Shell {
         }
     }
 
-    /// `ShellState::RunInitialCommand`: `-c`, `-s` and `-cmd`.
-    fn run_initial_command(&mut self, sql: &str, bail: bool) -> i32 {
+    /// `ShellState::RunInitialCommand`: `-c`, `-s` and `-cmd`; with `exits`, the shell exits after it.
+    fn run_initial_command(&mut self, sql: &str, bail: bool, exits: bool) -> i32 {
         if sql.starts_with('.') {
             match commands::do_meta_command(self, sql) {
                 MetaOutcome::Error if bail => return 1,
@@ -879,7 +906,7 @@ impl Shell {
             }
         } else {
             let start = (Instant::now(), cpu_times());
-            let ok = self.execute_sql(sql);
+            let ok = self.execute_sql_then(sql, exits);
             self.end_timer(start);
             if !ok && bail {
                 return 1;
@@ -1570,8 +1597,13 @@ fn run() -> i32 {
             }
         }
     }
+    // the last command, after which the shell exits if it is a `-c` or `-s` and no more SQL follows the options
+    let last_command = calls
+        .iter()
+        .rposition(|(option, _)| matches!(option.name, "cmd" | "c" | "s" | "f"))
+        .filter(|&at| matches!(calls[at].0.name, "c" | "s") && extra_commands.is_empty());
     // the second pass: the options that override the init file
-    for (option, arguments) in &calls {
+    for (index, (option, arguments)) in calls.iter().enumerate() {
         let arg = arguments.get(1).map(String::as_str).unwrap_or("");
         match option.name {
             "ascii" => {
@@ -1615,7 +1647,7 @@ fn run() -> i32 {
                     Bail::Automatic => true,
                     other => other == Bail::Bail,
                 };
-                if shell.run_initial_command(arg, bail) != 0 {
+                if shell.run_initial_command(arg, bail, last_command == Some(index)) != 0 {
                     return 1;
                 }
             }
@@ -1633,14 +1665,14 @@ fn run() -> i32 {
         }
     }
     if !read_stdin {
-        for command in &extra_commands {
+        for (index, command) in extra_commands.iter().enumerate() {
             if command.starts_with('.') {
                 match commands::do_meta_command(&mut shell, command) {
                     MetaOutcome::Exit => return 0,
                     MetaOutcome::Error => return 1,
                     MetaOutcome::Ok => {}
                 }
-            } else if !shell.execute_sql(command) {
+            } else if !shell.execute_sql_then(command, index + 1 == extra_commands.len()) {
                 return 1;
             }
         }
