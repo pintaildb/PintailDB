@@ -103,7 +103,8 @@ Each change to an Iceberg table makes a new *snapshot*, and the older ones stay 
 the tool that maintains the table. `iceberg_snapshots` lists them:
 
 ```sql
-SELECT snapshot_id, timestamp_ms, operation FROM iceberg_snapshots('warehouse/orders');
+SELECT snapshot_id, timestamp_ms, operation
+FROM iceberg_snapshots('warehouse/orders');
 ```
 
 ```text
@@ -120,7 +121,8 @@ SELECT snapshot_id, timestamp_ms, operation FROM iceberg_snapshots('warehouse/or
 To read the table as it was, name a snapshot by its ID:
 
 ```sql
-SELECT count(*) AS orders FROM iceberg_scan('warehouse/orders', snapshot_from_id = 102);
+SELECT count(*) AS orders
+FROM iceberg_scan('warehouse/orders', snapshot_from_id = 102);
 ```
 
 ```text
@@ -136,7 +138,10 @@ Or give a time, in UTC, to read the snapshot that was current then:
 
 ```sql
 SELECT count(*) AS orders
-FROM iceberg_scan('warehouse/orders', snapshot_from_timestamp = TIMESTAMP '2026-11-05 00:00:00');
+FROM iceberg_scan(
+    'warehouse/orders',
+    snapshot_from_timestamp = TIMESTAMP '2026-11-05 00:00:00'
+);
 ```
 
 ```text
@@ -190,7 +195,8 @@ There are three ways to solve it. The safest is to name the metadata file itself
 one is current:
 
 ```sql
-SELECT count(*) AS orders FROM iceberg_scan('warehouse/orders/metadata/v3.metadata.json');
+SELECT count(*) AS orders
+FROM iceberg_scan('warehouse/orders/metadata/v3.metadata.json');
 ```
 
 ```text
@@ -256,7 +262,8 @@ computer, those paths still point to the old place, and reading it fails with `C
 
 <!-- doccheck: sql .system mv warehouse copy -->
 ```sql
-SELECT count(*) AS orders FROM iceberg_scan('copy/orders', allow_moved_paths = true);
+SELECT count(*) AS orders
+FROM iceberg_scan('copy/orders', allow_moved_paths = true);
 ```
 
 ```text
@@ -288,7 +295,8 @@ that only `iceberg_metadata`, `iceberg_manifests` and `iceberg_files` take a sna
 For example, the files of the current snapshot:
 
 ```sql
-SELECT content, file_path, record_count FROM iceberg_metadata('warehouse/orders');
+SELECT content, file_path, record_count
+FROM iceberg_metadata('warehouse/orders');
 ```
 
 ```text
@@ -315,7 +323,11 @@ table, filter it in a subquery first:
 
 ```sql,no-run
 SELECT c.name, o.amount
-FROM (SELECT * FROM iceberg_scan('s3://my-bucket/warehouse/orders') WHERE day >= DATE '2026-11-01') o
+FROM (
+    SELECT *
+    FROM iceberg_scan('s3://my-bucket/warehouse/orders')
+    WHERE day >= DATE '2026-11-01'
+) o
 JOIN customers c ON c.id = o.customer_id;
 ```
 

@@ -49,6 +49,10 @@ When you write a page:
 A block that runs with no ` ```text ` after it must still not print an error. Other blocks (` ```bash ` without
 `run`, Python, Rust, C) are not run yet. Paste output from a real run, and keep it short with `LIMIT`.
 
+Keep the lines of SQL to 80 characters, so that readers don't have to scroll sideways.
+`python3 tools/sql_format.py` breaks the statements that are longer, with a line per clause, and lists the
+long lines it leaves to you (syntax summaries, statements with comments).
+
 ## The function reference
 
 `src/functions/` is generated; don't edit it by hand. The descriptions and examples are in
@@ -60,6 +64,12 @@ python3 tools/function_docs.py rust                                    # the eng
 cargo build --release -p pintaildb-cli
 python3 tools/function_docs.py pages --pintail target/release/pintaildb  # the pages, with each example's result
 ```
+
+## The release notes
+
+`src/more/release-notes.md` takes its text from `CHANGELOG.md` at the top of the repository, with an
+`<!-- include: CHANGELOG.md -->` line. Write changes there, under `## Unreleased`; the section of a version stays
+as it was released. A release renames `## Unreleased` to its version.
 
 ## The settings page
 

@@ -28,7 +28,9 @@ SELECT union_extract(union_value(n := 42), 'n');
 ```
 
 ```sql
-SELECT union_extract(union_value(txt := 'abc')::UNION(num INT, txt VARCHAR), 'num');
+SELECT union_extract(
+    union_value(txt := 'abc')::UNION(num INT, txt VARCHAR), 'num'
+);
 ```
 
 ```text

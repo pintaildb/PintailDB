@@ -55,7 +55,12 @@ import pandas as pd
 
 df = pd.DataFrame({"city": ["Pune", "Delhi", "Pune"], "amount": [10, 20, 30]})
 
-con.execute("SELECT city, max(amount) AS largest FROM df GROUP BY city ORDER BY city").df()
+con.execute("""
+    SELECT city, max(amount) AS largest
+    FROM df
+    GROUP BY city
+    ORDER BY city
+""").df()
 #     city  largest
 # 0  Delhi       20
 # 1   Pune       30
@@ -68,7 +73,12 @@ con.execute("SELECT city, max(amount) AS largest FROM df GROUP BY city ORDER BY 
 ```python
 con.execute("COPY sales TO 'sales.parquet'")
 
-con.execute("SELECT city, amount FROM 'sales.parquet' WHERE amount > 15 ORDER BY amount").fetchall()
+con.execute("""
+    SELECT city, amount
+    FROM 'sales.parquet'
+    WHERE amount > 15
+    ORDER BY amount
+""").fetchall()
 # [('Delhi', 20), ('Pune', 30)]
 ```
 

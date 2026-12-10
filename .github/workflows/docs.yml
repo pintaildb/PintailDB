@@ -6,9 +6,9 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: ["docs/manual/**", "docs/site/**", ".github/workflows/docs.yml"]
+    paths: ["CHANGELOG.md", "docs/manual/**", "docs/site/**", ".github/workflows/docs.yml"]
   pull_request:
-    paths: ["docs/manual/**", "docs/site/**", ".github/workflows/docs.yml"]
+    paths: ["CHANGELOG.md", "docs/manual/**", "docs/site/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:
