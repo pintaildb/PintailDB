@@ -975,22 +975,36 @@ impl JoinFilter {
         selectivity(self.id, |stats| !stats.is_active())
     }
 
-    /// `published` for values of `ty`: a scan whose column the join's key is a cast of that cannot
-    /// fail compares the column with the keys cast to its type (`FinalizeFilters`). A key that
-    /// does not fit leaves no filter, or the range for an IN list.
-    /// `DynamicFilter::CheckStatistics` of integers: whether no key the build published lies in `low..=high`, the
-    /// bounds of a vector of the scan's column of `ty`.
-    pub fn excludes_range(&self, ty: &LogicalType, low: i64, high: i64) -> bool {
-        let outside = |key: &Key| key.int.is_some_and(|k| k < low || k > high);
-        match self.published_for(ty) {
-            Some(Published::Single(key)) => outside(&key),
-            Some(Published::In(keys)) => keys.iter().all(outside),
-            Some(Published::Range(min, max)) => match (min.int, max.int) {
-                (Some(min), Some(max)) => max < low || min > high,
-                _ => false,
-            },
-            None => false,
+    /// `DynamicFilter::CheckStatistics` of integers: whether no row of a column of `ty` can match a key the build
+    /// published, where its values that are not NULL lie in `min..=max`, and `has_null` tells if it has NULLs.
+    pub fn excludes_rows(&self, ty: &LogicalType, min: &Value, max: &Value, has_null: bool, keep_null: bool) -> bool {
+        if self.off.load(Ordering::Relaxed) || (has_null && (self.null_safe || keep_null)) || !supported(ty) {
+            return false;
         }
+        let (Some(low), Some(high)) = (min.as_i128(), max.as_i128()) else {
+            return false;
+        };
+        let excluded = |published: &Published| {
+            let int = |key: &Key| key.int.map(i128::from);
+            match published {
+                Published::Single(key) => int(key).is_some_and(|key| key < low || key > high),
+                // the keys of an IN list are in order: the first not below `low` tells
+                Published::In(keys) => {
+                    keys.iter().all(|key| key.int.is_some())
+                        && keys
+                            .get(keys.partition_point(|key| int(key) < Some(low)))
+                            .is_none_or(|key| int(key) > Some(high))
+                }
+                Published::Range(first, last) => match (int(first), int(last)) {
+                    (Some(first), Some(last)) => last < low || first > high,
+                    _ => false,
+                },
+            }
+        };
+        if *ty == self.ty {
+            return self.published.get().and_then(Option::as_ref).is_some_and(excluded);
+        }
+        self.published_for(ty).as_ref().is_some_and(excluded)
     }
 
     /// Whether the keys published rule out `value`, a value every row of a file has (`ConstantFilter` of a hive
@@ -1010,6 +1024,9 @@ impl JoinFilter {
         }
     }
 
+    /// `published` for values of `ty`: a scan whose column the join's key is a cast of that cannot
+    /// fail compares the column with the keys cast to its type (`FinalizeFilters`). A key that
+    /// does not fit leaves no filter, or the range for an IN list.
     fn published_for(&self, ty: &LogicalType) -> Option<Published> {
         let published = self.published.get()?.as_ref()?;
         if *ty == self.ty {

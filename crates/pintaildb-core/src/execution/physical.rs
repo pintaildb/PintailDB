@@ -384,25 +384,6 @@ impl PhysicalTableScan {
         if count == 0 {
             return false;
         }
-        // a join filter on the row ids: the vector's row ids are known, so it is read only if one of them passes
-        let conjuncts: Vec<&BoundExpr> = match self.filter.as_ref().map(|f| &f.kind) {
-            Some(BoundExprKind::Conjunction { and: true, children }) => children.iter().collect(),
-            Some(_) => self.filter.iter().collect(),
-            None => Vec::new(),
-        };
-        for conjunct in conjuncts {
-            if let BoundExprKind::JoinFilter { child, filter, .. } = &conjunct.kind
-                && let BoundExprKind::Reference(position) = child.kind
-                && self.column_ids.get(position) == Some(&COLUMN_IDENTIFIER_ROW_ID)
-                && filter.excludes_range(
-                    &child.return_type,
-                    ids.id(first_row) as i64,
-                    ids.id(first_row + count - 1) as i64,
-                )
-            {
-                return true;
-            }
-        }
         let vector = first_row / STANDARD_VECTOR_SIZE;
         let Some((prune, fields)) = self
             .vector_prune

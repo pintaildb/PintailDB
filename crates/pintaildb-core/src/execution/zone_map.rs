@@ -710,9 +710,7 @@ impl Group<'_> {
                 // that hold one, nothing is known
                 let infinite = |value: &Value| value.try_to_string().is_ok_and(|text| text.contains("infinity"));
                 // the smallest value sorts below -infinity: bounds from it hold -infinity
-                let below_infinity = |value: &Value| {
-                    matches!(value.data(), pintaildb_common::value::ValueData::Int64(raw) if *raw == i64::MIN)
-                };
+                let below_infinity = |value: &Value| matches!(value.data(), pintaildb_common::value::ValueData::Int64(raw) if *raw == i64::MIN);
                 match self.through(expr, child) {
                     Range::Bounds(min, max)
                         if [&min, &max].into_iter().any(infinite)
@@ -1569,6 +1567,24 @@ impl Group<'_> {
             }
             BoundExprKind::Conjunction { and: true, children } => {
                 children.iter().any(|c| self.never_true(c)) || self.excludes_every_value(children)
+            }
+            // a join filter, once the build side of its join is done: no key lies within the bounds
+            BoundExprKind::JoinFilter {
+                child,
+                filter,
+                keep_null,
+            } => {
+                let BoundExprKind::Reference(index) = child.kind else {
+                    return false;
+                };
+                // the zones of a table in memory take a pass over the column, so only for a filter that has keys
+                filter.is_active()
+                    && self.zone(index).is_some_and(|zone| match (&zone.min, &zone.max) {
+                        (Some(min), Some(max)) if zone.elements.is_none() => {
+                            filter.excludes_rows(&child.return_type, min, max, zone.has_null, *keep_null)
+                        }
+                        _ => false,
+                    })
             }
             BoundExprKind::Conjunction { and: false, children } => children.iter().all(|c| self.never_true(c)),
             // `(x > 5) = true`: the comparison itself
