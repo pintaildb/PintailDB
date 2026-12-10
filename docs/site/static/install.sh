@@ -62,6 +62,14 @@ download() {
     fi
 }
 
+# exists URL
+exists() {
+    if has curl; then curl -fsSLI -o /dev/null "$1" 2>/dev/null; else wget -q --spider "$1" 2>/dev/null; fi
+}
+
+# Whether tar unpacks .tar.xz here: macOS's does by itself, GNU tar and BusyBox's may need the xz command.
+has_xz() { has xz || [ "$(uname -s)" = Darwin ]; }
+
 # The SHA-256 GitHub recorded for the archive; empty if its API can't be reached or is rate limited.
 published_sha256() {
     url="https://api.github.com/repos/$REPO/releases/tags/$version"
@@ -100,7 +108,13 @@ main() {
     [ -w "$dir" ] || fail "can't write to $dir: set PINTAILDB_INSTALL_DIR to another directory"
 
     name="pintaildb-$version-$target"
-    archive="$name.tar.gz"
+    # Releases up to 0.1.1 are .tar.gz, later ones .tar.xz
+    archive="$name.tar.xz"
+    if ! exists "$RELEASES/download/$version/$archive"; then
+        archive="$name.tar.gz"
+    elif ! has_xz; then
+        fail "xz is needed to unpack the release: install it (the package is xz-utils on Debian and Ubuntu, xz on Fedora) and run this again"
+    fi
     staged="$dir/.pintaildb.$$"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp" "$staged"' EXIT
@@ -108,7 +122,7 @@ main() {
 
     say "Downloading PintailDB $version for $target"
     download "$RELEASES/download/$version/$archive" "$tmp/$archive" ||
-        fail "couldn't download $RELEASES/download/$version/$archive"
+        fail "couldn't download PintailDB $version for $target from $RELEASES"
 
     expected=$(published_sha256 || true)
     actual=$(file_sha256 "$tmp/$archive")
@@ -118,7 +132,7 @@ main() {
         fail "the checksum of $archive is $actual, not $expected"
     fi
 
-    tar -xzf "$tmp/$archive" -C "$tmp" "$name/bin/pintaildb" || fail "couldn't unpack $archive"
+    tar -xf "$tmp/$archive" -C "$tmp" "$name/bin/pintaildb" || fail "couldn't unpack $archive"
 
     # Try it before it replaces an installed one. The rename leaves a running shell its old file.
     cp "$tmp/$name/bin/pintaildb" "$staged"

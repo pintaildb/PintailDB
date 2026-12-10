@@ -91,29 +91,39 @@ jobs:
         run: |
           out="target/${{ matrix.target }}/release"
           name="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p "$name/bin" "$name/lib" "$name/include"
+          # The static library has an archive of its own, as large as the rest together: few need it
+          static="$name-static"
+          mkdir -p "$name/bin" "$name/lib" "$static/lib"
           case "${{ matrix.target }}" in
             *windows*)
               cp "$out/pintaildb.exe" "$out/pintaildb_capi.dll" "$name/bin/"
               # pintaildb_capi.dll.lib links against the DLL, pintaildb_capi.lib is the static library
-              cp "$out/pintaildb_capi.dll.lib" "$out/pintaildb_capi.lib" "$name/lib/" ;;
+              cp "$out/pintaildb_capi.dll.lib" "$name/lib/"
+              cp "$out/pintaildb_capi.lib" "$static/lib/" ;;
             *apple*)
               cp "$out/pintaildb" "$name/bin/"
-              cp "$out/libpintaildb_capi.dylib" "$out/libpintaildb_capi.a" "$name/lib/" ;;
+              cp "$out/libpintaildb_capi.dylib" "$name/lib/"
+              cp "$out/libpintaildb_capi.a" "$static/lib/" ;;
             *)
               cp "$out/pintaildb" "$name/bin/"
-              cp "$out/libpintaildb_capi.so" "$out/libpintaildb_capi.a" "$name/lib/" ;;
+              cp "$out/libpintaildb_capi.so" "$name/lib/"
+              cp "$out/libpintaildb_capi.a" "$static/lib/" ;;
           esac
-          python third_party/cpp-baseline/make_header.py cpp-baseline "$name/include/pintaildb.h"
-          cp README.md CHANGELOG.md LICENSE "$name/"
-          mkdir -p "$name/licenses"
-          cp crates/pintaildb-tpch/LICENSE "$name/licenses/TPC-H-EULA"
-          cp crates/pintaildb-tpcds/LICENSE-TPC "$name/licenses/TPC-DS-EULA"
-          case "${{ matrix.target }}" in
-            *windows*) archive="$name.zip"; 7z a -tzip -bso0 "$archive" "$name" ;;
-            *)         archive="$name.tar.gz"; tar czf "$archive" "$name" ;;
-          esac
-          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          for dir in "$name" "$static"; do
+            mkdir -p "$dir/include" "$dir/licenses"
+            python third_party/cpp-baseline/make_header.py cpp-baseline "$dir/include/pintaildb.h"
+            cp README.md CHANGELOG.md LICENSE "$dir/"
+            cp crates/pintaildb-tpch/LICENSE "$dir/licenses/TPC-H-EULA"
+            cp crates/pintaildb-tpcds/LICENSE-TPC "$dir/licenses/TPC-DS-EULA"
+            # Level 9 for its 64 MiB window, which reaches from the shared library back to the same code in the shell:
+            # a third less than level 6. macOS's tar takes the level as an option, GNU tar's xz from XZ_OPT.
+            case "${{ matrix.target }}" in
+              *windows*) 7z a -tzip -bso0 "$dir.zip" "$dir" ;;
+              *apple*)   tar -cJf "$dir.tar.xz" --options xz:compression-level=9 "$dir" ;;
+              *)         XZ_OPT=-9 tar -cJf "$dir.tar.xz" "$dir" ;;
+            esac
+          done
+          ls -l "$name".* "$static".*
       - name: Smoke test the packaged shell
         run: |
           shell="pintaildb-${GITHUB_REF_NAME}-${{ matrix.target }}/bin/pintaildb"
@@ -123,7 +133,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: |
+            pintaildb-*.tar.xz
+            pintaildb-*.zip
+          if-no-files-found: error
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -150,7 +163,8 @@ jobs:
           wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
           ```
 
-          Or unpack the archive for your system and put `bin/` on your `PATH`. The macOS and Windows binaries are not
+          Or unpack the archive for your system and put `bin/` on your `PATH`. The archives whose names end in `-static`
+          have only the static C library, for linking it into your own program. The macOS and Windows binaries are not
           signed with a developer certificate yet, so the system warns the first time:
 
           - **macOS**: remove the quarantine flag the browser set before you run it:
@@ -160,4 +174,4 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.xz dist/*.zip --title "PintailDB $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
