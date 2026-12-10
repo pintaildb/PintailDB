@@ -72,6 +72,36 @@ fn interrupt_while_idle_in_a_transaction_stops_its_next_statement() {
     assert_eq!(scalar(&mut connection, "SELECT 3"), "3");
 }
 
+/// A run's handle stops its statements though it was interrupted before they started; the connection's own handle, and
+/// the statements after the run, are apart from it.
+#[test]
+fn an_interrupt_before_a_run_starts_stops_it_and_nothing_after_it() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    connection.query("SET max_execution_time = 30000").unwrap();
+    let run = InterruptHandle::new();
+    run.interrupt();
+    let error = connection
+        .with_interrupt(&run, |connection| connection.query(LONG_QUERY).map(drop))
+        .expect_err("the run was interrupted");
+    assert_eq!(error.kind, ErrorKind::Interrupt);
+    assert!(error.to_string().contains("Interrupted!"), "{error}");
+
+    // an interrupt the run never saw stays with it, in a transaction too
+    connection.query("BEGIN").unwrap();
+    run.interrupt();
+    assert_eq!(scalar(&mut connection, "SELECT count(*) FROM range(10000)"), "10000");
+    connection.query("COMMIT").unwrap();
+
+    // and the connection's own handle works as before once a run has ended, by a panic too
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        connection.with_interrupt(&run, |_| panic!("in a run"))
+    }));
+    assert!(panicked.is_err());
+    connection.interrupt_handle().interrupt();
+    assert_eq!(scalar(&mut connection, "SELECT 1 + 1"), "2");
+}
+
 #[test]
 fn interrupt_stops_only_its_own_connection() {
     let database = Database::open_in_memory().unwrap();

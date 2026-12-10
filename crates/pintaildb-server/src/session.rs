@@ -1,10 +1,11 @@
-//! One client session: its [`pintaildb::Connection`], the simple and extended query protocols on it, and its key for
-//! cancel requests.
+//! One client session: its [`pintaildb::Connection`], the simple and extended query protocols on it, and the
+//! runs its cancel requests interrupt.
 
 use crate::audit::AuditLog;
 use crate::compat::{self, Translated};
 use crate::encode;
 use crate::metrics::QueryOutcome;
+use crate::runs::Run;
 use crate::{Server, lock};
 use futures::{Sink, StreamExt, stream};
 use pgwire::api::portal::{Format, Portal};
@@ -109,7 +110,6 @@ struct Open {
     /// the statements the session ran, for the line logged when it closes
     statements: Arc<AtomicU64>,
     connection: Arc<Mutex<Connection>>,
-    key: (i32, Vec<u8>),
     /// the rows of the query whose result is still streaming, held by its portal: a portal that `Execute` with
     /// `max_rows` left suspended keeps its query running, and the connection with it
     stream: Mutex<Weak<StreamSlot>>,
@@ -121,7 +121,6 @@ struct Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.server.unregister_session(&self.key);
         let ended = match self.ended.get() {
             Some(ended) => *ended,
             // shutdown ends the connections left
@@ -208,6 +207,13 @@ impl Session {
         lock(&self.connection_permit).push(permit);
     }
 
+    /// Begins the run of a query the client sent, which a cancel request stops from now on: while the session opens
+    /// and the query waits for its turn too.
+    fn begin_run<C: ClientInfo>(&self, client: &C) -> Run {
+        let (pid, secret) = client.pid_and_secret_key();
+        self.server.runs.begin(Some((pid, secret.to_bytes().to_vec())))
+    }
+
     /// The session's connection, made on its first statement: the startup handler checked the user may open the
     /// database it asked for.
     async fn open<C: ClientInfo>(&self, client: &C) -> PgWireResult<Arc<Open>> {
@@ -238,8 +244,7 @@ impl Session {
         if let Some(open) = &*open {
             return Ok(open.clone());
         }
-        let (pid, secret) = client.pid_and_secret_key();
-        let key = (pid, secret.to_bytes().to_vec());
+        let (pid, _) = client.pid_and_secret_key();
         let who = Arc::new(Who {
             protocol: "postgres",
             session: pid,
@@ -281,14 +286,12 @@ impl Session {
             session = who.session, user = %who.user, database = %who.database, client = %who.client,
             "session opened"
         );
-        self.server.register_session(key.clone(), connection.interrupt_handle());
         let made = Arc::new(Open {
             server: self.server.clone(),
             who,
             opened: Instant::now(),
             statements: Arc::default(),
             connection: Arc::new(Mutex::new(connection)),
-            key,
             stream: Mutex::default(),
             settings: Mutex::default(),
             ended: OnceLock::new(),
@@ -440,11 +443,13 @@ fn response(server: &Server, outcome: Outcome, format: &Format) -> PgWireResult<
     })
 }
 
-/// Runs `job` on a blocking thread with the session's connection, once `limits.max_running_queries` lets it, and
-/// gives back the messages it sends. The job keeps its turn until it ends, so a query whose rows stream keeps it
-/// until the client has them all. It gives back the kind of the error that ended it, if one did, for the metrics.
+/// Runs `job`, the work of `run`, on a blocking thread with the session's connection, once
+/// `limits.max_running_queries` lets it, and gives back the messages it sends. The job keeps its turn until it ends, so
+/// a query whose rows stream keeps it until the client has them all. It gives back the kind of the error that ended it,
+/// if one did, for the metrics.
 async fn run_blocking(
     open: &Arc<Open>,
+    run: Run,
     job: impl FnOnce(&mut Connection, &mpsc::Sender<Message>) -> Option<ErrorKind> + Send + 'static,
 ) -> PgWireResult<mpsc::Receiver<Message>> {
     open.close_stream().await;
@@ -463,7 +468,7 @@ async fn run_blocking(
         let _permit = permit;
         let mut connection = lock(&connection);
         let started = Instant::now();
-        let error = job(&mut connection, &sender);
+        let error = connection.with_interrupt(&run.interrupt, |connection| job(connection, &sender));
         server.metrics().query(QueryOutcome::of(error), Some(started.elapsed()));
     });
     Ok(receiver)
@@ -613,6 +618,7 @@ impl SimpleQueryHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let run = self.begin_run(client);
         let open = self.open(client).await?;
         // each statement as PintailDB runs it: `None` for a `SET` of a Postgres setting, answered with its tag
         let statements: Vec<(String, Option<&'static str>)> = compat::split(query)
@@ -624,7 +630,7 @@ impl SimpleQueryHandler for Session {
             .collect();
         let who = open.who.clone();
         open.statements.fetch_add(statements.len() as u64, Ordering::Relaxed);
-        let receiver = run_blocking(&open, move |connection, sender| {
+        let receiver = run_blocking(&open, run, move |connection, sender| {
             let last = statements.len().saturating_sub(1);
             for (index, (text, answered)) in statements.iter().enumerate() {
                 let started = Instant::now();
@@ -792,6 +798,7 @@ impl ExtendedQueryHandler for Session {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        let run = self.begin_run(client);
         let open = self.open(client).await?;
         let statement = portal.statement.statement.clone();
         if let Some(tag) = statement.answered {
@@ -803,7 +810,7 @@ impl ExtendedQueryHandler for Session {
         let format = portal.result_column_format.clone();
         let who = open.who.clone();
         open.statements.fetch_add(1, Ordering::Relaxed);
-        let receiver = run_blocking(&open, move |connection, sender| {
+        let receiver = run_blocking(&open, run, move |connection, sender| {
             let started = Instant::now();
             let returns_rows = statement
                 .properties

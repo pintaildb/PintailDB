@@ -148,19 +148,17 @@ impl Server {
         let mut connection = database.connect().map_err(|error| error.to_string())?;
         let path = target.to_str().ok_or("the backup path is not UTF-8")?;
         connection.allow_path(path);
-        *crate::lock(&self.backup_interrupt) = Some(connection.interrupt_handle());
-        // shutdown may have begun before the handle was there to interrupt
+        let run = self.runs.begin(None);
         if *self.stopping.borrow() {
-            *crate::lock(&self.backup_interrupt) = None;
             return Err("the server is stopping".into());
         }
         let literal = path.replace('\'', "''");
-        let copied = connection
-            .query(&format!("ATTACH '{literal}' AS {ALIAS}"))
-            .and_then(|_| connection.query(&format!("COPY FROM DATABASE \"{name}\" TO {ALIAS}")));
+        let copied = connection.with_interrupt(&run.interrupt, |connection| {
+            connection.query(&format!("ATTACH '{literal}' AS {ALIAS}"))?;
+            connection.query(&format!("COPY FROM DATABASE \"{name}\" TO {ALIAS}"))
+        });
         // attached databases belong to the whole database, not the connection: detach whatever happened
         let detached = connection.query(&format!("DETACH DATABASE IF EXISTS {ALIAS}"));
-        *crate::lock(&self.backup_interrupt) = None;
         copied.map_err(|error| error.to_string())?;
         detached.map_err(|error| error.to_string())?;
         Ok(())
