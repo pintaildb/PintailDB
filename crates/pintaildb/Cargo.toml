@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb"
-description = "An embedded analytical SQL database engine in Rust"
+description = "An embedded analytical SQL database: a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 keywords = ["database", "sql", "analytics", "olap", "arrow"]
 categories = ["database-implementations"]

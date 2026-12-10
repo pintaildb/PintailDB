@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-azure"
-description = "Azure Blob Storage and ADLS Gen2 file systems for PintailDB"
+description = "Azure Blob Storage and ADLS Gen2 files for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

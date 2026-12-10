@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-aws"
-description = "The credential_chain secret provider for PintailDB"
+description = "AWS credential chain (environment, profiles, SSO, roles) for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

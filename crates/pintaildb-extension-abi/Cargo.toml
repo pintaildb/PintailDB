@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-extension-abi"
-description = "The C ABI between PintailDB and its loadable extensions: repr(C) structs, version constants, the C header"
+description = "The C interface of loadable extensions of PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [lints]

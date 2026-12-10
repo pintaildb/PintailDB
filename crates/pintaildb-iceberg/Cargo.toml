@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-iceberg"
-description = "iceberg_scan and the Iceberg metadata functions for PintailDB"
+description = "Read Apache Iceberg tables with SQL in PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

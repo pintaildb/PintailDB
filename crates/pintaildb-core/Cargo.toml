@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-core"
-description = "The PintailDB engine: catalog, functions, binder, planner, optimizer, storage and execution"
+description = "The query engine and storage of PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

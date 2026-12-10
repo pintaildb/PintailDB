@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-httpfs"
-description = "HTTP(S) and S3 file systems for PintailDB"
+description = "HTTP(S), S3, Google Cloud Storage and R2 files for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

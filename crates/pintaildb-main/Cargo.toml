@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-main"
-description = "The PintailDB client layer: Database, Connection and ClientContext, settings, EXPLAIN, triggers"
+description = "Databases, connections and settings of PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]
