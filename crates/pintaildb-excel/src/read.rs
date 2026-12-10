@@ -1,7 +1,6 @@
 // Ported from pintaildb-excel src/excel/xlsx/read_xlsx.cpp and the `SheetParser` of
 // src/excel/include/xlsx/parsers/worksheet_parser.hpp @ 253b166: the table function read_xlsx.
 
-use std::collections::HashMap;
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::Vector;
@@ -9,6 +8,7 @@ use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_extension::{
     ChunkMut, TableBindInput, TableBinding, TableFunction, TableRun, TableScan, cast_value, cast_vector,
 };
+use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::parsers::{StringTable, cell_styles, leading_integer, relations, search_shared_strings, workbook_sheets};

@@ -42,8 +42,10 @@ Invalid Input Error: Cannot execute statement of type "INSERT" on database "shop
 `-c`.
 
 ```bash,run
-pintaildb shop.db -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
-                -c "INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
+pintaildb shop.db \
+    -c "CREATE TABLE items (id INTEGER, name VARCHAR, price DECIMAL(6,2))" \
+    -c "INSERT INTO items VALUES
+            (1, 'pen', 1.50), (2, 'notebook', 4.25), (3, 'bag', 19.99)"
 pintaildb shop.db -c "SELECT * FROM items"
 ```
 

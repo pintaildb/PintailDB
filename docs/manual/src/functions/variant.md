@@ -34,7 +34,9 @@ variant_array_length(input_variant VARIANT) → UBIGINT
 - `variant_array_length(input_variant VARIANT) → UBIGINT`: The number of elements when `input_variant` is an array, and `0` for any other kind of value.
 
 ```sql
-SELECT variant_array_length({'ids': [4, 5, 6], 'name': 'box'}::VARIANT, ['ids', 'name']);
+SELECT variant_array_length(
+    {'ids': [4, 5, 6], 'name': 'box'}::VARIANT, ['ids', 'name']
+);
 ```
 
 ```text
@@ -74,7 +76,9 @@ SELECT variant_bytes_to_variant('\x01\x00\x00\x14\x2A\x00\x00\x00'::BLOB);
 ```
 
 ```sql
-SELECT variant_bytes_to_variant('\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x00\x00\x00'::BLOB);
+SELECT variant_bytes_to_variant(
+    '\x01\x01\x00\x01a\x02\x01\x00\x00\x05\x14\x01\x00\x00\x00'::BLOB
+);
 ```
 
 ```text
@@ -106,7 +110,9 @@ variant_contains(variant_haystack VARIANT, variant_needle VARIANT) → BOOLEAN
 True when `variant_needle` occurs somewhere inside `variant_haystack`. The search goes down into nested arrays and objects; an object needle matches an object that has the same keys and values, and an array needle matches when all its elements are found.
 
 ```sql
-SELECT variant_contains({'item': {'sku': 'A1', 'qty': 2}}::VARIANT, {'sku': 'A1'}::VARIANT);
+SELECT variant_contains(
+    {'item': {'sku': 'A1', 'qty': 2}}::VARIANT, {'sku': 'A1'}::VARIANT
+);
 ```
 
 ```text
@@ -158,7 +164,9 @@ green
 ```
 
 ```sql
-SELECT variant_extract({'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs');
+SELECT variant_extract(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs'
+);
 ```
 
 ```text
@@ -176,7 +184,9 @@ variant_extract_string(input_variant VARIANT, path VARCHAR) → VARCHAR
 - `variant_extract_string(input_variant VARIANT, path VARCHAR) → VARCHAR`: The value under key `path` of `input_variant`, rendered as text (arrays and objects in JSON form); `NULL` if the key is missing.
 
 ```sql
-SELECT variant_extract_string({'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, ['name', 'langs']);
+SELECT variant_extract_string(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, ['name', 'langs']
+);
 ```
 
 ```text
@@ -184,7 +194,9 @@ SELECT variant_extract_string({'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, [
 ```
 
 ```sql
-SELECT variant_extract_string({'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs');
+SELECT variant_extract_string(
+    {'name': 'Ada', 'langs': ['en', 'fr']}::VARIANT, 'langs'
+);
 ```
 
 ```text
@@ -228,7 +240,9 @@ SELECT variant_keys({'width': 3, 'height': 4}::VARIANT);
 ```
 
 ```sql
-SELECT variant_keys({'p': {'a': 1}, 'q': {'z': 2, 'y': 3}}::VARIANT, ['p', 'q']);
+SELECT variant_keys(
+    {'p': {'a': 1}, 'q': {'z': 2, 'y': 3}}::VARIANT, ['p', 'q']
+);
 ```
 
 ```text

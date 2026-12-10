@@ -6,7 +6,9 @@
 use crate::LOAD_AWS_CREDENTIALS_REMOVED;
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::{Error, ErrorKind, Result};
-use pintaildb_core::function::udf::{TableUdf, TableUdfBindInput, TableUdfBinding, TableUdfOverload, TableUdfSet, UserFunctions};
+use pintaildb_core::function::udf::{
+    TableUdf, TableUdfBindInput, TableUdfBinding, TableUdfOverload, TableUdfSet, UserFunctions,
+};
 use std::sync::Arc;
 
 /// `LoadAWSCredentialsBind`.

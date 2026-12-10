@@ -178,7 +178,8 @@ mod map {
 
 #[cfg(not(all(target_os = "macos", not(miri))))]
 mod map {
-    pub const PAGE: usize = 0;
+    /// Only compared with: nothing is mapped here.
+    pub const PAGE: usize = 16 * 1024;
 
     pub fn map(_size: usize) -> *mut u8 {
         unreachable!("only macOS maps blocks")

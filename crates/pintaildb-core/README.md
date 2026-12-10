@@ -145,6 +145,7 @@ Every source file, by module.
 | `execution/csv.rs` | CSV reading and writing: `CsvReadOptions`, `CsvFile`, `read_csv_file`, streamed and parallel scans, hive partition values, external encodings. |
 | `execution/csv_sniffer.rs` | `sniff`: detects a CSV file's dialect, column types and header (`Sniffed`). |
 | `execution/csv_state_machine.rs` | The CSV `Machine` with its `State`s, `Transitions`, `Dialect` and `Sink`, and `detect_new_line`. |
+| `execution/csv_writer.rs` | The lines of a CSV file, from the typed data of their columns. |
 | `execution/cte_fanout.rs` | `Schedule`: how a materialized CTE hands rows to scans, streaming to direct consumers and storing for the rest. |
 | `execution/external_sort.rs` | `SortSpill`: ORDER BY beyond `memory_limit`, sorting runs to temporary files and merging them stably. |
 | `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
@@ -158,6 +159,7 @@ Every source file, by module.
 | `execution/json_scan.rs` | `read_json` and related scans: `JsonFormat`, `JsonScanData`, `read_records`, `read_sample_records`, error handling. |
 | `execution/match_recognize.rs` | The MATCH_RECOGNIZE operator: `PatternNode`, `Slot`, `Navigation`, `MatchExpression`; sorts by partition, walks the pattern and emits ONE ROW or ALL ROWS PER MATCH. |
 | `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
+| `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
 | `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
 | `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`. |
 | `execution/parquet.rs` | Parquet reading and writing through the `parquet` crate: `ParquetScanData`, schemas, page pruning, UTF-8 validation, INT96 handling, conversions between Arrow and vectors. |
@@ -168,7 +170,9 @@ Every source file, by module.
 | `execution/parquet_schema.rs` | The `schema` option of `read_parquet`: `SchemaParser`, `SchemaColumn`, `SchemaKey`, mapping columns by field id or name with defaults. |
 | `execution/parquet_typed.rs` | `typed_vector`, `dictionary_vector`: copies whole Arrow arrays of simple types (numbers, BOOLEAN, DATE, TIMESTAMP, DECIMAL, VARCHAR) into vectors. |
 | `execution/parquet_variant.rs` | Decodes and encodes the Parquet VARIANT encoding (metadata dictionary, binary values, shredded `typed_value`). |
-| `execution/parquet_writer/mod.rs` | `ParquetFileWriter`, `WriterOptions`, `Codec`, `FinishedFile`: the Parquet writer with its encodings, dictionaries, pages, statistics, bloom filters and footer. |
+| `execution/parquet_copy.rs` | `PhysicalCopyToParquet`: `COPY ... TO` Parquet files, whose row groups are encoded on several threads and written in order. |
+| `execution/parquet_writer/mod.rs` | `Layout`, `ParquetFileWriter`, `WriterOptions`, `Codec`, `FinishedFile`: the Parquet writer with its encodings, dictionaries, pages, statistics, bloom filters and footer. |
+| `execution/parquet_writer/columns.rs` | `Input`, `Dictionary`: the values of a row group as typed columns, and a column's dictionary. |
 | `execution/parquet_writer/encoding.rs` | Thrift compact protocol, `RleBpEncoder`, `DbpEncoder`, `DlbaEncoder` and other value/level encodings, split-block bloom filters. |
 | `execution/parquet_writer/geoparquet.rs` | `GeoParquetVersion`: GeoParquet `geo` metadata, GEOMETRY logical type CRS and geospatial statistics. |
 | `execution/parquet_writer/snappy.rs` | `compress`: Snappy compression of Parquet pages. |
@@ -181,6 +185,7 @@ Every source file, by module.
 | `execution/scan_read_ahead.rs` | `ReadAhead` of scans: `TaskExecutor`, `MemoryGovernor`, `IoTask`, `Job`; reads row groups ahead on async threads within memory and file-descriptor budgets. |
 | `execution/special_joins.rs` | `PhysicalAsOfJoin`, `PhysicalPositionalJoin`, `PhysicalMarkJoin`, `PhysicalDelimJoin`: joins that are not equi-joins on key pairs. |
 | `execution/streaming_window.rs` | `PhysicalStreamingWindow` and `is_streaming`: windows over all rows in arrival order, computed as rows pass. |
+| `execution/text_copy.rs` | `PhysicalCopyToFile`: `COPY ... TO` CSV, JSON and BLOB files, whose text is made on several threads and written in order. |
 | `execution/temporary.rs` | `QueryMemory`, `OperatorMemory`, `SpillFile`: per-query memory reservations from the instance's `BufferPool` and spilling to temporary files. |
 | `execution/tpc_generate.rs` | `scan`: `dbgen(...)` and `dsdgen(...)` in FROM, creating and filling the benchmark tables. |
 | `execution/upsert.rs` | `upsert`: INSERT ... ON CONFLICT, deduplicating input keys and updating or inserting rows. |

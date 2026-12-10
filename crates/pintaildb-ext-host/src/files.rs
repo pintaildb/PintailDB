@@ -61,7 +61,10 @@ unsafe fn shared_file<'a>(file: *mut PtFile) -> Result<&'a HostFile> {
 fn give(file: HostFile, out: *mut *mut PtFile) -> Result<()> {
     // SAFETY: the extension's out pointer for the call.
     let Some(out) = (unsafe { out.as_mut() }) else {
-        return Err(Error::new(ErrorKind::Internal, "the extension passed nowhere for the file"));
+        return Err(Error::new(
+            ErrorKind::Internal,
+            "the extension passed nowhere for the file",
+        ));
     };
     *out = Box::into_raw(Box::new(file)).cast();
     Ok(())
@@ -101,7 +104,10 @@ pub(crate) unsafe extern "C" fn file_read_at(
     unsafe {
         reported(error, || {
             // SAFETY: a file the host opened, and a buffer of `length` writable bytes for the call.
-            let (file, buffer) = (shared_file(file)?, std::slice::from_raw_parts_mut(buffer, length as usize));
+            let (file, buffer) = (
+                shared_file(file)?,
+                std::slice::from_raw_parts_mut(buffer, length as usize),
+            );
             let HostFile::Read(reader) = file else {
                 return Err(Error::new(ErrorKind::Io, "the file was opened to write, not to read"));
             };
@@ -194,7 +200,10 @@ pub(crate) unsafe extern "C" fn file_glob(pattern: PtStr, files: *mut *mut PtVec
             let handle = vector::HostVector::owned(column, found.len())?;
             // SAFETY: the extension's out pointer for the call.
             let Some(out) = files.as_mut() else {
-                return Err(Error::new(ErrorKind::Internal, "the extension passed nowhere for the files"));
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "the extension passed nowhere for the files",
+                ));
             };
             *out = Box::into_raw(handle).cast();
             Ok(())

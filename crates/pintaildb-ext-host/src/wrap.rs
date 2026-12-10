@@ -13,10 +13,10 @@ use pintaildb_core::planner::expression::BoundExprKind;
 use pintaildb_extension::host::ErrorSlot;
 use pintaildb_extension::types::{OwnedStrs, OwnedTypes};
 use pintaildb_extension_abi::{
-    AggregateCombineFn, AggregateFinalizeFn, AggregateStateNewFn, AggregateUpdateFn, CopyToBindFn,
-    CopyToFinalizeFn, CopyToInitFn, CopyToSinkFn, DestroyFn, DestroyStateFn, PtChunk, PtCopyToBindInput, PtError,
-    PtScalarBindInput, PtStr, PtTableBindInput, PtTableBinding, PtType, PtVector, ScalarBindFn, ScalarExecuteFn,
-    TableBindFn, TableInitFn, TableNextFn,
+    AggregateCombineFn, AggregateFinalizeFn, AggregateStateNewFn, AggregateUpdateFn, CopyToBindFn, CopyToFinalizeFn,
+    CopyToInitFn, CopyToSinkFn, DestroyFn, DestroyStateFn, PtChunk, PtCopyToBindInput, PtError, PtScalarBindInput,
+    PtStr, PtTableBindInput, PtTableBinding, PtType, PtVector, ScalarBindFn, ScalarExecuteFn, TableBindFn, TableInitFn,
+    TableNextFn,
 };
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -119,7 +119,9 @@ impl ScalarUdf for ExtScalar {
                 constants: raw_constants.as_ptr(),
             };
             // SAFETY: the extension's bind, with its data and an input that lives for the call.
-            call("bind", |error| unsafe { bind(self.data.data.0, &raw, &mut bound, error) })?;
+            call("bind", |error| unsafe {
+                bind(self.data.data.0, &raw, &mut bound, error)
+            })?;
         }
         Ok(Arc::new(ExtScalarBound {
             data: self.data.clone(),
@@ -433,7 +435,15 @@ impl AggregateUdf for ExtAggregate {
         let output_raw = output.as_raw();
         call("aggregate", |error| {
             // SAFETY: the extension's finalize, with its states and a result with room for each.
-            unsafe { (self.finalize)(self.data.data.0, pointers.as_ptr(), pointers.len() as u64, output_raw, error) }
+            unsafe {
+                (self.finalize)(
+                    self.data.data.0,
+                    pointers.as_ptr(),
+                    pointers.len() as u64,
+                    output_raw,
+                    error,
+                )
+            }
         })
     }
 }

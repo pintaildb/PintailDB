@@ -192,7 +192,10 @@ pub fn create_with_environment(input: &CreateSecretInput, env: &pintaildb_aws::E
     let request = pintaildb_aws::ChainRequest {
         external_access: setting_flag(&input.settings, "enable_external_access", true),
         secret_type: input.secret_type.to_lowercase(),
-        profile_given: input.options.iter().any(|(name, _)| name.eq_ignore_ascii_case("profile")),
+        profile_given: input
+            .options
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("profile")),
         profile: text_option(input, "profile")?,
         assume_role_arn: text_option(input, "assume_role_arn")?,
         external_id: text_option(input, "external_id")?,
@@ -235,7 +238,11 @@ pub fn create_with_environment(input: &CreateSecretInput, env: &pintaildb_aws::E
             .collect();
         secret.set("refresh_info", Value::struct_value(fields));
     }
-    if let Some(credentials) = resolved.credentials.as_ref().filter(|credentials| !credentials.is_expired()) {
+    if let Some(credentials) = resolved
+        .credentials
+        .as_ref()
+        .filter(|credentials| !credentials.is_expired())
+    {
         secret.set("key_id", Value::varchar(&credentials.access_key_id));
         secret.set("secret", Value::varchar(&credentials.secret_access_key));
         secret.set("session_token", Value::varchar(&credentials.session_token));
@@ -271,8 +278,15 @@ pub fn create_with_environment(input: &CreateSecretInput, env: &pintaildb_aws::E
             "s3" => secret.set("endpoint", Value::varchar("s3.amazonaws.com")),
             "r2" => {
                 let account = text_option(input, "account_id")?;
-                if input.options.iter().any(|(key, _)| key.eq_ignore_ascii_case("account_id")) {
-                    secret.set("endpoint", Value::varchar(format!("{account}.r2.cloudflarestorage.com")));
+                if input
+                    .options
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("account_id"))
+                {
+                    secret.set(
+                        "endpoint",
+                        Value::varchar(format!("{account}.r2.cloudflarestorage.com")),
+                    );
                 }
             }
             "gcs" => secret.set("endpoint", Value::varchar("storage.googleapis.com")),
@@ -403,9 +417,16 @@ impl DefaultStorage {
             return None;
         }
         if secret_type == "s3"
-            && ["s3_access_key_id", "s3_secret_access_key", "s3_session_token", "s3_endpoint"]
-                .iter()
-                .any(|name| setting(settings, name).is_some_and(|value| !value.try_to_string().unwrap_or_default().is_empty()))
+            && [
+                "s3_access_key_id",
+                "s3_secret_access_key",
+                "s3_session_token",
+                "s3_endpoint",
+            ]
+            .iter()
+            .any(|name| {
+                setting(settings, name).is_some_and(|value| !value.try_to_string().unwrap_or_default().is_empty())
+            })
         {
             return None;
         }
@@ -450,5 +471,11 @@ fn warn(settings: &SecretSettings, message: &str) -> Result<()> {
     };
     let logger = target.logger.lock().expect("not poisoned").clone();
     let warnings_as_errors = target.warnings_as_errors.load(std::sync::atomic::Ordering::Relaxed);
-    logger.log(&target.manager, "", pintaildb_core::logging::LogLevel::Warning, message, warnings_as_errors)
+    logger.log(
+        &target.manager,
+        "",
+        pintaildb_core::logging::LogLevel::Warning,
+        message,
+        warnings_as_errors,
+    )
 }

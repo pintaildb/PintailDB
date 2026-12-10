@@ -109,7 +109,10 @@ impl ColumnDataCollection {
     /// rows then go into a chunk of a full vector's capacity, their strings still where they are, and its vectors are
     /// made flat.
     fn partial_last(&mut self) -> Option<&mut DataChunk> {
-        let last = self.chunks.last_mut().filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
+        let last = self
+            .chunks
+            .last_mut()
+            .filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
         let filled = last.len();
         if last.capacity() < STANDARD_VECTOR_SIZE {
             let mut full = DataChunk::new(&self.types);
@@ -332,7 +335,14 @@ mod tests {
         let mut dense = ColumnDataCollection::new(vec![LogicalType::INTEGER, LogicalType::VARCHAR]);
         let mut copied = dense.clone();
         let mut start = 0;
-        for (n, sliced) in [(2048, false), (1500, false), (10, false), (2048, true), (1024, false), (2048, false)] {
+        for (n, sliced) in [
+            (2048, false),
+            (1500, false),
+            (10, false),
+            (2048, true),
+            (1024, false),
+            (2048, false),
+        ] {
             let mut chunk = chunk_of(start, n);
             if sliced {
                 let sel = SelectionVector::from_vec((0..n as u32).rev().collect());
@@ -342,7 +352,9 @@ mod tests {
             copied.append(&chunk);
             if !sliced {
                 chunk.columns_mut()[0].set_value(0, &Value::integer(-1)).unwrap();
-                chunk.columns_mut()[1].set_value(0, &Value::varchar("overwritten")).unwrap();
+                chunk.columns_mut()[1]
+                    .set_value(0, &Value::varchar("overwritten"))
+                    .unwrap();
             }
             start += n as i32;
         }

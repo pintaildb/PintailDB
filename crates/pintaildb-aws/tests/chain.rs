@@ -170,7 +170,10 @@ fn environment_variables() {
         ],
     );
     let resolved = resolve(&env, &request("env")).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("AKENV".into(), "env-secret".into(), "env-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("AKENV".into(), "env-secret".into(), "env-token".into())
+    );
     assert_eq!(resolved.region, "eu-north-1");
     assert_eq!(resolved.profile, "default");
     // the default chain starts with the environment too
@@ -212,7 +215,10 @@ fn profiles_of_the_config_and_credentials_files() {
     let mut dev = request("config");
     dev.profile = "dev".into();
     let resolved = resolve(&env, &dev).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("AKDEV".into(), "dev-secret".into(), "dev-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("AKDEV".into(), "dev-secret".into(), "dev-token".into())
+    );
     assert_eq!(resolved.region, "ap-south-1");
 
     // AWS_PROFILE picks the profile; REGION and the s3_region setting win over the profile's region
@@ -230,7 +236,11 @@ fn profiles_of_the_config_and_credentials_files() {
     profile_only.profile = "empty".into();
     profile_only.profile_given = true;
     let error = resolve(&env, &profile_only).unwrap_err();
-    assert!(error.message.starts_with("Secret Validation Failure: during `create`"), "{}", error.message);
+    assert!(
+        error.message.starts_with("Secret Validation Failure: during `create`"),
+        "{}",
+        error.message
+    );
     assert!(error.message.contains("Profile: 'empty'\nCredential Chain: 'config'\n"));
 
     // a profile the config file does not have
@@ -255,7 +265,10 @@ fn profiles_of_the_config_and_credentials_files() {
     );
     let env = environment(
         &home,
-        &[("AWS_CONFIG_FILE", &other), ("AWS_SHARED_CREDENTIALS_FILE", &other_credentials)],
+        &[
+            ("AWS_CONFIG_FILE", &other),
+            ("AWS_SHARED_CREDENTIALS_FILE", &other_credentials),
+        ],
     );
     let mut moved = request("config");
     moved.profile = "moved".into();
@@ -286,7 +299,11 @@ fn errors_of_the_options() {
         "Unknown provider found while parsing AWS credential chain string: 'bogus'"
     );
     let error = resolve(&env, &request("container")).unwrap_err();
-    assert!(error.message.starts_with("Chain value 'container' requires container credentials"));
+    assert!(
+        error
+            .message
+            .starts_with("Chain value 'container' requires container credentials")
+    );
 
     let mut role_without_chain = request("");
     role_without_chain.assume_role_arn = "arn:aws:iam::1:role/r".into();
@@ -321,7 +338,10 @@ fn errors_of_the_options() {
     );
 
     // a role in the profile and in the statement is ambiguous
-    home.write(".aws/config", "[profile r]\nrole_arn = arn:aws:iam::1:role/a\nexternal_id = e1\n");
+    home.write(
+        ".aws/config",
+        "[profile r]\nrole_arn = arn:aws:iam::1:role/a\nexternal_id = e1\n",
+    );
     let mut ambiguous = request("config");
     ambiguous.profile = "r".into();
     ambiguous.assume_role_arn = "arn:aws:iam::1:role/b".into();
@@ -350,30 +370,38 @@ fn errors_of_the_options() {
 
 #[test]
 fn instance_metadata_v2() {
-    let mock = Mock::start(Box::new(|request: &Seen| match (request.method.as_str(), request.path.as_str()) {
-        ("PUT", "/latest/api/token") => (200, "imds-session".into()),
-        ("GET", path) if request.header("x-aws-ec2-metadata-token") != Some("imds-session") => {
-            (401, format!("no token for {path}"))
-        }
-        ("GET", "/latest/meta-data/iam/security-credentials/") => (200, "my-role\n".into()),
-        ("GET", "/latest/meta-data/iam/security-credentials/my-role") => (
-            200,
-            r#"{"Code":"Success","AccessKeyId":"ASIAIMDS","SecretAccessKey":"imds-secret","Token":"imds-token",
+    let mock = Mock::start(Box::new(|request: &Seen| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PUT", "/latest/api/token") => (200, "imds-session".into()),
+            ("GET", path) if request.header("x-aws-ec2-metadata-token") != Some("imds-session") => {
+                (401, format!("no token for {path}"))
+            }
+            ("GET", "/latest/meta-data/iam/security-credentials/") => (200, "my-role\n".into()),
+            ("GET", "/latest/meta-data/iam/security-credentials/my-role") => (
+                200,
+                r#"{"Code":"Success","AccessKeyId":"ASIAIMDS","SecretAccessKey":"imds-secret","Token":"imds-token",
                 "Expiration":"2099-06-01T12:00:00Z"}"#
-                .into(),
-        ),
-        _ => (404, String::new()),
+                    .into(),
+            ),
+            _ => (404, String::new()),
+        }
     }));
     let home = TempDir::new("imds");
     let env = Environment::fixed(&[("HOME", &home.path()), ("AWS_EC2_METADATA_SERVICE_ENDPOINT", &mock.url)]);
     let resolved = resolve(&env, &request("instance")).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("ASIAIMDS".into(), "imds-secret".into(), "imds-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("ASIAIMDS".into(), "imds-secret".into(), "imds-token".into())
+    );
     assert_eq!(
         resolved.credentials.unwrap().expiration_ms,
         pintaildb_aws::parse_iso8601_ms("2099-06-01T12:00:00Z")
     );
     let token_request = &mock.requests()[0];
-    assert_eq!(token_request.header("x-aws-ec2-metadata-token-ttl-seconds"), Some("21600"));
+    assert_eq!(
+        token_request.header("x-aws-ec2-metadata-token-ttl-seconds"),
+        Some("21600")
+    );
 
     // the default chain ends with it
     let resolved = resolve(&env, &request("")).unwrap();
@@ -414,7 +442,10 @@ fn container_credentials() {
         ],
     );
     let resolved = resolve(&env, &request("container")).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("ASIAECS".into(), "ecs-secret".into(), "ecs-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("ASIAECS".into(), "ecs-secret".into(), "ecs-token".into())
+    );
 
     // the token can come from a file
     let token_file = home.write("token", "container-auth\n");
@@ -428,20 +459,26 @@ fn container_credentials() {
     assert_eq!(keys(&resolve(&env, &request("")).unwrap().credentials).0, "ASIAECS");
 
     // a full URI that is neither HTTPS nor local is not used
-    let env = environment(&home, &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://example.com/creds")]);
+    let env = environment(
+        &home,
+        &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://example.com/creds")],
+    );
     assert!(resolve(&env, &request("container")).is_err());
 }
 
 #[test]
 fn sts_assume_role() {
     let mock = Mock::start(Box::new(|request: &Seen| {
-        let signed = request
-            .header("authorization")
-            .is_some_and(|auth| auth.starts_with("AWS4-HMAC-SHA256 Credential=AKSOURCE/") && auth.contains("/sts/aws4_request"));
+        let signed = request.header("authorization").is_some_and(|auth| {
+            auth.starts_with("AWS4-HMAC-SHA256 Credential=AKSOURCE/") && auth.contains("/sts/aws4_request")
+        });
         if request.method == "POST" && signed && request.body.contains("Action=AssumeRole&") {
             (200, STS_ANSWER.into())
         } else {
-            (403, "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>".into())
+            (
+                403,
+                "<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>".into(),
+            )
         }
     }));
     let home = TempDir::new("sts");
@@ -463,12 +500,18 @@ fn sts_assume_role() {
     sts.external_id = "ext-given".into();
     let before = pintaildb_aws::now_ms();
     let resolved = resolve(&env, &sts).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("ASIASTS".into(), "sts-secret".into(), "sts-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("ASIASTS".into(), "sts-secret".into(), "sts-token".into())
+    );
     // C++ says now + 300 s for the sts chain
     let expiration = resolved.credentials.unwrap().expiration_ms.unwrap();
     assert!(expiration >= before + 300_000 && expiration <= pintaildb_aws::now_ms() + 300_000);
     let body = &mock.requests()[0].body;
-    assert!(body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fgiven"), "{body}");
+    assert!(
+        body.contains("RoleArn=arn%3Aaws%3Aiam%3A%3A123%3Arole%2Fgiven"),
+        "{body}"
+    );
     assert!(body.contains("ExternalId=ext-given"), "{body}");
     assert!(body.contains("DurationSeconds=900"), "{body}");
 
@@ -482,7 +525,10 @@ fn sts_assume_role() {
         pintaildb_aws::parse_iso8601_ms("2099-01-01T00:00:00Z")
     );
     let body = &mock.requests()[1].body;
-    assert!(body.contains("from-profile") && body.contains("ExternalId=ext-profile"), "{body}");
+    assert!(
+        body.contains("from-profile") && body.contains("ExternalId=ext-profile"),
+        "{body}"
+    );
 
     // and so does the default chain, through `config`, when nothing else has credentials
     let env_assume = environment(&home, &[("AWS_ENDPOINT_URL_STS", &mock.url), ("AWS_PROFILE", "assume")]);
@@ -491,7 +537,10 @@ fn sts_assume_role() {
     assert_eq!(keys(&resolved.credentials).0, "ASIASTS");
 
     // STS refusing gives the validation error
-    home.write(".aws/credentials", "[base]\naws_access_key_id = AKOTHER\naws_secret_access_key = x\n");
+    home.write(
+        ".aws/credentials",
+        "[base]\naws_access_key_id = AKOTHER\naws_secret_access_key = x\n",
+    );
     let error = resolve(&env, &sts).unwrap_err();
     assert_eq!(
         error.message,
@@ -535,7 +584,10 @@ fn sts_web_identity() {
     given.session_name = "given-session".into();
     resolve(&env, &given).unwrap();
     let body = &mock.requests()[1].body;
-    assert!(body.contains("role%2Fgiven") && body.contains("RoleSessionName=given-session"), "{body}");
+    assert!(
+        body.contains("role%2Fgiven") && body.contains("RoleSessionName=given-session"),
+        "{body}"
+    );
 
     // without a role, nothing
     let env = environment(&home, &[("AWS_ENDPOINT_URL_STS", &mock.url)]);
@@ -569,7 +621,12 @@ fn sso_role_credentials() {
     );
     let token = r#"{"accessToken":"sso-access-token","expiresAt":"2099-01-01T00:00:00Z"}"#;
     use sha1::Digest as _;
-    let cached = |key: &str| format!(".aws/sso/cache/{}.json", pintaildb_aws::hex(&sha1::Sha1::digest(key.as_bytes())));
+    let cached = |key: &str| {
+        format!(
+            ".aws/sso/cache/{}.json",
+            pintaildb_aws::hex(&sha1::Sha1::digest(key.as_bytes()))
+        )
+    };
     home.write(&cached("https://corp.awsapps.com/start"), token);
     home.write(&cached("corp"), token);
     let env = environment(&home, &[("AWS_ENDPOINT_URL_SSO", &mock.url)]);
@@ -577,7 +634,10 @@ fn sso_role_credentials() {
         let mut sso = request("sso");
         sso.profile = profile.into();
         let resolved = resolve(&env, &sso).unwrap();
-        assert_eq!(keys(&resolved.credentials), ("ASIASSO".into(), "sso-secret".into(), "sso-token".into()));
+        assert_eq!(
+            keys(&resolved.credentials),
+            ("ASIASSO".into(), "sso-secret".into(), "sso-token".into())
+        );
         assert_eq!(resolved.credentials.unwrap().expiration_ms, Some(4_070_908_800_000));
     }
 
@@ -602,7 +662,10 @@ fn credential_process() {
     home.write(".aws/config", &format!("[default]\ncredential_process = sh {script}\n"));
     let env = environment(&home, &[]);
     let resolved = resolve(&env, &request("process")).unwrap();
-    assert_eq!(keys(&resolved.credentials), ("AKPROC".into(), "proc-secret".into(), "proc-token".into()));
+    assert_eq!(
+        keys(&resolved.credentials),
+        ("AKPROC".into(), "proc-secret".into(), "proc-token".into())
+    );
     // the default chain has it after the profile's keys
     assert_eq!(keys(&resolve(&env, &request("")).unwrap().credentials).0, "AKPROC");
 }

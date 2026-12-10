@@ -99,10 +99,12 @@ fn cast_reads_time_zone(source: &LogicalType, target: &LogicalType) -> bool {
     }
     match (source.id(), target.id()) {
         // a MAP is a LIST of STRUCT(key, value)
-        (T::List | T::Array | T::Map, T::List | T::Array | T::Map) => match (source.child_type(), target.child_type()) {
-            (Some(from), Some(to)) => cast_reads_time_zone(from, to),
-            _ => true,
-        },
+        (T::List | T::Array | T::Map, T::List | T::Array | T::Map) => {
+            match (source.child_type(), target.child_type()) {
+                (Some(from), Some(to)) => cast_reads_time_zone(from, to),
+                _ => true,
+            }
+        }
         (T::Struct, T::Struct) => {
             let (from, to) = (source.struct_children(), target.struct_children());
             from.len() != to.len()

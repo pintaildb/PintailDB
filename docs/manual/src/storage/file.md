@@ -27,7 +27,8 @@ memory alike:
 ATTACH 'shop.db';
 ATTACH ':memory:' AS scratch;
 CREATE TABLE shop.orders AS
-SELECT range AS id, range % 100 AS customer, DATE '2026-01-01' + (range % 365)::INTEGER AS day
+SELECT range AS id, range % 100 AS customer,
+       DATE '2026-01-01' + (range % 365)::INTEGER AS day
 FROM range(300000);
 ```
 
@@ -92,7 +93,9 @@ and `ROW_GROUP_SIZE` options of `ATTACH`. The block size is a power of two from 
 
 ```sql
 ATTACH 'small_blocks.db' (BLOCK_SIZE 16384, ROW_GROUP_SIZE 8192);
-SELECT database_name, options FROM pintaildb_databases() WHERE database_name = 'small_blocks';
+SELECT database_name, options
+FROM pintaildb_databases()
+WHERE database_name = 'small_blocks';
 ```
 
 ```text
@@ -173,7 +176,8 @@ block size, how many blocks the file has and how many of them are in use or free
 write-ahead log.
 
 ```sql
-SELECT database_name, database_size, block_size, total_blocks, used_blocks, free_blocks, wal_size
+SELECT database_name, database_size, block_size, total_blocks, used_blocks,
+       free_blocks, wal_size
 FROM pragma_database_size()
 WHERE database_name = 'shop';
 ```
@@ -232,7 +236,9 @@ can only read that version; the shell's `-storage-version` option does the same 
 
 ```sql
 ATTACH 'portable.db' (STORAGE_VERSION 'v1.1.0');
-SELECT database_name, tags FROM pintaildb_databases() WHERE database_name = 'portable';
+SELECT database_name, tags
+FROM pintaildb_databases()
+WHERE database_name = 'portable';
 ```
 
 ```text
@@ -257,7 +263,9 @@ same key is needed every time it is attached. Blocks, metadata and the write-ahe
 ```sql
 ATTACH 'secret.db' AS secret (ENCRYPTION_KEY 'my secret key');
 CREATE TABLE secret.notes AS SELECT 'hello' AS note;
-SELECT database_name, encrypted, cipher FROM pintaildb_databases() WHERE database_name = 'secret';
+SELECT database_name, encrypted, cipher
+FROM pintaildb_databases()
+WHERE database_name = 'secret';
 ```
 
 ```text

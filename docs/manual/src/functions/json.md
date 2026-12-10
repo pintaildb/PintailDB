@@ -195,7 +195,9 @@ json_deserialize_sql(json JSON) → VARCHAR
 Converts a document produced by `json_serialize_sql` back into SQL text. Raises an error if `json` is not such a document.
 
 ```sql
-SELECT json_deserialize_sql(json_serialize_sql('SELECT a + 1 FROM t WHERE b > 2'));
+SELECT json_deserialize_sql(
+    json_serialize_sql('SELECT a + 1 FROM t WHERE b > 2')
+);
 ```
 
 ```text
@@ -332,7 +334,8 @@ json_group_structure(x NULL)
 Returns the combined structure of all `json` documents in the group, as `json_structure` describes it. The input should be of type `JSON`; a `VARCHAR` is treated as a JSON string.
 
 ```sql
-SELECT json_group_structure(j) FROM (VALUES ('{"a": 1}'::JSON), ('{"b": "x"}'::JSON)) t(j);
+SELECT json_group_structure(j)
+FROM (VALUES ('{"a": 1}'::JSON), ('{"b": "x"}'::JSON)) t(j);
 ```
 
 ```text,no-check

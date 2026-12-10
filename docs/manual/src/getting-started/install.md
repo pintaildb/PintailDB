@@ -37,13 +37,17 @@ on older systems and on Alpine, build it [from source](#from-source). On Windows
 ## Archives, with the C library
 
 Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux (x86_64 and
-aarch64), macOS (Apple silicon and Intel) and Windows (x64), with the `pintaildb` shell in `bin/` and the C library
-(shared and static) in `lib/`:
+aarch64), macOS (Apple silicon and Intel) and Windows (x64), with the `pintaildb` shell in `bin/` and the shared C
+library in `lib/`. With `VERSION` for the release's version:
 
 ```bash
-tar xzf pintaildb-v0.1.1-aarch64-apple-darwin.tar.gz
-./pintaildb-v0.1.1-aarch64-apple-darwin/bin/pintaildb
+tar xf pintaildb-vVERSION-aarch64-apple-darwin.tar.xz
+./pintaildb-vVERSION-aarch64-apple-darwin/bin/pintaildb
 ```
+
+The static C library is in an archive of its own, whose name ends in `-static`. The archives are `.tar.xz` files, and
+`.zip` files for Windows; on Linux, `tar` needs the `xz` command to unpack them (the package `xz-utils` on Debian and
+Ubuntu), and so does the install script. Up to release 0.1.1 they are `.tar.gz` files with both libraries in one.
 
 ## From source
 

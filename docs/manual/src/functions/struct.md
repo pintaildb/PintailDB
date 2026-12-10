@@ -29,7 +29,10 @@ remap_struct(input ANY, target_type ANY, mapping ANY, defaults ANY) → ANY
 Converts `input` to the `STRUCT` type of `target_type`. `mapping` says which source field fills each target field (fields can be renamed, reordered and cast), and `defaults` gives values for target fields that have no source; every target field must be covered by one or the other.
 
 ```sql
-SELECT remap_struct({'x': 1, 'y': 2}, NULL::STRUCT(b INTEGER, a BIGINT, c VARCHAR), {'a': 'x', 'b': 'y'}, {'c': 'none'});
+SELECT remap_struct(
+    {'x': 1, 'y': 2}, NULL::STRUCT(b INTEGER, a BIGINT, c VARCHAR),
+    {'a': 'x', 'b': 'y'}, {'c': 'none'}
+);
 ```
 
 ```text

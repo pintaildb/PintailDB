@@ -30,7 +30,11 @@ cume_dist() → DOUBLE
 The fraction of rows in the partition that come before the current row or tie with it in the window order.
 
 ```sql
-SELECT player, cume_dist() OVER (ORDER BY pts) AS cd FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)) t(player, pts) ORDER BY cd, player;
+SELECT player, cume_dist() OVER (ORDER BY pts) AS cd
+FROM (
+    VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)
+) t(player, pts)
+ORDER BY cd, player;
 ```
 
 ```text
@@ -52,7 +56,9 @@ The position of the current row in its partition by the window's `ORDER BY`, whe
 Also: `rank_dense`.
 
 ```sql
-SELECT player, dense_rank() OVER (ORDER BY pts DESC) AS r FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts) ORDER BY r, player;
+SELECT player, dense_rank() OVER (ORDER BY pts DESC) AS r
+FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts)
+ORDER BY r, player;
 ```
 
 ```text
@@ -71,7 +77,9 @@ fill(expr ANY) → ANY
 Replaces `NULL` values of `expr` by linear interpolation between the nearest non-`NULL` values, using the window's `ORDER BY` value as the x axis. Gaps at either end are extrapolated from the two nearest values, or copied when only one value is known.
 
 ```sql
-SELECT hour, fill(temp) OVER (ORDER BY hour) AS temp FROM (VALUES (0, 10.0), (1, NULL), (2, NULL), (3, 16.0)) t(hour, temp) ORDER BY hour;
+SELECT hour, fill(temp) OVER (ORDER BY hour) AS temp
+FROM (VALUES (0, 10.0), (1, NULL), (2, NULL), (3, 16.0)) t(hour, temp)
+ORDER BY hour;
 ```
 
 ```text
@@ -90,7 +98,9 @@ first_value(expr ANY) → ANY
 The value of `expr` on the first row of the window frame. With `IGNORE NULLS` it takes the first non-`NULL` value instead.
 
 ```sql
-SELECT d, first_value(reading IGNORE NULLS) OVER (ORDER BY d) AS first_seen FROM (VALUES (1, NULL), (2, 7.5), (3, 8.1)) t(d, reading) ORDER BY d;
+SELECT d, first_value(reading IGNORE NULLS) OVER (ORDER BY d) AS first_seen
+FROM (VALUES (1, NULL), (2, 7.5), (3, 8.1)) t(d, reading)
+ORDER BY d;
 ```
 
 ```text
@@ -108,7 +118,9 @@ lag(col T, offset BIGINT, default ANY) → T
 The value of `col` from the row `offset` rows before the current one in the partition (1 by default). When there is no such row it returns `default`, or `NULL`. With `IGNORE NULLS`, rows where `col` is `NULL` are not counted.
 
 ```sql
-SELECT month, sales, lag(sales, 1, 0) OVER (ORDER BY month) AS prev_sales FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales) ORDER BY month;
+SELECT month, sales, lag(sales, 1, 0) OVER (ORDER BY month) AS prev_sales
+FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales)
+ORDER BY month;
 ```
 
 ```text
@@ -126,7 +138,12 @@ last_value(expr ANY) → ANY
 The value of `expr` on the last row of the window frame; with `IGNORE NULLS`, the last non-`NULL` one. With the default frame that ends at the current row, this is usually the current row's value.
 
 ```sql
-SELECT d, last_value(reading) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS final FROM (VALUES (1, 6.2), (2, 7.5), (3, 8.1)) t(d, reading) ORDER BY d;
+SELECT d,
+       last_value(reading) OVER (
+           ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+       ) AS final
+FROM (VALUES (1, 6.2), (2, 7.5), (3, 8.1)) t(d, reading)
+ORDER BY d;
 ```
 
 ```text
@@ -144,7 +161,9 @@ lead(col T, offset BIGINT, default ANY) → T
 The value of `col` from the row `offset` rows after the current one in the partition (1 by default). When there is no such row it returns `default`, or `NULL`. With `IGNORE NULLS`, rows where `col` is `NULL` are not counted.
 
 ```sql
-SELECT month, sales, lead(sales) OVER (ORDER BY month) AS next_sales FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales) ORDER BY month;
+SELECT month, sales, lead(sales) OVER (ORDER BY month) AS next_sales
+FROM (VALUES (1, 120), (2, 135), (3, 128)) t(month, sales)
+ORDER BY month;
 ```
 
 ```text
@@ -162,7 +181,15 @@ match_recognize(columns ANY) → STRUCT(classifier VARCHAR, match_number UBIGINT
 Internal window function behind the `MATCH_RECOGNIZE` clause, which finds runs of rows that fit a row pattern. Use the clause rather than calling this directly.
 
 ```sql
-SELECT * FROM (VALUES (1, 20), (2, 18), (3, 15), (4, 21)) t(day, price) MATCH_RECOGNIZE (ORDER BY day MEASURES FIRST(A.price) AS top, LAST(D.price) AS bottom ONE ROW PER MATCH PATTERN (A D+) DEFINE D AS D.price < PREV(D.price));
+SELECT *
+FROM (VALUES (1, 20), (2, 18), (3, 15), (4, 21)) t(day, price)
+MATCH_RECOGNIZE (
+    ORDER BY day
+    MEASURES FIRST(A.price) AS top, LAST(D.price) AS bottom
+    ONE ROW PER MATCH
+    PATTERN (A D+)
+    DEFINE D AS D.price < PREV(D.price)
+);
 ```
 
 ```text
@@ -178,7 +205,9 @@ nth_value(expr ANY, n BIGINT) → ANY
 The value of `expr` on the `n`th row of the window frame (counting from 1), or `NULL` if the frame has fewer rows. With `IGNORE NULLS`, only non-`NULL` values are counted.
 
 ```sql
-SELECT lap, nth_value(secs, 2) OVER (ORDER BY lap) AS second_lap FROM (VALUES (1, 61), (2, 58), (3, 60)) t(lap, secs) ORDER BY lap;
+SELECT lap, nth_value(secs, 2) OVER (ORDER BY lap) AS second_lap
+FROM (VALUES (1, 61), (2, 58), (3, 60)) t(lap, secs)
+ORDER BY lap;
 ```
 
 ```text
@@ -218,7 +247,11 @@ percent_rank() → DOUBLE
 The rank of the current row scaled to a fraction: (`rank` - 1) / (partition rows - 1), from 0 to 1.
 
 ```sql
-SELECT player, percent_rank() OVER (ORDER BY pts) AS pr FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)) t(player, pts) ORDER BY pr, player;
+SELECT player, percent_rank() OVER (ORDER BY pts) AS pr
+FROM (
+    VALUES ('Kim', 30), ('Lee', 25), ('Max', 22), ('Ola', 18), ('Pat', 25)
+) t(player, pts)
+ORDER BY pr, player;
 ```
 
 ```text
@@ -238,7 +271,9 @@ rank() → BIGINT
 The position of the current row in its partition by the window's `ORDER BY`, where tied rows share a rank and the following rank is skipped (1, 2, 2, 4).
 
 ```sql
-SELECT player, rank() OVER (ORDER BY pts DESC) AS r FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts) ORDER BY r, player;
+SELECT player, rank() OVER (ORDER BY pts DESC) AS r
+FROM (VALUES ('Kim', 30), ('Lee', 25), ('Max', 30), ('Ola', 18)) t(player, pts)
+ORDER BY r, player;
 ```
 
 ```text
@@ -257,7 +292,11 @@ row_number() → BIGINT
 Numbers the rows of each partition 1, 2, 3, ... in window order; ties get different numbers.
 
 ```sql
-SELECT dept, name, row_number() OVER (PARTITION BY dept ORDER BY name) AS n FROM (VALUES ('ops', 'Raj'), ('dev', 'Ivy'), ('ops', 'Amy'), ('dev', 'Bo')) t(dept, name) ORDER BY dept, n;
+SELECT dept, name, row_number() OVER (PARTITION BY dept ORDER BY name) AS n
+FROM (
+    VALUES ('ops', 'Raj'), ('dev', 'Ivy'), ('ops', 'Amy'), ('dev', 'Bo')
+) t(dept, name)
+ORDER BY dept, n;
 ```
 
 ```text

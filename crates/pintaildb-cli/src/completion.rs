@@ -173,7 +173,8 @@ mod tests {
     fn connection() -> pintaildb::Connection {
         let db = pintaildb::Database::open_in_memory().unwrap();
         let mut conn = db.connect().unwrap();
-        conn.query("CREATE TABLE my_table(my_column INTEGER, other_column VARCHAR)").unwrap();
+        conn.query("CREATE TABLE my_table(my_column INTEGER, other_column VARCHAR)")
+            .unwrap();
         conn
     }
 
