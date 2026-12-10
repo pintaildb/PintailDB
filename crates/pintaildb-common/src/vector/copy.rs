@@ -49,10 +49,9 @@ impl Vector {
             self.resize(end.next_power_of_two());
         }
         if !source.validity().all_valid() || !self.validity().all_valid() {
-            for i in 0..count {
-                let valid = source.validity().is_valid(start + i);
-                self.validity_mut().set(target_offset + i, valid);
-            }
+            let validity = source.validity();
+            self.validity_mut()
+                .set_range(target_offset, count, |i| validity.is_valid(start + i));
         }
         macro_rules! copy {
             ($t:ty) => {{
@@ -99,10 +98,8 @@ impl Vector {
         }
         let u = source.to_unified(start + count);
         if !(u.validity.all_valid() && self.validity().all_valid()) {
-            for i in 0..count {
-                let valid = u.validity.is_valid(u.sel.get(start + i));
-                self.validity_mut().set(target_offset + i, valid);
-            }
+            self.validity_mut()
+                .set_range(target_offset, count, |i| u.validity.is_valid(u.sel.get(start + i)));
         }
         macro_rules! copy {
             ($t:ty) => {{
@@ -185,10 +182,8 @@ impl Vector {
         let u = source.to_unified(sel_len(sel, count));
         // rows that are all valid going where all are valid change nothing
         if !(u.validity.all_valid() && self.validity().all_valid()) {
-            for i in 0..count {
-                let valid = u.validity.is_valid(u.sel.get(sel.get(i)));
-                self.validity_mut().set(target_offset + i, valid);
-            }
+            self.validity_mut()
+                .set_range(target_offset, count, |i| u.validity.is_valid(u.sel.get(sel.get(i))));
         }
         macro_rules! copy {
             ($t:ty) => {{
@@ -216,20 +211,24 @@ impl Vector {
             PhysicalType::Interval => copy!(Interval),
             PhysicalType::Varchar => match strings {
                 StringCopy::Deep => {
-                    // the buffer, its lock and the strings taken once for all rows (validity was set above)
+                    // the buffer and its lock taken once for all rows; a string's bytes are read without it
                     let buffer = self.string_buffer();
-                    if u.validity.all_valid() {
-                        let values = buffer.add_all((0..count).map(|i| u.str_at(sel.get(i))));
-                        // SAFETY: the strings are inlined or point into `buffer`, this vector's own string buffer.
-                        let out = unsafe { self.string_data_mut() };
-                        out[target_offset..end].copy_from_slice(&values);
-                    } else {
-                        let rows: Vec<usize> = (0..count).filter(|&i| u.is_valid(sel.get(i))).collect();
-                        let values = buffer.add_all(rows.iter().map(|&i| u.str_at(sel.get(i))));
-                        // SAFETY: the strings are inlined or point into `buffer`, this vector's own string buffer.
-                        let out = unsafe { self.string_data_mut() };
-                        for (&i, value) in rows.iter().zip(values) {
-                            out[target_offset + i] = value;
+                    let mut writer = buffer.writer();
+                    let input = u.data::<StringT>();
+                    let all_valid = u.validity.all_valid();
+                    // SAFETY: the strings written are inlined or point into `buffer`, this vector's own string buffer.
+                    let out = unsafe { self.string_data_mut() };
+                    for (i, slot) in out[target_offset..end].iter_mut().enumerate() {
+                        let row = sel.get(i);
+                        let index = u.sel.get(row);
+                        // what a NULL row holds may point nowhere
+                        if all_valid || u.validity.is_valid(index) {
+                            let string = input[index];
+                            *slot = if string.is_inlined() {
+                                string
+                            } else {
+                                writer.add(u.str_at(row))
+                            };
                         }
                     }
                 }
@@ -308,5 +307,42 @@ fn sel_len(sel: &SelectionVector, count: usize) -> usize {
     match sel {
         SelectionVector::Identity => count,
         _ => (0..count).map(|i| sel.get(i) + 1).max().unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::LogicalType;
+    use crate::value::Value;
+
+    /// Strings copied deep are read after their source is gone, the inlined and the long, through a selection and
+    /// next to NULLs, and rows of the target that were NULL take what is copied over them.
+    #[test]
+    fn deep_copies_outlive_their_source() {
+        let text = |i: usize| match i % 3 {
+            0 => format!("short {i}"),
+            _ => format!("a string too long to be inlined {i}"),
+        };
+        let mut target = Vector::new(LogicalType::VARCHAR, 8);
+        target.set_null(6, true);
+        {
+            let mut source = Vector::new(LogicalType::VARCHAR, 10);
+            for i in 0..10 {
+                source.set_value(i, &Value::varchar(text(i))).unwrap();
+            }
+            source.set_null(4, true);
+            let sel = SelectionVector::from_vec(vec![9, 4, 0, 1, 1]);
+            target.copy_from(&source, &sel, 5, 3, StringCopy::Deep);
+            source.slice(&sel, 5);
+            target.copy_range_from(&source, 2, 3, 0, StringCopy::Deep);
+        }
+        let expected = [Some(0), Some(1), Some(1), Some(9), None, Some(0), Some(1), Some(1)];
+        for (row, expected) in expected.into_iter().enumerate() {
+            match expected {
+                Some(i) => assert_eq!(target.get_value(row), Value::varchar(text(i)), "row {row}"),
+                None => assert!(!target.is_valid(row)),
+            }
+        }
     }
 }

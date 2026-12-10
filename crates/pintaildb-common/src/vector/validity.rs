@@ -85,6 +85,26 @@ impl ValidityMask {
         }
     }
 
+    /// Marks each of the rows `start..start + count` as `valid` says of its place among them, 64 at a time.
+    pub fn set_range(&mut self, start: usize, count: usize, valid: impl Fn(usize) -> bool) {
+        assert!(start + count <= self.capacity, "rows past the capacity");
+        let bits = self.bits_mut();
+        let mut done = 0;
+        while done < count {
+            let row = start + done;
+            let shift = row % BITS_PER_ENTRY;
+            let rows = (BITS_PER_ENTRY - shift).min(count - done);
+            let mut word = 0u64;
+            for at in 0..rows {
+                word |= u64::from(valid(done + at)) << at;
+            }
+            let mask = (u64::MAX >> (BITS_PER_ENTRY - rows)) << shift;
+            let entry = &mut bits[row / BITS_PER_ENTRY];
+            *entry = (*entry & !mask) | (word << shift);
+            done += rows;
+        }
+    }
+
     /// Marks rows `0..count` invalid.
     pub fn set_all_invalid(&mut self, count: usize) {
         assert!(count <= self.capacity);
@@ -219,5 +239,27 @@ mod tests {
         m.resize(200);
         assert!(m.is_valid(150));
         assert_eq!(m.count_valid(200), 130);
+    }
+
+    #[test]
+    fn ranges_are_set_as_rows_are() {
+        for (start, count) in [
+            (0, 64),
+            (0, 200),
+            (3, 5),
+            (60, 10),
+            (64, 64),
+            (65, 130),
+            (199, 1),
+            (7, 0),
+        ] {
+            let mut ranged = ValidityMask::new(200);
+            (0..200).step_by(3).for_each(|row| ranged.set_invalid(row));
+            let mut single = ranged.clone();
+            let valid = |at: usize| !(at * 7).is_multiple_of(5);
+            ranged.set_range(start, count, valid);
+            (0..count).for_each(|at| single.set(start + at, valid(at)));
+            assert!((0..200).all(|row| ranged.is_valid(row) == single.is_valid(row)));
+        }
     }
 }

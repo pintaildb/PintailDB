@@ -7,7 +7,7 @@
 //! fast paths; only frames that grow from a fixed start are incremental here.
 
 use super::expression_executor::{evaluate_scalar, execute};
-use super::physical::{PhysicalOperator, SourceState, scan_collection};
+use super::physical::{PhysicalOperator, SourceState};
 use crate::function::aggregates::{AggregateKind, AggregateState, value_keys};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
 use parking_lot::Mutex;
@@ -27,14 +27,89 @@ pub struct PhysicalWindow {
     windows: Vec<BoundWindow>,
     children: Vec<Box<dyn PhysicalOperator>>,
     data: Mutex<ColumnDataCollection>,
-    output: Mutex<ColumnDataCollection>,
+    output: Mutex<Option<Arc<Output>>>,
+}
+
+/// The rows of a window operator, which leave it a vector at a time in the order of one of its windows.
+#[derive(Debug)]
+struct Output {
+    order: Arc<Sorted>,
+    /// the columns of the input, by row
+    input: Vec<Vector>,
+    /// the results of each window by its positions, and where its order is another one, the position of each row
+    results: Vec<(Vector, Option<Vec<u32>>)>,
+}
+
+impl Output {
+    /// The vector of rows at `batch`, which share the columns; `None` past the last.
+    fn chunk(&self, batch: usize) -> Option<DataChunk> {
+        let rows = self.order.rows.chunks(STANDARD_VECTOR_SIZE).nth(batch)?;
+        let first = (batch * STANDARD_VECTOR_SIZE) as u32;
+        let sliced = |column: &Vector, sel: &SelectionVector| {
+            let mut column = column.clone();
+            column.slice(sel, rows.len());
+            column
+        };
+        let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
+        let mut columns: Vec<Vector> = self.input.iter().map(|column| sliced(column, &sel)).collect();
+        let in_order = SelectionVector::from_vec((first..first + rows.len() as u32).collect());
+        for (result, positions) in &self.results {
+            columns.push(match positions {
+                Some(positions) => {
+                    let sel = rows.iter().map(|&row| positions[row]).collect();
+                    sliced(result, &SelectionVector::from_vec(sel))
+                }
+                None => sliced(result, &in_order),
+            });
+        }
+        Some(DataChunk::from_columns(columns, rows.len()))
+    }
+}
+
+/// [`pintaildb_common::hash::hash_bytes`] of a key, for a map by keys.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 ^= pintaildb_common::hash::hash_bytes(bytes);
+    }
+    fn write_usize(&mut self, _: usize) {
+        // the length of the key, which the hash of its bytes takes in
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The place of each row's key among the different keys in their order.
+fn key_ranks(keys: &[Vec<u8>]) -> Vec<u32> {
+    let mut ids: HashMap<&[u8], u32, std::hash::BuildHasherDefault<KeyHasher>> = HashMap::default();
+    let mut distinct: Vec<&[u8]> = Vec::new();
+    let mut ranks: Vec<u32> = keys
+        .iter()
+        .map(|key| {
+            *ids.entry(key).or_insert_with(|| {
+                distinct.push(key);
+                distinct.len() as u32 - 1
+            })
+        })
+        .collect();
+    let mut order: Vec<u32> = (0..distinct.len() as u32).collect();
+    order.sort_unstable_by_key(|&id| distinct[id as usize]);
+    let mut rank_of = vec![0; distinct.len()];
+    for (rank, &id) in order.iter().enumerate() {
+        rank_of[id as usize] = rank as u32;
+    }
+    ranks.iter_mut().for_each(|id| *id = rank_of[*id as usize]);
+    ranks
 }
 
 impl PhysicalWindow {
     pub fn new(types: Vec<LogicalType>, windows: Vec<BoundWindow>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
         let input = types[..types.len() - windows.len()].to_vec();
         Self {
-            output: Mutex::new(ColumnDataCollection::new(types.clone())),
+            output: Mutex::new(None),
             types,
             windows,
             children,
@@ -194,7 +269,7 @@ impl PhysicalOperator for PhysicalWindow {
         Ok(())
     }
     fn finalize(&self) -> Result<()> {
-        let data = self.data.lock();
+        let mut data = self.data.lock();
         let chunks: Vec<&DataChunk> = data.chunks().collect();
         let count = data.len();
         if count == 0 {
@@ -228,17 +303,17 @@ impl PhysicalOperator for PhysicalWindow {
             }
         }
         let first_order = first_order.expect("a window operator has windows");
-        // the results of a window with an order of its own are found by row
-        let positions: Vec<Option<Vec<u32>>> = results
-            .iter()
-            .map(|(sorted, _)| {
-                (!Arc::ptr_eq(sorted, &first_order)).then(|| {
+        let results = results
+            .into_iter()
+            .map(|(sorted, result)| {
+                let positions = (!Arc::ptr_eq(&sorted, &first_order)).then(|| {
                     let mut positions = vec![0u32; count];
                     for (position, &row) in sorted.rows.iter().enumerate() {
                         positions[row] = position as u32;
                     }
                     positions
-                })
+                });
+                (result, positions)
             })
             .collect();
         let input: Vec<Vector> = (0..self.types.len() - self.windows.len())
@@ -247,26 +322,14 @@ impl PhysicalOperator for PhysicalWindow {
                 concatenate(&self.types[c], columns, count)
             })
             .collect();
-        let mut output = self.output.lock();
-        for (batch, rows) in first_order.rows.chunks(STANDARD_VECTOR_SIZE).enumerate() {
-            crate::execution::interrupt::check()?;
-            let first = (batch * STANDARD_VECTOR_SIZE) as u32;
-            let sliced = |column: &Vector, sel: &SelectionVector| {
-                let mut column = column.clone();
-                column.slice(sel, rows.len());
-                column
-            };
-            let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
-            let mut columns: Vec<Vector> = input.iter().map(|column| sliced(column, &sel)).collect();
-            for ((_, result), positions) in results.iter().zip(&positions) {
-                let sel = SelectionVector::from_vec(match positions {
-                    Some(positions) => rows.iter().map(|&row| positions[row]).collect(),
-                    None => (first..first + rows.len() as u32).collect(),
-                });
-                columns.push(sliced(result, &sel));
-            }
-            output.append(&DataChunk::from_columns(columns, rows.len()));
-        }
+        *self.output.lock() = Some(Arc::new(Output {
+            order: first_order,
+            input,
+            results,
+        }));
+        // the columns of the output keep the strings they share with it
+        let types = data.types().to_vec();
+        *data = ColumnDataCollection::new(types);
         Ok(())
     }
     fn is_source(&self) -> bool {
@@ -276,7 +339,11 @@ impl PhysicalOperator for PhysicalWindow {
         Box::new(0usize)
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        Ok(scan_collection(&self.output, state))
+        let next = state.downcast_mut::<usize>().expect("window scan state");
+        let output = self.output.lock().clone();
+        let chunk = output.and_then(|output| output.chunk(*next));
+        *next += 1;
+        Ok(chunk)
     }
 }
 
@@ -435,15 +502,30 @@ impl Sorted {
         let partition_keys = order_keys(&partitions, chunks, count)?;
         let orders: Vec<(&BoundExpr, OrderModifiers)> = window.orders.iter().map(|(e, m)| (e, *m)).collect();
         let keys = order_keys(&orders, chunks, count)?;
-        // the first 16 bytes of the two keys after each other decide most comparisons without a look at the keys
+        // Most comparisons are decided by 16 bytes: the two keys after each other, or where a partition's key would
+        // take most of them, its place among the partitions and the key of the order.
+        let ranks = partition_keys
+            .iter()
+            .any(|key| key.len() > 8)
+            .then(|| key_ranks(&partition_keys));
         let prefix = |row: usize| {
             let mut bytes = [0u8; 16];
-            let partition = &partition_keys[row];
-            let taken = partition.len().min(16);
-            bytes[..taken].copy_from_slice(&partition[..taken]);
-            let rest = keys[row].len().min(16 - taken);
-            bytes[taken..taken + rest].copy_from_slice(&keys[row][..rest]);
+            let mut taken = 0;
+            let mut take = |key: &[u8]| {
+                let len = key.len().min(16 - taken);
+                bytes[taken..taken + len].copy_from_slice(&key[..len]);
+                taken += len;
+            };
+            match &ranks {
+                Some(ranks) => take(&ranks[row].to_be_bytes()),
+                None => take(&partition_keys[row]),
+            }
+            take(&keys[row]);
             u128::from_be_bytes(bytes)
+        };
+        let compare_partitions = |a: usize, b: usize| match &ranks {
+            Some(ranks) => ranks[a].cmp(&ranks[b]),
+            None => partition_keys[a].cmp(&partition_keys[b]),
         };
         let mut entries: Vec<(u128, usize)> = (0..count).map(|row| (prefix(row), row)).collect();
         // a sort can't be left half way: once the query is stopped, every pair compares equal, which ends it soon
@@ -458,11 +540,9 @@ impl Sorted {
                 stopped.set(true);
                 return std::cmp::Ordering::Equal;
             }
-            a_prefix.cmp(b_prefix).then_with(|| {
-                partition_keys[*a]
-                    .cmp(&partition_keys[*b])
-                    .then_with(|| keys[*a].cmp(&keys[*b]))
-            })
+            a_prefix
+                .cmp(b_prefix)
+                .then_with(|| compare_partitions(*a, *b).then_with(|| keys[*a].cmp(&keys[*b])))
         });
         crate::execution::interrupt::check()?;
         let rows: Vec<usize> = entries.into_iter().map(|(_, row)| row).collect();
@@ -471,8 +551,7 @@ impl Sorted {
         let mut partition_start = 0;
         let mut peer_start = 0;
         for position in 1..=count {
-            let new_partition =
-                position == count || partition_keys[rows[position]] != partition_keys[rows[position - 1]];
+            let new_partition = position == count || compare_partitions(rows[position], rows[position - 1]).is_ne();
             if new_partition || keys[rows[position]] != keys[rows[position - 1]] {
                 peers[peer_start..position].fill((peer_start, position));
                 peer_start = position;
