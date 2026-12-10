@@ -587,11 +587,11 @@ impl GroupTable {
         if !known {
             let mut sides: Vec<usize> = Vec::with_capacity(columns.len());
             let mut combinations = 1usize;
-            for at in 0..columns.len() {
+            for (at, (cache, _)) in columns.iter().enumerate() {
                 let side = (0..at).find(|&before| sides[before] == before && same(at, before));
                 sides.push(side.unwrap_or(at));
                 if side.is_none() {
-                    combinations = combinations.saturating_mul(columns[at].0.rows());
+                    combinations = combinations.saturating_mul(cache.rows());
                 }
             }
             if combinations > MAX_COMBINATIONS && sides.iter().any(|&side| side != 0) {

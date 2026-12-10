@@ -3243,6 +3243,7 @@ mod tests {
         let dense = DenseKeys {
             min,
             slots: slots.into_iter().map(AtomicU32::into_inner).collect(),
+            rows: None,
         };
         let rows = |word: i64| {
             dense
