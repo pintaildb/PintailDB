@@ -8,11 +8,12 @@
 
 use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
+use super::holistic_states::{Dev, is_deviation};
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::fmt;
 use std::sync::Arc;
@@ -410,6 +411,8 @@ pub enum AggregateState {
     List(Option<Vec<Value>>),
     /// what a [`Holistic`] aggregate computes its result from
     Rows(Vec<Value>),
+    /// the state of the variances and standard deviations, from their first rows on ([`Self::Rows`] until then)
+    Deviation(super::holistic_states::Dev),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
     /// ([`super::holistic_states`]), as a value of its layout
     Exported(Box<Value>),
@@ -806,6 +809,7 @@ fn state_to_value_of(
             AggregateKind::Holistic(holistic) => super::holistic_states::from_rows(holistic, rows, layout)?,
             _ => return Err(state_failure()),
         },
+        S::Deviation(dev) => dev.value(),
         S::Exported(value) => Value::clone(value),
         S::User(_) => return Err(state_failure()),
     };
@@ -851,12 +855,71 @@ fn write_states_typed<T: NativeType>(
     Ok(true)
 }
 
+/// The state of a variance or a standard deviation: the empty one before its first rows.
+fn deviation(state: &AggregateState) -> Option<Dev> {
+    match state {
+        AggregateState::Deviation(dev) => Some(*dev),
+        AggregateState::Rows(rows) if rows.is_empty() => Some(Dev::default()),
+        _ => None,
+    }
+}
+
 /// [`state_to_value_of`] of each of `states` on the typed data of `column`, for the states whose
-/// layout is a number: a count's (BIGINT) and a sum's (`OptionalStateType<T>`, NULL until a row
-/// was added). False for the others.
+/// layout is a number, a count's (BIGINT) and a sum's (`OptionalStateType<T>`, NULL until a row
+/// was added), or a STRUCT of numbers, an average's and a deviation's. False for the others.
 fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &mut Vector) -> Result<bool> {
     use AggregateKind::*;
     use AggregateState as S;
+    let narrow = |sum: i128| {
+        i64::try_from(sum).map_err(|_| {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("Overflow in aggregate state: {sum} does not fit in a BIGINT"),
+            )
+        })
+    };
+    if column.physical_type() == PhysicalType::Struct {
+        // the averages' count and value, and the deviations' count, mean and sum of squares
+        return match (kind, column.struct_children_mut()) {
+            (AvgInteger | AvgDecimal, [counts, values]) => {
+                let sums = match values.physical_type() {
+                    PhysicalType::Int128 => write_states_typed::<i128>(states, values, |state| match state {
+                        S::Integer { sum, .. } => Some(Ok(Some(*sum))),
+                        _ => None,
+                    })?,
+                    PhysicalType::Int64 => write_states_typed::<i64>(states, values, |state| match state {
+                        S::Integer { sum, .. } => Some(narrow(*sum).map(Some)),
+                        _ => None,
+                    })?,
+                    _ => false,
+                };
+                Ok(sums
+                    && write_states_typed::<u64>(states, counts, |state| match state {
+                        S::Integer { count, .. } => Some(Ok(Some(*count))),
+                        _ => None,
+                    })?)
+            }
+            (AvgDouble, [counts, values]) => {
+                Ok(write_states_typed::<f64>(states, values, |state| match state {
+                    S::Double { sum, .. } => Some(Ok(Some(*sum))),
+                    _ => None,
+                })? && write_states_typed::<u64>(states, counts, |state| match state {
+                    S::Double { count, .. } => Some(Ok(Some(*count))),
+                    _ => None,
+                })?)
+            }
+            (Holistic(holistic), [counts, means, squares]) if is_deviation(holistic) => {
+                Ok(
+                    write_states_typed::<u64>(states, counts, |state| Some(Ok(Some(deviation(state)?.count))))?
+                        && write_states_typed::<f64>(states, means, |state| Some(Ok(Some(deviation(state)?.mean))))?
+                        && write_states_typed::<f64>(states, squares, |state| {
+                            Some(Ok(Some(deviation(state)?.dsquared)))
+                        })?,
+                )
+            }
+            _ => Ok(false),
+        };
+    }
     match (kind, column.physical_type()) {
         (CountStar | Count, PhysicalType::Int64) => write_states_typed::<i64>(states, column, |state| match state {
             S::Count(n) => Some(Ok(Some(*n))),
@@ -872,12 +935,7 @@ fn export_states_typed(kind: AggregateKind, states: &[AggregateState], column: &
         (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int64) => {
             write_states_typed::<i64>(states, column, |state| match state {
                 S::Integer { count: 0, .. } => Some(Ok(None)),
-                S::Integer { sum, .. } => Some(i64::try_from(*sum).map(Some).map_err(|_| {
-                    Error::new(
-                        ErrorKind::OutOfRange,
-                        format!("Overflow in aggregate state: {sum} does not fit in a BIGINT"),
-                    )
-                })),
+                S::Integer { sum, .. } => Some(narrow(*sum).map(Some)),
                 _ => None,
             })
         }
@@ -962,6 +1020,9 @@ fn finalize_states_typed(
                 _ => None,
             })
         }
+        Holistic(holistic) if is_deviation(holistic) && *return_type == LogicalType::DOUBLE => {
+            write_states_typed::<f64>(states, column, |state| Some(Ok(deviation(state)?.result(holistic))))
+        }
         _ => Ok(false),
     }
 }
@@ -1040,9 +1101,81 @@ fn finalize_numbers(
     }
 }
 
+/// [`import_states_typed`] of the states that are STRUCTs of numbers: the averages' and the deviations'. A NULL
+/// field leaves what the empty state has, 0.
+fn import_structs_typed(
+    kind: AggregateKind,
+    vector: &Vector,
+    count: usize,
+) -> Option<(Vec<AggregateState>, Vec<usize>)> {
+    use AggregateKind::*;
+    use AggregateState as S;
+    fn field<T: NativeType + Default>(column: &Vector, count: usize) -> Vec<T> {
+        let unified = column.to_unified(count);
+        let data = unified.data::<T>();
+        (0..count)
+            .map(|row| {
+                let at = unified.sel.get(row);
+                if unified.validity.is_valid(at) {
+                    data[at]
+                } else {
+                    T::default()
+                }
+            })
+            .collect()
+    }
+    let known = match kind {
+        AvgInteger | AvgDecimal | AvgDouble => true,
+        Holistic(holistic) => is_deviation(holistic),
+        _ => false,
+    };
+    if !known {
+        return None;
+    }
+    let mut vector = vector.clone();
+    vector.flatten(count);
+    let physical: Vec<PhysicalType> = vector.struct_children().iter().map(Vector::physical_type).collect();
+    let integers = |counts: &Vector, sums: Vec<i128>| -> Vec<AggregateState> {
+        let counts = field::<u64>(counts, count);
+        let states = sums.into_iter().zip(counts);
+        states.map(|(sum, count)| S::Integer { sum, count }).collect()
+    };
+    let mut states = match (kind, vector.struct_children(), physical.as_slice()) {
+        (AvgInteger | AvgDecimal, [counts, sums], [PhysicalType::UInt64, PhysicalType::Int128]) => {
+            integers(counts, field::<i128>(sums, count))
+        }
+        (AvgInteger | AvgDecimal, [counts, sums], [PhysicalType::UInt64, PhysicalType::Int64]) => {
+            let sums = field::<i64>(sums, count).into_iter().map(i128::from);
+            integers(counts, sums.collect())
+        }
+        (AvgDouble, [counts, sums], [PhysicalType::UInt64, PhysicalType::Double]) => {
+            let states = field::<f64>(sums, count).into_iter().zip(field::<u64>(counts, count));
+            states.map(|(sum, count)| S::Double { sum, count }).collect()
+        }
+        (Holistic(_), [counts, means, squares], [PhysicalType::UInt64, PhysicalType::Double, PhysicalType::Double]) => {
+            let counts = field::<u64>(counts, count).into_iter();
+            let states = counts.zip(field::<f64>(means, count)).zip(field::<f64>(squares, count));
+            states
+                .map(|((count, mean), dsquared)| S::Deviation(Dev { count, mean, dsquared }))
+                .collect::<Vec<_>>()
+        }
+        _ => return None,
+    };
+    let validity = vector.validity();
+    let nulls: Vec<usize> = if validity.all_valid() {
+        Vec::new()
+    } else {
+        (0..count).filter(|&row| !validity.is_valid(row)).collect()
+    };
+    for &row in &nulls {
+        states[row] = kind.initial_state();
+    }
+    Some((states, nulls))
+}
+
 /// [`value_to_state_of`] of the first `count` rows of `vector`, a vector of exported states whose
-/// layout is a number ([`export_states_typed`]), read from its typed data; and the rows that are
-/// NULL. `None` for the other states.
+/// layout is a number or a STRUCT of numbers ([`export_states_typed`]), read from its typed data; and
+/// the rows that are NULL. `None` for the other states.
 fn import_states_typed(
     kind: AggregateKind,
     vector: &Vector,
@@ -1050,6 +1183,9 @@ fn import_states_typed(
 ) -> Option<(Vec<AggregateState>, Vec<usize>)> {
     use AggregateKind::*;
     use AggregateState as S;
+    if vector.physical_type() == PhysicalType::Struct {
+        return import_structs_typed(kind, vector, count);
+    }
     let unified = vector.to_unified(count);
     let mut nulls = Vec::new();
     let mut read = |make: &dyn Fn(usize) -> AggregateState, initial: AggregateState| -> Vec<AggregateState> {
@@ -1209,7 +1345,9 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         AggregateState::List(Some(values)) => (7, values_list(values)?, Value::sql_null()),
         AggregateState::List(None) => (8, Value::sql_null(), Value::sql_null()),
         AggregateState::Rows(rows) => (9, values_list(rows)?, Value::sql_null()),
-        AggregateState::Exported(_) | AggregateState::User(_) => return Err(state_failure()),
+        AggregateState::Deviation(_) | AggregateState::Exported(_) | AggregateState::User(_) => {
+            return Err(state_failure());
+        }
     };
     let fields = vec![
         ("tag".to_string(), Value::utinyint(tag)),
@@ -1319,6 +1457,12 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
             a.extend(b);
             S::Rows(a)
         }
+        (S::Deviation(mut a), S::Deviation(b)) => {
+            a.combine(&b)?;
+            S::Deviation(a)
+        }
+        // a group before its first rows, of an aggregate whose state is then one of numbers
+        (S::Rows(rows), other) | (other, S::Rows(rows)) if rows.is_empty() => other,
         _ => return Err(state_failure()),
     })
 }
@@ -1658,6 +1802,63 @@ pub fn combine_state_values(left: &Value, right: &Value, ty: &LogicalType) -> Re
     }
     let combined = combine_states(function.kind, left_state, right_state)?;
     write_state(function.kind, &combined, ty)
+}
+
+/// The aggregate of the states `combine_aggr` combines, when it adds them up as numbers on the way in
+/// ([`AggregateFunction::add_states`]) rather than keep them to the end: the states of C++'s layout of counts, sums,
+/// averages and deviations. It depends only on the type of the states, so every state of an aggregate is of one form.
+fn added_states(ty: &LogicalType) -> Result<Option<AggregateKind>> {
+    use AggregateKind::*;
+    if !ty.is_aggregate_state() || !ty.aggregate_state_orders().is_empty() {
+        return Ok(None);
+    }
+    let kind = state_function(ty)?.kind;
+    let added = match (kind, ty.physical_type()) {
+        (CountStar | Count, PhysicalType::Int64)
+        | (SumInteger | SumNoOverflow | SumDecimal, PhysicalType::Int128 | PhysicalType::Int64)
+        | (SumDouble, PhysicalType::Double)
+        | (AvgInteger | AvgDecimal | AvgDouble, PhysicalType::Struct) => true,
+        (Holistic(holistic), PhysicalType::Struct) => is_deviation(holistic),
+        _ => false,
+    };
+    Ok(added.then_some(kind))
+}
+
+/// A state combined with itself `times` times, at least once: [`repeat_state`] of the states [`added_states`] names.
+fn repeat_numbers(kind: AggregateKind, state: AggregateState, times: i64) -> Result<AggregateState> {
+    use AggregateState as S;
+    let overflow = || {
+        let message = if is_avg(kind) {
+            "Overflow in repeated aggregate state combine"
+        } else {
+            "Overflow in aggregate state combine"
+        };
+        Error::new(ErrorKind::OutOfRange, message)
+    };
+    Ok(match state {
+        S::Count(n) => S::Count(n.checked_mul(times).ok_or_else(overflow)?),
+        S::Integer { sum, count } => S::Integer {
+            sum: sum.checked_mul(i128::from(times)).ok_or_else(overflow)?,
+            count: count.checked_mul(times as u64).ok_or_else(overflow)?,
+        },
+        // by doubling, which rounds as `repeat_state` does
+        state => {
+            let (mut result, mut power, mut left) = (None, state, times);
+            loop {
+                if left & 1 == 1 {
+                    result = Some(match result {
+                        None => power.clone(),
+                        Some(result) => combine_states(kind, result, power.clone()).map_err(|_| overflow())?,
+                    });
+                }
+                left >>= 1;
+                if left == 0 {
+                    break result.ok_or_else(state_failure)?;
+                }
+                power = combine_states(kind, power.clone(), power).map_err(|_| overflow())?;
+            }
+        }
+    })
 }
 
 /// `CombineAggrFinalize` of a group no state was combined into: the empty state, which is NULL
@@ -2715,6 +2916,16 @@ pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
     create_sort_keys(&[(input, modifiers)], count)
 }
 
+/// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
+fn add_state(kind: AggregateKind, state: &mut AggregateState, added: AggregateState) -> Result<()> {
+    let current = match std::mem::replace(state, AggregateState::Count(0)) {
+        AggregateState::Rows(_) => kind.initial_state(),
+        current => current,
+    };
+    *state = combine_states(kind, current, added)?;
+    Ok(())
+}
+
 impl AggregateFunction {
     /// [`Self::update`] of a [`StateList`]: counts are counted as numbers.
     pub fn update_list(
@@ -2807,6 +3018,52 @@ impl AggregateFunction {
         states: &mut [AggregateState],
     ) -> Result<()> {
         self.update_keyed(input, count, rows, states, None)
+    }
+
+    /// [`Self::update`] of one row into one state, for a window whose frame grows by a row at a time: the sums and
+    /// averages of numbers, and counts, which [`Self::update`] sets up more for than one row takes. False, with
+    /// `state` untouched, for the others and for a sum that overflows, which [`Self::update`] has the error of.
+    pub fn update_row(&self, input: &UnifiedFormat, row: usize, state: &mut AggregateState) -> bool {
+        use AggregateKind::*;
+        if self.user.is_some() || self.export.is_some() {
+            return false;
+        }
+        let index = input.sel.get(row);
+        let valid = input.validity.is_valid(index);
+        match (self.kind, state) {
+            (Count, AggregateState::Count(n)) => *n += i64::from(valid),
+            (SumDouble | AvgDouble, AggregateState::Double { sum, count })
+                if input.physical_type() == PhysicalType::Double =>
+            {
+                if valid {
+                    *sum += input.data::<f64>()[index];
+                    *count += 1;
+                }
+            }
+            (
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal,
+                AggregateState::Integer { sum, count },
+            ) => {
+                let value = match input.physical_type() {
+                    _ if !valid => return true,
+                    PhysicalType::Int16 => i128::from(input.data::<i16>()[index]),
+                    PhysicalType::Int32 => i128::from(input.data::<i32>()[index]),
+                    PhysicalType::Int64 => i128::from(input.data::<i64>()[index]),
+                    PhysicalType::Int128 => input.data::<i128>()[index],
+                    _ => return false,
+                };
+                let Some(total) = sum.checked_add(value) else {
+                    return false;
+                };
+                if self.kind == SumNoOverflow && i64::try_from(total).is_err() {
+                    return false;
+                }
+                *sum = total;
+                *count += 1;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// [`Self::update`] of every row of `input` into the one state of an aggregate without groups
@@ -3100,6 +3357,25 @@ impl AggregateFunction {
                 let user = self.user.as_ref().expect("a user-defined aggregate has its callbacks");
                 return user.update(self, Some(input), count, rows, states);
             }
+            Holistic(holistic) if is_deviation(holistic) && input.physical_type() == PhysicalType::Double => {
+                let u = input.to_unified(count);
+                let data = u.data::<f64>();
+                for &(row, group) in rows {
+                    let index = u.sel.get(row);
+                    if !u.validity.is_valid(index) {
+                        continue;
+                    }
+                    let state = &mut states[group];
+                    if let AggregateState::Rows(_) = state {
+                        *state = AggregateState::Deviation(Dev::default());
+                    }
+                    let AggregateState::Deviation(dev) = state else {
+                        unreachable!("the state of a deviation");
+                    };
+                    dev.update(data[index]);
+                }
+            }
+            Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) => {
                 for &(row, group) in rows {
                     let AggregateState::Rows(state) = &mut states[group] else {
@@ -3265,6 +3541,74 @@ impl AggregateFunction {
         Ok(())
     }
 
+    /// [`Self::update`] of `combine_aggr`, for the states [`added_states`] names: each is combined into its group's
+    /// as it comes. `input` is the states, or a STRUCT of them and how often each counts. False, with `states`
+    /// untouched, for the others, which are kept as values.
+    fn add_states(
+        &self,
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) -> Result<bool> {
+        if self.export.is_some() {
+            return Ok(false);
+        }
+        let ty = input.logical_type();
+        if ty.aggregate_state_info().is_some() {
+            let Some(kind) = added_states(ty)? else {
+                return Ok(false);
+            };
+            let Some((added, _)) = import_states_typed(kind, input, count) else {
+                return Ok(false);
+            };
+            for &(row, group) in rows {
+                add_state(kind, &mut states[group], added[row].clone())?;
+            }
+            return Ok(true);
+        }
+        if ty.id() != LogicalTypeId::Struct {
+            return Ok(false);
+        }
+        let mut input = input.clone();
+        input.flatten(count);
+        let [values, times] = input.struct_children() else {
+            return Ok(false);
+        };
+        if times.physical_type() != PhysicalType::Int64 {
+            return Ok(false);
+        }
+        let Some(kind) = added_states(values.logical_type())? else {
+            return Ok(false);
+        };
+        let Some((added, nulls)) = import_states_typed(kind, values, count) else {
+            return Ok(false);
+        };
+        let mut is_null = vec![false; count];
+        nulls.into_iter().for_each(|row| is_null[row] = true);
+        let times = times.to_unified(count);
+        let repeats = times.data::<i64>();
+        for &(row, group) in rows {
+            let at = times.sel.get(row);
+            if !input.validity().is_valid(row) || !times.validity.is_valid(at) {
+                continue;
+            }
+            match repeats[at] {
+                n if n < 0 => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "combine_aggr multiplicity must be non-negative",
+                    ));
+                }
+                0 => {}
+                _ if is_null[row] => {}
+                1 => add_state(kind, &mut states[group], added[row].clone())?,
+                n => add_state(kind, &mut states[group], repeat_numbers(kind, added[row].clone(), n)?)?,
+            }
+        }
+        Ok(true)
+    }
+
     /// [`finalize`](Self::finalize) of each of `states`, stored in `column` from its first row on. An exported
     /// state's layout is worked out once for all of them, rather than once for each state.
     pub fn finalize_into(
@@ -3288,6 +3632,22 @@ impl AggregateFunction {
                 column.set_value(row, &state_to_value_of(self.kind, state, return_type, &layout)?)?;
             }
             return Ok(());
+        }
+        if self.export.is_none()
+            && self.kind == AggregateKind::Holistic(super::holistic::Holistic::CombineAggr)
+            && let Some(kind) = added_states(return_type)?
+        {
+            // the states it added up, and the empty state of a group that had none
+            let combined: Vec<AggregateState> = states
+                .iter()
+                .map(|state| match state {
+                    AggregateState::Rows(_) => kind.initial_state(),
+                    state => state.clone(),
+                })
+                .collect();
+            if export_states_typed(kind, &combined, column)? {
+                return Ok(());
+            }
         }
         if self.export.is_none() && finalize_states_typed(self.kind, states, return_type, input, column)? {
             return Ok(());
@@ -3317,6 +3677,11 @@ impl AggregateFunction {
         let null = || Value::null(return_type.clone());
         Ok(match (self.kind, state) {
             (Holistic(kind), AggregateState::Rows(rows)) => finish(kind, rows, return_type)?,
+            // what `add_states` added up
+            (Holistic(super::holistic::Holistic::CombineAggr), state) => {
+                write_state(state_function(return_type)?.kind, state, return_type)?
+            }
+            (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
             (Holistic(kind), AggregateState::Exported(value)) => {
                 super::holistic_states::finalize(kind, value, return_type, &[])?
             }

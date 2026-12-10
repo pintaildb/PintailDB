@@ -11,6 +11,7 @@
 
 use super::constraints;
 use super::expression_executor::{execute, select};
+use super::join_filter::{mask_of, select_blocks};
 use super::result_collection::{Gatherer, ResultCollection};
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
@@ -1507,29 +1508,17 @@ fn constant_range(conjunct: &BoundExpr, position: usize) -> Option<(i64, i64)> {
 fn select_range(vector: &Vector, count: usize, (lower, upper): (i64, i64)) -> Option<Vec<u32>> {
     let unified = vector.to_unified(count);
     let mut kept = Vec::with_capacity(count);
-    let flat = unified.sel.is_identity() && unified.validity.all_valid();
     macro_rules! keep {
         ($t:ty) => {{
-            let data = unified.data::<$t>();
-            if flat {
-                // every row is written, and the count moves past the ones in the range: no branch per row
-                kept.resize(count, 0);
-                let mut matched = 0;
-                for (row, &value) in data[..count].iter().enumerate() {
-                    let value = i64::from(value);
-                    kept[matched] = row as u32;
-                    matched += usize::from(value >= lower && value <= upper);
-                }
-                kept.truncate(matched);
+            // the bounds in the column's type: no value lies past what that holds
+            if lower > i64::from(<$t>::MAX) || upper < i64::from(<$t>::MIN) {
                 return Some(kept);
             }
-            for row in 0..count {
-                let index = unified.sel.get(row);
-                let value = i64::from(data[index]);
-                if value >= lower && value <= upper && unified.validity.is_valid(index) {
-                    kept.push(row as u32);
-                }
-            }
+            let low = lower.max(i64::from(<$t>::MIN)) as $t;
+            let high = upper.min(i64::from(<$t>::MAX)) as $t;
+            select_blocks::<$t>(&unified, count, false, &mut kept, |block| {
+                mask_of(&block.map(|value| value >= low && value <= high))
+            });
         }};
     }
     use pintaildb_common::types::PhysicalType;
@@ -4541,6 +4530,30 @@ struct OrderedRow {
     value: Option<Value>,
 }
 
+/// The condition and the column of an aggregate of `CASE WHEN condition THEN column END`, where it is the aggregate of
+/// the column with that FILTER: nothing else says which rows it takes, and a NULL changes nothing in its state.
+fn case_of_column(aggregate: &BoundAggregate) -> Option<(&BoundExpr, &BoundExpr)> {
+    use crate::function::aggregates::AggregateKind::*;
+    let skips_nulls = matches!(
+        aggregate.function.kind,
+        Count | SumInteger | SumNoOverflow | SumDouble | SumDecimal | AvgInteger | AvgDouble | AvgDecimal | Min | Max
+    );
+    let [child] = aggregate.children.as_slice() else {
+        return None;
+    };
+    if !skips_nulls || aggregate.filter.is_some() || aggregate.distinct || !aggregate.order_by.is_empty() {
+        return None;
+    }
+    let BoundExprKind::Case { checks, else_expr } = &child.kind else {
+        return None;
+    };
+    let ([(when, then)], BoundExprKind::Constant(otherwise)) = (checks.as_slice(), &else_expr.kind) else {
+        return None;
+    };
+    (otherwise.is_null() && matches!(then.kind, BoundExprKind::Reference(_)) && then.return_type == child.return_type)
+        .then_some((when, then))
+}
+
 /// What an aggregate reads from a chunk; computed once, whatever the number of grouping sets.
 struct AggregateInput {
     /// the rows its FILTER lets through
@@ -5296,6 +5309,16 @@ impl PhysicalAggregate {
             }
             None => None,
         };
+        // `CASE WHEN c THEN x END` of a column, to an aggregate that skips NULLs: the column, of the rows where `c` holds
+        if let Some((when, column)) = case_of_column(aggregate) {
+            let (sel, count) = select(when, chunk)?;
+            return Ok(AggregateInput {
+                filtered: Some((0..count).map(|r| sel.get(r)).collect()),
+                input: Some(execute(column, chunk)?),
+                distinct_keys: None,
+                order_keys: None,
+            });
+        }
         let input = aggregate.children.first().map(|c| execute(c, chunk)).transpose()?;
         let distinct_input = match (&aggregate.distinct_key, aggregate.children.first(), &input) {
             // the shared input of `MultiStageAggregateRewriter`: a volatile argument is evaluated once per row, and

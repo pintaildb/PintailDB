@@ -411,3 +411,30 @@ proptest! {
         prop_assert_eq!(row_key_bytes(&columns, a.len()), sort_key_bytes(&columns, a.len()));
     }
 }
+
+/// A STRUCT or ARRAY row that is NULL has the key of any other NULL, also where only its own validity says so and its
+/// children still hold values.
+#[test]
+fn nulls_over_values_have_the_key_of_nulls() {
+    let ty = LogicalType::struct_type(vec![
+        ("a".into(), LogicalType::INTEGER),
+        ("b".into(), LogicalType::array(LogicalType::INTEGER, 2)),
+    ]);
+    let mut vector = Vector::new(ty, 3);
+    vector.struct_children_mut()[0].data_mut::<i32>()[..3].copy_from_slice(&[7, 7, 7]);
+    vector.struct_children_mut()[1].array_child_mut().data_mut::<i32>()[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+    // row 0 keeps its children, those of row 1 are NULL with it
+    vector.validity_mut().set_invalid(0);
+    vector.set_null(1, true);
+    let rows = create_row_keys(&[&vector], 3).unwrap();
+    assert!(rows[0] == rows[1]);
+    assert!(rows[0] != rows[2]);
+    for order in [OrderType::Ascending, OrderType::Descending] {
+        for nulls in [NullOrder::NullsFirst, NullOrder::NullsLast] {
+            let modifiers = OrderModifiers::new(order, nulls);
+            let keys = create_sort_keys(&[(&vector, modifiers)], 3).unwrap();
+            assert_eq!(keys[0], keys[1]);
+            assert_eq!(keys[0] < keys[2], nulls == NullOrder::NullsFirst);
+        }
+    }
+}

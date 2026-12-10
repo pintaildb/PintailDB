@@ -18,7 +18,7 @@ use pintaildb_common::executor;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector, VectorType};
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::ComparisonOp;
 use std::collections::HashSet;
@@ -455,12 +455,26 @@ fn scatter(source: &Vector, rows: &[u32], result: &mut Vector) -> Result<()> {
         macro_rules! typed {
             ($t:ty) => {{
                 let data = u.data::<$t>();
-                for (i, &row) in rows.iter().enumerate() {
-                    let index = u.sel.get(i);
-                    if u.validity.is_valid(index) {
-                        result.data_mut::<$t>()[row as usize] = data[index];
-                    } else {
-                        result.set_null(row as usize, true);
+                if !source.is_constant_null() {
+                    let values = result.data_mut::<$t>();
+                    match u.sel.indices() {
+                        Some(indices) => {
+                            for (&row, &index) in rows.iter().zip(&indices[..rows.len()]) {
+                                values[row as usize] = data[index as usize];
+                            }
+                        }
+                        None => {
+                            for (i, &row) in rows.iter().enumerate() {
+                                values[row as usize] = data[u.sel.get(i)];
+                            }
+                        }
+                    }
+                }
+                if !u.validity.all_valid() {
+                    let valid = result.validity_mut().entries_mut();
+                    for (i, &row) in rows.iter().enumerate() {
+                        let null = u64::from(!u.validity.is_valid(u.sel.get(i)));
+                        valid[row as usize / 64] &= !(null << (row % 64));
                     }
                 }
                 return Ok(());
@@ -506,6 +520,41 @@ fn execute_case(
     return_type: &LogicalType,
     input: &DataChunk,
 ) -> Result<Vector> {
+    // one condition between columns and constants, which can be read for every row: the rows of the one are written
+    // over those of the other
+    let simple = |expr: &BoundExpr| {
+        matches!(expr.kind, BoundExprKind::Reference(_) | BoundExprKind::Constant(_))
+            && expr.return_type == *return_type
+    };
+    if let [(when, then)] = checks
+        && simple(then)
+        && simple(else_expr)
+        && !matches!(
+            return_type.physical_type(),
+            PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+        )
+    {
+        let (selected, count) = select(when, input)?;
+        if count == input.len() {
+            return execute(then, input);
+        }
+        let otherwise = execute(else_expr, input)?;
+        if count == 0 {
+            return Ok(otherwise);
+        }
+        let mut result = Vector::new(return_type.clone(), input.len());
+        result.copy_range_from(&otherwise, 0, input.len(), 0, StringCopy::Reference);
+        let rows: Vec<u32> = (0..count).map(|i| selected.get(i) as u32).collect();
+        // a value may take the place of a NULL
+        if !result.validity().all_valid() {
+            rows.iter()
+                .for_each(|&row| result.validity_mut().set_valid(row as usize));
+        }
+        let mut values = execute(then, input)?;
+        values.slice(&selected, count);
+        scatter(&values, &rows, &mut result)?;
+        return Ok(result);
+    }
     let mut result = Vector::new(return_type.clone(), input.len().max(1));
     let mut remaining: Vec<u32> = (0..input.len() as u32).collect();
     for (when, then) in checks {

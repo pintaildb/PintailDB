@@ -387,6 +387,21 @@ impl StringHeap {
         ptr
     }
 
+    /// The bytes the heap took as they are ([`Self::adopt`]), where those are all it has.
+    pub fn only_adopted(&self) -> Option<&[u8]> {
+        let arena = self.arena.lock();
+        let [bytes] = arena.adopted.as_slice() else {
+            return None;
+        };
+        if !arena.chunks.is_empty() || !arena.owners.is_empty() {
+            return None;
+        }
+        // SAFETY: the bytes are a vector's, initialized up to its length. The heap never changes, moves or frees the
+        // memory of what it adopted until it is dropped, which the borrow of `self` rules out meanwhile: what is
+        // adopted later only moves the vector itself.
+        Some(unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) })
+    }
+
     /// Bytes allocated so far, for memory accounting.
     pub fn allocated(&self) -> usize {
         let arena = self.arena.lock();
@@ -496,5 +511,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn adopted_bytes_stay_readable_while_the_heap_takes_more() {
+        let heap = StringHeap::new();
+        assert!(heap.only_adopted().is_none());
+        heap.adopt(b"bytes the heap takes as they are".to_vec());
+        let bytes = heap.only_adopted().expect("nothing else is in the heap");
+        // more than one of them: the list of what was adopted grows and moves
+        for n in 0..20u8 {
+            heap.adopt(vec![n; 64]);
+        }
+        assert!(heap.only_adopted().is_none());
+        assert_eq!(bytes, b"bytes the heap takes as they are");
     }
 }

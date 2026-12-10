@@ -160,6 +160,12 @@ enum Root {
 }
 
 fn rewrite_with(expr: &mut BoundExpr, root: Root, preimage: bool) {
+    // an OR of ORs before its children, which C++'s `ApplyRules` starts with: there, what two of its alternatives
+    // share is taken out of them, and the columns every alternative restricts no longer show. The filters of three
+    // scans of a CTE are such an OR, and what they say of a column may reach the scans of the CTE's definition
+    if root == Root::Filter && is_nested_or(expr) && !distributivity(expr) {
+        predicate_factoring(expr);
+    }
     for _ in 0..MAX_ROUNDS {
         for child in expr.children_mut() {
             rewrite_with(child, Root::None, preimage);
@@ -595,6 +601,12 @@ fn extract_disjuncts<'a>(expr: &'a BoundExpr, out: &mut Vec<&'a BoundExpr>) {
         }
         _ => out.push(expr),
     }
+}
+
+/// Whether `expr` is an OR with an OR among its alternatives.
+fn is_nested_or(expr: &BoundExpr) -> bool {
+    let is_or = |expr: &BoundExpr| matches!(expr.kind, BoundExprKind::Conjunction { and: false, .. });
+    matches!(&expr.kind, BoundExprKind::Conjunction { and: false, children } if children.iter().any(is_or))
 }
 
 /// `ExtractDisjunctedPredicates` into a map: the conjuncts of `expr` that read one column, by it.

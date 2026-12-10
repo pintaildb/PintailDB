@@ -22,7 +22,7 @@ use pintaildb_common::hash::{combine_hash, hash_vector};
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 
 fn binder_error(message: impl Into<String>) -> Error {
@@ -1484,6 +1484,13 @@ impl LikePattern {
         }
     }
 
+    /// The longest text between two `%` that is without `_`, which every match has: the longest is mostly the rarest.
+    fn rarest_literal(&self) -> Option<&memchr::memmem::Finder<'static>> {
+        let middle = self.finders.get(1..self.finders.len().saturating_sub(1))?;
+        let longest = middle.iter().flatten().max_by_key(|finder| finder.needle().len())?;
+        (!longest.needle().is_empty()).then_some(longest)
+    }
+
     /// Where `segment` ends if it matches at the start of `text`.
     fn match_at(segment: &[Option<u8>], text: &[u8]) -> Option<usize> {
         let mut at = 0;
@@ -1541,10 +1548,86 @@ impl LikePattern {
     }
 }
 
+/// [`like_rows`] of texts that can only match where they have `literal`: texts that are one after another in one
+/// buffer, as a scan makes them, are searched for it all at once rather than each with a search of its own, and only
+/// those that have it are matched.
+fn like_rows_with(
+    texts: &UnifiedFormat,
+    count: usize,
+    like: &LikePattern,
+    literal: &memchr::memmem::Finder<'_>,
+    negated: bool,
+    result: &mut Vector,
+) {
+    let all_valid = texts.validity.all_valid();
+    if !all_valid {
+        for row in (0..count).filter(|&row| !texts.is_valid(row)) {
+            result.set_null(row, true);
+        }
+    }
+    let matched = &mut result.data_mut::<bool>()[..count];
+    matched.fill(negated);
+    let buffer = texts.str_buffer().unwrap_or_default();
+    // where the texts that come in the order of the buffer are in it, and their rows
+    let mut spans: Vec<(std::ops::Range<usize>, usize)> = Vec::with_capacity(count);
+    let mut last = 0;
+    let mut length = 0;
+    for (row, matched) in matched.iter_mut().enumerate() {
+        if !all_valid && !texts.is_valid(row) {
+            continue;
+        }
+        let text = texts.str_at(row);
+        // a text that is not in the buffer, as a short one is not, has an address out of it
+        let start = text.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr());
+        if start >= last && start < buffer.len() && text.len() <= buffer.len() - start {
+            last = start + text.len();
+            length += text.len();
+            spans.push((start..last, row));
+        } else {
+            *matched = like.matches(text) != negated;
+        }
+    }
+    let first = spans.first().map_or(0, |(span, _)| span.start);
+    // few of the texts of the buffer: each on its own after all
+    if length * 2 < last - first {
+        for (span, row) in spans {
+            matched[row] = like.matches(&buffer[span]) != negated;
+        }
+        return;
+    }
+    let mut from = first;
+    let mut spans = spans.into_iter().peekable();
+    while let Some(found) = literal.find(&buffer[from..last]) {
+        let found = from + found;
+        // the first text that does not end before it
+        while spans.next_if(|(span, _)| span.end <= found).is_some() {}
+        let Some((span, row)) = spans.peek() else {
+            break;
+        };
+        if found < span.start || found + literal.needle().len() > span.end {
+            // in what is between two texts, or half of it in the next one
+            from = found + 1;
+            continue;
+        }
+        matched[*row] = like.matches(&buffer[span.clone()]) != negated;
+        from = span.end;
+    }
+}
+
 fn like_rows(args: &DataChunk, result: &mut Vector, ignore_case: bool, negated: bool) -> Result<()> {
     let count = args.len();
     let (texts, patterns) = (args.column(0).to_unified(count), args.column(1).to_unified(count));
     result.prepare_flat(count.max(1));
+    if !ignore_case
+        && count > 0
+        && matches!(patterns.sel, SelectionVector::Zero)
+        && patterns.is_valid(0)
+        && let like = LikePattern::new(patterns.str_at(0))
+        && let Some(literal) = like.rarest_literal()
+    {
+        like_rows_with(&texts, count, &like, literal, negated, result);
+        return Ok(());
+    }
     // the pattern is nearly always a constant
     let mut compiled: Option<(Vec<u8>, LikePattern)> = None;
     for row in 0..count {
@@ -1798,6 +1881,88 @@ mod like_tests {
         fn like_agrees_with_its_definition(text in "[abé日]{0,8}", pattern in "[abé日%_]{0,8}") {
             let characters = |s: &str| s.chars().collect::<Vec<_>>();
             prop_assert_eq!(matches(&text, &pattern), expected(&characters(&text), &characters(&pattern)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LIKE` of a constant pattern, which searches the texts together, gives what matching each text gives.
+    #[test]
+    fn texts_searched_together_match_as_one_by_one() {
+        let words = [
+            "spe",
+            "cial",
+            "special",
+            "requests",
+            " ",
+            "",
+            "ss",
+            "é",
+            "special requests",
+        ];
+        let texts: Vec<Option<String>> = (0..5000usize)
+            .map(|n| (n % 11 != 0).then(|| (0..n % 6).map(|i| words[(n / 7 + i * n) % words.len()]).collect()))
+            .collect();
+        // in one buffer, and each on its own
+        let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+        for text in &texts {
+            bytes.extend_from_slice(text.as_deref().unwrap_or("special").as_bytes());
+            ends.push(bytes.len());
+        }
+        let mut adopted = Vector::new(LogicalType::VARCHAR, texts.len());
+        adopted.set_strs_owned(bytes, &ends);
+        let mut copied = Vector::new(LogicalType::VARCHAR, texts.len());
+        for (row, text) in texts.iter().enumerate() {
+            match text {
+                Some(text) => copied.set_str(row, text.as_bytes()),
+                None => {
+                    adopted.set_null(row, true);
+                    copied.set_null(row, true);
+                }
+            }
+        }
+        // every row, rows out of order, and few of them
+        let rows = texts.len() as u32;
+        let selections: [Vec<u32>; 3] = [
+            (0..rows).collect(),
+            (0..rows).map(|row| row * 7 % rows / 2 * 2).collect(),
+            (0..rows).step_by(9).collect(),
+        ];
+        for pattern in [
+            "%special%",
+            "%special%requests%",
+            "spe%ss%l",
+            "%s_e%cial%",
+            "%é%",
+            "%",
+            "%%",
+            "%_%ss%_",
+        ] {
+            for negated in [false, true] {
+                let like = LikePattern::new(pattern.as_bytes());
+                for (column, rows) in [&adopted, &copied]
+                    .into_iter()
+                    .flat_map(|column| selections.iter().map(move |rows| (column, rows)))
+                {
+                    let mut column = column.clone();
+                    column.slice(&SelectionVector::from_vec(rows.clone()), rows.len());
+                    let constant = Vector::constant(&Value::varchar(pattern));
+                    let args = DataChunk::from_columns(vec![column, constant], rows.len());
+                    let mut result = Vector::new(LogicalType::BOOLEAN, rows.len());
+                    like_rows(&args, &mut result, false, negated).unwrap();
+                    for (at, &row) in rows.iter().enumerate() {
+                        let text = &texts[row as usize];
+                        let expected = match text {
+                            Some(text) => Value::boolean(like.matches(text.as_bytes()) != negated),
+                            None => Value::null(LogicalType::BOOLEAN),
+                        };
+                        assert_eq!(result.get_value(at), expected, "{text:?} LIKE {pattern}");
+                    }
+                }
+            }
         }
     }
 }

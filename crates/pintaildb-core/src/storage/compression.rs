@@ -176,7 +176,6 @@ pub fn scan_validity(segment: &[u8], count: usize, out: &mut Vec<bool>) -> Resul
 
 /// `RLEScan`: a table of values and one of how often each repeats.
 pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -> Result<()> {
-    const RLE_HEADER_SIZE: usize = 8;
     let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
     if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
         return Err(Error::new(
@@ -189,9 +188,7 @@ pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -
     let mut entry = 0;
     while remaining > 0 {
         if entry >= entries {
-            return Err(corrupted(
-                "Corrupted RLE segment: run counts do not cover the segment row count",
-            ));
+            return Err(uncovered_rows());
         }
         let run = bytes(segment, counts_at + entry * 2, 2, "an RLE run count")?;
         let run = usize::from(u16::from_le_bytes(run.try_into().expect("2 bytes")));
@@ -199,13 +196,186 @@ pub fn scan_rle(segment: &[u8], count: usize, width: usize, out: &mut Vec<u8>) -
             return Err(corrupt("an RLE run exceeds the rows of the segment"));
         }
         let value = bytes(segment, RLE_HEADER_SIZE + entry * width, width, "an RLE value")?;
-        for _ in 0..run {
-            out.extend_from_slice(value);
-        }
+        let at = out.len();
+        out.resize(at + run * width, 0);
+        fill_value(&mut out[at..], value);
         remaining -= run;
         entry += 1;
     }
     Ok(())
+}
+
+const RLE_HEADER_SIZE: usize = 8;
+
+/// Fills `out` with `value` over and over.
+fn fill_value(out: &mut [u8], value: &[u8]) {
+    macro_rules! fill {
+        ($size:literal) => {
+            out.as_chunks_mut::<$size>()
+                .0
+                .fill(value.try_into().expect("a value of the width"))
+        };
+    }
+    match value.len() {
+        1 => out.fill(value[0]),
+        2 => fill!(2),
+        4 => fill!(4),
+        8 => fill!(8),
+        16 => fill!(16),
+        width => out.chunks_exact_mut(width).for_each(|slot| slot.copy_from_slice(value)),
+    }
+}
+
+/// `RLEScanState`: the rows of an RLE segment read a vector at a time, from the run the last ones ended in.
+pub struct RleSegment {
+    block: std::sync::Arc<Vec<u8>>,
+    /// where the segment is in its block, and where its run counts are in the segment
+    offset: usize,
+    counts_at: usize,
+    width: usize,
+    entries: usize,
+    count: usize,
+    /// the run the segment is at, its first row, and the row past its last
+    entry: usize,
+    start: usize,
+    end: usize,
+}
+
+impl RleSegment {
+    pub fn open(block: std::sync::Arc<Vec<u8>>, offset: usize, count: usize, width: usize) -> Result<Self> {
+        let segment = block
+            .get(offset..)
+            .ok_or_else(|| corrupt("an RLE segment past its block"))?;
+        let counts_at = u64_at(segment, 0, "the header of an RLE segment")? as usize;
+        if counts_at < RLE_HEADER_SIZE || counts_at > segment.len() {
+            return Err(corrupted("Corrupted RLE segment: rle_count_offset is corrupted"));
+        }
+        let entries = ((counts_at - RLE_HEADER_SIZE) / width).min((segment.len() - counts_at) / 2);
+        let mut opened = Self {
+            block,
+            offset,
+            counts_at,
+            width,
+            entries,
+            count,
+            entry: 0,
+            start: 0,
+            end: 0,
+        };
+        opened.end = opened.run(0)?;
+        Ok(opened)
+    }
+
+    /// How many rows run `entry` has.
+    fn run(&self, entry: usize) -> Result<usize> {
+        if entry >= self.entries {
+            return Err(uncovered_rows());
+        }
+        let at = self.offset + self.counts_at + entry * 2;
+        Ok(usize::from(u16::from_le_bytes([self.block[at], self.block[at + 1]])))
+    }
+
+    /// Rows `rows` into `out`.
+    pub fn scan(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        match self.width {
+            1 => self.scan_of::<1>(rows, out),
+            2 => self.scan_of::<2>(rows, out),
+            4 => self.scan_of::<4>(rows, out),
+            8 => self.scan_of::<8>(rows, out),
+            _ => self.scan_of::<16>(rows, out),
+        }
+    }
+
+    /// Rows `rows` (ascending; `delta` added, wrapping) into `out`.
+    pub fn select(&mut self, rows: &[u32], delta: u32, out: &mut [u8]) -> Result<()> {
+        match self.width {
+            1 => self.select_of::<1>(rows, delta, out),
+            2 => self.select_of::<2>(rows, delta, out),
+            4 => self.select_of::<4>(rows, delta, out),
+            8 => self.select_of::<8>(rows, delta, out),
+            _ => self.select_of::<16>(rows, delta, out),
+        }
+    }
+
+    /// The rows up to `last` from `first` on are read next: they are the segment's, and the run it is at isn't past
+    /// them.
+    fn read_from(&mut self, first: usize, last: usize) -> Result<()> {
+        if last >= self.count {
+            return Err(corrupt("rows past the rows of an RLE segment"));
+        }
+        if first < self.start {
+            (self.entry, self.start, self.end) = (0, 0, self.run(0)?);
+        }
+        Ok(())
+    }
+
+    /// The values of the runs and how many rows each has.
+    fn runs<const W: usize>(&self) -> (&[[u8; W]], &[[u8; 2]]) {
+        let segment = &self.block[self.offset..];
+        let values = segment[RLE_HEADER_SIZE..self.counts_at].as_chunks::<W>().0;
+        let counts = segment[self.counts_at..].as_chunks::<2>().0;
+        (&values[..self.entries], &counts[..self.entries])
+    }
+
+    /// Keeps the run the rows read ended in, which is within the segment's rows.
+    fn stay_at(&mut self, (entry, start, end): (usize, usize, usize)) -> Result<()> {
+        if end > self.count {
+            return Err(corrupt("an RLE run exceeds the rows of the segment"));
+        }
+        (self.entry, self.start, self.end) = (entry, start, end);
+        Ok(())
+    }
+
+    fn scan_of<const W: usize>(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.read_from(rows.start, rows.end - 1)?;
+        let (values, counts) = self.runs::<W>();
+        let slots = &mut out.as_chunks_mut::<W>().0[..rows.len()];
+        let (mut entry, mut start, mut end) = (self.entry, self.start, self.end);
+        let mut row = rows.start;
+        loop {
+            let to = end.min(rows.end);
+            if row < to {
+                slots[row - rows.start..to - rows.start].fill(values[entry]);
+                row = to;
+            }
+            if row == rows.end {
+                break;
+            }
+            entry += 1;
+            let &run = counts.get(entry).ok_or_else(uncovered_rows)?;
+            start = end;
+            end += usize::from(u16::from_le_bytes(run));
+        }
+        self.stay_at((entry, start, end))
+    }
+
+    fn select_of<const W: usize>(&mut self, rows: &[u32], delta: u32, out: &mut [u8]) -> Result<()> {
+        let at = |row: u32| row.wrapping_add(delta) as usize;
+        let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+            return Ok(());
+        };
+        self.read_from(at(first), at(last))?;
+        let (values, counts) = self.runs::<W>();
+        let slots = &mut out.as_chunks_mut::<W>().0[..rows.len()];
+        let (mut entry, mut start, mut end) = (self.entry, self.start, self.end);
+        for (slot, &row) in slots.iter_mut().zip(rows) {
+            while at(row) >= end {
+                entry += 1;
+                let &run = counts.get(entry).ok_or_else(uncovered_rows)?;
+                start = end;
+                end += usize::from(u16::from_le_bytes(run));
+            }
+            *slot = values[entry];
+        }
+        self.stay_at((entry, start, end))
+    }
+}
+
+fn uncovered_rows() -> Error {
+    corrupted("Corrupted RLE segment: run counts do not cover the segment row count")
 }
 
 /// The `width`-bit value at bit `position`. The packed layouts are one stream of bits, least
@@ -254,6 +424,14 @@ fn unpack_u32_into(data: &[u8], skip: usize, count: usize, width: usize, what: &
     bytes(data, 0, packed_size(skip + count, width), what)?;
     out.reserve(count);
     let mut position = 0;
+    if width <= MAX_LANE_WIDTH {
+        unpack_groups_u32(data, skip + count, width, |group| {
+            let from = skip.saturating_sub(position).min(group.len());
+            out.extend_from_slice(&group[from..]);
+            position += group.len();
+        });
+        return Ok(());
+    }
     unpack_groups(data, skip + count, width, |group| {
         let from = skip.saturating_sub(position).min(group.len());
         out.extend(group[from..].iter().map(|&value| value as u32));
@@ -302,6 +480,241 @@ fn unpack_groups_of<const W: usize>(data: &[u8], count: usize, each: &mut impl F
     }
 }
 
+/// The most bits [`unpack_groups_u32`] takes: a value and the bits before it in its first byte fit one `u32`.
+const MAX_LANE_WIDTH: usize = 25;
+
+/// How many bytes past a group [`unpack_lanes`] may read.
+const LANE_PADDING: usize = 16;
+
+/// [`unpack_groups`] of values of at most [`MAX_LANE_WIDTH`] bits, as `u32`s: four at a time where the machine can
+/// shuffle bytes.
+fn unpack_groups_u32(data: &[u8], count: usize, width: usize, mut each: impl FnMut(&[u32])) {
+    macro_rules! widths {
+        ($($width:literal)*) => {
+            match width {
+                $($width => unpack_groups_u32_of::<$width>(data, count, &mut each),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+}
+
+fn unpack_groups_u32_of<const W: usize>(data: &[u8], count: usize, each: &mut impl FnMut(&[u32])) {
+    let group_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let mut padded = [0u8; ALGORITHM_GROUP_SIZE * MAX_LANE_WIDTH / 8 + LANE_PADDING];
+    let mut values = [0u32; ALGORITHM_GROUP_SIZE];
+    for start in (0..count).step_by(ALGORITHM_GROUP_SIZE) {
+        let at = start / ALGORITHM_GROUP_SIZE * group_bytes;
+        let group = match data.get(at..at + group_bytes + LANE_PADDING) {
+            Some(group) => group,
+            None => {
+                let available = &data[at..at + group_bytes];
+                padded[..group_bytes].copy_from_slice(available);
+                &padded[..group_bytes + LANE_PADDING]
+            }
+        };
+        unpack_lanes::<W>(group, &mut values);
+        each(&values[..ALGORITHM_GROUP_SIZE.min(count - start)]);
+    }
+}
+
+/// How many runs of 32 of `rows` packed values of `packed_width` bits [`unpack_runs`] can unpack to `width` bytes
+/// each: those with [`LANE_PADDING`] bytes past them.
+fn direct_runs(packed: &[u8], rows: usize, packed_width: usize, width: usize) -> usize {
+    if !cfg!(target_arch = "aarch64") || packed_width > MAX_LANE_WIDTH || !matches!(width, 4 | 8) {
+        return 0;
+    }
+    let Some(bytes) = packed.len().checked_sub(LANE_PADDING) else {
+        return 0;
+    };
+    let run_bytes = ALGORITHM_GROUP_SIZE * packed_width / 8;
+    (rows / ALGORITHM_GROUP_SIZE).min(bytes.checked_div(run_bytes).unwrap_or(usize::MAX))
+}
+
+/// Unpacks runs of 32 values of `packed_width` bits, as many as `out` has room for at `width` bytes each, no more
+/// than [`direct_runs`]: with `frame` added, and given a `carry`, added up from it (DELTA_FOR). Gives the last sum.
+#[cfg(target_arch = "aarch64")]
+fn unpack_runs(
+    packed: &[u8],
+    packed_width: usize,
+    frame: u64,
+    carry: Option<u64>,
+    width: usize,
+    out: &mut [u8],
+) -> u64 {
+    macro_rules! widths {
+        ($($bits:literal)*) => {
+            match (packed_width, width, carry) {
+                $(($bits, 4, None) => unpack_runs_of::<$bits, 4>(packed, frame, out),
+                ($bits, _, None) => unpack_runs_of::<$bits, 8>(packed, frame, out),
+                ($bits, 4, Some(carry)) => return unpack_delta_runs_of::<$bits, 4>(packed, frame, carry, out),
+                ($bits, _, Some(carry)) => return unpack_delta_runs_of::<$bits, 8>(packed, frame, carry, out),)*
+                _ => unreachable!("a bit width past {MAX_LANE_WIDTH}"),
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25);
+    0
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn unpack_runs(_: &[u8], _: usize, _: u64, _: Option<u64>, _: usize, _: &mut [u8]) -> u64 {
+    unreachable!("`direct_runs` gives none")
+}
+
+/// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), with `frame` added.
+#[cfg(target_arch = "aarch64")]
+fn unpack_runs_of<const W: usize, const SIZE: usize>(packed: &[u8], frame: u64, out: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<SIZE>();
+    let (runs, _) = runs.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let shuffles = const { [lane_shuffle::<W>(0), lane_shuffle::<W>((4 * W) % 8)] };
+    // SAFETY: NEON is part of every aarch64 target. Run `r` reads 16 bytes from byte `r * run_bytes + 28 * W / 8` at
+    // most, which end before `(r + 1) * run_bytes + LANE_PADDING`: the assertion checked that for the last run. It
+    // writes 32 values of `SIZE` bytes, the array `run`, with stores of bytes, which need no alignment.
+    unsafe {
+        let mask = vdupq_n_u32((1u32 << W) - 1);
+        let bytes = [vld1q_u8(shuffles[0].0.as_ptr()), vld1q_u8(shuffles[1].0.as_ptr())];
+        let shifts = [vld1q_s32(shuffles[0].1.as_ptr()), vld1q_s32(shuffles[1].1.as_ptr())];
+        let (frame_4, frame_8) = (vdupq_n_u32(frame as u32), vdupq_n_u64(frame));
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr().cast::<u8>();
+            for n in 0..ALGORITHM_GROUP_SIZE / 4 {
+                let words = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(source.add(n * 4 * W / 8)), bytes[n % 2]));
+                let values = vandq_u32(vshlq_u32(words, shifts[n % 2]), mask);
+                let target = target.add(n * 4 * SIZE);
+                if SIZE == 4 {
+                    vst1q_u8(target, vreinterpretq_u8_u32(vaddq_u32(values, frame_4)));
+                } else {
+                    let low = vaddw_u32(frame_8, vget_low_u32(values));
+                    let high = vaddw_high_u32(frame_8, values);
+                    vst1q_u8(target, vreinterpretq_u8_u64(low));
+                    vst1q_u8(target.add(16), vreinterpretq_u8_u64(high));
+                }
+            }
+        }
+    }
+}
+
+/// [`unpack_runs`] of values of `W` bits to `SIZE` bytes (4 or 8), each the sum of `carry`, the values up to it and
+/// `frame` for each of them. Gives the last one.
+#[cfg(target_arch = "aarch64")]
+fn unpack_delta_runs_of<const W: usize, const SIZE: usize>(
+    packed: &[u8],
+    frame: u64,
+    mut carry: u64,
+    out: &mut [u8],
+) -> u64 {
+    use std::arch::aarch64::*;
+    let run_bytes = ALGORITHM_GROUP_SIZE * W / 8;
+    let (runs, _) = out.as_chunks_mut::<SIZE>();
+    let (runs, _) = runs.as_chunks_mut::<ALGORITHM_GROUP_SIZE>();
+    assert!(W <= MAX_LANE_WIDTH && matches!(SIZE, 4 | 8) && packed.len() >= runs.len() * run_bytes + LANE_PADDING);
+    let shuffles = const { [lane_shuffle::<W>(0), lane_shuffle::<W>((4 * W) % 8)] };
+    // what the frames add up to at each value of a run
+    let frames: [u64; ALGORITHM_GROUP_SIZE] = std::array::from_fn(|i| frame.wrapping_mul(i as u64 + 1));
+    // SAFETY: as in `unpack_runs_of`; the loads of `frames` from `n * 4` and `n * 4 + 2` on, two values each, end at
+    // 32 at most, its length.
+    unsafe {
+        let mask = vdupq_n_u32((1u32 << W) - 1);
+        let zero = vdupq_n_u32(0);
+        let bytes = [vld1q_u8(shuffles[0].0.as_ptr()), vld1q_u8(shuffles[1].0.as_ptr())];
+        let shifts = [vld1q_s32(shuffles[0].1.as_ptr()), vld1q_s32(shuffles[1].1.as_ptr())];
+        for (r, run) in runs.iter_mut().enumerate() {
+            let source = packed.as_ptr().add(r * run_bytes);
+            let target = run.as_mut_ptr().cast::<u8>();
+            let start = vdupq_n_u64(carry);
+            // 32 values of at most 25 bits add up to fewer than 31
+            let mut before = zero;
+            for n in 0..ALGORITHM_GROUP_SIZE / 4 {
+                let words = vreinterpretq_u32_u8(vqtbl1q_u8(vld1q_u8(source.add(n * 4 * W / 8)), bytes[n % 2]));
+                let values = vandq_u32(vshlq_u32(words, shifts[n % 2]), mask);
+                let pairs = vaddq_u32(values, vextq_u32::<3>(zero, values));
+                let sums = vaddq_u32(vaddq_u32(pairs, vextq_u32::<2>(zero, pairs)), before);
+                before = vdupq_laneq_u32::<3>(sums);
+                let base = vaddq_u64(start, vld1q_u64(frames.as_ptr().add(n * 4)));
+                let next_base = vaddq_u64(start, vld1q_u64(frames.as_ptr().add(n * 4 + 2)));
+                let low = vaddw_u32(base, vget_low_u32(sums));
+                let high = vaddw_high_u32(next_base, sums);
+                let target = target.add(n * 4 * SIZE);
+                if SIZE == 4 {
+                    let narrow = vmovn_high_u64(vmovn_u64(low), high);
+                    vst1q_u8(target, vreinterpretq_u8_u32(narrow));
+                } else {
+                    vst1q_u8(target, vreinterpretq_u8_u64(low));
+                    vst1q_u8(target.add(16), vreinterpretq_u8_u64(high));
+                }
+            }
+            carry = carry
+                .wrapping_add(frames[ALGORITHM_GROUP_SIZE - 1])
+                .wrapping_add(u64::from(vgetq_lane_u32::<0>(before)));
+        }
+    }
+    carry
+}
+
+/// For each value of four that start `first` bits into a byte, `W` bits each: the four bytes it is in, as the
+/// indexes of a byte shuffle, and how far to shift them right (negative, as `USHL` takes it).
+#[cfg(target_arch = "aarch64")]
+const fn lane_shuffle<const W: usize>(first: usize) -> ([u8; 16], [i32; 4]) {
+    let mut bytes = [0u8; 16];
+    let mut shifts = [0i32; 4];
+    let mut lane = 0;
+    while lane < 4 {
+        let bit = first + lane * W;
+        shifts[lane] = -((bit % 8) as i32);
+        let mut byte = 0;
+        while byte < 4 {
+            bytes[lane * 4 + byte] = (bit / 8 + byte) as u8;
+            byte += 1;
+        }
+        lane += 1;
+    }
+    (bytes, shifts)
+}
+
+/// The 32 values of `W` bits (at most [`MAX_LANE_WIDTH`]) at the start of `group`, which has [`LANE_PADDING`] bytes
+/// past them.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    use std::arch::aarch64::{vandq_u32, vdupq_n_u32, vld1q_s32, vld1q_u8, vqtbl1q_u8, vreinterpretq_u32_u8};
+    use std::arch::aarch64::{vshlq_u32, vst1q_u32};
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    // eight values take `W` bytes, so the first four of each eight start at a bit of a byte that is the same for
+    // all, and so do the other four
+    let shuffles = const { [lane_shuffle::<W>(0), lane_shuffle::<W>((4 * W) % 8)] };
+    // SAFETY: NEON is part of every aarch64 target. Four values from value `i` on are read from byte `i * W / 8`,
+    // with `i` at most 28: 16 bytes from there end before `group`'s `32 * W / 8 + 16`, which the assertion checked.
+    // The four lanes written from `i` on end at 32 at most, the length of `values`.
+    unsafe {
+        let mask = vdupq_n_u32((1u32 << W) - 1);
+        for (n, lanes) in values.chunks_exact_mut(4).enumerate() {
+            let (bytes, shifts) = &shuffles[n % 2];
+            let packed = vld1q_u8(group.as_ptr().add(n * 4 * W / 8));
+            let words = vreinterpretq_u32_u8(vqtbl1q_u8(packed, vld1q_u8(bytes.as_ptr())));
+            let shifted = vshlq_u32(words, vld1q_s32(shifts.as_ptr()));
+            vst1q_u32(lanes.as_mut_ptr(), vandq_u32(shifted, mask));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn unpack_lanes<const W: usize>(group: &[u8], values: &mut [u32; ALGORITHM_GROUP_SIZE]) {
+    assert!(W <= MAX_LANE_WIDTH && group.len() >= ALGORITHM_GROUP_SIZE * W / 8 + LANE_PADDING);
+    let mask = (1u32 << W) - 1;
+    for (i, value) in values.iter_mut().enumerate() {
+        let bit = i * W;
+        let word = u32::from_le_bytes(group[bit / 8..bit / 8 + 4].try_into().expect("4 bytes"));
+        *value = (word >> (bit % 8)) & mask;
+    }
+}
+
 /// The 32 values of `W` bits at the start of `group`, which has 8 bytes past them.
 #[inline(always)]
 fn unpack_32<const W: usize>(group: &[u8], values: &mut [u64; ALGORITHM_GROUP_SIZE]) {
@@ -333,12 +746,21 @@ fn load_bits(data: &[u8], bit: usize, mask: u64) -> u64 {
 /// Where a decoder puts the bytes of its values, in order: a buffer that grows, or a vector's own memory.
 pub trait ByteSink {
     fn push(&mut self, bytes: &[u8]);
+
+    /// The next `bytes` bytes to write in place, which count as pushed, where the sink has them all.
+    fn room(&mut self, bytes: usize) -> Option<&mut [u8]>;
 }
 
 impl ByteSink for Vec<u8> {
     #[inline]
     fn push(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
+    }
+
+    fn room(&mut self, bytes: usize) -> Option<&mut [u8]> {
+        let written = self.len();
+        self.resize(written + bytes, 0);
+        Some(&mut self[written..])
     }
 }
 
@@ -362,6 +784,12 @@ impl ByteSink for SliceSink<'_> {
         self.target[self.written..self.written + fits].copy_from_slice(&bytes[..fits]);
         self.written += fits;
     }
+
+    fn room(&mut self, bytes: usize) -> Option<&mut [u8]> {
+        let room = self.target.get_mut(self.written..self.written + bytes)?;
+        self.written += bytes;
+        Some(room)
+    }
 }
 
 /// [`unpack`] of values of at most 57 bits into values of at most 8 bytes, with the frame (and for
@@ -377,33 +805,51 @@ fn unpack_narrow(
     width: usize,
     out: &mut impl ByteSink,
 ) {
+    // the runs of 32 that can be unpacked where they go, and then what is left of the rows
+    let runs = direct_runs(packed, rows, packed_width, width);
+    let (packed, rows) = match out.room(runs * ALGORITHM_GROUP_SIZE * width) {
+        Some(target) if runs > 0 => {
+            carry = unpack_runs(packed, packed_width, frame, delta.then_some(carry), width, target);
+            (
+                &packed[runs * ALGORITHM_GROUP_SIZE * packed_width / 8..],
+                rows - runs * ALGORITHM_GROUP_SIZE,
+            )
+        }
+        _ => (packed, rows),
+    };
+    macro_rules! write_group {
+        ($ty:ty, $values:ident) => {{
+            const SIZE: usize = std::mem::size_of::<$ty>();
+            let mut group = [0 as $ty; ALGORITHM_GROUP_SIZE];
+            if delta {
+                for (slot, &value) in group.iter_mut().zip($values) {
+                    carry = u64::from(value).wrapping_add(frame).wrapping_add(carry);
+                    *slot = carry as $ty;
+                }
+            } else {
+                for (slot, &value) in group.iter_mut().zip($values) {
+                    *slot = u64::from(value).wrapping_add(frame) as $ty;
+                }
+            }
+            if cfg!(target_endian = "little") {
+                // SAFETY: an integer has no padding, so its memory is `SIZE` initialized bytes, which on a
+                // little-endian machine are those of the file
+                let bytes = unsafe { &*std::ptr::from_ref(&group).cast::<[u8; ALGORITHM_GROUP_SIZE * SIZE]>() };
+                out.push(&bytes[..$values.len() * SIZE]);
+            } else {
+                for value in &group[..$values.len()] {
+                    out.push(&value.to_le_bytes());
+                }
+            }
+        }};
+    }
     macro_rules! write_all {
         ($ty:ty) => {{
-            const SIZE: usize = std::mem::size_of::<$ty>();
-            unpack_groups(packed, rows, packed_width, |values| {
-                let mut group = [0 as $ty; ALGORITHM_GROUP_SIZE];
-                let group = &mut group[..values.len()];
-                if delta {
-                    for (slot, &value) in group.iter_mut().zip(values) {
-                        carry = value.wrapping_add(frame).wrapping_add(carry);
-                        *slot = carry as $ty;
-                    }
-                } else {
-                    for (slot, &value) in group.iter_mut().zip(values) {
-                        *slot = value.wrapping_add(frame) as $ty;
-                    }
-                }
-                if cfg!(target_endian = "little") {
-                    // SAFETY: an integer has no padding, so its memory is `SIZE` initialized bytes, which on a
-                    // little-endian machine are those of the file
-                    let bytes = unsafe { std::slice::from_raw_parts(group.as_ptr().cast::<u8>(), group.len() * SIZE) };
-                    out.push(bytes);
-                } else {
-                    for value in group.iter() {
-                        out.push(&value.to_le_bytes());
-                    }
-                }
-            });
+            if packed_width <= MAX_LANE_WIDTH {
+                unpack_groups_u32(packed, rows, packed_width, |values| write_group!($ty, values));
+            } else {
+                unpack_groups(packed, rows, packed_width, |values| write_group!($ty, values));
+            }
         }};
     }
     match width {
@@ -726,6 +1172,8 @@ pub fn select_bitpacking_rows(
                             .get(width * 2..)
                             .ok_or_else(|| out_of_bounds("a bitpacking group"))?;
                         bytes(packed, 0, packed_size(group_rows, packed_width), "a bitpacking group")?;
+                        // on to the segment's end: the last run of a group is read with the bytes after it
+                        let packed = &segment[groups.entry(index)?.0 + width * 2..];
                         select_narrow(packed, packed_width, frame, local, local_delta, width, target);
                         continue;
                     }
@@ -749,6 +1197,42 @@ pub fn select_bitpacking_rows(
     Ok(())
 }
 
+/// Puts the value of each of `rows` (`delta` added), all within a group and each past the one before, in `out`. Where most rows of
+/// those they span are there, eight in a row are often next to each other, and are copied together.
+#[inline]
+fn gather_rows<T: Copy>(values: &[T; METADATA_GROUP_SIZE], rows: &[u32], delta: u32, out: &mut [T]) {
+    debug_assert!(rows.is_sorted_by(|a, b| a.wrapping_add(delta) < b.wrapping_add(delta)));
+    let at = |row: u32| row.wrapping_add(delta) as usize % METADATA_GROUP_SIZE;
+    let out = &mut out[..rows.len()];
+    let span = match (rows.first(), rows.last()) {
+        (Some(&first), Some(&last)) => last.wrapping_sub(first) as usize + 1,
+        _ => return,
+    };
+    let mut done = 0;
+    if rows.len() * 8 >= span * 7 {
+        let (eights, _) = rows.as_chunks::<8>();
+        let (slots, _) = out.as_chunks_mut::<8>();
+        for (slots, rows) in slots.iter_mut().zip(eights) {
+            match values[at(rows[0])..].first_chunk::<8>() {
+                Some(values) if rows[7].wrapping_sub(rows[0]) == 7 => *slots = *values,
+                _ => *slots = rows.map(|row| values[at(row)]),
+            }
+        }
+        done = eights.len() * 8;
+    }
+    for (slot, &row) in out[done..].iter_mut().zip(&rows[done..]) {
+        *slot = values[at(row)];
+    }
+}
+
+/// Rows that are at least one in this many of those from the first to the last are dense: see [`select_narrow`].
+const DENSE_SHARE: usize = 6;
+
+thread_local! {
+    /// What [`select_narrow`] unpacks the rows of a group into, for this thread's calls in turn.
+    static UNPACKED: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; METADATA_GROUP_SIZE * 8]);
+}
+
 /// The values of rows `rows` (ascending; row `row` is the group's row `row + delta`, wrapping) of a FOR group whose
 /// values are `packed_width` bits, the frame added, into `out` at their `width`: those of each run of 32 unpacked
 /// together.
@@ -761,6 +1245,41 @@ fn select_narrow(
     width: usize,
     out: &mut [u8],
 ) {
+    // most rows of the runs they are in: all of those unpacked, which takes less than finding the rows of each, and
+    // the rows taken from them
+    if let (Some(&first), Some(&last)) = (rows.first(), rows.last()) {
+        let first = first.wrapping_add(delta) as usize / ALGORITHM_GROUP_SIZE;
+        let runs = last.wrapping_add(delta) as usize / ALGORITHM_GROUP_SIZE + 1 - first;
+        let packed = &packed[first * ALGORITHM_GROUP_SIZE * packed_width / 8..];
+        let span = runs * ALGORITHM_GROUP_SIZE;
+        if span <= METADATA_GROUP_SIZE
+            && rows.len() * DENSE_SHARE >= span
+            && direct_runs(packed, span, packed_width, width) == runs
+        {
+            let delta = delta.wrapping_sub((first * ALGORITHM_GROUP_SIZE) as u32);
+            if rows.len() == span {
+                unpack_runs(packed, packed_width, frame, None, width, &mut out[..span * width]);
+                return;
+            }
+            UNPACKED.with_borrow_mut(|unpacked| {
+                unpack_runs(packed, packed_width, frame, None, width, &mut unpacked[..span * width]);
+                macro_rules! take {
+                    ($size:literal) => {{
+                        let (values, _) = unpacked.as_chunks::<$size>();
+                        let values: &[[u8; $size]; METADATA_GROUP_SIZE] = values[..METADATA_GROUP_SIZE]
+                            .try_into()
+                            .expect("the values of a group");
+                        gather_rows(values, rows, delta, out.as_chunks_mut::<$size>().0);
+                    }};
+                }
+                match width {
+                    4 => take!(4),
+                    _ => take!(8),
+                }
+            });
+            return;
+        }
+    }
     macro_rules! write_all {
         ($ty:ty) => {{
             const SIZE: usize = std::mem::size_of::<$ty>();
@@ -1348,6 +1867,10 @@ fn fsst_import(data: &[u8]) -> Result<Option<FsstDecoder>> {
     Ok(Some(decoder))
 }
 
+fn no_byte_after_escape() -> Error {
+    corrupted("Failed to decompress FSST string - escape code has no following byte")
+}
+
 impl FsstDecoder {
     /// `pintaildb_fsst_decompress`.
     #[cfg(test)]
@@ -1355,6 +1878,76 @@ impl FsstDecoder {
         let mut result = Vec::with_capacity(input.len() * 2);
         self.decompress_into(input, &mut result)?;
         Ok(result)
+    }
+
+    /// What [`Self::decompress_into`] gives for the strings of `input` one after another, up to each of `ends` in
+    /// turn, onto `out`: as one stream, as a string's codes say nothing of those of the next, so that the decoder
+    /// doesn't stop for each string. `decoded` and `offsets` are room to work in.
+    fn decompress_strings(
+        &self,
+        input: &[u8],
+        ends: impl Iterator<Item = usize>,
+        decoded: &mut Vec<u8>,
+        offsets: &mut Vec<usize>,
+        out: &mut StringRows,
+    ) -> Result<()> {
+        const ESCAPE: u8 = 255;
+        /// the offset of the byte after an escape, where no string may end
+        const WITHIN: usize = usize::MAX;
+        // each code gives at most 8 bytes, but mostly far fewer: not `out`, which would keep all that room
+        decoded.clear();
+        decoded.reserve(input.len() * 8 + 8);
+        // where in the result each code's bytes start: all are written before they are read
+        if offsets.len() <= input.len() {
+            offsets.resize(input.len() + 1, 0);
+        }
+        let base = decoded.as_mut_ptr();
+        let mut length = 0;
+        let mut at = 0;
+        while at < input.len() {
+            if let (Some(codes), Some(starts)) = (input[at..].first_chunk::<4>(), offsets[at..].first_chunk_mut::<4>())
+                && !codes.contains(&ESCAPE)
+            {
+                for (&code, start) in codes.iter().zip(starts) {
+                    *start = length;
+                    let code = usize::from(code);
+                    // SAFETY: `length` + 8 is within the capacity reserved above (8 bytes per code, and 8 more), and
+                    // a symbol is 8 bytes, of which the first `lengths[code]`, at most 8, count.
+                    unsafe { std::ptr::copy_nonoverlapping(self.symbols[code].as_ptr(), base.add(length), 8) };
+                    length += usize::from(self.lengths[code]);
+                }
+                at += 4;
+                continue;
+            }
+            offsets[at] = length;
+            let code = input[at];
+            if code == ESCAPE {
+                let literal = input.get(at + 1).copied().ok_or_else(no_byte_after_escape)?;
+                // SAFETY: `length` + 1 is within the capacity reserved above (8 bytes per code).
+                unsafe { base.add(length).write(literal) };
+                length += 1;
+                offsets[at + 1] = WITHIN;
+                at += 2;
+            } else {
+                let code = usize::from(code);
+                // SAFETY: as for four codes above.
+                unsafe { std::ptr::copy_nonoverlapping(self.symbols[code].as_ptr(), base.add(length), 8) };
+                length += usize::from(self.lengths[code]);
+                at += 1;
+            }
+        }
+        offsets[input.len()] = length;
+        // SAFETY: the bytes up to `length` were written above, within the capacity.
+        unsafe { decoded.set_len(length) };
+        let before = out.bytes.len();
+        out.bytes.extend_from_slice(decoded);
+        for end in ends {
+            match offsets[..=input.len()].get(end) {
+                Some(&WITHIN) | None => return Err(no_byte_after_escape()),
+                Some(&offset) => out.ends.push(before + offset),
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::decompress`], onto the end of `result`.
@@ -1371,7 +1964,7 @@ impl FsstDecoder {
                 let &literal = bytes.next().ok_or_else(|| {
                     // SAFETY: the bytes up to `length` were written below, within the capacity.
                     unsafe { result.set_len(length) };
-                    corrupted("Failed to decompress FSST string - escape code has no following byte")
+                    no_byte_after_escape()
                 })?;
                 // SAFETY: `length` + 1 is within the capacity reserved above (8 bytes per code).
                 unsafe { base.add(length).write(literal) };
@@ -2144,6 +2737,10 @@ pub fn decode_dict_fsst_rows_onto(
     Ok(())
 }
 
+/// The most codes [`DictFsstSegment::new_entries`] decodes as one stream, so that what they decode to, up to 8 bytes
+/// each, stays in a core's first cache until it is copied.
+const STREAM_CODES: usize = 4096;
+
 /// A DICT_FSST segment read a vector at a time (`DictFSSTCompressionStorage::StringScanPartial`): its block stays
 /// pinned, its dictionary lengths and symbol table are read once, and for each range of rows only their indices are
 /// unpacked and only the entries they use are decoded.
@@ -2160,6 +2757,10 @@ pub struct DictFsstSegment {
     stamp: Vec<u32>,
     epoch: u32,
     indices: Vec<u32>,
+    /// the entries of the current range that are still to be decoded, in the order of their positions
+    new: Vec<u32>,
+    /// what [`FsstDecoder::decompress_strings`] works in
+    scratch: (Vec<u8>, Vec<usize>),
 }
 
 impl std::fmt::Debug for DictFsstSegment {
@@ -2193,6 +2794,8 @@ impl DictFsstSegment {
             stamp: vec![0; entries],
             epoch: 0,
             indices: Vec::new(),
+            new: Vec::new(),
+            scratch: Default::default(),
         })
     }
 
@@ -2241,13 +2844,13 @@ impl DictFsstSegment {
             }
             self.next_epoch();
             selection.reserve(indices.len());
-            let result = indices.iter().try_for_each(|&index| {
-                let position = self.position_of(index as usize, entries)?;
-                selection.push(position);
-                Ok(())
-            });
+            selection.extend(
+                indices
+                    .iter()
+                    .map(|&index| self.position_of(index as usize, entries.len())),
+            );
             self.indices = indices;
-            return result;
+            return self.new_entries(entries);
         }
         self.unpack_indices(rows.clone())?;
         self.next_epoch();
@@ -2259,26 +2862,26 @@ impl DictFsstSegment {
                     let index = *indices
                         .get(i as usize)
                         .ok_or_else(|| corrupt("a row past the rows of a column"))?;
-                    let position = self.position_of(index as usize, entries)?;
-                    selection.push(position);
+                    selection.push(self.position_of(index as usize, entries.len()));
                     Ok(())
                 })
             }
             None => {
-                selection.reserve(indices.len());
-                indices.iter().try_for_each(|&index| {
-                    let position = self.position_of(index as usize, entries)?;
-                    selection.push(position);
-                    Ok(())
-                })
+                selection.extend(
+                    indices
+                        .iter()
+                        .map(|&index| self.position_of(index as usize, entries.len())),
+                );
+                Ok(())
             }
         };
         self.indices = indices;
-        result
+        result.and_then(|()| self.new_entries(entries))
     }
 
     /// A new range: the entries decoded for the last one are not in `entries` any more.
     fn next_epoch(&mut self) {
+        self.new.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamp.fill(0);
@@ -2286,17 +2889,61 @@ impl DictFsstSegment {
         }
     }
 
-    /// Where entry `index` is in `entries`, decoded there the first time in this range.
-    fn position_of(&mut self, index: usize, entries: &mut StringRows) -> Result<u32> {
+    /// Where entry `index` is in the entries of this range, of which `before` are there: the first time it is asked
+    /// for, after them and those of `new`, for [`Self::new_entries`] to decode there.
+    #[inline]
+    fn position_of(&mut self, index: usize, before: usize) -> u32 {
         if index == 0 {
-            return Ok(0);
+            return 0;
         }
         if self.stamp[index] != self.epoch {
             self.stamp[index] = self.epoch;
-            self.position[index] = entries.len() as u32;
-            self.entry(index, entries)?;
+            self.position[index] = (before + self.new.len()) as u32;
+            self.new.push(index as u32);
         }
-        Ok(self.position[index])
+        self.position[index]
+    }
+
+    /// Decodes the entries [`Self::position_of`] was asked for the first time onto `entries`: those next to each other
+    /// in the dictionary, as those of strings that are mostly distinct are, as one stream.
+    fn new_entries(&mut self, entries: &mut StringRows) -> Result<()> {
+        let new = std::mem::take(&mut self.new);
+        let (mut decoded, mut offsets) = std::mem::take(&mut self.scratch);
+        // the codes of entries `first` to `last`; entry 0 is the NULL's, which is never asked for
+        let codes = |first: u32, last: u32| self.ends[first as usize - 1]..self.ends[last as usize];
+        // text takes about twice the room of its codes
+        let total: usize = new.iter().map(|&index| codes(index, index).len()).sum();
+        entries.bytes.reserve(total.min(self.dictionary.len()) * 2);
+        let mut rest = new.as_slice();
+        let mut result = Ok(());
+        while let (Some(&first), Ok(())) = (rest.first(), &result) {
+            let taken = 1 + rest
+                .windows(2)
+                .take_while(|pair| pair[0] + 1 == pair[1] && codes(first, pair[1]).len() <= STREAM_CODES)
+                .count();
+            let (run, after) = rest.split_at(taken);
+            rest = after;
+            result = match &self.decoder {
+                Some(decoder) if taken > 1 => {
+                    let last = run[taken - 1];
+                    let range = codes(first, last);
+                    let ends = self.ends[first as usize..=last as usize]
+                        .iter()
+                        .map(|end| end - range.start);
+                    match self.block[self.dictionary.clone()].get(range.clone()) {
+                        Some(input) => decoder.decompress_strings(input, ends, &mut decoded, &mut offsets, entries),
+                        None => Err(corrupted(
+                            "Corrupted DICT_FSST segment: string lengths exceed the dictionary size",
+                        )),
+                    }
+                }
+                _ => run.iter().try_for_each(|&index| self.entry(index as usize, entries)),
+            };
+        }
+        self.scratch = (decoded, offsets);
+        self.new = new;
+        self.new.clear();
+        result
     }
 
     /// The entries of the dictionary, the NULL's (0) included.
@@ -2322,6 +2969,11 @@ impl DictFsstSegment {
             }
             _ => {
                 self.unpack_indices(rows)?;
+                if let Ok(indices) = <&[u32; METADATA_GROUP_SIZE]>::try_from(self.indices.as_slice()) {
+                    let mut kept = vec![0; keep.len()];
+                    gather_rows(indices, keep, 0, &mut kept);
+                    return Ok(kept);
+                }
                 return Ok(keep.iter().map(|&i| self.indices[i as usize]).collect());
             }
         };
@@ -2399,6 +3051,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rows_of_runs_read_in_pieces_are_those_of_the_segment() {
+        let runs: Vec<u16> = (0..400).map(|run| [1, 5, 1, 0, 300, 2][run % 6]).collect();
+        let count: usize = runs.iter().map(|&run| usize::from(run)).sum();
+        for width in [1usize, 2, 4, 8, 16] {
+            // some bytes of another segment before it
+            let mut block = vec![9; 24];
+            block.extend((8 + runs.len() * width).to_le_bytes());
+            for run in 0..runs.len() {
+                block.extend((0..width).map(|byte| (run * 31 + byte) as u8));
+            }
+            runs.iter().for_each(|run| block.extend(run.to_le_bytes()));
+            let mut whole = Vec::new();
+            scan_rle(&block[24..], count, width, &mut whole).unwrap();
+            let mut segment = RleSegment::open(std::sync::Arc::new(block), 24, count, width).unwrap();
+            for start in (0..count).step_by(777) {
+                let rows = start..(start + 777).min(count);
+                let mut out = vec![0; rows.len() * width];
+                segment.scan(rows.clone(), &mut out).unwrap();
+                assert_eq!(out, whole[rows.start * width..rows.end * width]);
+                // some of those again, given as offsets
+                let picked: Vec<u32> = (0..rows.len() as u32).filter(|row| row % 5 != 2).collect();
+                let mut out = vec![0; picked.len() * width];
+                segment.select(&picked, start as u32, &mut out).unwrap();
+                let expected: Vec<u8> = picked
+                    .iter()
+                    .flat_map(|&row| whole[(start + row as usize) * width..][..width].to_vec())
+                    .collect();
+                assert_eq!(out, expected);
+            }
+            assert!(segment.scan(count..count + 1, &mut vec![0; width]).is_err());
+        }
+    }
+
+    #[test]
+    fn rows_gathered_together_are_those_one_by_one() {
+        let values: [u64; METADATA_GROUP_SIZE] = std::array::from_fn(|row| row as u64 * 3 + 1);
+        let base = 5 * METADATA_GROUP_SIZE as u32;
+        // every row, all but one of some, every other, the rows of an end, and few
+        let skips: [&dyn Fn(u32) -> bool; 6] = [
+            &|_| false,
+            &|row| row % 50 == 49,
+            &|row| row % 9 == 0,
+            &|row| row % 2 == 0,
+            &|row| row < 2037,
+            &|row| row % 100 != 3,
+        ];
+        for skip in skips {
+            let rows: Vec<u32> = (0..METADATA_GROUP_SIZE as u32)
+                .filter(|&row| !skip(row))
+                .map(|row| base + row)
+                .collect();
+            let mut out = vec![0; rows.len()];
+            gather_rows(&values, &rows, base.wrapping_neg(), &mut out);
+            let expected: Vec<u64> = rows.iter().map(|&row| values[(row - base) as usize]).collect();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
     fn groups_unpack_as_bits_read_one_by_one() {
         // bytes that aren't a pattern of any width, and counts that end inside a group and on one
         let data: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
@@ -2409,8 +3120,131 @@ mod tests {
                 unpack_groups(packed, count, width, |group| unpacked.extend_from_slice(group));
                 let expected: Vec<u64> = (0..count).map(|i| read_bits(packed, i * width, width) as u64).collect();
                 assert_eq!(unpacked, expected, "{count} values of {width} bits");
+                if width <= MAX_LANE_WIDTH {
+                    let mut lanes = Vec::new();
+                    unpack_groups_u32(packed, count, width, |group| {
+                        lanes.extend(group.iter().map(|&value| u64::from(value)));
+                    });
+                    assert_eq!(lanes, expected, "{count} values of {width} bits in lanes");
+                }
             }
         }
+    }
+
+    /// Whole runs unpacked where they go, the rest after them, and rows selected from them are the values one by one.
+    #[test]
+    fn values_unpack_in_place() {
+        let data: Vec<u8> = (0..METADATA_GROUP_SIZE * 8 + 64)
+            .map(|i| (i * 167 + i / 7) as u8)
+            .collect();
+        for packed_width in 0..=32 {
+            for rows in [0, 1, 31, 32, 33, 100, 2016, METADATA_GROUP_SIZE] {
+                // with and without bytes past the last run
+                for padding in [0, 40] {
+                    let packed = &data[..packed_size(rows, packed_width) + padding];
+                    for (frame, width) in [(0, 4), (77, 4), (u64::MAX - 5, 8), (1 << 40, 8), (3, 2)] {
+                        let bytes_of = |values: &[u64]| -> Vec<u8> {
+                            values.iter().flat_map(|v| v.to_le_bytes()[..width].to_vec()).collect()
+                        };
+                        let raw = |i| read_bits(packed, i * packed_width, packed_width) as u64;
+                        let plain: Vec<u64> = (0..rows).map(|i| raw(i).wrapping_add(frame)).collect();
+                        let mut sum = 99u64;
+                        let sums: Vec<u64> = plain
+                            .iter()
+                            .map(|&value| {
+                                sum = sum.wrapping_add(value);
+                                sum
+                            })
+                            .collect();
+                        for (delta, expected) in [(false, &plain), (true, &sums)] {
+                            let what = format!("{rows} rows, {packed_width} bits to {width} bytes, delta {delta}");
+                            let mut out = Vec::new();
+                            unpack_narrow(packed, rows, packed_width, frame, delta, 99, width, &mut out);
+                            assert_eq!(out, bytes_of(expected), "{what}");
+                            let mut target = vec![0; rows * width];
+                            let sink = &mut SliceSink::new(&mut target);
+                            unpack_narrow(packed, rows, packed_width, frame, delta, 99, width, sink);
+                            assert_eq!(target, bytes_of(expected), "{what}, in a slice");
+                        }
+                        for step in [1, 2, 5, 40] {
+                            for start in [0, 3, 64] {
+                                let selected: Vec<usize> = (start..rows).step_by(step).collect();
+                                let expected: Vec<u64> = selected.iter().map(|&row| plain[row]).collect();
+                                // rows from 1000 on, which `delta` takes back
+                                let selected: Vec<u32> = selected.iter().map(|&row| row as u32 + 1000).collect();
+                                let delta = 0u32.wrapping_sub(1000);
+                                let mut out = vec![0; selected.len() * width];
+                                select_narrow(packed, packed_width, frame, &selected, delta, width, &mut out);
+                                assert_eq!(out, bytes_of(&expected), "{rows} rows from {start} by {step}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strings_decode_as_one_stream() {
+        let mut decoder = FsstDecoder {
+            symbols: [[0; 8]; 255],
+            lengths: [0; 255],
+            size: 0,
+        };
+        for code in 0..200usize {
+            decoder.symbols[code] = std::array::from_fn(|i| (code + i * 31) as u8);
+            decoder.lengths[code] = (code % 8 + 1) as u8;
+        }
+        // strings of codes and escaped bytes, empty ones among them
+        let strings: Vec<Vec<u8>> = (0..50usize)
+            .map(|n| {
+                (0..n * 7 % 23)
+                    .flat_map(|i| match (n + i) % 5 {
+                        0 => vec![255, (n * i) as u8],
+                        _ => vec![((n * 13 + i * 7) % 200) as u8],
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut end = 0;
+        let ends: Vec<usize> = strings
+            .iter()
+            .map(|string| {
+                end += string.len();
+                end
+            })
+            .collect();
+        let (mut one_by_one, mut stream) = (StringRows::default(), StringRows::default());
+        one_by_one.push(b"before");
+        stream.push(b"before");
+        for string in &strings {
+            one_by_one
+                .push_with(|out| decoder.decompress_into(string, out))
+                .unwrap();
+        }
+        let (mut decoded, mut offsets) = (Vec::new(), Vec::new());
+        decoder
+            .decompress_strings(
+                &strings.concat(),
+                ends.into_iter(),
+                &mut decoded,
+                &mut offsets,
+                &mut stream,
+            )
+            .unwrap();
+        assert_eq!(one_by_one.into_parts(), stream.into_parts());
+        // a string may not end between an escape and its byte, nor may the stream
+        let mut out = StringRows::default();
+        assert!(
+            decoder
+                .decompress_strings(&[1, 255, 2], [2, 3].into_iter(), &mut decoded, &mut offsets, &mut out)
+                .is_err()
+        );
+        assert!(
+            decoder
+                .decompress_strings(&[1, 255], [2].into_iter(), &mut decoded, &mut offsets, &mut out)
+                .is_err()
+        );
     }
 
     fn fsst_segment(dict_end: u32, width: u32, table_offset: u32) -> Vec<u8> {
