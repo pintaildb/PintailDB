@@ -2349,6 +2349,7 @@ name = "pintaildb-python"
 version = "0.1.1"
 dependencies = [
  "pintaildb",
+ "pintaildb-notebook",
  "pyo3",
  "pyo3-arrow",
 ]

@@ -7,6 +7,8 @@
 - `df()` gives HUGEINT and UHUGEINT columns to pandas as `float64`, where they were `decimal.Decimal` objects. This
   includes `sum()` of an integer column. Integers beyond 2^53 are rounded: for exact ones, cast in the query
   (`sum(amount)::BIGINT`) or use `fetchall()`. DECIMAL columns, `arrow()` and `pl()` are as before.
+- The notebook starts from Python: `pintaildb.notebook("sales.db")` and `con.notebook()` serve it in the background,
+  the second on the connection's own database, and `python -m pintaildb notebook` is the shell's command.
 - The package's page on PyPI is written for its users: features, examples, supported platforms and links.
 
 ### Performance

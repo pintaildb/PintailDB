@@ -34,6 +34,7 @@ mod location;
 mod named;
 pub mod notebooks;
 mod params;
+pub mod server;
 pub mod state;
 mod upload;
 
@@ -101,25 +102,44 @@ pub struct Startup {
 impl Options {
     /// Sorts out the files given: which is the database, which the notebook, and the folder.
     pub fn startup(&self) -> Result<Startup, String> {
-        let (notebooks, databases): (Vec<&PathBuf>, Vec<&PathBuf>) = self
-            .files
-            .iter()
-            .partition(|f| f.extension().is_some_and(|e| e == "pnb"));
+        let startup = Startup::of(&self.files, self.dir.as_deref(), None)?;
+        if self.run && startup.notebook.is_none() {
+            return Err("--run needs a notebook (.pnb) to run".into());
+        }
+        Ok(startup)
+    }
+}
+
+impl Startup {
+    /// Sorts out `files`: which is the database, which the notebook, and the folder (`dir`, when given). With `open`,
+    /// a database the program has open already, the files may only name a notebook, which runs on that database
+    /// whatever it was saved with.
+    pub fn of(files: &[PathBuf], dir: Option<&FilePath>, open: Option<&Database>) -> Result<Startup, String> {
+        let (notebooks, databases): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            files.iter().partition(|f| f.extension().is_some_and(|e| e == "pnb"));
+        if let (Some(_), Some(file)) = (open, databases.first()) {
+            return Err(format!(
+                "{} is not a notebook (.pnb): a notebook on an open connection uses that connection's database",
+                file.display()
+            ));
+        }
         if notebooks.len() > 1 || databases.len() > 1 {
             return Err("give at most one database and one notebook (.pnb)".into());
         }
         let notebook = notebooks.first().copied();
-        if self.run && notebook.is_none() {
-            return Err("--run needs a notebook (.pnb) to run".into());
-        }
         let folder_of = |file: &FilePath| match file.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         };
         // --dir, else the notebook's folder, else the database file's (its notebooks are kept next to it), else the
         // current one: in memory, or a data file (CSV, Parquet, JSON), which is often read from somewhere else
-        let folder_path = match (&self.dir, notebook, databases.first()) {
-            (Some(dir), _, _) => dir.clone(),
+        let database_path = match open {
+            // the path of a remote database has no folder here
+            Some(open) => open.path().filter(|p| folder_of(p).is_dir()),
+            None => databases.first().map(|p| p.as_path()),
+        };
+        let folder_path = match (dir, notebook, database_path) {
+            (Some(dir), _, _) => dir.to_path_buf(),
             (None, Some(file), _) => folder_of(file),
             (None, None, Some(database)) if !pintaildb::is_data_file(database) => folder_of(database),
             (None, None, _) => PathBuf::from("."),
@@ -136,6 +156,7 @@ impl Options {
             None => None,
         };
         let database = match (databases.first(), notebook) {
+            _ if open.is_some() => None,
             (Some(database), _) => Some((*database).clone()),
             // a notebook alone opens the database it was saved with
             (None, Some(file)) => match std::fs::read(file) {
@@ -195,7 +216,12 @@ pub struct App {
 
 impl App {
     /// An app whose notebooks are in the current folder; see [`App::with_notebooks`].
-    pub fn new(database: Database, name: impl Into<String>, token: impl Into<String>) -> pintaildb::Result<Self> {
+    pub fn new(
+        database: impl Into<Arc<Database>>,
+        name: impl Into<String>,
+        token: impl Into<String>,
+    ) -> pintaildb::Result<Self> {
+        let database = database.into();
         let kernel = Kernel::start(&database)?;
         let folder =
             notebooks::Folder::new(".").map_err(|e| pintaildb::Error::new(pintaildb::ErrorKind::Io, e.to_string()))?;
@@ -203,7 +229,7 @@ impl App {
         let exports = explore::Exports::new()
             .map_err(|e| pintaildb::Error::new(pintaildb::ErrorKind::Io, format!("no folder for exports: {e}")))?;
         Ok(App {
-            database: Arc::new(database),
+            database,
             kernel,
             name: name.into(),
             database_file,
@@ -213,6 +239,11 @@ impl App {
             exports,
             state: None,
         })
+    }
+
+    /// The address to open in a browser when the app is served at `address`: it carries the token.
+    fn url(&self, address: SocketAddr) -> String {
+        format!("http://{address}/?token={}", self.token)
     }
 
     /// Keeps the Untitled notebook in `dir` (see [`state`]); without it the page keeps it.
@@ -236,6 +267,34 @@ impl App {
     }
 }
 
+/// Opens the database at `path`, or one in memory.
+fn open_database(path: Option<&FilePath>, read_only: bool) -> pintaildb::Result<Database> {
+    match path {
+        Some(path) => Database::open(path, read_only),
+        None => Database::open_in_memory(),
+    }
+}
+
+/// The name the page shows for `database`.
+fn shown_name(database: &Database) -> String {
+    match database.path() {
+        // a CSV, Parquet or JSON file opens as views over it, in an in-memory database
+        Some(path) if pintaildb::is_data_file(path) => format!("in memory · views over {}", path.display()),
+        Some(path) => path.display().to_string(),
+        None => ":memory:".to_string(),
+    }
+}
+
+/// Listens on `port` of 127.0.0.1, or on a free one when it is taken.
+async fn listen(port: u16) -> std::io::Result<TcpListener> {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+        }
+        bound => bound,
+    }
+}
+
 /// Runs `pintaildb notebook` with `args` (the program name first); returns the exit code.
 pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
     let options = match Options::try_parse_from(args) {
@@ -253,26 +312,17 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
             return 1;
         }
     };
-    let (database, name) = match &startup.database {
-        Some(path) => match Database::open(path, options.read_only) {
-            // a CSV, Parquet or JSON file opens as views over it, in an in-memory database
-            Ok(database) if pintaildb::is_data_file(path) => {
-                (database, format!("in memory · views over {}", path.display()))
+    let database = match open_database(startup.database.as_deref(), options.read_only) {
+        Ok(database) => database,
+        Err(error) => {
+            match &startup.database {
+                Some(path) => eprintln!("pintaildb notebook: cannot open {}: {error}", path.display()),
+                None => eprintln!("pintaildb notebook: {error}"),
             }
-            Ok(database) => (database, path.display().to_string()),
-            Err(error) => {
-                eprintln!("pintaildb notebook: cannot open {}: {error}", path.display());
-                return 1;
-            }
-        },
-        None => match Database::open_in_memory() {
-            Ok(database) => (database, ":memory:".to_string()),
-            Err(error) => {
-                eprintln!("pintaildb notebook: {error}");
-                return 1;
-            }
-        },
+            return 1;
+        }
     };
+    let name = shown_name(&database);
     let token = match new_token() {
         Some(token) => token,
         // a run here serves no page, so it needs no token
@@ -332,16 +382,12 @@ pub fn main(args: impl IntoIterator<Item = String>) -> i32 {
 }
 
 async fn run(app: Arc<App>, options: &Options) -> std::io::Result<()> {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, options.port)).await {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            eprintln!("Port {} is in use; using a free one.", options.port);
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?
-        }
-        Err(error) => return Err(error),
-    };
+    let listener = listen(options.port).await?;
     let address = listener.local_addr()?;
-    let url = format!("http://{address}/?token={}", app.token);
+    if options.port != 0 && address.port() != options.port {
+        eprintln!("Port {} is in use; using a free one.", options.port);
+    }
+    let url = app.url(address);
     if !assets::BUILT {
         eprintln!("The web app isn't built into this binary; see crates/pintaildb-notebook/README.md.");
     }
@@ -1442,7 +1488,10 @@ fn open_browser(url: &str) -> std::io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
+        .map(|mut opener| {
+            // waited for, so a long-lived program isn't left with the ended process
+            std::thread::spawn(move || opener.wait());
+        })
 }
 
 #[cfg(test)]

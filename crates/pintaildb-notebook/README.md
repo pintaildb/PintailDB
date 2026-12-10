@@ -6,7 +6,7 @@ into the binary) on 127.0.0.1 behind a random token, and opens the browser; note
 in one folder. The same code runs a notebook with no browser (`--run`) for scheduled reports and CI checks. The
 server uses `pintaildb` for the database, `pintaildb-parser`'s tokenizer for formatting SQL and reading `$name` inputs,
 and `pintaildb-common` for display widths; the page is Svelte 5 with CodeMirror 6, Apache Arrow and the FacetViz chart
-library. `pintaildb-cli` uses this crate for its `notebook` subcommand, and the `pintaildb-notebook` binary does the
+library. `pintaildb-cli` uses this crate for its `notebook` subcommand, `pintaildb-python` for `pintaildb.notebook()`, and the `pintaildb-notebook` binary does the
 same on its own. The user's guide is the notebook page of the manual
 (`https://pintaildb.github.io/pintaildb/interfaces/notebook.html`).
 
@@ -118,6 +118,7 @@ The Rust and web sources, their tests, and the build files.
 | `src/location.rs` | `locate`: reads the `LINE n:` and caret lines of an engine error back into a line and column of the cell's SQL for the editor to mark. |
 | `src/format.rs` | `format`: formats SQL (keywords in capitals, a clause a line, long lists and conditions one item a line), changing only whitespace and keyword case. |
 | `src/headless.rs` | `pintaildb notebook FILE --run`: `main` runs the cells in order without a browser, exits 1 on the first failure, and writes a report with `report_html` or `report_markdown`. |
+| `src/server.rs` | `Server`: the notebook served in the background of another program, on files it opens or a database already open, until `stop`. |
 | `src/state.rs` | `Store`: keeps the cells of the Untitled notebook in the user's data folder (`default_dir`, or `PINTAILDB_NOTEBOOK_DATA`). |
 | `src/upload.rs` | A data file dropped on the page: `check_name` and `place` save a copy in the notebook folder under a free name, never writing over a file. |
 | `src/fallback.html` | The page served when the binary was built without `web/dist`; it says how to build the web app. |

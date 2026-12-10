@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 build = "build.rs"
+# what the Python package's sdist takes of this crate: the built web app, which git ignores, and not its sources
+include = ["/Cargo.toml", "/README.md", "/build.rs", "/src/**", "/tests/**", "/web/dist/**"]
 
 [[bin]]
 name = "pintaildb-notebook"
@@ -19,7 +21,7 @@ pintaildb-common.workspace = true
 pintaildb-parser.workspace = true
 clap.workspace = true
 ring.workspace = true
-tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs", "io-util"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "macros", "signal", "fs", "io-util", "sync", "time"] }
 # an export streamed to the browser from its file
 tokio-util = { version = "0.7", features = ["io"] }
 serde = { version = "1", features = ["derive"] }

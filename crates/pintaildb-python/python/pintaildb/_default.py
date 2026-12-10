@@ -15,8 +15,9 @@ import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional, TypeVar, Union
 
-from pintaildb._pintaildb import Connection, Relation
+from pintaildb._pintaildb import Connection, Notebook, Relation
 from pintaildb._pintaildb import connect as _connect
+from pintaildb._pintaildb import open_notebook as _open_notebook
 from pintaildb.exceptions import InvalidInputException
 
 _lock = threading.Lock()
@@ -75,6 +76,32 @@ def _frame_first(call: _F) -> _F:
         return call(*args, **kwargs)
 
     return wrapper  # type: ignore[return-value]
+
+
+def notebook(
+    *files: Union[str, "os.PathLike[str]"],
+    dir: Optional[Union[str, "os.PathLike[str]"]] = None,
+    port: int = 8765,
+    open_browser: bool = True,
+    read_only: bool = False,
+    connection: Optional[Connection] = None,
+) -> Notebook:
+    """Serves the notebook web app in the background, and opens it in the browser unless `open_browser` is false.
+
+    `files` are a database, a notebook (`.pnb`), or both, as for the shell's `pintaildb notebook`; a notebook alone
+    opens the database it was saved with. With `connection`, the notebook runs on that connection's database, and
+    `files` may only name a notebook. With neither, it runs on the default connection's database.
+
+    `dir` is the folder of notebooks, and `port` the port on 127.0.0.1 (a free one when it is taken). The notebook goes
+    on until `stop()` or the end of the program: end a script with `wait()` to keep it open until Ctrl+C.
+    """
+    if files and connection is None:
+        return _open_notebook(files, dir, port, open_browser, read_only)
+    if read_only:
+        raise InvalidInputException("read_only is for a database file that notebook() opens, not for a connection")
+    if len(files) > 1:
+        raise InvalidInputException("With a connection, give at most one file: the notebook (.pnb)")
+    return _connection(connection).notebook(*files, dir=dir, port=port, open_browser=open_browser)
 
 
 # Running statements and reading their results

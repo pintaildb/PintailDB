@@ -285,6 +285,51 @@ Options:
 A Python function holds Python's GIL while it runs, so Python functions don't run in parallel with each other. The
 rest of the query does.
 
+## Notebook
+
+`con.notebook()` opens the [notebook](notebook.md), a page in your browser to write SQL in cells, on the connection's
+database. It runs in the background, so your program goes on, and both see the same tables:
+
+```python
+con = pintaildb.connect("sales.db")
+nb = con.notebook()                 # opens the browser
+nb.url                              # the link, with its token
+con.execute("CREATE TABLE totals AS SELECT city, sum(fare) AS fare FROM trips GROUP BY city")   # now in the notebook too
+nb.stop()
+```
+
+`pintaildb.notebook(...)` opens the files itself, as `pintaildb notebook` does in a terminal:
+
+```python
+pintaildb.notebook("sales.db")                  # a database file
+pintaildb.notebook("sales.db", "report.pnb")    # a database and a notebook
+pintaildb.notebook("trips.parquet")             # a data file: in memory, with views over the file
+pintaildb.notebook()                            # the default connection's database
+```
+
+| Argument | What it does |
+|---|---|
+| `dir` | the folder of notebooks to list and save to |
+| `port` | the port to listen on, on 127.0.0.1 (default 8765; a free one when that is taken) |
+| `open_browser` | `False`: don't open a browser; use `nb.url` |
+| `read_only` | open the database file read-only (`pintaildb.notebook` only) |
+| `connection` | the connection whose database to use (`pintaildb.notebook` only) |
+
+The notebook stops with `nb.stop()`, at the end of a `with` block, or when the program ends. A script that should stay
+open ends with `nb.wait()`, which returns when you press Ctrl+C:
+
+```python
+pintaildb.notebook("sales.db").wait()
+```
+
+The notebook has connections of its own. Cells see the database's tables and views and the functions you made with
+`create_function`, but not temporary tables, uncommitted changes, or dataframes by name. To use a dataframe in a cell,
+make it a table first: `con.execute("CREATE TABLE sales AS SELECT * FROM df")`. The notebook keeps the database open
+until it stops, also after `con.close()`.
+
+From a terminal, `python -m pintaildb notebook [FILES]` is the same as `pintaildb notebook [FILES]`, with
+[its options](notebook.md#options).
+
 ## Transactions
 
 Each statement commits on its own, unless you open a transaction:

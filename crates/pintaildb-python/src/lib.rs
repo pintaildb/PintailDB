@@ -5,6 +5,7 @@
 mod arrow_io;
 mod convert;
 mod error;
+mod notebook;
 mod params;
 mod pytypes;
 mod relation;
@@ -17,11 +18,13 @@ use arrow_io::ScanState;
 use pintaildb::arrow::datatypes::SchemaRef;
 use pintaildb::arrow::record_batch::RecordBatch;
 use pintaildb::{Database, ErrorKind, LogicalType, QueryResult, Value};
+use pintaildb_notebook::server::Server;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyDict, PyList, PyTuple};
 use pyo3_arrow::{PyRecordBatchReader, PyTable};
 use pytypes::PyTypes;
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -764,6 +767,28 @@ impl PyConnection {
         Ok(PyConnection::new(self.database.clone(), connection))
     }
 
+    /// Serves the notebook web app on this connection's database, in the background, and opens it in the browser
+    /// unless `open_browser` is false. `notebook` is the notebook file (`.pnb`) to show first, and `dir` the folder of
+    /// notebooks. When `port` is taken, a free one is used. The notebook has connections of its own: it sees the
+    /// database's tables, not this connection's temporary ones or the objects given to `register`.
+    // 8765: DEFAULT_PORT, as a literal so the signature Python sees shows it
+    #[pyo3(signature = (notebook = None, *, dir = None, port = 8765, open_browser = true))]
+    fn notebook(
+        &self,
+        py: Python<'_>,
+        notebook: Option<PathBuf>,
+        dir: Option<PathBuf>,
+        port: u16,
+        open_browser: bool,
+    ) -> PyResult<Py<notebook::PyNotebook>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(error::closed(py));
+        }
+        let database = self.database.clone();
+        let server = py.detach(|| Server::on(database, notebook, dir.as_deref(), port));
+        notebook::started(py, server, open_browser)
+    }
+
     /// Starts a transaction; until `commit` or `rollback`, statements are not committed one at a time.
     fn begin(&self, py: Python<'_>) -> PyResult<()> {
         self.run_ignoring(py, "BEGIN TRANSACTION", None)
@@ -1321,6 +1346,8 @@ fn setting_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
 
 #[pymodule]
 mod _pintaildb {
+    #[pymodule_export]
+    use super::notebook::{PyNotebook, notebook_main, open_notebook};
     #[pymodule_export]
     use super::relation::PyRelation;
     #[pymodule_export]

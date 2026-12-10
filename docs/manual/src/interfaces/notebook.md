@@ -1,8 +1,8 @@
 # Notebook
 
 The notebook is a page in your browser where you write SQL in cells and see each result under its cell, as a table,
-a chart or a query plan. You save the cells to a file and open them again later. The `pintaildb` shell serves the
-page from your own machine; nothing is sent anywhere else.
+a chart or a query plan. You save the cells to a file and open them again later. The `pintaildb` shell, or
+the Python package, serves the page from your own machine; nothing is sent anywhere else.
 
 ## Start it
 
@@ -38,6 +38,18 @@ it read-only (`--read-only`) in both.
 
 Relative paths in SQL (`FROM 'data.csv'`) are read from the notebook's folder, so a notebook finds its files
 wherever you start it from.
+
+### From Python
+
+The Python package has the notebook in it, so it needs no shell. `python -m pintaildb notebook` takes the same files
+and options as `pintaildb notebook`:
+
+```bash
+python -m pintaildb notebook sales.db
+```
+
+In a program, `pintaildb.notebook("sales.db")` or `con.notebook()` starts it in the background: see
+[Notebook](python.md#notebook) on the Python page.
 
 ### Options
 

@@ -112,6 +112,8 @@ plans, saved to `.pnb` files ([the manual](https://pintaildb.github.io/pintaildb
 target/release/pintaildb notebook my.db
 ```
 
+The Python package has it too: `python -m pintaildb notebook my.db`, or `con.notebook()` in a program.
+
 ### Python
 
 A DB API 2.0 connection, with results as Arrow, pandas or Polars, and dataframes you can query by name
