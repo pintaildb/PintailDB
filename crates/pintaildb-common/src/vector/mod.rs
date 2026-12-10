@@ -5,6 +5,7 @@ mod buffer;
 mod cache;
 mod chunk;
 mod copy;
+mod gather;
 mod selection;
 mod validity;
 
@@ -12,6 +13,7 @@ pub use buffer::StringBuffer;
 pub use cache::VectorCache;
 pub use chunk::DataChunk;
 pub use copy::StringCopy;
+pub use gather::ChunkRows;
 pub use selection::SelectionVector;
 pub use validity::ValidityMask;
 

@@ -1,128 +1,354 @@
 // Ported from cpp-baseline/src/common/sort/{sort,sorted_run_merger}.cpp @ rust-port-baseline
 //
-//! ORDER BY past `memory_limit`. Rows gather in memory as long as [`QueryMemory`] gives them
-//! room; when it does not, they are sorted into a run that goes to a temporary file. At the end
-//! the runs and what is still in memory are merged: the smallest key of the runs' next rows
-//! comes first, and of equal keys the one of the earlier run, so ties keep the order they came in,
-//! as the in-memory sort does. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
+//! The rows of an ORDER BY. Each thread gathers its own ([`LocalRows`]), as long as [`OperatorMemory`] gives them
+//! room; when it does not, the thread sorts those it has into a run that goes to a temporary file. At the end the rows
+//! in memory are sorted, on all threads, and gathered as they are asked for; if there are runs they are merged with
+//! them. Ties keep the order the rows came in: the order of their morsels, which the rows of a run have with them as a
+//! column after their own. More runs than [`MAX_MERGE_WIDTH`] are merged into fewer first.
 
-use super::temporary::{OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
+use super::physical::check_buffered_rows;
+use super::temporary::{Buffered, OperatorMemory, SpillFile, SpillReader, current, estimated_bytes};
+use super::workers;
 use crate::storage::log_writer::can_serialize;
-use pintaildb_common::Result;
-use pintaildb_common::STANDARD_VECTOR_SIZE;
+use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
-use pintaildb_common::sort_key::{OrderModifiers, create_sort_keys, sort_collection};
+use pintaildb_common::sort_key::{OrderModifiers, PARALLEL_SORT_ROWS, SortedRows, create_sort_keys};
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
+use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A run has at least this many rows, however little memory there is, so that there are not
+/// The threads' runs together have at least this many rows, however little memory there is, so that there are not
 /// too many of them.
 const MIN_RUN_ROWS: usize = 16 * STANDARD_VECTOR_SIZE;
 
 /// How many runs are merged at once.
 const MAX_MERGE_WIDTH: usize = 32;
 
-/// The rows of a sort that does not fit in memory.
+/// What a thread takes of the memory limit ahead of its next rows.
+const RESERVE_AHEAD: usize = 1 << 20;
+
+/// The sorted rows a thread gathers at a time: a row group's, for a sink that writes them.
+pub const MORSEL_ROWS: usize = 60 * STANDARD_VECTOR_SIZE;
+
+/// Where rows come in the input: those of an earlier pipeline first, then those of an earlier morsel.
+type Position = (usize, usize);
+
+/// Rows of a morsel that follow each other.
 #[derive(Debug)]
-pub struct SortSpill {
-    runs: Vec<SpillFile>,
-    /// what the sort may hold of the limit, among the operators that run at once
-    memory: OperatorMemory,
-    /// what the rows in memory took of the limit
+struct Batch {
+    position: Position,
+    /// how many rows of the morsel come before them
+    first_row: usize,
+    rows: ColumnDataCollection,
+}
+
+/// The rows one thread gathered.
+#[derive(Debug, Default)]
+pub struct LocalRows {
+    /// the pipeline the thread is on
+    pipeline: usize,
+    batches: Vec<Batch>,
+    count: usize,
+    /// what it took of the memory limit, and how much of that is for rows to come
     reserved: usize,
+    ahead: usize,
+}
+
+#[derive(Debug, Default)]
+struct Gathered {
+    batches: Vec<Batch>,
+    runs: Vec<SpillFile>,
+    /// the pipelines that gave rows so far, and the threads at work on the last
+    pipelines: usize,
+    threads: usize,
+    /// the rows of the pipeline that runs on one thread
+    serial: Option<LocalRows>,
     /// the merge of the runs, once the input is done
     merge: Option<Merge>,
 }
 
-impl Default for SortSpill {
-    fn default() -> Self {
-        Self {
-            runs: Vec::new(),
-            memory: OperatorMemory::new(MemoryTag::OrderBy),
-            reserved: 0,
-            merge: None,
-        }
-    }
+/// The rows of a sort, from all threads.
+#[derive(Debug)]
+pub struct SortRows {
+    types: Vec<LogicalType>,
+    orders: Vec<(usize, OrderModifiers)>,
+    can_spill: bool,
+    /// what the sort may hold of the limit, among the operators that run at once
+    memory: OperatorMemory,
+    /// what rows that cannot spill hold of it, and how many there are
+    buffered: Buffered,
+    buffered_rows: AtomicUsize,
+    gathered: Mutex<Gathered>,
+    /// the rows of a sort that fit in memory, once the input is done
+    sorted: Mutex<Option<Arc<SortedRows>>>,
 }
 
-impl SortSpill {
-    /// Whether rows of these types can spill.
-    pub fn can_spill(types: &[LogicalType]) -> bool {
-        can_serialize(types)
+impl SortRows {
+    pub fn new(types: Vec<LogicalType>, orders: Vec<(usize, OrderModifiers)>) -> Self {
+        Self {
+            can_spill: can_serialize(&types),
+            types,
+            orders,
+            memory: OperatorMemory::new(MemoryTag::OrderBy),
+            buffered: Buffered::new(MemoryTag::OrderBy),
+            buffered_rows: AtomicUsize::new(0),
+            gathered: Mutex::default(),
+            sorted: Mutex::default(),
+        }
     }
 
-    /// `data` just took `chunk`: spills it as a run if the memory limit says so.
-    pub fn sink(
-        &mut self,
-        data: &mut ColumnDataCollection,
-        chunk: &DataChunk,
-        orders: &[(usize, OrderModifiers)],
-    ) -> Result<()> {
+    /// A thread starts on a pipeline. The first one finds no other at work: its pipeline comes after those before it,
+    /// and counts its morsels from the start again.
+    pub fn start_thread(&self) -> LocalRows {
+        let mut gathered = self.gathered.lock();
+        if gathered.threads == 0 {
+            Self::end_serial(&mut gathered);
+            gathered.pipelines += 1;
+        }
+        gathered.threads += 1;
+        LocalRows {
+            pipeline: gathered.pipelines,
+            ..LocalRows::default()
+        }
+    }
+
+    /// A thread is done with a pipeline.
+    pub fn end_thread(&self, local: LocalRows) {
+        self.memory.release(local.ahead);
+        let mut gathered = self.gathered.lock();
+        gathered.threads -= 1;
+        gathered.batches.extend(local.batches);
+    }
+
+    fn end_serial(gathered: &mut Gathered) {
+        if let Some(local) = gathered.serial.take() {
+            gathered.batches.extend(local.batches);
+        }
+    }
+
+    /// The next rows of a pipeline that runs on one thread.
+    pub fn sink(&self, chunk: &DataChunk) -> Result<()> {
+        let mut gathered = self.gathered.lock();
+        let mut local = match gathered.serial.take() {
+            Some(local) => local,
+            None => {
+                gathered.pipelines += 1;
+                LocalRows {
+                    pipeline: gathered.pipelines,
+                    ..LocalRows::default()
+                }
+            }
+        };
+        drop(gathered);
+        let result = self.sink_local(&mut local, 0, chunk, MIN_RUN_ROWS);
+        self.gathered.lock().serial = Some(local);
+        result
+    }
+
+    /// The next rows of morsel `batch` from one of several threads.
+    pub fn sink_on_thread(&self, local: &mut LocalRows, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let run_rows = (MIN_RUN_ROWS / current().threads().max(1)).max(2 * STANDARD_VECTOR_SIZE);
+        self.sink_local(local, batch, chunk, run_rows)
+    }
+
+    fn sink_local(&self, local: &mut LocalRows, batch: usize, chunk: &DataChunk, run_rows: usize) -> Result<()> {
+        let position = (local.pipeline, batch);
+        if local.batches.last().is_none_or(|last| last.position != position) {
+            local.batches.push(Batch {
+                position,
+                first_row: 0,
+                rows: ColumnDataCollection::new(self.types.clone()),
+            });
+        }
+        local.batches.last_mut().expect("just pushed").rows.append(chunk);
+        local.count += chunk.len();
+        if !self.can_spill {
+            self.buffered.add_chunk(chunk);
+            let rows = self.buffered_rows.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len();
+            return check_buffered_rows(&self.types, rows);
+        }
         let bytes = estimated_bytes(chunk);
-        if self.memory.try_grow(bytes) {
-            self.reserved += bytes;
+        if bytes <= local.ahead {
+            local.ahead -= bytes;
             return Ok(());
         }
-        if data.len() < MIN_RUN_ROWS {
+        if let Some(taken) = self.memory.try_grow_ahead(bytes, RESERVE_AHEAD) {
+            local.reserved += taken;
+            local.ahead += taken - bytes;
             return Ok(());
         }
-        let sorted = sort_collection(data, orders)?;
-        *data = ColumnDataCollection::new(data.types().to_vec());
+        if local.count < run_rows {
+            return Ok(());
+        }
+        self.spill(local)
+    }
+
+    /// Sorts the rows of `local` into a run of their own.
+    fn spill(&self, local: &mut LocalRows) -> Result<()> {
+        let batches = std::mem::take(&mut local.batches);
+        let last = batches.last().expect("there are rows to spill");
+        let (position, first_row) = (last.position, last.first_row + last.rows.len());
         let mut run = current().spill_file(MemoryTag::OrderBy)?;
-        for chunk in sorted.chunks() {
-            run.write(chunk)?;
+        let sorted = self.sorted_with_places(batches, false)?;
+        let mut at = 0;
+        while at < sorted.len() {
+            let end = sorted.len().min(at + MORSEL_ROWS);
+            for chunk in sorted.gather(at..end) {
+                run.write(&chunk)?;
+            }
+            at = end;
         }
-        self.runs.push(run);
-        self.memory.release(std::mem::take(&mut self.reserved));
+        self.gathered.lock().runs.push(run);
+        // the rest of the morsel comes after what went to the run
+        local.batches.push(Batch {
+            position,
+            first_row,
+            rows: ColumnDataCollection::new(self.types.clone()),
+        });
+        local.count = 0;
+        local.ahead = 0;
+        self.memory.release(std::mem::take(&mut local.reserved));
         Ok(())
     }
 
-    /// Whether any rows went to a run, so that the output comes from [`Self::next_chunk`].
-    pub fn spilled(&self) -> bool {
-        !self.runs.is_empty() || self.merge.is_some()
+    /// The types of the rows of a run: their own, then their place in the input.
+    fn run_types(&self) -> Vec<LogicalType> {
+        let mut types = self.types.clone();
+        types.push(LogicalType::UHUGEINT);
+        types
     }
 
-    /// Sorts what is still in memory, and starts merging it with the runs.
-    pub fn finish(&mut self, data: ColumnDataCollection, orders: &[(usize, OrderModifiers)]) -> Result<()> {
+    /// The order of the rows of a run, which no two have the same place in.
+    fn run_orders(&self) -> Vec<(usize, OrderModifiers)> {
+        let mut orders = self.orders.clone();
+        orders.push((self.types.len(), OrderModifiers::ASC_NULLS_LAST));
+        orders
+    }
+
+    /// The rows of `batches` as those of a run, sorted.
+    fn sorted_with_places(&self, batches: Vec<Batch>, parallel: bool) -> Result<SortedRows> {
+        let mut chunks = Vec::new();
+        for batch in batches {
+            let (pipeline, morsel) = batch.position;
+            let mut place = (pipeline as u128) << 96 | (morsel as u128) << 40 | batch.first_row as u128;
+            for chunk in batch.rows.chunks() {
+                let mut places = Vector::new(LogicalType::UHUGEINT, chunk.len().max(1));
+                for value in places.data_mut::<u128>().iter_mut().take(chunk.len()) {
+                    *value = place;
+                    place += 1;
+                }
+                let mut columns = chunk.columns().to_vec();
+                columns.push(places);
+                chunks.push(DataChunk::from_columns(columns, chunk.len()));
+            }
+        }
+        SortedRows::new(chunks, &self.run_types(), &self.run_orders(), parallel)
+    }
+
+    /// The input is done: sorts what is in memory, and starts merging it with the runs if there are any.
+    pub fn finish(&self) -> Result<()> {
+        let (mut batches, runs) = {
+            let mut gathered = self.gathered.lock();
+            Self::end_serial(&mut gathered);
+            (
+                std::mem::take(&mut gathered.batches),
+                std::mem::take(&mut gathered.runs),
+            )
+        };
+        let count: usize = batches.iter().map(|batch| batch.rows.len()).sum();
+        // on the workers, the sort uses them all; a query on one thread sorts on its own thread
+        let parallel = count >= PARALLEL_SORT_ROWS && current().threads() > 1;
+        if runs.is_empty() {
+            batches.sort_by_key(|batch| (batch.position, batch.first_row));
+            let chunks = batches.iter().flat_map(|batch| batch.rows.chunks().cloned()).collect();
+            drop(batches);
+            let sort = || SortedRows::new(chunks, &self.types, &self.orders, parallel);
+            let sorted = if parallel { workers::install(sort) } else { sort() }?;
+            *self.sorted.lock() = Some(Arc::new(sorted));
+            return Ok(());
+        }
+        let sort = || self.sorted_with_places(batches, parallel);
+        let rows = if parallel { workers::install(sort) } else { sort() }?;
+        let merge = self.merge(runs, rows)?;
+        self.gathered.lock().merge = Some(merge);
+        self.memory.finish();
+        Ok(())
+    }
+
+    fn merge(&self, files: Vec<SpillFile>, rows: SortedRows) -> Result<Merge> {
         let memory = current();
-        let types = data.types().to_vec();
-        let mut runs: Vec<RunInput> = Vec::new();
-        for run in std::mem::take(&mut self.runs) {
+        let orders = self.run_orders();
+        let mut runs = Vec::with_capacity(files.len() + 1);
+        for run in files {
             runs.push(RunInput::File(run.into_reader()?));
         }
-        // the earlier runs into one, until few enough are left; the rows in memory came last
+        // the earlier runs into one, until few enough are left
         while runs.len() > MAX_MERGE_WIDTH {
             let rest = runs.split_off(MAX_MERGE_WIDTH);
-            let mut merge = Merge::new(std::mem::replace(&mut runs, rest), &types, orders)?;
+            let mut merge = Merge::new(runs, self.run_types(), &orders)?;
             let mut merged = memory.spill_file(MemoryTag::OrderBy)?;
             while let Some(chunk) = merge.next_chunk()? {
                 merged.write(&chunk)?;
             }
-            runs.insert(0, RunInput::File(merged.into_reader()?));
+            runs = rest;
+            runs.push(RunInput::File(merged.into_reader()?));
         }
         runs.push(RunInput::Memory {
-            data: sort_collection(&data, orders)?,
+            rows,
             next: 0,
+            ready: Vec::new().into_iter(),
         });
-        self.merge = Some(Merge::new(runs, &types, orders)?);
-        self.release();
-        Ok(())
+        Merge::new(runs, self.types.clone(), &orders)
     }
 
-    /// The next chunk of the sorted rows.
-    pub fn next_chunk(&mut self) -> Result<Option<DataChunk>> {
-        match &mut self.merge {
+    /// The sorted rows, if they all fit in memory: else they come from [`Self::next_merged`].
+    pub fn sorted(&self) -> Option<Arc<SortedRows>> {
+        self.sorted.lock().clone()
+    }
+
+    /// The next chunk of the rows of a sort that spilled.
+    pub fn next_merged(&self) -> Result<Option<DataChunk>> {
+        match &mut self.gathered.lock().merge {
             Some(merge) => merge.next_chunk(),
             None => Ok(None),
         }
     }
+}
 
-    fn release(&mut self) {
-        self.reserved = 0;
-        self.memory.finish();
+/// Reads sorted rows on one thread, which has the others gather them a few morsels ahead.
+#[derive(Debug, Default)]
+pub struct SortedScan {
+    next: usize,
+    ready: std::vec::IntoIter<DataChunk>,
+}
+
+impl SortedScan {
+    pub fn next_chunk(&mut self, rows: &SortedRows) -> Option<DataChunk> {
+        /// what a thread gathers at a time
+        const ROWS: usize = 32 * STANDARD_VECTOR_SIZE;
+        if let Some(chunk) = self.ready.next() {
+            return Some(chunk);
+        }
+        let threads = current().threads().max(1);
+        let start = self.next;
+        self.next = rows.len().min(start + threads * ROWS);
+        let parts = (self.next - start).div_ceil(ROWS);
+        let gather = |part: usize| {
+            let from = start + part * ROWS;
+            rows.gather(from..self.next.min(from + ROWS))
+        };
+        let gathered = if parts > 1 {
+            workers::scoped(parts, gather)
+        } else {
+            (0..parts).map(gather).collect()
+        };
+        self.ready = gathered.into_iter().flatten().collect::<Vec<_>>().into_iter();
+        self.ready.next()
     }
 }
 
@@ -130,17 +356,25 @@ impl SortSpill {
 #[derive(Debug)]
 enum RunInput {
     File(SpillReader),
-    Memory { data: ColumnDataCollection, next: usize },
+    Memory {
+        rows: SortedRows,
+        next: usize,
+        ready: std::vec::IntoIter<DataChunk>,
+    },
 }
 
 impl RunInput {
     fn next_chunk(&mut self) -> Result<Option<DataChunk>> {
         match self {
             Self::File(reader) => reader.next_chunk(),
-            Self::Memory { data, next } => {
-                let chunk = (*next < data.chunk_count()).then(|| data.chunk(*next).clone());
-                *next += 1;
-                Ok(chunk)
+            Self::Memory { rows, next, ready } => {
+                if let Some(chunk) = ready.next() {
+                    return Ok(Some(chunk));
+                }
+                let end = rows.len().min(*next + MORSEL_ROWS);
+                *ready = rows.gather(*next..end).into_iter();
+                *next = end;
+                Ok(ready.next())
             }
         }
     }
@@ -166,18 +400,19 @@ struct Merge {
 }
 
 impl Merge {
-    fn new(inputs: Vec<RunInput>, types: &[LogicalType], orders: &[(usize, OrderModifiers)]) -> Result<Self> {
+    /// Merges `inputs`, whose rows have the columns of `types` and maybe more, into rows of `types`.
+    fn new(inputs: Vec<RunInput>, types: Vec<LogicalType>, orders: &[(usize, OrderModifiers)]) -> Result<Self> {
         let mut merge = Self {
             sources: Vec::with_capacity(inputs.len()),
             heap: BinaryHeap::new(),
-            types: types.to_vec(),
+            types,
             orders: orders.to_vec(),
         };
         for input in inputs {
             let index = merge.sources.len();
             merge.sources.push(Source {
                 input,
-                chunk: DataChunk::new(types),
+                chunk: DataChunk::new(&[]),
                 keys: Vec::new(),
                 row: 0,
             });
