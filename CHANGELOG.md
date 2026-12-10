@@ -27,6 +27,9 @@
 
 ### Performance
 
+- `COPY ... TO` a Parquet file works on whole columns and on all threads, and takes about a twentieth of the time: 7
+  million rows of 17 columns are written in about 1 to 1.5 s, where they took 28 s. Partitioned files gain as much. The
+  files are the same as before, whatever the number of threads.
 - `read_xlsx` takes 60 to 70% less time on large sheets.
 - `read_csv` on several threads waits less for memory on files of many columns: counting the rows of a 5 GB file of 17
   columns takes about 20% less time.

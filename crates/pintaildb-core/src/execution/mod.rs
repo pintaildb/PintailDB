@@ -28,6 +28,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 pub mod multi_file;
 pub mod parquet;
+pub mod parquet_copy;
 mod parquet_pages;
 pub mod parquet_schema;
 mod parquet_typed;
@@ -487,9 +488,9 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                 opened: Default::default(),
             })
         }
-        LogicalOperatorKind::CopyToParquet { path, names, options } => Box::new(parquet::PhysicalCopyToParquet::new(
-            types, path, names, options, children,
-        )),
+        LogicalOperatorKind::CopyToParquet { path, names, options } => Box::new(
+            parquet_copy::PhysicalCopyToParquet::new(types, path, names, options, children),
+        ),
         LogicalOperatorKind::UserCopyTo { copy, .. } => Box::new(user_copy::PhysicalUserCopyTo::new(copy, children)),
         LogicalOperatorKind::CopyToFile {
             path,

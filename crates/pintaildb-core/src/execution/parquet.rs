@@ -6,7 +6,7 @@
 
 use super::physical::{PhysicalOperator, SourceState};
 use crate::execution::file_system::FileReader as File;
-use crate::execution::parquet_writer::{Codec, ParquetFileWriter};
+use crate::execution::parquet_writer::Codec;
 use crate::function::cast::{CastMode, cast_vector};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{self as adt, DataType, Field, TimeUnit};
@@ -21,7 +21,6 @@ use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "parquet_int96.rs"]
 mod int96;
@@ -4396,17 +4395,78 @@ impl Partitioning {
         Ok(directory)
     }
 
+    /// The rows of `chunk` by the values of the partition columns, in the order those first appear: rows of one group
+    /// have the same bits in each column, or NULL.
+    fn rows_by_value(&self, chunk: &DataChunk) -> Vec<Vec<usize>> {
+        use pintaildb_common::types::PhysicalType;
+        let count = chunk.len();
+        // the group of each row by the columns so far
+        let mut group_of = vec![0u32; count];
+        let mut groups = u32::from(count > 0);
+        for &column in &self.columns {
+            let vector = chunk.column(column);
+            if vector.vector_type() == pintaildb_common::vector::VectorType::Constant {
+                continue;
+            }
+            let unified = vector.to_unified(count);
+            macro_rules! split {
+                ($t:ty, $key:expr) => {{
+                    let data = unified.data::<$t>();
+                    split_groups(&mut group_of, |row| {
+                        let index = unified.sel.get(row);
+                        unified.validity.is_valid(index).then(|| $key(data[index]))
+                    })
+                }};
+            }
+            groups = match vector.physical_type() {
+                PhysicalType::Bool => split!(bool, |v| v),
+                PhysicalType::Int8 => split!(i8, |v| v),
+                PhysicalType::Int16 => split!(i16, |v| v),
+                PhysicalType::Int32 => split!(i32, |v| v),
+                PhysicalType::Int64 => split!(i64, |v| v),
+                PhysicalType::Int128 => split!(i128, |v| v),
+                PhysicalType::UInt8 => split!(u8, |v| v),
+                PhysicalType::UInt16 => split!(u16, |v| v),
+                PhysicalType::UInt32 => split!(u32, |v| v),
+                PhysicalType::UInt64 => split!(u64, |v| v),
+                PhysicalType::UInt128 => split!(u128, |v| v),
+                PhysicalType::Float => split!(f32, f32::to_bits),
+                PhysicalType::Double => split!(f64, f64::to_bits),
+                PhysicalType::Varchar => {
+                    split_groups(&mut group_of, |row| unified.is_valid(row).then(|| unified.str_at(row)))
+                }
+                // each row a group of its own, for the text of its values to tell
+                _ => {
+                    group_of
+                        .iter_mut()
+                        .enumerate()
+                        .for_each(|(row, group)| *group = row as u32);
+                    count as u32
+                }
+            };
+        }
+        let mut rows = vec![Vec::new(); groups as usize];
+        for (row, group) in group_of.into_iter().enumerate() {
+            rows[group as usize].push(row);
+        }
+        rows
+    }
+
     /// The rows of `chunk`, grouped by the directory of their partition, in the order they first appear.
     pub fn group_rows(&self, path: &str, names: &[String], chunk: &DataChunk) -> Result<Vec<(String, Vec<usize>)>> {
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
-        for row in 0..chunk.len() {
-            let directory = self.directory(path, names, chunk, row)?;
+        // rows of the same values are of the same directory, whose name is made once
+        for rows in self.rows_by_value(chunk) {
+            let directory = self.directory(path, names, chunk, rows[0])?;
             match index.get(&directory) {
-                Some(&at) => groups[at].1.push(row),
+                Some(&at) => {
+                    groups[at].1.extend(rows);
+                    groups[at].1.sort_unstable();
+                }
                 None => {
                     index.insert(directory.clone(), groups.len());
-                    groups.push((directory, vec![row]));
+                    groups.push((directory, rows));
                 }
             }
         }
@@ -4524,6 +4584,26 @@ impl Partitioning {
     }
 }
 
+/// Splits the groups of `group_of` by the `key` of their rows, and numbers them in the order they first appear: how many
+/// there are.
+fn split_groups<K: std::hash::Hash + Eq + Copy>(group_of: &mut [u32], key: impl Fn(usize) -> Option<K>) -> u32 {
+    let mut numbers: hashbrown::HashMap<(u32, Option<K>), u32> = hashbrown::HashMap::new();
+    // rows next to each other are often of the same group
+    let mut last = None;
+    for (row, group) in group_of.iter_mut().enumerate() {
+        let key = (*group, key(row));
+        *group = match last {
+            Some((previous, number)) if previous == key => number,
+            _ => {
+                let next = numbers.len() as u32;
+                *numbers.entry(key).or_insert(next)
+            }
+        };
+        last = Some((key, *group));
+    }
+    numbers.len() as u32
+}
+
 /// `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES` and `WRITE_EMPTY_FILE`.
 #[derive(Debug, Clone)]
 pub struct CopyOutputOptions {
@@ -4555,7 +4635,7 @@ pub fn column_types_type() -> LogicalType {
 }
 
 /// The files written, and the partition values of the files being written, by path.
-type WrittenFiles = (Vec<WrittenFile>, HashMap<String, Vec<(String, String)>>);
+pub type WrittenFiles = (Vec<WrittenFile>, HashMap<String, Vec<(String, String)>>);
 
 /// A file a COPY TO wrote with `RETURN_STATS`, and the values of its partition.
 #[derive(Debug, Clone)]
@@ -4814,23 +4894,6 @@ pub fn parse_compression(name: &str, level: Option<i32>) -> Result<Codec> {
     })
 }
 
-/// `PhysicalCopyToFile` with FORMAT PARQUET.
-pub struct PhysicalCopyToParquet {
-    types: Vec<LogicalType>,
-    options: ParquetWriteOptions,
-    children: Vec<Box<dyn PhysicalOperator>>,
-    path: String,
-    names: Vec<String>,
-    /// by the directory of a partition, or `""` without partitions, and the thread with PER_THREAD_OUTPUT
-    writers: Mutex<OutputFiles<ParquetFileWriter>>,
-    rows: AtomicU64,
-    /// with RETURN_STATS: the files written, and the partition values of the files being written by path
-    written: Mutex<WrittenFiles>,
-    buffers: Mutex<PartitionBuffers>,
-    /// the logger of the statement the copy runs in
-    logger: Option<Arc<crate::logging::LogTarget>>,
-}
-
 /// `DelayedPartitionBuffers`: the rows of each partition, until there are enough to write.
 #[derive(Debug, Default)]
 pub struct PartitionBuffers {
@@ -4894,7 +4957,7 @@ impl PartitionBuffers {
 }
 
 /// Appends `rows` of `chunk` to `pieces`, filling the last piece before starting another (`ColumnDataCollection`).
-fn append_rows(pieces: &mut Vec<DataChunk>, chunk: &DataChunk, rows: &[u32]) {
+pub fn append_rows(pieces: &mut Vec<DataChunk>, chunk: &DataChunk, rows: &[u32]) {
     let mut done = 0;
     while done < rows.len() {
         if pieces.last().is_none_or(|piece| piece.len() >= piece.capacity()) {
@@ -5010,342 +5073,6 @@ impl<W> OutputFiles<W> {
             }
             (None, None) => Ok(target.to_string()),
         }
-    }
-}
-
-impl std::fmt::Debug for PhysicalCopyToParquet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PhysicalCopyToParquet")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl PhysicalCopyToParquet {
-    pub fn new(
-        types: Vec<LogicalType>,
-        path: String,
-        names: Vec<String>,
-        options: ParquetWriteOptions,
-        children: Vec<Box<dyn PhysicalOperator>>,
-    ) -> Self {
-        Self {
-            types,
-            options,
-            children,
-            path,
-            names,
-            writers: Mutex::new(OutputFiles::default()),
-            rows: AtomicU64::new(0),
-            written: Mutex::new((Vec::new(), HashMap::new())),
-            buffers: Mutex::new(PartitionBuffers::default()),
-            logger: crate::logging::current_file_logger(),
-        }
-    }
-
-    /// Writes the buffered rows of a partition in batches of the row group limits (`PartitionedCopyHashGroup::Plan`),
-    /// each one row group. Without `force`, a last batch that reached no limit and holds fewer rows than the flush
-    /// threshold is returned, to be buffered again.
-    fn write_pieces(&self, directory: &str, pieces: Vec<DataChunk>, force: bool) -> Result<Vec<DataChunk>> {
-        let ordered = self.options.partitioning.as_ref().filter(|p| !p.order.is_empty());
-        let pieces = match ordered {
-            Some(partitioning) => partitioning.sorted(pieces)?,
-            None => pieces,
-        };
-        let columns = self.written_columns();
-        let types = self.children[0].types();
-        let written: Vec<LogicalType> = columns.iter().map(|&c| types[c].clone()).collect();
-        let sizer = crate::execution::copy_batch::RowSizer::new(&written);
-        let limits = crate::execution::copy_batch::BatchLimits {
-            rows: Some(self.options.writer.row_group_size.max(1)),
-            bytes: self.options.writer.row_group_size_bytes,
-        };
-        let batches = crate::execution::copy_batch::plan_batches(&pieces, &columns, &sizer, limits);
-        let count = batches.len();
-        for (index, batch) in batches.into_iter().enumerate() {
-            let threshold = self.options.partitioning.as_ref().map_or(0, |p| p.flush_threshold);
-            if index + 1 == count
-                && !force
-                && ordered.is_none()
-                && !limits.reached(batch.rows, batch.bytes)
-                && batch.rows < threshold
-            {
-                return Ok(batch
-                    .pieces
-                    .iter()
-                    .map(|&(chunk, start, rows)| pieces[chunk].range(start, rows))
-                    .collect());
-            }
-            self.write_batch(directory, &pieces, &batch, limits)?;
-        }
-        // a sorted run is a file of its own
-        if ordered.is_some() {
-            let key = OutputFiles::<ParquetFileWriter>::key(directory, self.options.rotation.as_ref());
-            let writer = self.writers.lock().open.remove(&key);
-            if let Some(writer) = writer {
-                self.finish(writer)?;
-            }
-        }
-        Ok(Vec::new())
-    }
-
-    /// `PhysicalCopyToFile::FlushBatch`: a planned batch as a row group of the file of `directory`, which is rotated
-    /// once it reaches a limit.
-    fn write_batch(
-        &self,
-        directory: &str,
-        pieces: &[DataChunk],
-        batch: &crate::execution::copy_batch::PlannedBatch,
-        limits: crate::execution::copy_batch::BatchLimits,
-    ) -> Result<()> {
-        let Some(&(first_chunk, first_row, _)) = batch.pieces.first() else {
-            return Ok(());
-        };
-        let rotation = self.options.rotation.as_ref();
-        let key = OutputFiles::<ParquetFileWriter>::key(directory, rotation);
-        let mut files = self.writers.lock();
-        if !files.open.contains_key(&key) {
-            self.open_file(&mut files, &key, directory, &pieces[first_chunk], first_row)?;
-        }
-        let writer = files.open.get_mut(&key).expect("just opened");
-        let columns: Vec<Vec<Value>> = self
-            .written_columns()
-            .into_iter()
-            .map(|column| {
-                batch
-                    .pieces
-                    .iter()
-                    .flat_map(|&(chunk, start, rows)| (start..start + rows).map(move |row| (chunk, row)))
-                    .map(|(chunk, row)| pieces[chunk].get_value(column, row))
-                    .collect()
-            })
-            .collect();
-        crate::logging::log_operator(
-            self.logger.as_ref(),
-            "COPY_TO_FILE",
-            "PhysicalCopyToFile",
-            "FlushBatch",
-            &[
-                ("file", writer.path().to_string()),
-                ("rows", batch.rows.to_string()),
-                ("size", batch.bytes.to_string()),
-                ("reason", limits.reason(batch.rows, batch.bytes).name().to_string()),
-            ],
-        );
-        writer.append_row_group(columns)?;
-        if let Some(rotation) = rotation
-            && rotation.rotate_now(writer.bytes_written(), writer.row_group_count(), writer.has_data())
-        {
-            let writer = files.open.remove(&key).expect("open");
-            self.finish(writer)?;
-        }
-        Ok(())
-    }
-
-    /// `ParquetWriter::Finalize`, keeping what RETURN_STATS returns of the file.
-    fn finish(&self, writer: ParquetFileWriter) -> Result<()> {
-        let path = writer.path().to_string();
-        let finished = writer.finish()?;
-        if let Some(stats) = finished.stats {
-            let mut written = self.written.lock();
-            let partition_keys = written.1.remove(&path);
-            written.0.push(WrittenFile {
-                path,
-                stats,
-                partition_keys,
-            });
-        }
-        Ok(())
-    }
-
-    /// The partition values of the rows of `directory`, as text, by the names of their columns.
-    fn partition_keys(&self, chunk: &DataChunk, row: usize) -> Result<Vec<(String, String)>> {
-        let Some(partitioning) = &self.options.partitioning else {
-            return Ok(Vec::new());
-        };
-        partitioning
-            .columns
-            .iter()
-            .map(|&column| {
-                let value = chunk.get_value(column, row);
-                Ok((self.names[column].clone(), value.try_to_string()?))
-            })
-            .collect()
-    }
-
-    /// The columns that go in a file, by their position in the rows.
-    fn written_columns(&self) -> Vec<usize> {
-        match &self.options.partitioning {
-            Some(partitioning) => partitioning.written_columns(self.names.len()),
-            None => (0..self.names.len()).collect(),
-        }
-    }
-
-    fn create(&self, path: &str) -> Result<ParquetFileWriter> {
-        let types = self.children[0].types();
-        let columns = self.written_columns();
-        let names: Vec<String> = columns.iter().map(|&c| self.names[c].clone()).collect();
-        let types: Vec<LogicalType> = columns.iter().map(|&c| types[c].clone()).collect();
-        let mut options = self.options.writer.clone();
-        options.not_null_columns = columns
-            .iter()
-            .map(|&c| self.options.not_null_columns.get(c).copied().unwrap_or(false))
-            .collect();
-        ParquetFileWriter::create(path, &names, &types, options)
-    }
-
-    /// Opens the next file of `directory`, whose partition is that of `row` of `chunk`.
-    fn open_file(
-        &self,
-        files: &mut OutputFiles<ParquetFileWriter>,
-        key: &str,
-        directory: &str,
-        chunk: &DataChunk,
-        row: usize,
-    ) -> Result<()> {
-        let rotation = self.options.rotation.as_ref();
-        let path = files.next_path(&self.path, directory, self.options.partitioning.as_ref(), rotation)?;
-        // an ORDER_BY without PARTITION_BY has no keys
-        if self.options.output.return_stats
-            && self
-                .options
-                .partitioning
-                .as_ref()
-                .is_some_and(|p| !p.columns.is_empty())
-        {
-            let keys = self.partition_keys(chunk, row)?;
-            self.written.lock().1.insert(path.clone(), keys);
-        }
-        let writer = self.create(&path)?;
-        let limit = self.options.partitioning.as_ref().map(|p| p.max_open_files);
-        for evicted in files.insert_limited(key.to_string(), writer, limit) {
-            self.finish(evicted)?;
-        }
-        Ok(())
-    }
-
-    /// Writes `rows` of `chunk` to the file of `directory`, starting new files where the rotation says.
-    fn write_rows(&self, directory: &str, chunk: &DataChunk, rows: &[usize]) -> Result<()> {
-        let rotation = self.options.rotation.as_ref();
-        let key = OutputFiles::<ParquetFileWriter>::key(directory, rotation);
-        let mut files = self.writers.lock();
-        let mut done = 0;
-        while done < rows.len() {
-            if !files.open.contains_key(&key) {
-                self.open_file(&mut files, &key, directory, chunk, rows[done])?;
-            }
-            let writer = files.open.get_mut(&key).expect("just opened");
-            // with a rotation, a file may end at any row group
-            let take = match rotation {
-                Some(r) if r.file_size_bytes.is_some() || r.row_groups_per_file.is_some() => {
-                    writer.rows_until_row_group().min(rows.len() - done)
-                }
-                _ => rows.len() - done,
-            };
-            let piece = &rows[done..done + take];
-            let columns: Vec<Vec<Value>> = self
-                .written_columns()
-                .into_iter()
-                .map(|column| piece.iter().map(|&row| chunk.get_value(column, row)).collect())
-                .collect();
-            writer.append(columns)?;
-            done += take;
-            if let Some(rotation) = rotation
-                && rotation.rotate_now(writer.bytes_written(), writer.row_group_count(), writer.has_data())
-            {
-                let writer = files.open.remove(&key).expect("open");
-                self.finish(writer)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl PhysicalOperator for PhysicalCopyToParquet {
-    fn name(&self) -> &'static str {
-        "COPY_TO_FILE"
-    }
-    fn types(&self) -> &[LogicalType] {
-        &self.types
-    }
-    fn children(&self) -> &[Box<dyn PhysicalOperator>] {
-        &self.children
-    }
-    fn is_sink(&self) -> bool {
-        true
-    }
-    fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        match &self.options.partitioning {
-            Some(partitioning) => {
-                for (directory, rows) in partitioning.group_rows(&self.path, &self.names, chunk)? {
-                    let ready = self
-                        .buffers
-                        .lock()
-                        .add(&directory, chunk, &rows, partitioning.flush_threshold)?;
-                    if let Some(pieces) = ready {
-                        let rest = self.write_pieces(&directory, pieces, false)?;
-                        self.buffers.lock().restore(&directory, rest)?;
-                    }
-                }
-            }
-            None => {
-                let rows: Vec<usize> = (0..chunk.len()).collect();
-                self.write_rows("", chunk, &rows)?;
-            }
-        }
-        self.rows.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        Ok(())
-    }
-    fn finalize(&self) -> Result<()> {
-        let buffered = self.buffers.lock().drain();
-        for (directory, pieces) in buffered {
-            self.write_pieces(&directory, pieces, true)?;
-        }
-        let mut files = self.writers.lock();
-        let rotation = self.options.rotation.as_ref();
-        if files.created == 0 && !self.options.output.write_empty_file {
-            return Ok(());
-        }
-        if files.created == 0 {
-            if self.options.partitioning.is_some() {
-                super::file_system::create_directory_all(&self.path)?;
-                return Ok(());
-            }
-            let path = files.next_path(&self.path, "", None, rotation)?;
-            let writer = self.create(&path)?;
-            files.open.insert(String::new(), writer);
-        }
-        let mut keys: Vec<String> = files.open.keys().cloned().collect();
-        keys.sort();
-        for key in keys {
-            let writer = files.open.remove(&key).expect("listed");
-            self.finish(writer)?;
-        }
-        Ok(())
-    }
-    fn is_source(&self) -> bool {
-        true
-    }
-    fn source_state(&self) -> SourceState {
-        Box::new(false)
-    }
-    fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        let done = state.downcast_mut::<bool>().expect("copy state");
-        if *done {
-            return Ok(None);
-        }
-        *done = true;
-        if self.options.output.return_stats {
-            let mut written = self.written.lock();
-            written.0.sort_by(|a, b| a.path.cmp(&b.path));
-            let chunk = self.options.output.stats_result(&written.0)?;
-            return Ok((!chunk.is_empty()).then_some(chunk));
-        }
-        let files = self.writers.lock();
-        self.options
-            .output
-            .result(self.rows.load(Ordering::Relaxed), &files.paths)
-            .map(Some)
     }
 }
 
