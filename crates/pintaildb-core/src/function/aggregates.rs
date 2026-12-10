@@ -413,6 +413,8 @@ pub enum AggregateState {
     Rows(Vec<Value>),
     /// the state of the variances and standard deviations, from their first rows on ([`Self::Rows`] until then)
     Deviation(super::holistic_states::Dev),
+    /// the values of a median of integers, from its first value on ([`Self::Rows`] until then)
+    Integers(Vec<i64>),
     /// the state of a [`Holistic`] aggregate as C++ keeps it, read from an `AGGREGATE_STATE`
     /// ([`super::holistic_states`]), as a value of its layout
     Exported(Box<Value>),
@@ -811,7 +813,7 @@ fn state_to_value_of(
         },
         S::Deviation(dev) => dev.value(),
         S::Exported(value) => Value::clone(value),
-        S::User(_) => return Err(state_failure()),
+        S::Integers(_) | S::User(_) => return Err(state_failure()),
     };
     if value.is_null() {
         return Ok(Value::null(ty.clone()));
@@ -1345,7 +1347,10 @@ fn encode_state(state: &AggregateState) -> Result<Vec<u8>> {
         AggregateState::List(Some(values)) => (7, values_list(values)?, Value::sql_null()),
         AggregateState::List(None) => (8, Value::sql_null(), Value::sql_null()),
         AggregateState::Rows(rows) => (9, values_list(rows)?, Value::sql_null()),
-        AggregateState::Deviation(_) | AggregateState::Exported(_) | AggregateState::User(_) => {
+        AggregateState::Deviation(_)
+        | AggregateState::Integers(_)
+        | AggregateState::Exported(_)
+        | AggregateState::User(_) => {
             return Err(state_failure());
         }
     };
@@ -1460,6 +1465,10 @@ pub fn combine_states(kind: AggregateKind, left: AggregateState, right: Aggregat
         (S::Deviation(mut a), S::Deviation(b)) => {
             a.combine(&b)?;
             S::Deviation(a)
+        }
+        (S::Integers(mut a), S::Integers(b)) => {
+            a.extend(b);
+            S::Integers(a)
         }
         // a group before its first rows, of an aggregate whose state is then one of numbers
         (S::Rows(rows), other) | (other, S::Rows(rows)) if rows.is_empty() => other,
@@ -2916,6 +2925,46 @@ pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
     create_sort_keys(&[(input, modifiers)], count)
 }
 
+/// Keeps the values of `rows` that are not NULL in the states of a median, as numbers of 8 bytes rather than as
+/// [`Value`]s. False, with `states` untouched, for an `input` that is not of integers an `i64` holds.
+fn keep_integers(input: &Vector, count: usize, rows: &[(usize, usize)], states: &mut [AggregateState]) -> bool {
+    fn keep<T: NativeType + Into<i64>>(
+        input: &Vector,
+        count: usize,
+        rows: &[(usize, usize)],
+        states: &mut [AggregateState],
+    ) {
+        let u = input.to_unified(count);
+        let data = u.data::<T>();
+        for &(row, group) in rows {
+            let index = u.sel.get(row);
+            if !u.validity.is_valid(index) {
+                continue;
+            }
+            let state = &mut states[group];
+            if let AggregateState::Rows(_) = state {
+                *state = AggregateState::Integers(Vec::new());
+            }
+            let AggregateState::Integers(values) = state else {
+                unreachable!("the state of a median of integers");
+            };
+            values.push(data[index].into());
+        }
+    }
+    use LogicalTypeId as L;
+    match input.logical_type().id() {
+        L::TinyInt => keep::<i8>(input, count, rows, states),
+        L::SmallInt => keep::<i16>(input, count, rows, states),
+        L::Integer => keep::<i32>(input, count, rows, states),
+        L::BigInt => keep::<i64>(input, count, rows, states),
+        L::UTinyInt => keep::<u8>(input, count, rows, states),
+        L::USmallInt => keep::<u16>(input, count, rows, states),
+        L::UInteger => keep::<u32>(input, count, rows, states),
+        _ => return false,
+    }
+    true
+}
+
 /// Combines `added` into `state`, which is an empty [`AggregateState::Rows`] before the first.
 fn add_state(kind: AggregateKind, state: &mut AggregateState, added: AggregateState) -> Result<()> {
     let current = match std::mem::replace(state, AggregateState::Count(0)) {
@@ -3375,6 +3424,9 @@ impl AggregateFunction {
                     dev.update(data[index]);
                 }
             }
+            // (an exported state is made from the rows)
+            Holistic(super::holistic::Holistic::Median)
+                if self.export.is_none() && keep_integers(input, count, rows, states) => {}
             Holistic(super::holistic::Holistic::CombineAggr) if self.add_states(input, count, rows, states)? => {}
             Holistic(_) => {
                 for &(row, group) in rows {
@@ -3682,6 +3734,9 @@ impl AggregateFunction {
                 write_state(state_function(return_type)?.kind, state, return_type)?
             }
             (Holistic(kind), AggregateState::Deviation(dev)) => dev.result(kind).map_or_else(null, Value::double),
+            (Holistic(_), AggregateState::Integers(values)) => {
+                super::holistic::median_of_integers(values).map_or_else(null, Value::double)
+            }
             (Holistic(kind), AggregateState::Exported(value)) => {
                 super::holistic_states::finalize(kind, value, return_type, &[])?
             }
