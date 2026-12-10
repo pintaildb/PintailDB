@@ -100,8 +100,7 @@ fn states_count_as_often_as_they_say() {
     }
     let error = connection
         .query("SELECT combine_aggr(s, -1) FROM (SELECT avg(i32) EXPORT_STATE AS s FROM t)")
-        .err()
-        .expect("a negative multiplicity fails");
+        .expect_err("a negative multiplicity fails");
     assert!(error.to_string().contains("non-negative"), "{error}");
 }
 

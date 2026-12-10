@@ -167,24 +167,37 @@ impl KeyColumn {
         })
     }
 
+    /// Appends the key of a NULL to `out`. The children of a STRUCT and the elements of an ARRAY are written too, as
+    /// NULLs whatever their vectors hold, which can be the values of a row that was made NULL later.
+    fn encode_null(&self, flip: bool, out: &mut Vec<u8>) {
+        out.push(self.null_byte);
+        match &self.kind {
+            Kind::Struct(children) => children.iter().for_each(|child| child.encode_null(flip, out)),
+            Kind::Array { size, child } => {
+                (0..*size).for_each(|_| child.encode_null(flip, out));
+                out.push(if flip { !LIST_DELIMITER } else { LIST_DELIMITER });
+            }
+            Kind::List(_) | Kind::Value => {}
+        }
+    }
+
     /// Appends the key of row `r` to `out`.
     fn encode(&self, r: usize, flip: bool, out: &mut Vec<u8>) {
         let idx = self.format.sel.get(r);
         let valid = self.format.validity.is_valid(idx);
-        out.push(if valid { self.valid_byte } else { self.null_byte });
+        if !valid {
+            return self.encode_null(flip, out);
+        }
+        out.push(self.valid_byte);
         let start = out.len();
         match &self.kind {
             Kind::Struct(children) => {
-                // Children are written even for a NULL struct.
                 for child in children {
                     child.encode(r, flip, out);
                 }
                 return;
             }
             Kind::List(child) => {
-                if !valid {
-                    return;
-                }
                 let entry = self.format.data::<ListEntry>()[idx];
                 for e in entry.offset..entry.offset + entry.length {
                     child.encode(e as usize, flip, out);
@@ -193,7 +206,6 @@ impl KeyColumn {
                 return;
             }
             Kind::Array { size, child } => {
-                // Array elements are written even for a NULL array.
                 for e in idx * size..(idx + 1) * size {
                     child.encode(e, flip, out);
                 }
@@ -201,9 +213,6 @@ impl KeyColumn {
                 return;
             }
             Kind::Value => {}
-        }
-        if !valid {
-            return;
         }
         macro_rules! signed {
             ($t:ty) => {{
