@@ -1055,10 +1055,7 @@ impl LogicalOperator {
                 .chain(optional_filters.iter())
                 .collect(),
             LogicalOperatorKind::ParquetScan { scan, .. } => {
-                scan.filters
-                    .iter()
-                    .chain(scan.optional_filters.iter())
-                    .collect()
+                scan.filters.iter().chain(scan.optional_filters.iter()).collect()
             }
             LogicalOperatorKind::Delete { row_id, .. } => vec![&**row_id],
             LogicalOperatorKind::MergeInto {
@@ -1078,10 +1075,9 @@ impl LogicalOperator {
             LogicalOperatorKind::Filter { expressions }
             | LogicalOperatorKind::Projection { expressions, .. }
             | LogicalOperatorKind::Unnest { expressions, .. } => expressions.iter().collect(),
-            LogicalOperatorKind::Distinct { targets, orders, .. } => targets
-                .iter()
-                .chain(orders.iter().map(|o| &o.expr))
-                .collect(),
+            LogicalOperatorKind::Distinct { targets, orders, .. } => {
+                targets.iter().chain(orders.iter().map(|o| &o.expr)).collect()
+            }
             LogicalOperatorKind::LateralJoin {
                 correlated, predicate, ..
             } => correlated.iter().chain(predicate.iter()).collect(),
@@ -1098,9 +1094,7 @@ impl LogicalOperator {
                         .chain(a.distinct_key.iter())
                 }))
                 .collect(),
-            LogicalOperatorKind::Window { windows, .. } => {
-                windows.iter().flat_map(BoundWindow::expressions).collect()
-            }
+            LogicalOperatorKind::Window { windows, .. } => windows.iter().flat_map(BoundWindow::expressions).collect(),
             LogicalOperatorKind::ExpressionGet { expressions, .. } => expressions.iter().flatten().collect(),
             // the join conditions read one child each, see `resolve_column_bindings`
             LogicalOperatorKind::Join { predicate, .. } | LogicalOperatorKind::DelimJoin { predicate, .. } => {

@@ -166,7 +166,13 @@ fn profile_keys(env: &Environment, name: &str) -> Option<Credentials> {
 
 /// The credentials of a JSON document: `AccessKeyId`, `SecretAccessKey`, `Token` or `SessionToken`, `Expiration`.
 fn json_credentials(document: &Json) -> Option<Credentials> {
-    let text = |name: &str| document.get(name).and_then(Json::as_str).unwrap_or_default().to_string();
+    let text = |name: &str| {
+        document
+            .get(name)
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
     let token = match text("Token") {
         token if token.is_empty() => text("SessionToken"),
         token => token,
@@ -213,7 +219,10 @@ fn sso(env: &Environment, name: &str) -> Option<Credentials> {
     let role = profile.get("sso_role_name")?;
     let (cache_key, region) = match profile.get("sso_session") {
         Some(session) => (session.clone(), config.sso_session(session)?.get("sso_region")?.clone()),
-        None => (profile.get("sso_start_url")?.clone(), profile.get("sso_region")?.clone()),
+        None => (
+            profile.get("sso_start_url")?.clone(),
+            profile.get("sso_region")?.clone(),
+        ),
     };
     use sha1::Digest as _;
     let digest = sha1::Sha1::digest(cache_key.as_bytes());
@@ -224,7 +233,10 @@ fn sso(env: &Environment, name: &str) -> Option<Credentials> {
     );
     let token: Json = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let access_token = token.get("accessToken")?.as_str()?;
-    let expires = token.get("expiresAt").and_then(Json::as_str).and_then(parse_iso8601_ms)?;
+    let expires = token
+        .get("expiresAt")
+        .and_then(Json::as_str)
+        .and_then(parse_iso8601_ms)?;
     if expires <= now_ms() {
         return None;
     }
@@ -272,7 +284,11 @@ fn session_name() -> String {
 fn sts_credentials(body: &[u8]) -> Option<Credentials> {
     let text = String::from_utf8_lossy(body);
     let block = crate::xml_element(&text, "Credentials")?;
-    let field = |name: &str| crate::xml_element(block, name).map(crate::xml_unescape).unwrap_or_default();
+    let field = |name: &str| {
+        crate::xml_element(block, name)
+            .map(crate::xml_unescape)
+            .unwrap_or_default()
+    };
     complete(Credentials {
         access_key_id: field("AccessKeyId"),
         secret_access_key: field("SecretAccessKey"),
@@ -321,7 +337,10 @@ fn assume_role(env: &Environment, request: &AssumeRole) -> Option<Credentials> {
 /// file. What `CREATE SECRET` does not give comes from `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and
 /// `AWS_ROLE_SESSION_NAME`, or else the profile's `role_arn`, `web_identity_token_file` and `role_session_name`.
 fn web_identity(env: &Environment, request: &WebIdentity) -> Option<Credentials> {
-    let profile = profile::config_file(env).profile(&request.profile).cloned().unwrap_or_default();
+    let profile = profile::config_file(env)
+        .profile(&request.profile)
+        .cloned()
+        .unwrap_or_default();
     let pick = |given: &str, variable: &str, key: &str| {
         if !given.is_empty() {
             return given.to_string();
@@ -331,7 +350,11 @@ fn web_identity(env: &Environment, request: &WebIdentity) -> Option<Credentials>
             .unwrap_or_default()
     };
     let role_arn = pick(&request.role_arn, "AWS_ROLE_ARN", "role_arn");
-    let token_file = pick(&request.token_file, "AWS_WEB_IDENTITY_TOKEN_FILE", "web_identity_token_file");
+    let token_file = pick(
+        &request.token_file,
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "web_identity_token_file",
+    );
     let mut name = pick(&request.session_name, "AWS_ROLE_SESSION_NAME", "role_session_name");
     if role_arn.is_empty() || token_file.is_empty() {
         return None;

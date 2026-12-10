@@ -607,7 +607,10 @@ pub fn make_fields(parts: [i64; 5], seconds: f64) -> Result<MakeFields> {
     // a negative year counts from 1 BC; `AddOperator` cannot overflow here
     let year = int(yyyy + i64::from(yyyy < 0))?;
     let month = int(mm.checked_sub(1).ok_or_else(|| {
-        Error::new(ErrorKind::OutOfRange, format!("Overflow in subtraction of INT64 ({mm} - 1)!"))
+        Error::new(
+            ErrorKind::OutOfRange,
+            format!("Overflow in subtraction of INT64 ({mm} - 1)!"),
+        )
     })?)?;
     let (day, hour, minute) = (int(dd)?, int(hr)?, int(mn)?);
     if !(seconds > f64::from(i32::MIN) - 1.0 && seconds < f64::from(i32::MAX) + 1.0) {

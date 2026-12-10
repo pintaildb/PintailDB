@@ -253,8 +253,14 @@ const STRUCTS: &[(&str, &str)] = &[
 /// The opaque types: what the host owns and the extension only holds pointers to.
 const OPAQUE: &[(&str, &str)] = &[
     ("pintaildb_ext_vector", "a vector of the host: a column of values"),
-    ("pintaildb_ext_table_binding", "what the bind of a table function gives: its columns and cardinality"),
-    ("pintaildb_ext_replacement", "what a replacement scan reads in place of a table"),
+    (
+        "pintaildb_ext_table_binding",
+        "what the bind of a table function gives: its columns and cardinality",
+    ),
+    (
+        "pintaildb_ext_replacement",
+        "what a replacement scan reads in place of a table",
+    ),
     ("pintaildb_ext_file", "a file the host opened"),
 ];
 
@@ -791,10 +797,17 @@ pub fn c_header() -> String {
          #include <stdbool.h>\n#include <stdint.h>\n\n\
          #ifdef __cplusplus\nextern \"C\" {\n#endif\n\n",
     );
-    out.push_str(&format!("#define PINTAILDB_EXT_ABI_VERSION_MAJOR {ABI_VERSION_MAJOR}\n"));
-    out.push_str(&format!("#define PINTAILDB_EXT_ABI_VERSION_MINOR {ABI_VERSION_MINOR}\n"));
+    out.push_str(&format!(
+        "#define PINTAILDB_EXT_ABI_VERSION_MAJOR {ABI_VERSION_MAJOR}\n"
+    ));
+    out.push_str(&format!(
+        "#define PINTAILDB_EXT_ABI_VERSION_MINOR {ABI_VERSION_MINOR}\n"
+    ));
     out.push_str("#define PINTAILDB_EXT_ABI_VERSION ((PINTAILDB_EXT_ABI_VERSION_MAJOR << 16) | PINTAILDB_EXT_ABI_VERSION_MINOR)\n");
-    out.push_str(&format!("#define PINTAILDB_EXT_FOOTER_SIZE {}\n\n", footer::FOOTER_SIZE));
+    out.push_str(&format!(
+        "#define PINTAILDB_EXT_FOOTER_SIZE {}\n\n",
+        footer::FOOTER_SIZE
+    ));
     let consts: &[(&str, &[(&str, i64)])] = &[
         ("PINTAILDB_EXT_TYPE_", TYPE_IDS),
         ("PINTAILDB_EXT_ERROR_", ERROR_CODES),

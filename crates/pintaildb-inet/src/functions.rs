@@ -16,12 +16,20 @@ const TOP_BIT: u128 = 1 << 127;
 /// `FromCompatAddr`: the address of the stored field.
 fn from_compat(stored: i128, ip_type: u8) -> u128 {
     let address = stored as u128;
-    if ip_type == IP_ADDRESS_V6 { address ^ TOP_BIT } else { address }
+    if ip_type == IP_ADDRESS_V6 {
+        address ^ TOP_BIT
+    } else {
+        address
+    }
 }
 
 /// `ToCompatAddr`: the stored field of an address.
 fn to_compat(address: u128, ip_type: u8) -> i128 {
-    (if ip_type == IP_ADDRESS_V6 { address ^ TOP_BIT } else { address }) as i128
+    (if ip_type == IP_ADDRESS_V6 {
+        address ^ TOP_BIT
+    } else {
+        address
+    }) as i128
 }
 
 /// The rows of an INET vector (`StructTypeTernary<uint8_t, hugeint_t, uint16_t>`): its validity and its three

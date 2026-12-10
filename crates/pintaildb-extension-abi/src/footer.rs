@@ -90,7 +90,9 @@ impl Footer {
         let word = |at: usize| u32::from_le_bytes(footer[at..at + 4].try_into().expect("4 bytes"));
         let format = word(0);
         if format != FOOTER_FORMAT {
-            return Err(format!("its footer has format {format}, this PintailDB reads format {FOOTER_FORMAT}"));
+            return Err(format!(
+                "its footer has format {format}, this PintailDB reads format {FOOTER_FORMAT}"
+            ));
         }
         let text = |at: usize, what: &str| -> Result<String, String> {
             let field = &footer[at..at + FIELD_SIZE];

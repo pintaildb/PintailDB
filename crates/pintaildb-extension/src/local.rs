@@ -45,7 +45,11 @@ impl ColumnMut<'_> {
         if source.logical_type().physical_type() != self.logical_type().physical_type() {
             return Err(Error::new(
                 ErrorKind::Internal,
-                format!("cannot write a {} vector into a {} column", source.logical_type(), self.logical_type()),
+                format!(
+                    "cannot write a {} vector into a {} column",
+                    source.logical_type(),
+                    self.logical_type()
+                ),
             ));
         }
         let unified = source.to_unified(count);

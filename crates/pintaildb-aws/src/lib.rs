@@ -146,7 +146,10 @@ pub fn parse_iso8601_ms(text: &str) -> Option<i64> {
         let (clock, offset) = time.split_at(position);
         let sign = if offset.starts_with('-') { -1 } else { 1 };
         let (hours, minutes) = offset[1..].split_once(':').unwrap_or((&offset[1..], "0"));
-        (clock, sign * (hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?) * 60_000)
+        (
+            clock,
+            sign * (hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?) * 60_000,
+        )
     } else {
         (time, 0)
     };
@@ -217,7 +220,13 @@ fn owned_headers(headers: &[(&str, &str)]) -> Vec<(String, String)> {
 /// A status and body, or why there is no response.
 pub type HttpResult = std::result::Result<(u16, Vec<u8>), String>;
 
-fn send(method: pintaildb_httpfs::client::Method, url: &str, headers: &[(String, String)], body: Vec<u8>, timeout: u64) -> HttpResult {
+fn send(
+    method: pintaildb_httpfs::client::Method,
+    url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    timeout: u64,
+) -> HttpResult {
     let params = http_params(timeout);
     pintaildb_httpfs::client::request_with_body(method, url, headers, body.into(), &params)
         .map(|response| (response.status, response.body.to_vec()))
@@ -226,12 +235,24 @@ fn send(method: pintaildb_httpfs::client::Method, url: &str, headers: &[(String,
 
 /// GET of `url`.
 pub fn http_get(url: &str, headers: &[(&str, &str)], timeout: u64) -> HttpResult {
-    send(pintaildb_httpfs::client::Method::Get, url, &owned_headers(headers), Vec::new(), timeout)
+    send(
+        pintaildb_httpfs::client::Method::Get,
+        url,
+        &owned_headers(headers),
+        Vec::new(),
+        timeout,
+    )
 }
 
 /// PUT of `url`, without a body.
 pub fn http_put(url: &str, headers: &[(&str, &str)], timeout: u64) -> HttpResult {
-    send(pintaildb_httpfs::client::Method::Put, url, &owned_headers(headers), Vec::new(), timeout)
+    send(
+        pintaildb_httpfs::client::Method::Put,
+        url,
+        &owned_headers(headers),
+        Vec::new(),
+        timeout,
+    )
 }
 
 /// The host (and port) of a URL, as `Host` gives it.
@@ -258,7 +279,13 @@ pub fn http_post_form(
     if let Some((credentials, region, service)) = signer {
         headers = sign("POST", url, &body, content_type, credentials, region, service, None);
     }
-    send(pintaildb_httpfs::client::Method::Post, url, &headers, body.into_bytes(), timeout)
+    send(
+        pintaildb_httpfs::client::Method::Post,
+        url,
+        &headers,
+        body.into_bytes(),
+        timeout,
+    )
 }
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
@@ -389,6 +416,9 @@ mod tests {
 
     #[test]
     fn url_encoding() {
-        assert_eq!(url_encode("arn:aws:iam::1:role/x y"), "arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fx%20y");
+        assert_eq!(
+            url_encode("arn:aws:iam::1:role/x y"),
+            "arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fx%20y"
+        );
     }
 }

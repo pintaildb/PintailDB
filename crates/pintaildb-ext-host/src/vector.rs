@@ -1,9 +1,7 @@
 //! The host's vectors as the ABI hands them out: a [`HostVector`] is what a `pintaildb_ext_vector *` points to.
 
 use crate::guarded;
-use pintaildb_common::types::{
-    Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT,
-};
+use pintaildb_common::types::{Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT};
 use pintaildb_common::vector::{DataChunk, Vector};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_extension::host::report;
@@ -115,10 +113,7 @@ impl HostVector {
             _ if writable => vector.data_ptr_mut().cast(),
             physical => read_pointer(vector, physical),
         };
-        let validity = vector
-            .validity()
-            .entries()
-            .map_or(std::ptr::null(), <[u64]>::as_ptr);
+        let validity = vector.validity().entries().map_or(std::ptr::null(), <[u64]>::as_ptr);
         PtColumn {
             vector: raw,
             type_: ty,
@@ -210,7 +205,10 @@ pub(crate) fn deep_flatten(vector: &mut Vector, count: usize) {
 /// The columns of a chunk, flat, with handles for the extension to read; they live as long as this does.
 pub(crate) struct InputChunk {
     _columns: Vec<Vector>,
-    #[allow(clippy::vec_box, reason = "the extension holds pointers to the handles, which must not move")]
+    #[allow(
+        clippy::vec_box,
+        reason = "the extension holds pointers to the handles, which must not move"
+    )]
     handles: Vec<Box<HostVector>>,
     raw: Vec<*mut PtVector>,
     count: usize,
@@ -255,7 +253,10 @@ impl InputChunk {
 
 /// Vectors of one row with values, for the extension to read; they live as long as this does.
 pub(crate) struct InputValues {
-    #[allow(clippy::vec_box, reason = "the extension holds pointers to the handles, which must not move")]
+    #[allow(
+        clippy::vec_box,
+        reason = "the extension holds pointers to the handles, which must not move"
+    )]
     handles: Vec<Box<HostVector>>,
     raw: Vec<*mut PtVector>,
 }
@@ -297,7 +298,10 @@ pub(crate) unsafe fn value_of(raw: *mut PtVector) -> Result<pintaildb_common::va
     // SAFETY: the caller's promise.
     match unsafe { HostVector::from_raw(raw) } {
         Some(handle) => Ok(handle.vector().get_value(0)),
-        None => Err(Error::new(ErrorKind::Internal, "the extension gave no vector for a value")),
+        None => Err(Error::new(
+            ErrorKind::Internal,
+            "the extension gave no vector for a value",
+        )),
     }
 }
 
@@ -315,7 +319,8 @@ pub(crate) unsafe extern "C" fn vector_new(ty: *const PtType, capacity: u64) -> 
         let Ok(ty) = (unsafe { logical_type(ty) }) else {
             return std::ptr::null_mut();
         };
-        if matches!(ty.physical_type(), PhysicalType::Invalid | PhysicalType::Unknown) || ty.id() == LogicalTypeId::Any {
+        if matches!(ty.physical_type(), PhysicalType::Invalid | PhysicalType::Unknown) || ty.id() == LogicalTypeId::Any
+        {
             return std::ptr::null_mut();
         }
         let capacity = capacity as usize;
@@ -366,7 +371,12 @@ pub(crate) unsafe extern "C" fn vector_set_null(vector: *mut PtVector, row: u64,
     })
 }
 
-pub(crate) unsafe extern "C" fn vector_set_strings(vector: *mut PtVector, start: u64, count: u64, strings: *const PtStr) {
+pub(crate) unsafe extern "C" fn vector_set_strings(
+    vector: *mut PtVector,
+    start: u64,
+    count: u64,
+    strings: *const PtStr,
+) {
     guarded((), || {
         // SAFETY: a live vector of the host, and `count` strings that live for the call.
         let Some(handle) = (unsafe { HostVector::from_raw(vector) }) else {
@@ -433,13 +443,16 @@ pub(crate) unsafe extern "C" fn vector_cast(
         Err(Error::new(ErrorKind::Internal, "the cast panicked")),
         || -> Result<()> {
             // SAFETY: two live vectors of the host, distinct (the extension holds one to read and one to write).
-            let (Some(source), Some(target)) =
-                (unsafe { HostVector::from_raw(source) }, unsafe { HostVector::from_raw(target) })
-            else {
+            let (Some(source), Some(target)) = (unsafe { HostVector::from_raw(source) }, unsafe {
+                HostVector::from_raw(target)
+            }) else {
                 return Err(Error::new(ErrorKind::Internal, "a cast without its vectors"));
             };
             if !target.writable {
-                return Err(Error::new(ErrorKind::Internal, "a cast into a vector the extension may not write"));
+                return Err(Error::new(
+                    ErrorKind::Internal,
+                    "a cast into a vector the extension may not write",
+                ));
             }
             let count = count as usize;
             let mode = if try_cast {

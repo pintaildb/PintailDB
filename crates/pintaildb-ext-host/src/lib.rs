@@ -26,9 +26,9 @@ use pintaildb_extension::host::{ErrorSlot, report};
 use pintaildb_extension::types::texts;
 use pintaildb_extension_abi::footer::{FOOTER_SIZE, Footer};
 use pintaildb_extension_abi::{
-    ABI_VERSION, ExtensionInfo, ExtensionInitFn, HostApi, PtAggregateFunction, PtCopyFunction, PtError,
-    PtReplacement, PtReplacementScan, PtScalarFunction, PtSetting, PtStr, PtTableFunction, PtVector,
-    replacement_result, scalar_flags, setting_flags, split_abi_version, table_flags,
+    ABI_VERSION, ExtensionInfo, ExtensionInitFn, HostApi, PtAggregateFunction, PtCopyFunction, PtError, PtReplacement,
+    PtReplacementScan, PtScalarFunction, PtSetting, PtStr, PtTableFunction, PtVector, replacement_result, scalar_flags,
+    setting_flags, split_abi_version, table_flags,
 };
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -100,8 +100,7 @@ fn io_error(message: String) -> Error {
 pub fn check_file(path: &Path, allow_unsigned: bool) -> Result<Footer> {
     use std::io::{Read, Seek, SeekFrom};
     let shown = path.display();
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| io_error(format!("Extension \"{shown}\" not found: {e}")))?;
+    let mut file = std::fs::File::open(path).map_err(|e| io_error(format!("Extension \"{shown}\" not found: {e}")))?;
     let size = file
         .metadata()
         .map_err(|e| io_error(format!("Extension \"{shown}\" could not be read: {e}")))?
@@ -110,8 +109,8 @@ pub fn check_file(path: &Path, allow_unsigned: bool) -> Result<Footer> {
     file.seek(SeekFrom::End(-(bytes.len() as i64)))
         .and_then(|_| file.read_exact(&mut bytes))
         .map_err(|e| io_error(format!("Extension \"{shown}\" could not be read: {e}")))?;
-    let footer = Footer::decode(&bytes)
-        .map_err(|why| io_error(format!("Extension \"{shown}\" could not be loaded: {why}")))?;
+    let footer =
+        Footer::decode(&bytes).map_err(|why| io_error(format!("Extension \"{shown}\" could not be loaded: {why}")))?;
     let (major, minor) = split_abi_version(footer.abi_version);
     if !pintaildb_extension_abi::compatible(ABI_VERSION, footer.abi_version) {
         let (host_major, host_minor) = split_abi_version(ABI_VERSION);
@@ -151,8 +150,8 @@ pub fn pack(library: &Path, output: &Path, name: &str, version: &str) -> Result<
     let footer = Footer::new(name, version)
         .encode()
         .map_err(|why| Error::new(ErrorKind::InvalidInput, why))?;
-    let mut bytes = std::fs::read(library)
-        .map_err(|e| io_error(format!("could not read \"{}\": {e}", library.display())))?;
+    let mut bytes =
+        std::fs::read(library).map_err(|e| io_error(format!("could not read \"{}\": {e}", library.display())))?;
     bytes.extend_from_slice(&footer);
     std::fs::write(output, bytes).map_err(|e| io_error(format!("could not write \"{}\": {e}", output.display())))
 }
@@ -309,7 +308,10 @@ unsafe fn register<T>(
         }
     }
     let result = catch_unwind(AssertUnwindSafe(|| f(context.registrar, definition))).unwrap_or_else(|_| {
-        Err(Error::new(ErrorKind::Internal, "registering what the extension gave panicked"))
+        Err(Error::new(
+            ErrorKind::Internal,
+            "registering what the extension gave panicked",
+        ))
     });
     match result {
         Ok(()) => true,
@@ -338,43 +340,39 @@ unsafe fn types(types: *const pintaildb_extension_abi::PtType, count: u64) -> Re
 unsafe extern "C" fn register_scalar(info: *mut ExtensionInfo, function: *const PtScalarFunction) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            function,
-            |registrar, f| {
-                let data = Arc::new(ExtData {
-                    data: ExtPtr(f.data),
-                    destroy: f.destroy,
-                });
-                let name = text(f.name);
-                let arguments = types(f.arguments, f.argument_count)?;
-                let varargs = if f.varargs.is_null() {
-                    None
-                } else {
-                    Some(vector::logical_type_of(f.varargs)?)
-                };
-                let return_type = vector::logical_type_of(f.return_type)?;
-                let execute = required(f.execute, "execute")?;
-                let function = ExtScalar {
-                    data,
-                    bind: f.bind,
-                    execute,
-                    destroy_bound: f.destroy_bound,
-                };
-                registrar.functions.register_scalar(ScalarUdfSet {
-                    name: name.clone(),
-                    functions: vec![ScalarUdfOverload {
-                        name,
-                        arguments,
-                        varargs,
-                        return_type,
-                        special_handling: f.flags & scalar_flags::SPECIAL_NULL_HANDLING != 0,
-                        volatile: f.flags & scalar_flags::VOLATILE != 0,
-                        function: Arc::new(function),
-                    }],
-                })
-            },
-        )
+        register(info, function, |registrar, f| {
+            let data = Arc::new(ExtData {
+                data: ExtPtr(f.data),
+                destroy: f.destroy,
+            });
+            let name = text(f.name);
+            let arguments = types(f.arguments, f.argument_count)?;
+            let varargs = if f.varargs.is_null() {
+                None
+            } else {
+                Some(vector::logical_type_of(f.varargs)?)
+            };
+            let return_type = vector::logical_type_of(f.return_type)?;
+            let execute = required(f.execute, "execute")?;
+            let function = ExtScalar {
+                data,
+                bind: f.bind,
+                execute,
+                destroy_bound: f.destroy_bound,
+            };
+            registrar.functions.register_scalar(ScalarUdfSet {
+                name: name.clone(),
+                functions: vec![ScalarUdfOverload {
+                    name,
+                    arguments,
+                    varargs,
+                    return_type,
+                    special_handling: f.flags & scalar_flags::SPECIAL_NULL_HANDLING != 0,
+                    volatile: f.flags & scalar_flags::VOLATILE != 0,
+                    function: Arc::new(function),
+                }],
+            })
+        })
     }
 }
 
@@ -409,95 +407,85 @@ unsafe fn table_overload(f: &PtTableFunction) -> Result<TableUdfOverload> {
         arguments,
         named_parameters: named_names.into_iter().zip(named_types).collect(),
         projection_pushdown: f.flags & table_flags::PROJECTION_PUSHDOWN != 0,
-        function: Arc::new(ExtTable { data, callbacks
-        }),
+        function: Arc::new(ExtTable { data, callbacks }),
     })
 }
 
 unsafe extern "C" fn register_table(info: *mut ExtensionInfo, function: *const PtTableFunction) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            function,
-            |registrar, f| {
-                let overload = table_overload(f)?;
-                registrar.functions.register_table(TableUdfSet {
-                    name: overload.name.clone(),
-                    functions: vec![Arc::new(overload)],
-                })
-            },
-        )
+        register(info, function, |registrar, f| {
+            let overload = table_overload(f)?;
+            registrar.functions.register_table(TableUdfSet {
+                name: overload.name.clone(),
+                functions: vec![Arc::new(overload)],
+            })
+        })
     }
 }
 
 unsafe extern "C" fn register_aggregate(info: *mut ExtensionInfo, function: *const PtAggregateFunction) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            function,
-            |registrar, f| {
-                let data = Arc::new(ExtData {
-                    data: ExtPtr(f.data),
-                    destroy: f.destroy,
-                });
-                let name = text(f.name);
-                let arguments = types(f.arguments, f.argument_count)?;
-                let return_type = vector::logical_type_of(f.return_type)?;
-                let aggregate = ExtAggregate {
-                    data,
-                    state_new: required(f.state_new, "state_new")?,
-                    state_destroy: required(f.state_destroy, "state_destroy")?,
-                    update: required(f.update, "update")?,
-                    combine: required(f.combine, "combine")?,
-                    finalize: required(f.finalize, "finalize")?,
-                };
-                registrar
-                    .functions
-                    .add_aggregate_overload(user_aggregate_function(name, arguments, return_type, Arc::new(aggregate)))
-            },
-        )
+        register(info, function, |registrar, f| {
+            let data = Arc::new(ExtData {
+                data: ExtPtr(f.data),
+                destroy: f.destroy,
+            });
+            let name = text(f.name);
+            let arguments = types(f.arguments, f.argument_count)?;
+            let return_type = vector::logical_type_of(f.return_type)?;
+            let aggregate = ExtAggregate {
+                data,
+                state_new: required(f.state_new, "state_new")?,
+                state_destroy: required(f.state_destroy, "state_destroy")?,
+                update: required(f.update, "update")?,
+                combine: required(f.combine, "combine")?,
+                finalize: required(f.finalize, "finalize")?,
+            };
+            registrar.functions.add_aggregate_overload(user_aggregate_function(
+                name,
+                arguments,
+                return_type,
+                Arc::new(aggregate),
+            ))
+        })
     }
 }
 
 unsafe extern "C" fn register_copy(info: *mut ExtensionInfo, function: *const PtCopyFunction) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            function,
-            |registrar, f| {
-                let data = Arc::new(ExtData {
-                    data: ExtPtr(f.data),
-                    destroy: f.destroy,
-                });
-                let name = text(f.name);
-                let copy_to = match f.to_bind {
-                    None => None,
-                    Some(bind) => Some(Arc::new(ExtCopy(Arc::new(ExtCopyTo {
-                        data,
-                        bind,
-                        init: required(f.to_init, "to_init")?,
-                        sink: required(f.to_sink, "to_sink")?,
-                        finalize: required(f.to_finalize, "to_finalize")?,
-                        destroy_sink: f.to_destroy_sink,
-                        destroy_bound: f.to_destroy_bound,
-                    })))
-                        as Arc<dyn pintaildb_core::function::udf::CopyToUdf>),
-                };
-                let copy_from = match f.copy_from.as_ref() {
-                    None => None,
-                    Some(table) => Some(Arc::new(table_overload(table)?)),
-                };
-                registrar.functions.register_copy(UserCopyFunction {
-                    name,
-                    copy_to,
-                    copy_from,
-                });
-                Ok(())
-            },
-        )
+        register(info, function, |registrar, f| {
+            let data = Arc::new(ExtData {
+                data: ExtPtr(f.data),
+                destroy: f.destroy,
+            });
+            let name = text(f.name);
+            let copy_to = match f.to_bind {
+                None => None,
+                Some(bind) => Some(Arc::new(ExtCopy(Arc::new(ExtCopyTo {
+                    data,
+                    bind,
+                    init: required(f.to_init, "to_init")?,
+                    sink: required(f.to_sink, "to_sink")?,
+                    finalize: required(f.to_finalize, "to_finalize")?,
+                    destroy_sink: f.to_destroy_sink,
+                    destroy_bound: f.to_destroy_bound,
+                })))
+                    as Arc<dyn pintaildb_core::function::udf::CopyToUdf>),
+            };
+            let copy_from = match f.copy_from.as_ref() {
+                None => None,
+                Some(table) => Some(Arc::new(table_overload(table)?)),
+            };
+            registrar.functions.register_copy(UserCopyFunction {
+                name,
+                copy_to,
+                copy_from,
+            });
+            Ok(())
+        })
     }
 }
 
@@ -563,39 +551,31 @@ fn replacement_scan(callback: pintaildb_extension_abi::ReplacementScanFn, data: 
 unsafe extern "C" fn register_replacement_scan(info: *mut ExtensionInfo, scan: *const PtReplacementScan) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            scan,
-            |registrar, s| {
-                let data = Arc::new(ExtData {
-                    data: ExtPtr(s.data),
-                    destroy: s.destroy,
-                });
-                let callback = required(s.scan, "scan")?;
-                let scan = replacement_scan(callback, data);
-                (registrar.add_replacement_scan)(scan);
-                Ok(())
-            },
-        )
+        register(info, scan, |registrar, s| {
+            let data = Arc::new(ExtData {
+                data: ExtPtr(s.data),
+                destroy: s.destroy,
+            });
+            let callback = required(s.scan, "scan")?;
+            let scan = replacement_scan(callback, data);
+            (registrar.add_replacement_scan)(scan);
+            Ok(())
+        })
     }
 }
 
 unsafe extern "C" fn register_setting(info: *mut ExtensionInfo, setting: *const PtSetting) -> bool {
     // SAFETY: the extension's info and definition, during its entry point.
     unsafe {
-        register(
-            info,
-            setting,
-            |registrar, s| {
-                let default_value = vector::value_of(s.default_value)?;
-                (registrar.add_setting)(ExtensionSetting {
-                    name: text(s.name),
-                    description: text(s.description),
-                    default_value,
-                    global_default: s.flags & setting_flags::GLOBAL_DEFAULT != 0,
-                })
-            },
-        )
+        register(info, setting, |registrar, s| {
+            let default_value = vector::value_of(s.default_value)?;
+            (registrar.add_setting)(ExtensionSetting {
+                name: text(s.name),
+                description: text(s.description),
+                default_value,
+                global_default: s.flags & setting_flags::GLOBAL_DEFAULT != 0,
+            })
+        })
     }
 }
 

@@ -97,7 +97,10 @@ impl ColumnDataCollection {
     /// rows then go into a chunk of a full vector's capacity, their strings still where they are, and its vectors are
     /// made flat.
     fn partial_last(&mut self) -> Option<&mut DataChunk> {
-        let last = self.chunks.last_mut().filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
+        let last = self
+            .chunks
+            .last_mut()
+            .filter(|last| last.len() < STANDARD_VECTOR_SIZE)?;
         let filled = last.len();
         if last.capacity() < STANDARD_VECTOR_SIZE {
             let mut full = DataChunk::new(&self.types);

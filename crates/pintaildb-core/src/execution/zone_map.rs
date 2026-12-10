@@ -710,9 +710,7 @@ impl Group<'_> {
                 // that hold one, nothing is known
                 let infinite = |value: &Value| value.try_to_string().is_ok_and(|text| text.contains("infinity"));
                 // the smallest value sorts below -infinity: bounds from it hold -infinity
-                let below_infinity = |value: &Value| {
-                    matches!(value.data(), pintaildb_common::value::ValueData::Int64(raw) if *raw == i64::MIN)
-                };
+                let below_infinity = |value: &Value| matches!(value.data(), pintaildb_common::value::ValueData::Int64(raw) if *raw == i64::MIN);
                 match self.through(expr, child) {
                     Range::Bounds(min, max)
                         if [&min, &max].into_iter().any(infinite)

@@ -398,9 +398,11 @@ fn attaches_remote_database_files_read_only() {
     }
     let server = TestServer::start();
     server.put("bucket/db/big.pintaildb", std::fs::read(&local).unwrap());
-    let cpp =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cpp-baseline/data/storage/block_size_16kb.db");
-    server.put("bucket/db/cpp.db", std::fs::read(cpp).unwrap());
+    // (data/storage/block_size_16kb.db of the C++ baseline)
+    server.put(
+        "bucket/db/cpp.db",
+        include_bytes!("fixtures/block_size_16kb.db").to_vec(),
+    );
     *server.behaviour.credentials.lock().unwrap() = Some(S3Credentials {
         key_id: "key".into(),
         secret: "secret".into(),
@@ -1511,7 +1513,9 @@ fn globs_list_by_directory_when_directories_are_dense() {
             .collect();
         lists
     };
-    // 50 keys of one directory on a first page of more: dense, so listed again by directory, and `data/z/` is not
+    // 50 keys of one directory on a first page of more: dense if 20 listings or more go at once, which the default
+    // of four a core gives only from 5 cores on, so listed again by directory, and `data/z/` is not
+    connection.query("SET async_threads = 32").unwrap();
     b.list_delay_ms.store(50, Ordering::SeqCst);
     let lists = glob(&mut connection);
     assert!(lists.iter().any(|target| target.contains("delimiter=%2F")), "{lists:?}");

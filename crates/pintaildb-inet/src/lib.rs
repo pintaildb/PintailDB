@@ -73,9 +73,14 @@ pub fn register(functions: &UserFunctions) -> Result<()> {
     let inet = inet_type();
     functions.register_type("INET", inet.clone())?;
     pintaildb_common::types::register_extension_type(inet.clone(), Arc::new(functions::InetText));
-    let unary = |name: &str, return_type: LogicalType, kernel| set(name, vec![overload(name, vec![inet.clone()], return_type, kernel)]);
+    let unary = |name: &str, return_type: LogicalType, kernel| {
+        set(name, vec![overload(name, vec![inet.clone()], return_type, kernel)])
+    };
     let binary = |name: &str, right: LogicalType, return_type: LogicalType, kernel| {
-        set(name, vec![overload(name, vec![inet.clone(), right], return_type, kernel)])
+        set(
+            name,
+            vec![overload(name, vec![inet.clone(), right], return_type, kernel)],
+        )
     };
     let sets = [
         unary("host", LogicalType::VARCHAR, functions::host),
@@ -86,7 +91,12 @@ pub fn register(functions: &UserFunctions) -> Result<()> {
         set(
             "html_escape",
             vec![
-                overload("html_escape", vec![LogicalType::VARCHAR], LogicalType::VARCHAR, escape::html_escape),
+                overload(
+                    "html_escape",
+                    vec![LogicalType::VARCHAR],
+                    LogicalType::VARCHAR,
+                    escape::html_escape,
+                ),
                 overload(
                     "html_escape",
                     vec![LogicalType::VARCHAR, LogicalType::BOOLEAN],
@@ -97,7 +107,12 @@ pub fn register(functions: &UserFunctions) -> Result<()> {
         ),
         set(
             "html_unescape",
-            vec![overload("html_unescape", vec![LogicalType::VARCHAR], LogicalType::VARCHAR, escape::html_unescape)],
+            vec![overload(
+                "html_unescape",
+                vec![LogicalType::VARCHAR],
+                LogicalType::VARCHAR,
+                escape::html_unescape,
+            )],
         ),
         // overloads of the built-in `-` and `+` (`AddFunctionOverload`)
         binary("-", LogicalType::HUGEINT, inet.clone(), functions::subtract_function),

@@ -253,11 +253,11 @@ atanh(x DOUBLE) → DOUBLE
 Returns the value whose hyperbolic tangent is `x`; `x` of 1 gives infinity.
 
 ```sql
-SELECT atanh(0.5);
+SELECT round(atanh(0.5), 12);
 ```
 
 ```text
-0.5493061443340549
+0.549306144334
 ```
 
 ## binom
@@ -965,11 +965,11 @@ sinh(x DOUBLE) → DOUBLE
 The hyperbolic sine of `x`, that is (e^x - e^-x) / 2.
 
 ```sql
-SELECT sinh(2);
+SELECT round(sinh(2), 12);
 ```
 
 ```text
-3.6268604078470186
+3.626860407847
 ```
 
 ## sqrt
@@ -1045,11 +1045,11 @@ tan(x DOUBLE) → DOUBLE
 The tangent of `x`, an angle given in radians.
 
 ```sql
-SELECT tan(1);
+SELECT round(tan(1), 12);
 ```
 
 ```text
-1.557407724654902
+1.557407724655
 ```
 
 ## tanh

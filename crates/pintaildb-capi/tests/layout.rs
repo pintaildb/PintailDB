@@ -122,7 +122,10 @@ fn structs_match_pintaildb_h() {
         .arg(dir.join("pintaildb.h"))
         .status();
     if !made.is_ok_and(|status| status.success()) {
-        eprintln!("could not make pintaildb.h from {}: layout not checked", checkout.display());
+        eprintln!(
+            "could not make pintaildb.h from {}: layout not checked",
+            checkout.display()
+        );
         return;
     }
     let mut program =

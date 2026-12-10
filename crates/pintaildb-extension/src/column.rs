@@ -26,7 +26,10 @@ fn view_of(vector: *mut PtVector) -> PtColumn {
 
 fn type_of(view: &PtColumn) -> Result<LogicalType> {
     if view.type_.is_null() {
-        return Err(Error::new(ErrorKind::Internal, "the host gave a vector without its type"));
+        return Err(Error::new(
+            ErrorKind::Internal,
+            "the host gave a vector without its type",
+        ));
     }
     // SAFETY: the host's type of a live vector lives as long as the vector.
     unsafe { logical_type(&*view.type_) }
@@ -148,7 +151,8 @@ impl<'a> Column<'a> {
 
     /// The text at row `row` of a VARCHAR column, or `None` for NULL.
     pub fn text_at(&self, row: usize) -> Option<&'a str> {
-        self.str_at(row).map(|bytes| std::str::from_utf8(bytes).unwrap_or_default())
+        self.str_at(row)
+            .map(|bytes| std::str::from_utf8(bytes).unwrap_or_default())
     }
 
     /// The child `index` of a STRUCT (or UNION, whose tag is child 0), or the child of a LIST, MAP or ARRAY.
@@ -328,7 +332,11 @@ impl<'a> ColumnMut<'a> {
     pub fn list_size(&self) -> usize {
         // SAFETY: the child of a live vector.
         let child = unsafe { (host().vector_child)(self.vector, 0) };
-        if child.is_null() { 0 } else { view_of(child).count as usize }
+        if child.is_null() {
+            0
+        } else {
+            view_of(child).count as usize
+        }
     }
 
     /// Room for `capacity` rows in a LIST's or MAP's child.
