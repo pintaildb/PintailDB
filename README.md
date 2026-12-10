@@ -99,7 +99,9 @@ pip install pintaildb
 ### Shell
 
 ```bash
-target/release/pintaildb my.db "CREATE TABLE t AS SELECT range AS i FROM range(10); SELECT sum(i) FROM t"
+target/release/pintaildb my.db "
+    CREATE TABLE t AS SELECT range AS i FROM range(10);
+    SELECT sum(i) FROM t"
 target/release/pintaildb                  # an in-memory database, interactively
 ```
 
@@ -183,7 +185,8 @@ Keep data in a database file, attach others next to it, and write results back o
 ```sql
 CREATE TABLE events AS SELECT * FROM 'data/events.parquet';
 ATTACH 'archive.db' AS archive;
-COPY (SELECT * FROM events WHERE day = DATE '2026-12-01') TO 'day.parquet' (FORMAT parquet);
+COPY (SELECT * FROM events WHERE day = DATE '2026-12-01')
+TO 'day.parquet' (FORMAT parquet);
 ```
 
 Credentials for remote storage are secrets (`CREATE SECRET (TYPE s3, KEY_ID '...', SECRET '...', REGION '...')`),

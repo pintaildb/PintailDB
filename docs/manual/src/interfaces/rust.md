@@ -29,7 +29,11 @@ fn main() -> Result<()> {
     let db = Database::open("cities.db", false)?;
     let mut con = db.connect()?;
 
-    con.query("CREATE OR REPLACE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT)")?;
+    con.query(
+        "CREATE OR REPLACE TABLE cities (
+             name VARCHAR, country VARCHAR, population BIGINT
+         )",
+    )?;
 
     // Load rows with an appender.
     {
@@ -50,7 +54,10 @@ fn main() -> Result<()> {
 
     // Query with a parameter.
     let by_country = con.prepare(
-        "SELECT name, population FROM cities WHERE country = $1 ORDER BY population DESC",
+        "SELECT name, population
+         FROM cities
+         WHERE country = $1
+         ORDER BY population DESC",
     )?;
     let result = con.execute(&by_country, &[Value::varchar("FR")])?;
     for row in 0..result.row_count() {
@@ -154,10 +161,13 @@ take `&mut self`, so a connection runs one statement at a time.
 ```rust
 con.query(
     "CREATE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT);
-     INSERT INTO cities VALUES ('Paris', 'FR', 2100000), ('Lyon', 'FR', 520000)",
+     INSERT INTO cities VALUES
+         ('Paris', 'FR', 2100000), ('Lyon', 'FR', 520000)",
 )?;
 
-let result = con.query("SELECT name, population FROM cities ORDER BY population DESC")?;
+let result = con.query(
+    "SELECT name, population FROM cities ORDER BY population DESC",
+)?;
 ```
 
 Any SQL works here: queries, DDL, `INSERT`, `COPY`, `ATTACH`, `SET`, `PRAGMA`, and reading files in place
@@ -259,7 +269,10 @@ If the closure falls behind, the query waits for it. If the closure returns an e
 use pintaildb::arrow::array::{Array, Int64Array, StringArray};
 
 let batches = con.query_arrow(
-    "SELECT country, sum(population)::BIGINT AS people FROM cities GROUP BY country ORDER BY country",
+    "SELECT country, sum(population)::BIGINT AS people
+     FROM cities
+     GROUP BY country
+     ORDER BY country",
     2048,
 )?;
 for batch in &batches {
@@ -296,7 +309,9 @@ as `?` or `$1`, `$2`, ...:
 ```rust
 use pintaildb::Value;
 
-let stmt = con.prepare("SELECT name FROM cities WHERE country = $1 AND population > $2")?;
+let stmt = con.prepare(
+    "SELECT name FROM cities WHERE country = $1 AND population > $2",
+)?;
 let result = con.execute(&stmt, &[Value::varchar("FR"), Value::bigint(1_000_000)])?;
 
 let insert = con.prepare("INSERT INTO cities VALUES (?, ?, ?)")?;

@@ -35,7 +35,11 @@ Catalog Error: Pragma Function with name no_such_pragma does not exist!
 The examples on this page use this table:
 
 ```sql
-CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, price DECIMAL(8, 2) DEFAULT 0);
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    price DECIMAL(8, 2) DEFAULT 0
+);
 INSERT INTO items VALUES (1, 'pen', 1.50), (2, 'book', 12.00);
 ```
 
@@ -211,7 +215,8 @@ used, free), the size of its write-ahead log, the memory in use and the memory l
 file, so its sizes are 0. The table function is `pragma_database_size`.
 
 ```sql
-SELECT database_name, database_size, block_size, wal_size FROM pragma_database_size();
+SELECT database_name, database_size, block_size, wal_size
+FROM pragma_database_size();
 ```
 
 ```text

@@ -104,9 +104,11 @@ if (pintaildb_connect(db, &con) == PintailDBError) {
     /* handle the error */
 }
 
-pintaildb_query(con, "CREATE TABLE t (i INTEGER, s VARCHAR)", NULL);   /* NULL: no result wanted */
+/* NULL: no result wanted */
+pintaildb_query(con, "CREATE TABLE t (i INTEGER, s VARCHAR)", NULL);
 
-if (pintaildb_query(con, "INSERT INTO t VALUES (1, 'a'), (2, NULL)", &result) == PintailDBError) {
+if (pintaildb_query(con, "INSERT INTO t VALUES (1, 'a'), (2, NULL)",
+                    &result) == PintailDBError) {
     fprintf(stderr, "%s\n", pintaildb_result_error(&result));
 }
 printf("%llu rows inserted\n", (unsigned long long)pintaildb_rows_changed(&result));
@@ -324,7 +326,9 @@ int main(void) {
     }
 
     /* A statement whose result you don't need: pass NULL. */
-    if (pintaildb_query(con, "CREATE OR REPLACE TABLE cities (name VARCHAR, country VARCHAR, population BIGINT)",
+    if (pintaildb_query(con,
+                        "CREATE OR REPLACE TABLE cities ("
+                        "name VARCHAR, country VARCHAR, population BIGINT)",
                         NULL) == PintailDBError) {
         fprintf(stderr, "CREATE TABLE failed\n");
         return 1;
@@ -359,7 +363,9 @@ int main(void) {
 
     /* A prepared statement with a parameter. */
     pintaildb_prepared_statement stmt;
-    if (pintaildb_prepare(con, "SELECT name, population FROM cities WHERE country = $1 ORDER BY name",
+    if (pintaildb_prepare(con,
+                          "SELECT name, population FROM cities "
+                          "WHERE country = $1 ORDER BY name",
                           &stmt) == PintailDBError) {
         fprintf(stderr, "prepare: %s\n", pintaildb_prepare_error(stmt));
         pintaildb_destroy_prepare(&stmt);

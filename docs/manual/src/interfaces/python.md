@@ -47,7 +47,8 @@ Parameters are `?` (with a sequence) or `$name` (with a mapping). They are sent 
 ```python
 con.execute("SELECT * FROM trips WHERE city = ? AND fare > ?", ["Pune", 20.0])
 con.execute("SELECT * FROM trips WHERE city = $city", {"city": "Pune"})
-con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])   # prepared once
+# prepared once, run for each row
+con.executemany("INSERT INTO cities VALUES (?, ?)", [("Pune", 7), ("Delhi", 32)])
 ```
 
 `con.close()` closes the connection. Use `with pintaildb.connect(...) as con:` to close it at the end of a block.
@@ -294,7 +295,12 @@ database. It runs in the background, so your program goes on, and both see the s
 con = pintaildb.connect("sales.db")
 nb = con.notebook()                 # opens the browser
 nb.url                              # the link, with its token
-con.execute("CREATE TABLE totals AS SELECT city, sum(fare) AS fare FROM trips GROUP BY city")   # now in the notebook too
+con.execute("""
+    CREATE TABLE totals AS
+    SELECT city, sum(fare) AS fare
+    FROM trips
+    GROUP BY city
+""")                                # now in the notebook too
 nb.stop()
 ```
 

@@ -236,7 +236,9 @@ switch(map MAP(K, V)) → V
 A compact `CASE`: compares `key` with each key of the constant `map` and returns the matching value, or `value` (`NULL` if omitted) when nothing matches. Without `key`, the map's keys are conditions and the first true one picks the result.
 
 ```sql
-SELECT x, switch(x, MAP {1: 'low', 2: 'mid'}, 'high') FROM range(1, 4) t(x) ORDER BY x;
+SELECT x, switch(x, MAP {1: 'low', 2: 'mid'}, 'high')
+FROM range(1, 4) t(x)
+ORDER BY x;
 ```
 
 ```text

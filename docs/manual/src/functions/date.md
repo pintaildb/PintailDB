@@ -211,7 +211,9 @@ Counts how many `part` boundaries (e.g. midnights for `'day'`, hour marks for `'
 Also: `datediff`.
 
 ```sql
-SELECT date_diff('hour', TIMESTAMP '2024-01-01 10:59', TIMESTAMP '2024-01-01 11:01');
+SELECT date_diff(
+    'hour', TIMESTAMP '2024-01-01 10:59', TIMESTAMP '2024-01-01 11:01'
+);
 ```
 
 ```text
@@ -1042,7 +1044,10 @@ time_bucket(bucket_width INTERVAL, timestamp TIMESTAMP WITH TIME ZONE) → TIMES
 Rounds `timestamp` down to the start of the bucket of size `bucket_width` that holds it. Buckets are counted from `origin`; when it is left out, they start at 2000-01-03 (a Monday), or at 2000-01-01 when `bucket_width` is in months or years.
 
 ```sql
-SELECT time_bucket(INTERVAL '1 hour', TIMESTAMP '2024-05-01 07:52:00', TIMESTAMP '2024-05-01 00:30:00');
+SELECT time_bucket(
+    INTERVAL '1 hour', TIMESTAMP '2024-05-01 07:52:00',
+    TIMESTAMP '2024-05-01 00:30:00'
+);
 ```
 
 ```text,no-check
@@ -1058,7 +1063,8 @@ timetz_byte_comparable(time_tz TIME WITH TIME ZONE) → UBIGINT
 Turns `time_tz` into a `UBIGINT` key whose order is the order of the UTC instant the value stands for, so keys can be compared as plain integers.
 
 ```sql
-SELECT timetz_byte_comparable(TIMETZ '07:00:00+00:00') < timetz_byte_comparable(TIMETZ '10:00:00+02:00');
+SELECT timetz_byte_comparable(TIMETZ '07:00:00+00:00')
+    < timetz_byte_comparable(TIMETZ '10:00:00+02:00');
 ```
 
 ```text

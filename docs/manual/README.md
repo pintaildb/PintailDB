@@ -49,6 +49,10 @@ When you write a page:
 A block that runs with no ` ```text ` after it must still not print an error. Other blocks (` ```bash ` without
 `run`, Python, Rust, C) are not run yet. Paste output from a real run, and keep it short with `LIMIT`.
 
+Keep the lines of SQL to 80 characters, so that readers don't have to scroll sideways.
+`python3 tools/sql_format.py` breaks the statements that are longer, with a line per clause, and lists the
+long lines it leaves to you (syntax summaries, statements with comments).
+
 ## The function reference
 
 `src/functions/` is generated; don't edit it by hand. The descriptions and examples are in

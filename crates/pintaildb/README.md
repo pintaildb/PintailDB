@@ -98,7 +98,10 @@ use pintaildb::{Database, Result, Value};
 fn main() -> Result<()> {
     let db = Database::open_in_memory()?;
     let mut con = db.connect()?;
-    con.query("CREATE TABLE t (i INTEGER, s VARCHAR); INSERT INTO t VALUES (1, 'a'), (2, 'b')")?;
+    con.query(
+        "CREATE TABLE t (i INTEGER, s VARCHAR);
+         INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+    )?;
 
     let result = con.query("SELECT i, s FROM t ORDER BY i")?;
     assert_eq!(result.names, ["i", "s"]);
