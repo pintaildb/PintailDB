@@ -2379,9 +2379,8 @@ fn open_file(
                 .filter(|(_, read)| **read)
                 .filter_map(|(column, _)| *column)
                 .collect();
-            if roots.is_empty() {
-                roots.push(0);
-            }
+            // (with no column to read, as for `count(*)`, the batches have the rows the metadata counts, and no pages
+            // are read)
             roots.sort_unstable();
             roots.dedup();
             for (column, read) in mapping.iter_mut().zip(read) {
@@ -3067,8 +3066,10 @@ impl PhysicalParquetScan {
             }
         }
         let scan = &self.scan;
-        let Some(output) = &scan.output else {
-            return vec![true; scan.virtual_columns.len()];
+        let output: Vec<usize> = match (&scan.output, &scan.projected) {
+            (Some(output), _) => output.clone(),
+            (None, Some(projected)) => (0..projected.len()).filter(|&at| projected[at]).collect(),
+            (None, None) => return vec![true; scan.virtual_columns.len()],
         };
         let first = scan.output_types().len() - scan.extracts.len() - scan.virtual_columns.len();
         let mut needed = vec![false; scan.virtual_columns.len()];

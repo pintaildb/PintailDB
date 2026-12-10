@@ -424,8 +424,9 @@ impl Gatherer {
         }
         // flat vectors hold the strings of their own rows, which the result keeps alive rather than copies, as a
         // buffer-managed collection takes over the blocks a scan made, and so are dictionaries that are not much
-        // larger than the rows that select from them, or that the chunk before selected from as well; a vector
-        // that selects a few rows of a larger one is copied
+        // larger than the rows that select from them, or that the chunk before selected from as well, and constants
+        // (a hive partition or the file name of a scan of files); a vector that selects a few rows of a larger one is
+        // copied
         let kept = self.kept_bytes(chunk);
         let shared = kept.is_some();
         let bytes = kept.unwrap_or_else(|| estimated_bytes(chunk));
@@ -477,6 +478,14 @@ impl Gatherer {
         for (index, column) in chunk.columns().iter().enumerate() {
             bytes += match column.vector_type() {
                 VectorType::Flat => column_bytes(column, count),
+                VectorType::Constant
+                    if !matches!(
+                        column.physical_type(),
+                        PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+                    ) =>
+                {
+                    column_bytes(column, 1)
+                }
                 VectorType::Dictionary => {
                     let (_, child) = column.dictionary().expect("a dictionary vector");
                     if child.vector_type() != VectorType::Flat
@@ -644,13 +653,13 @@ fn column_bytes(column: &Vector, count: usize) -> usize {
     }
 }
 
-/// `chunk` with its dictionary vectors made flat, for a reader of the result's chunks, which read the values of a
-/// flat vector: the strings of a flat copy point into the dictionary's buffer, which it keeps alive.
+/// `chunk` with its dictionary and constant vectors made flat, for a reader of the result's chunks, which read the
+/// values of a flat vector: the strings of a flat copy point into the vector's buffer, which it keeps alive.
 fn flat_chunk(chunk: &DataChunk) -> Cow<'_, DataChunk> {
     if chunk
         .columns()
         .iter()
-        .all(|column| column.vector_type() != VectorType::Dictionary)
+        .all(|column| column.vector_type() == VectorType::Flat)
     {
         return Cow::Borrowed(chunk);
     }
