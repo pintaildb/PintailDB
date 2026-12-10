@@ -3,6 +3,7 @@
 
 use crate::fmt_float::format_finite;
 pub use crate::fmt_float::{FloatFormat, FloatSpec, format_hex_float, format_with_spec};
+use crate::types::{Date, Timestamp};
 
 /// Formats a DOUBLE like `pintaildb_fmt::format("{}", value)`: fixed notation when the decimal exponent
 /// is in `-4..16` (with `.0` for integral values), otherwise scientific notation with a signed,
@@ -57,6 +58,132 @@ pub fn format_decimal(value: i128, width: u8, scale: u8) -> String {
     out.push('.');
     out.push_str(&format!("{minor:0width$}", width = usize::from(scale)));
     out
+}
+
+/// The two digits of each number below 100.
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    pairs
+};
+
+/// Appends `value` in decimal, with zeros in front up to `width` digits (at most 20).
+pub fn append_padded(out: &mut Vec<u8>, mut value: u64, width: usize) {
+    let mut digits = [b'0'; 20];
+    let mut at = digits.len();
+    while value >= 100 {
+        at -= 2;
+        digits[at..at + 2].copy_from_slice(&DIGIT_PAIRS[(value % 100) as usize]);
+        value /= 100;
+    }
+    if value >= 10 {
+        at -= 2;
+        digits[at..at + 2].copy_from_slice(&DIGIT_PAIRS[value as usize]);
+    } else {
+        at -= 1;
+        digits[at] = b'0' + value as u8;
+    }
+    out.extend_from_slice(&digits[at.min(digits.len() - width)..]);
+}
+
+/// Appends an unsigned integer, as its `Display` gives it.
+pub fn append_unsigned(out: &mut Vec<u8>, value: u64) {
+    append_padded(out, value, 1);
+}
+
+/// Appends an integer, as its `Display` gives it.
+pub fn append_integer(out: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    append_padded(out, value.unsigned_abs(), 1);
+}
+
+/// Appends what [`format_double`] gives.
+pub fn append_double(out: &mut Vec<u8>, value: f64) {
+    // A number of at most 4 decimals and 15 digits in all: no other decimal of so few digits reads as the same DOUBLE,
+    // so its digits are the shortest there are. The product is off by less than a unit of them, which rounding undoes.
+    const SCALE: f64 = 10_000.0;
+    let magnitude = value.abs();
+    let scaled = (magnitude * SCALE).round();
+    if scaled < 1e15 && scaled / SCALE == magnitude {
+        if value.is_sign_negative() {
+            out.push(b'-');
+        }
+        let (whole, decimals) = (scaled as u64 / 10_000, scaled as u64 % 10_000);
+        append_padded(out, whole, 1);
+        out.push(b'.');
+        append_fraction(out, decimals, 4);
+        return;
+    }
+    out.extend_from_slice(format_double(value).as_bytes());
+}
+
+/// Appends the digits after a decimal point, `width` of them without the zeros at their end, but at least one.
+fn append_fraction(out: &mut Vec<u8>, mut digits: u64, mut width: usize) {
+    while width > 1 && digits.is_multiple_of(10) {
+        digits /= 10;
+        width -= 1;
+    }
+    append_padded(out, digits, width);
+}
+
+/// Appends what [`format_decimal`] gives.
+pub fn append_decimal(out: &mut Vec<u8>, value: i128, width: u8, scale: u8) {
+    let Ok(magnitude) = u64::try_from(value.unsigned_abs()) else {
+        return out.extend_from_slice(format_decimal(value, width, scale).as_bytes());
+    };
+    let Some(power) = 10u64.checked_pow(u32::from(scale)) else {
+        return out.extend_from_slice(format_decimal(value, width, scale).as_bytes());
+    };
+    if value < 0 {
+        out.push(b'-');
+    }
+    if scale == 0 {
+        return append_padded(out, magnitude, 1);
+    }
+    if width > scale {
+        append_padded(out, magnitude / power, 1);
+    }
+    out.push(b'.');
+    append_padded(out, magnitude % power, usize::from(scale));
+}
+
+/// Appends a DATE, as its `Display` gives it.
+pub fn append_date(out: &mut Vec<u8>, date: Date) {
+    let (year, month, day) = date.to_ymd();
+    if !(1..=9999).contains(&year) {
+        // (also the infinities, which are far out)
+        return out.extend_from_slice(date.to_string().as_bytes());
+    }
+    append_padded(out, year as u64, 4);
+    out.push(b'-');
+    append_padded(out, month as u64, 2);
+    out.push(b'-');
+    append_padded(out, day as u64, 2);
+}
+
+/// Appends a TIMESTAMP, as its `Display` gives it.
+pub fn append_timestamp(out: &mut Vec<u8>, timestamp: Timestamp) {
+    if timestamp.0.unsigned_abs() == i64::MAX as u64 {
+        return out.extend_from_slice(timestamp.to_string().as_bytes());
+    }
+    append_date(out, timestamp.date());
+    out.push(b' ');
+    let (hours, minutes, seconds, micros) = timestamp.time().to_hms();
+    append_padded(out, hours as u64, 2);
+    out.push(b':');
+    append_padded(out, minutes as u64, 2);
+    out.push(b':');
+    append_padded(out, seconds as u64, 2);
+    if micros != 0 {
+        out.push(b'.');
+        append_fraction(out, micros as u64, 6);
+    }
 }
 
 /// A string inside of a nested value's rendering (`VectorCastHelpers::WriteEscapedString`): quoted
@@ -244,6 +371,94 @@ mod tests {
             let value = f64::from_bits(*bits);
             assert_eq!(format_double(value), *expected, "{bits:#x}");
             assert_eq!(format_double(-value), format!("-{expected}"), "{bits:#x}");
+        }
+    }
+
+    fn appended(append: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut out = b"x".to_vec();
+        append(&mut out);
+        String::from_utf8(out).unwrap()[1..].to_string()
+    }
+
+    #[test]
+    fn appended_numbers_are_those_formatted() {
+        let mut seed = 7u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let double = |value: f64| {
+            for value in [value, -value] {
+                assert_eq!(
+                    appended(|out| append_double(out, value)),
+                    format_double(value),
+                    "{value:e}"
+                );
+            }
+        };
+        for value in [
+            0.0,
+            1.0,
+            0.1,
+            1e-4,
+            1e-5,
+            12e-5,
+            99999999999.9999,
+            1e11,
+            1e15,
+            1e16,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            double(value);
+        }
+        let rounds = if cfg!(miri) { 50 } else { 200_000 };
+        for _ in 0..rounds {
+            let bits = random();
+            double(f64::from_bits(bits));
+            // decimals of 0 to 6 digits, of any size, and their neighbours
+            let power = 10f64.powi((random() % 7) as i32);
+            let decimal = (bits >> (random() % 64)) as f64 / power;
+            double(decimal);
+            double(f64::from_bits(decimal.to_bits() + 1));
+            let shifted = (bits as i64) >> (random() % 64);
+            assert_eq!(appended(|out| append_integer(out, shifted)), shifted.to_string());
+            assert_eq!(
+                appended(|out| append_unsigned(out, shifted as u64)),
+                (shifted as u64).to_string()
+            );
+            let width = (random() % 38 + 1) as u8;
+            let scale = (random() % (u64::from(width) + 1)) as u8;
+            let unscaled = i128::from(shifted) * i128::from(random() % 3 * (random() >> 2) + 1);
+            let unscaled = unscaled % 10i128.pow(u32::from(width));
+            assert_eq!(
+                appended(|out| append_decimal(out, unscaled, width, scale)),
+                format_decimal(unscaled, width, scale)
+            );
+        }
+        for value in [i64::MIN, i64::MAX, 0, 9, 10, 99, 100, -1] {
+            assert_eq!(appended(|out| append_integer(out, value)), value.to_string());
+        }
+    }
+
+    #[test]
+    fn appended_times_are_those_formatted() {
+        for days in (-800_000..3_000_000).step_by(if cfg!(miri) { 300_007 } else { 37 }) {
+            assert_eq!(appended(|out| append_date(out, Date(days))), Date(days).to_string());
+            let micros = i64::from(days) * 86_400_000_000 + i64::from(days) * 977_000 % 86_400_000_000;
+            for micros in [micros, micros + 1, micros + 120_000, micros / 1_000_000 * 1_000_000] {
+                let timestamp = Timestamp(micros);
+                assert_eq!(appended(|out| append_timestamp(out, timestamp)), timestamp.to_string());
+            }
+        }
+        for days in [i32::MAX, -i32::MAX, i32::MAX - 1, i32::MIN + 2, 0, -1] {
+            assert_eq!(appended(|out| append_date(out, Date(days))), Date(days).to_string());
+        }
+        for micros in [i64::MAX, -i64::MAX, 0, -1, 1] {
+            let timestamp = Timestamp(micros);
+            assert_eq!(appended(|out| append_timestamp(out, timestamp)), timestamp.to_string());
         }
     }
 

@@ -13,6 +13,7 @@ pub mod copy_batch;
 pub mod csv;
 pub mod csv_sniffer;
 pub mod csv_state_machine;
+mod csv_writer;
 mod cte_fanout;
 pub mod expression_executor;
 pub mod external_sort;
@@ -28,6 +29,7 @@ pub mod match_recognize;
 pub mod metric_catalog;
 pub mod multi_file;
 pub mod parquet;
+mod morsel_order;
 pub mod parquet_copy;
 mod parquet_pages;
 pub mod parquet_schema;
@@ -63,6 +65,7 @@ mod merge;
 pub mod random_engine;
 mod special_joins;
 mod streaming_window;
+mod text_copy;
 mod upsert;
 mod window;
 pub use window::set_streaming as set_streaming_windows;
@@ -497,7 +500,7 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
             names,
             options,
             compression,
-        } => Box::new(PhysicalCopyToFile::new(
+        } => Box::new(text_copy::PhysicalCopyToFile::new(
             types,
             path,
             names,

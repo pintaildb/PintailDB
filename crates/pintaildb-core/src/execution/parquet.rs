@@ -4925,24 +4925,6 @@ impl PartitionBuffers {
         Ok(Some(std::mem::take(pieces)))
     }
 
-    /// Buffers `rest` again for `directory`, ahead of the rows that came since.
-    pub fn restore(&mut self, directory: &str, rest: Vec<DataChunk>) -> Result<()> {
-        if rest.is_empty() {
-            return Ok(());
-        }
-        if !self.buffers.contains_key(directory) {
-            self.order.push(directory.to_string());
-        }
-        let (pieces, count) = self.buffers.entry(directory.to_string()).or_default();
-        let since = std::mem::take(pieces);
-        for chunk in rest.iter().chain(&since) {
-            let rows: Vec<u32> = (0..chunk.len() as u32).collect();
-            append_rows(pieces, chunk, &rows);
-        }
-        *count = pieces.iter().map(DataChunk::len).sum();
-        Ok(())
-    }
-
     /// The rows still buffered, by directory in the order they came.
     pub fn drain(&mut self) -> Vec<(String, Vec<DataChunk>)> {
         let order = std::mem::take(&mut self.order);
@@ -5022,14 +5004,6 @@ impl<W> OutputFiles<W> {
             }
         }
         evicted
-    }
-
-    /// The key of the file of a partition's `directory` for this thread.
-    pub fn key(directory: &str, rotation: Option<&Rotation>) -> String {
-        match rotation {
-            Some(rotation) if rotation.per_thread => format!("{directory}#{:?}", std::thread::current().id()),
-            _ => directory.to_string(),
-        }
     }
 
     /// The path of the next file of `directory` (`""` for the target itself).
