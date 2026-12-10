@@ -50,6 +50,9 @@
   140 MB of memory, where it took 9 GB, and about 25% less time.
 - Window functions, and aggregates of a `CASE` expression, are faster: several TPC-DS queries take 20 to 50% fewer CPU
   cycles.
+- Joins with small tables are faster, and so are grouping by their columns and sums with a condition on them. A scan
+  skips the row groups that no key of the join can match. The 99 TPC-DS queries take about 15% fewer CPU cycles in
+  total, and the one that gains most takes 40 ms on one thread, where it took 250 ms.
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
