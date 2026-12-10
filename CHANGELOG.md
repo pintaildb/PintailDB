@@ -13,7 +13,7 @@
 
 ### Performance
 
-- `read_xlsx` takes about 40% less time on large sheets.
+- `read_xlsx` takes 60 to 70% less time on large sheets.
 - `read_csv` on several threads waits less for memory on files of many columns: counting the rows of a 5 GB file of 17
   columns takes about 20% less time.
 - `read_csv` of a large compressed file on several threads no longer looks through the rest of the file for each part of

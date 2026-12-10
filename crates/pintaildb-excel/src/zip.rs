@@ -127,6 +127,23 @@ impl ZipArchive {
 }
 
 impl EntryReader {
+    /// An entry of `bytes`, which gives at most `step` of them at a time.
+    #[cfg(test)]
+    pub fn of_bytes(bytes: &[u8], step: usize) -> Self {
+        struct Steps(std::io::Cursor<Vec<u8>>, usize);
+        impl Read for Steps {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let len = buf.len().min(self.1);
+                self.0.read(&mut buf[..len])
+            }
+        }
+        Self {
+            len: bytes.len() as u64,
+            inner: Box::new(Steps(std::io::Cursor::new(bytes.to_vec()), step)),
+            pos: 0,
+        }
+    }
+
     /// `GetEntryLen`.
     #[allow(dead_code)]
     pub fn len(&self) -> u64 {
