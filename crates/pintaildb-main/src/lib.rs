@@ -2202,6 +2202,15 @@ impl MaterializedQueryResult {
     }
 }
 
+/// What a call wants of the result of its last statement, if that is a SELECT, other than all its rows.
+#[derive(Debug)]
+enum ResultRequest {
+    /// the rows sent as the query gives them (`ClientContext::PendingQuery` with `allow_stream_result`)
+    Stream(ResultSender),
+    /// this many rows at each end of the result, and the count of the others
+    Ends(usize),
+}
+
 /// A connection's state (`ClientContext`).
 #[derive(Debug)]
 pub struct ClientContext {
@@ -2250,11 +2259,10 @@ pub struct ClientContext {
     /// an internal connection an external resource callback runs on, within a statement of another connection,
     /// or the statements an extension's PRAGMA runs: that statement holds the locks of the database already
     nested: bool,
-    /// where a streaming call wants the result of its last statement (`ClientContext::PendingQuery` with
-    /// `allow_stream_result`), until that statement starts
-    stream_request: Option<ResultSender>,
-    /// where the SELECT running now sends its rows as it gives them, until its result collector takes it
-    result_stream: Option<ResultSender>,
+    /// what a call wants of the result of its last statement other than all its rows, until that statement starts
+    result_request: Option<ResultRequest>,
+    /// what is wanted of the result of the SELECT running now, until its result collector takes it
+    result_target: Option<ResultRequest>,
     /// its temporary objects, which the `temp` catalog holds in C++
     temp: Arc<SchemaCatalogEntry>,
     /// the connection's logger (`ClientContext::logger`), which `write_log` finds by its id
@@ -2575,8 +2583,8 @@ impl ClientContext {
             replacement_scans: Default::default(),
             connection_secrets: Arc::default(),
             nested: false,
-            stream_request: None,
-            result_stream: None,
+            result_request: None,
+            result_target: None,
             temp: SessionTemp::new_schema(),
             log_target,
             log_target_id,
@@ -3499,12 +3507,12 @@ impl ClientContext {
         struct EndStream<'a>(&'a mut ClientContext);
         impl Drop for EndStream<'_> {
             fn drop(&mut self) {
-                self.0.stream_request = None;
-                self.0.result_stream = None;
+                self.0.result_request = None;
+                self.0.result_target = None;
             }
         }
         let (sender, receiver) = result_stream();
-        self.stream_request = Some(sender);
+        self.result_request = Some(ResultRequest::Stream(sender));
         std::thread::scope(|scope| {
             let worker = scope.spawn(move || {
                 let end = EndStream(self);
@@ -3543,11 +3551,22 @@ impl ClientContext {
         })
     }
 
-    /// Hands the stream a streaming call asked for to `statement`, if it is a query that can send its rows as it
-    /// runs; any other statement drops it, and its result is gathered.
-    fn arm_result_stream(&mut self, statement: &Statement) {
-        let request = self.stream_request.take();
-        self.result_stream = request.filter(|_| matches!(statement, Statement::Select(_)));
+    /// [`Self::query`] for a client that shows only the two ends of a result: of the rows of the last statement, if it
+    /// is a SELECT, the result has the first and the last `keep`, and counts the others. Reading one of those is an
+    /// error.
+    pub fn query_ends(&mut self, sql: &str, keep: usize) -> Result<MaterializedQueryResult> {
+        self.result_request = Some(ResultRequest::Ends(keep));
+        let result = self.query(sql);
+        self.result_request = None;
+        self.result_target = None;
+        result
+    }
+
+    /// Hands what a call asked for of its result ([`ResultRequest`]) to `statement`, if it is a query; any other
+    /// statement drops it, and its result is gathered.
+    fn arm_result_request(&mut self, statement: &Statement) {
+        let request = self.result_request.take();
+        self.result_target = request.filter(|_| matches!(statement, Statement::Select(_)));
     }
 
     /// `ClientContext::Interrupt`, from another thread: a handle that stops the query the connection runs.
@@ -3721,9 +3740,9 @@ impl ClientContext {
         self.current_query = sql.to_string();
         let last = statements.len().saturating_sub(1);
         for (index, (statement, text)) in statements.iter().enumerate() {
-            // a streaming call streams the result of the last statement, if it is a query
+            // what the call asked for is of the result of the last statement, if it is a query
             if index == last {
-                self.arm_result_stream(statement);
+                self.arm_result_request(statement);
             }
             self.begin_statement_logging(text)?;
             let target = self.log_target.clone();
@@ -4241,11 +4260,11 @@ impl ClientContext {
         self.pending_profile = None;
         self.last_profile = None;
         let profiler = profiled.map(|_| Arc::new(pintaildb_core::execution::profiler::OperatorProfiler::default()));
-        self.arm_result_stream(&prepared.statement);
+        self.arm_result_request(&prepared.statement);
         let result = pintaildb_core::execution::profiler::with_profiler(profiler.clone(), || {
             self.run_statement(&prepared.statement)
         });
-        self.result_stream = None;
+        self.result_target = None;
         self.prepared_collation = collation;
         self.parameters = None;
         if let (Some(start), Some(profiler)) = (profiled, &profiler)
@@ -7518,13 +7537,14 @@ impl ClientContext {
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());
         // the query a streaming call asked for sends its rows as it gives them, unless it is one a trigger runs
-        let stream = (matches!(statement, Statement::Select(_))
+        let target = (matches!(statement, Statement::Select(_))
             && pintaildb_core::planner::trigger_scope::current().is_none()
             && plan.types() == bound.types.as_slice())
-        .then(|| self.result_stream.take())
+        .then(|| self.result_target.take())
         .flatten();
-        let collector = match stream {
-            Some(sender) => {
+        let collector = match target {
+            Some(ResultRequest::Ends(keep)) => PhysicalResultCollector::ends(plan, keep),
+            Some(ResultRequest::Stream(sender)) => {
                 sender.send(StreamItem::Columns {
                     names: bound.names.clone(),
                     types: bound.types.clone(),

@@ -323,6 +323,13 @@ impl Connection {
         self.context.query(sql)
     }
 
+    /// [`Self::query`] for showing only the two ends of a result: the result of a SELECT has its first and its last
+    /// `keep` rows, and counts the others, which take no memory. Reading one of those is an error
+    /// (`try_value` and the chunks of the collection; `value` gives NULL).
+    pub fn query_ends(&mut self, sql: &str, keep: usize) -> Result<QueryResult> {
+        self.context.query_ends(sql, keep)
+    }
+
     /// Runs `f` in the session of this connection: with ICU loaded, TIMESTAMPTZ values turn into text in its time
     /// zone.
     pub fn in_session<T>(&self, f: impl FnOnce() -> T) -> T {
