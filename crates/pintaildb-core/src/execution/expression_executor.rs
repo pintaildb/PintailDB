@@ -18,7 +18,7 @@ use pintaildb_common::executor;
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, SelectionVector, Vector, VectorType};
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::ComparisonOp;
 use std::collections::HashSet;
@@ -520,6 +520,41 @@ fn execute_case(
     return_type: &LogicalType,
     input: &DataChunk,
 ) -> Result<Vector> {
+    // one condition between columns and constants, which can be read for every row: the rows of the one are written
+    // over those of the other
+    let simple = |expr: &BoundExpr| {
+        matches!(expr.kind, BoundExprKind::Reference(_) | BoundExprKind::Constant(_))
+            && expr.return_type == *return_type
+    };
+    if let [(when, then)] = checks
+        && simple(then)
+        && simple(else_expr)
+        && !matches!(
+            return_type.physical_type(),
+            PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+        )
+    {
+        let (selected, count) = select(when, input)?;
+        if count == input.len() {
+            return execute(then, input);
+        }
+        let otherwise = execute(else_expr, input)?;
+        if count == 0 {
+            return Ok(otherwise);
+        }
+        let mut result = Vector::new(return_type.clone(), input.len());
+        result.copy_range_from(&otherwise, 0, input.len(), 0, StringCopy::Reference);
+        let rows: Vec<u32> = (0..count).map(|i| selected.get(i) as u32).collect();
+        // a value may take the place of a NULL
+        if !result.validity().all_valid() {
+            rows.iter()
+                .for_each(|&row| result.validity_mut().set_valid(row as usize));
+        }
+        let mut values = execute(then, input)?;
+        values.slice(&selected, count);
+        scatter(&values, &rows, &mut result)?;
+        return Ok(result);
+    }
     let mut result = Vector::new(return_type.clone(), input.len().max(1));
     let mut remaining: Vec<u32> = (0..input.len() as u32).collect();
     for (when, then) in checks {

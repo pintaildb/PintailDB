@@ -4529,6 +4529,30 @@ struct OrderedRow {
     value: Option<Value>,
 }
 
+/// The condition and the column of an aggregate of `CASE WHEN condition THEN column END`, where it is the aggregate of
+/// the column with that FILTER: nothing else says which rows it takes, and a NULL changes nothing in its state.
+fn case_of_column(aggregate: &BoundAggregate) -> Option<(&BoundExpr, &BoundExpr)> {
+    use crate::function::aggregates::AggregateKind::*;
+    let skips_nulls = matches!(
+        aggregate.function.kind,
+        Count | SumInteger | SumNoOverflow | SumDouble | SumDecimal | AvgInteger | AvgDouble | AvgDecimal | Min | Max
+    );
+    let [child] = aggregate.children.as_slice() else {
+        return None;
+    };
+    if !skips_nulls || aggregate.filter.is_some() || aggregate.distinct || !aggregate.order_by.is_empty() {
+        return None;
+    }
+    let BoundExprKind::Case { checks, else_expr } = &child.kind else {
+        return None;
+    };
+    let ([(when, then)], BoundExprKind::Constant(otherwise)) = (checks.as_slice(), &else_expr.kind) else {
+        return None;
+    };
+    (otherwise.is_null() && matches!(then.kind, BoundExprKind::Reference(_)) && then.return_type == child.return_type)
+        .then_some((when, then))
+}
+
 /// What an aggregate reads from a chunk; computed once, whatever the number of grouping sets.
 struct AggregateInput {
     /// the rows its FILTER lets through
@@ -5284,6 +5308,16 @@ impl PhysicalAggregate {
             }
             None => None,
         };
+        // `CASE WHEN c THEN x END` of a column, to an aggregate that skips NULLs: the column, of the rows where `c` holds
+        if let Some((when, column)) = case_of_column(aggregate) {
+            let (sel, count) = select(when, chunk)?;
+            return Ok(AggregateInput {
+                filtered: Some((0..count).map(|r| sel.get(r)).collect()),
+                input: Some(execute(column, chunk)?),
+                distinct_keys: None,
+                order_keys: None,
+            });
+        }
         let input = aggregate.children.first().map(|c| execute(c, chunk)).transpose()?;
         let distinct_input = match (&aggregate.distinct_key, aggregate.children.first(), &input) {
             // the shared input of `MultiStageAggregateRewriter`: a volatile argument is evaluated once per row, and
