@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-core"
-description = "The PintailDB engine: catalog, functions, binder, planner and execution (the C++ baseline's src/)"
+description = "The PintailDB engine: catalog, functions, binder, planner, optimizer, storage and execution"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

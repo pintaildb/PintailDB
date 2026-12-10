@@ -1,11 +1,12 @@
 [package]
 name = "pintaildb-encodings"
-description = "The encodings of read_csv beyond utf-8, latin-1 and utf-16 for PintailDB: a port of the C++ baseline's encodings extension"
+description = "The encodings of read_csv beyond utf-8, latin-1 and utf-16 for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
-include = ["src/**", "data/tables.zst", "tools/generate.py"]
+include = ["src/**", "data/tables.zst", "tools/generate.py", "LICENSE"]
 
 [dependencies]
 pintaildb-common.workspace = true

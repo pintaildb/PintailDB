@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-main"
-description = "The PintailDB client: Database, Connection and ClientContext, settings, EXPLAIN, triggers (the C++ baseline's src/main)"
+description = "The PintailDB client layer: Database, Connection and ClientContext, settings, EXPLAIN, triggers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

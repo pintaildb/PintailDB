@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-excel"
-description = "read_xlsx for PintailDB: a port of the C++ baseline's excel extension (duckdb/duckdb-excel)"
+description = "read_xlsx and COPY TO xlsx for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-avro"
-description = "read_avro and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension"
+description = "read_avro and COPY TO avro for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

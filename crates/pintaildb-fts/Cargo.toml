@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-fts"
-description = "Full-text search for PintailDB: a port of the C++ baseline's fts extension (stem, create_fts_index, match_bm25)"
+description = "Full-text search for PintailDB (stem, create_fts_index, match_bm25)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

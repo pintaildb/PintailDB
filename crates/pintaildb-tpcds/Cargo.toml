@@ -1,10 +1,11 @@
 [package]
 name = "pintaildb-tpcds"
-description = "TPC-DS data generator (dsdgen), schema, queries and answers for PintailDB: a port of the C++ baseline's tpcds extension"
+description = "TPC-DS data generator (dsdgen), schema, queries and answers for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+repository.workspace = true
+license-file = "LICENSE-TPC"
 # The generator, distributions, queries and answers are TPC material; see LICENSE-TPC.
 include = ["src/**", "data/**", "tests/**", "LICENSE-TPC", "Cargo.toml"]
 

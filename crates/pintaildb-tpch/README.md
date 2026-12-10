@@ -1,5 +1,7 @@
 # pintaildb-tpch
 
+**THE TPC SOFTWARE IS AVAILABLE WITHOUT CHARGE FROM TPC.**
+
 The TPC-H benchmark for PintailDB: dbgen, the TPC-H data generator, in Rust, with the 22 queries and their expected
 answers at scale factors 0.01, 0.1 and 1. The crate has no SQL side of its own and depends only on
 `pintaildb-common`: it describes the 8 tables (`TpchTable`, `tpch_schema`) and yields their rows as `DataChunk`s

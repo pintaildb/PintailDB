@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-iceberg"
-description = "iceberg_scan and the Iceberg metadata functions for PintailDB: a port of the C++ baseline's iceberg extension"
+description = "iceberg_scan and the Iceberg metadata functions for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

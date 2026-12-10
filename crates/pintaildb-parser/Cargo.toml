@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-parser"
-description = "SQL parser for PintailDB: a port of the C++ baseline's PEG grammar engine"
+description = "The SQL parser of PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

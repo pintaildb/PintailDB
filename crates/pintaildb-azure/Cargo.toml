@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-azure"
-description = "Azure Blob Storage and ADLS Gen2 file systems for PintailDB: a port of the C++ baseline's azure extension"
+description = "Azure Blob Storage and ADLS Gen2 file systems for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

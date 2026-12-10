@@ -1,5 +1,7 @@
 # pintaildb-tpcds
 
+**THE TPC SOFTWARE IS AVAILABLE WITHOUT CHARGE FROM TPC.**
+
 The TPC-DS benchmark for PintailDB: dsdgen, the TPC-DS data generator, in Rust, with the schema of its 24 tables,
 the 99 queries and their expected answers at scale factors 0.01 and 1. The crate has no SQL side of its own and
 depends only on `pintaildb-common`: it gives the schema as data (`tpcds_schema`) and the rows as `DataChunk`s

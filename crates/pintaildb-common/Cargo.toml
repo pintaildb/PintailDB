@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-common"
-description = "Core types, vectors and data chunks for PintailDB (port of cpp-baseline/src/common)"
+description = "Core types, vectors and data chunks of PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

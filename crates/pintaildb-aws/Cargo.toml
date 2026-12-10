@@ -1,9 +1,10 @@
 [package]
 name = "pintaildb-aws"
-description = "The credential_chain secret provider for PintailDB: a port of the C++ baseline's aws extension"
+description = "The credential_chain secret provider for PintailDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [dependencies]

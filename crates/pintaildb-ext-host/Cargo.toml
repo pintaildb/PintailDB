@@ -4,6 +4,7 @@ description = "The loader of PintailDB's extensions: checks a .pintaildb_extensi
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
 
 [[bin]]
