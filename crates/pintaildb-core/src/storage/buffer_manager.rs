@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use pintaildb_common::Result;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::string_util::bytes_to_human_readable;
+use pintaildb_common::sync::SleepingMutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use std::sync::Arc;
 pub struct BufferManager {
     blocks: Arc<SingleFileBlockManager>,
     pool: Arc<BufferPool>,
-    state: Mutex<State>,
+    state: SleepingMutex<State>,
     /// Blocks an append fills ahead of a checkpoint that have no id of the file yet (`PartialBlock` of
     /// `APPEND_TO_TABLE`), by the provisional id their segments have, and those that got one since.
     provisional: Mutex<HashMap<u64, Provisional>>,
@@ -83,7 +84,7 @@ impl BufferManager {
         let buffer = Arc::new(Self {
             blocks,
             pool: pool.clone(),
-            state: Mutex::default(),
+            state: SleepingMutex::default(),
             provisional: Mutex::default(),
         });
         let evictable: Arc<dyn super::buffer_pool::EvictableCache> = buffer.clone();

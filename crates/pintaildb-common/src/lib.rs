@@ -24,6 +24,7 @@ pub mod sort_key;
 pub mod storage_version;
 pub mod string_cast;
 pub mod string_util;
+pub mod sync;
 pub mod timezone;
 pub mod types;
 pub mod value;
