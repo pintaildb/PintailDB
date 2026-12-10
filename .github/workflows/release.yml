@@ -141,7 +141,13 @@ jobs:
 
           ### Installing the binaries
 
-          Unpack the archive for your system and put `bin/` on your `PATH`. The macOS and Windows binaries are not
+          On Linux and macOS, this installs the shell to `~/.local/bin`:
+
+          ```bash
+          wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash
+          ```
+
+          Or unpack the archive for your system and put `bin/` on your `PATH`. The macOS and Windows binaries are not
           signed with a developer certificate yet, so the system warns the first time:
 
           - **macOS**: remove the quarantine flag the browser set before you run it:

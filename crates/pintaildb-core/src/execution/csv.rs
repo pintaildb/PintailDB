@@ -444,6 +444,8 @@ pub struct CsvScanState {
     bytes_counted: u64,
     /// the bytes scanned not yet given to the profiler
     bytes_pending: u64,
+    /// the buffer of the values of a chunk's rows, empty between chunks ([`emptied`])
+    fields: Vec<Field<'static>>,
 }
 
 /// A file read a buffer at a time (`CSVBufferManager`): the scan has the bytes of it from `base` on.
@@ -1789,8 +1791,6 @@ fn unterminated_field(line: &[u8], dialect: &Dialect) -> Option<(usize, usize)> 
     None
 }
 
-/// The next rows of `data`, typed; `None` past its last. With a `margin`, a row starts only with that many bytes of
-/// `data` after it, as `data` is a buffer of a file that goes on.
 /// The rows of a chunk being read: their values one row after the other, and where each row ends.
 struct FlatRows<'r, 'a> {
     fields: &'r [Field<'a>],
@@ -1808,6 +1808,19 @@ impl<'r, 'a> FlatRows<'r, 'a> {
     }
 }
 
+/// `fields` with no values and the memory it has, for values of other data. A chunk of a file of many columns has
+/// more than a megabyte of them, which the threads of a scan would otherwise allocate and free for every chunk, each
+/// waiting for the others to. (Collecting a vector's own iterator to values of the same layout keeps its memory.)
+fn emptied<'b>(mut fields: Vec<Field<'_>>) -> Vec<Field<'b>> {
+    fields.clear();
+    fields
+        .into_iter()
+        .map(|_| -> Field<'b> { unreachable!("no values are left") })
+        .collect()
+}
+
+/// The next rows of `data`, typed; `None` past its last. With a `margin`, a row starts only with that many bytes of
+/// `data` after it, as `data` is a buffer of a file that goes on.
 fn read_rows(
     data: &[u8],
     scan: &CsvScanData,
@@ -1819,9 +1832,12 @@ fn read_rows(
     let padding = scan.options.null_padding;
     let strict = file.dialect.strict;
     let empty_is_null = scan.options.null_strs.iter().any(String::is_empty);
+    // the values of the rows, one row after the other
+    let mut fields: Vec<Field<'_>> = emptied(std::mem::take(&mut state.fields));
     loop {
-        // the values of the rows, one row after the other, and where each row ends
-        let mut fields: Vec<Field<'_>> = Vec::with_capacity(CHUNK_ROWS * file.columns.max(1));
+        fields.clear();
+        fields.reserve(CHUNK_ROWS * file.columns.max(1));
+        // where each row ends
         let mut ends: Vec<usize> = Vec::with_capacity(CHUNK_ROWS);
         let mut spans = Vec::with_capacity(CHUNK_ROWS);
         let mut doomed = Vec::with_capacity(CHUNK_ROWS);
@@ -2132,6 +2148,7 @@ fn read_rows(
             )? {
                 Typed::Chunk(chunk) => {
                     state.rejects[rejects_start..].sort_by_key(|reject| (reject.file, reject.line));
+                    state.fields = emptied(fields);
                     return Ok(Some(chunk));
                 }
                 Typed::Reject(bad) => {
@@ -2965,6 +2982,23 @@ mod tests {
     }
 
     /// `count_lines` counts as a walk over the bytes does: every `\r`, and every `\n` that does not follow one.
+    #[test]
+    fn emptied_fields_keep_their_memory() {
+        let data = b"a value".to_vec();
+        let mut fields = Vec::with_capacity(1000);
+        fields.push(Field {
+            text: std::borrow::Cow::Borrowed(&data[..]),
+            quoted: false,
+            escaped: false,
+            offset: 0,
+            end: data.len(),
+        });
+        let (memory, capacity) = (fields.as_ptr() as usize, fields.capacity());
+        let fields: Vec<Field<'static>> = emptied(fields);
+        assert!(fields.is_empty());
+        assert_eq!((fields.as_ptr() as usize, fields.capacity()), (memory, capacity));
+    }
+
     #[test]
     fn count_lines_is_the_walk_over_the_bytes() {
         let walk = |data: &[u8], start: usize, end: usize| {

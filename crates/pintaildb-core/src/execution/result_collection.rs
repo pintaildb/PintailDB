@@ -15,11 +15,12 @@ use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::types::{LogicalType, PhysicalType, StringT};
 use pintaildb_common::value::Value;
 use pintaildb_common::vector::{DataChunk, Vector, VectorType};
-use pintaildb_common::{Result, STANDARD_VECTOR_SIZE};
+use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// A run of a result's rows: in memory, or chunks of a temporary file at their positions.
+/// A run of a result's rows: in memory, or chunks of a temporary file at their positions, or only counted.
 #[derive(Debug)]
 enum Segment {
     /// rows in memory, and roughly what they take ([`estimated_bytes`])
@@ -30,20 +31,32 @@ enum Segment {
         chunks: Vec<(u64, usize)>,
         rows: usize,
     },
+    /// rows between the first and the last ones, of a result that keeps only those ([`Ends`]): reading one is an error
+    Dropped(usize),
+}
+
+/// The error of reading a row that a result of [`Ends`] did not keep.
+fn dropped_row() -> Error {
+    Error::new(
+        ErrorKind::Internal,
+        "Attempting to read a row of a result that keeps only its first and last rows",
+    )
 }
 
 impl Segment {
     fn rows(&self) -> usize {
         match self {
             Segment::Memory(rows, _) => rows.len(),
-            Segment::File { rows, .. } => *rows,
+            Segment::File { rows, .. } | Segment::Dropped(rows) => *rows,
         }
     }
 
+    /// (dropped rows count as a chunk, so that a reader of every chunk meets their error)
     fn chunk_count(&self) -> usize {
         match self {
             Segment::Memory(rows, _) => rows.chunk_count(),
             Segment::File { chunks, .. } => chunks.len(),
+            Segment::Dropped(_) => 1,
         }
     }
 }
@@ -123,7 +136,7 @@ impl ResultCollection {
             .iter()
             .map(|segment| match segment {
                 Segment::Memory(_, bytes) => *bytes,
-                Segment::File { .. } => 0,
+                Segment::File { .. } | Segment::Dropped(_) => 0,
             })
             .sum()
     }
@@ -207,6 +220,7 @@ impl ResultCollection {
                         .collect();
                     self.push_file(&file, &positions);
                 }
+                dropped @ Segment::Dropped(_) => self.push(dropped),
             }
         }
     }
@@ -228,6 +242,7 @@ impl ResultCollection {
         match &self.segments[segment] {
             Segment::Memory(rows, _) => Ok(flat_chunk(rows.chunk(local))),
             Segment::File { .. } => Ok(Cow::Owned((*self.read_chunk(index)?).clone())),
+            Segment::Dropped(_) => Err(dropped_row()),
         }
     }
 
@@ -239,6 +254,7 @@ impl ResultCollection {
             Segment::File { chunks, rows, .. } => {
                 chunks.get(local + 1).map_or(*rows, |&(_, next)| next) - chunks[local].1
             }
+            Segment::Dropped(rows) => *rows,
         }
     }
 
@@ -286,6 +302,7 @@ impl ResultCollection {
                 let chunk = self.read_chunk(first_chunk + local)?;
                 Ok(chunk.get_value(column, row - chunks[local].1))
             }
+            Segment::Dropped(_) => Err(dropped_row()),
         }
     }
 
@@ -302,6 +319,7 @@ impl ResultCollection {
             match segment {
                 Segment::Memory(rows, _) => std::mem::forget(rows),
                 file @ Segment::File { .. } => self.segments.push(file),
+                Segment::Dropped(_) => {}
             }
         }
         // what is left no longer matches the counts: nothing is read from it again
@@ -313,6 +331,9 @@ impl ResultCollection {
     /// The rows, all in memory: for a result that the caller keeps whole, which the 2 GiB cap of what does not
     /// spill applies to.
     pub fn into_memory(self) -> Result<ColumnDataCollection> {
+        if self.segments.iter().any(|s| matches!(s, Segment::Dropped(_))) {
+            return Err(dropped_row());
+        }
         if !self.is_offloaded() {
             let mut rows = ColumnDataCollection::new(self.types);
             for segment in self.segments {
@@ -366,6 +387,7 @@ impl<'a> Iterator for ResultChunks<'a> {
                     };
                     file.read_at(reader, chunks[local].0).map(Cow::Owned)
                 }
+                Segment::Dropped(_) => Err(dropped_row()),
             });
         }
     }
@@ -504,6 +526,112 @@ impl Gatherer {
     }
 }
 
+/// What a collector gathers on one thread of a result that keeps only its first and its last `keep` rows, and the
+/// count of those between: all that a client needs that shows the two ends of a result. Each thread keeps the first and
+/// the last `keep` of its own rows, which are all it can have of those of the result, whatever the others have.
+#[derive(Debug)]
+pub struct Ends {
+    keep: usize,
+    runs: Vec<EndsRun>,
+}
+
+/// The rows of morsels a thread took in ascending order: no row in the middle of a run is at an end of the result.
+#[derive(Debug, Default)]
+struct EndsRun {
+    /// the morsel of the last rows
+    batch: usize,
+    count: usize,
+    /// the first rows with their morsels, `keep` of them once there are as many
+    first: Vec<(usize, DataChunk)>,
+    first_rows: usize,
+    /// the last chunks with their morsels: no more than it takes to hold `keep` rows
+    last: VecDeque<(usize, DataChunk)>,
+    last_rows: usize,
+}
+
+impl Ends {
+    pub fn new(keep: usize) -> Self {
+        Self { keep, runs: Vec::new() }
+    }
+
+    /// Counts the rows of `chunk`, of morsel `batch`, and keeps those that may be at an end of the result.
+    pub fn append(&mut self, batch: usize, chunk: &DataChunk) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.runs.last().is_none_or(|run| batch < run.batch) {
+            self.runs.push(EndsRun::default());
+        }
+        let run = self.runs.last_mut().expect("just pushed");
+        run.batch = batch;
+        run.count += chunk.len();
+        if run.first_rows < self.keep {
+            let rows = chunk.len().min(self.keep - run.first_rows);
+            run.first.push((batch, chunk.range(0, rows)));
+            run.first_rows += rows;
+        }
+        run.last.push_back((batch, chunk.clone()));
+        run.last_rows += chunk.len();
+        while let Some((_, oldest)) = run.last.front()
+            && run.last_rows - oldest.len() >= self.keep
+        {
+            run.last_rows -= oldest.len();
+            run.last.pop_front();
+        }
+    }
+
+    /// Adds what another thread gathered.
+    pub fn combine(&mut self, other: Ends) {
+        self.runs.extend(other.runs);
+    }
+
+    /// The result: its first `keep` rows, its last `keep` of the others, and the count of those between. The rows are
+    /// copied, so that it keeps none of the chunks they are from.
+    pub fn finish(self, types: &[LogicalType]) -> ResultCollection {
+        let keep = self.keep;
+        let count: usize = self.runs.iter().map(|run| run.count).sum();
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for run in self.runs {
+            first.extend(run.first);
+            last.extend(run.last);
+        }
+        // (stable: the chunks of a morsel stay in their order)
+        first.sort_by_key(|&(batch, _)| batch);
+        last.sort_by_key(|&(batch, _)| batch);
+
+        let mut result = ResultCollection::new(types.to_vec());
+        let mut head = ColumnDataCollection::new(types.to_vec());
+        for (_, chunk) in &first {
+            let rows = chunk.len().min(keep - head.len());
+            if rows == 0 {
+                break;
+            }
+            head.append(&chunk.range(0, rows));
+        }
+        let mut missing = (count - head.len()).min(keep);
+        let dropped = count - head.len() - missing;
+        let mut tail = Vec::new();
+        for (_, chunk) in last.iter().rev() {
+            if missing == 0 {
+                break;
+            }
+            let rows = chunk.len().min(missing);
+            tail.push(chunk.range(chunk.len() - rows, rows));
+            missing -= rows;
+        }
+        let mut end = ColumnDataCollection::new(types.to_vec());
+        for chunk in tail.iter().rev() {
+            end.append(chunk);
+        }
+        result.combine(head.into());
+        if dropped > 0 {
+            result.push(Segment::Dropped(dropped));
+        }
+        result.combine(end.into());
+        result
+    }
+}
+
 /// What the first `count` rows of a flat vector keep alive when the result shares its buffers.
 fn column_bytes(column: &Vector, count: usize) -> usize {
     match column.physical_type() {
@@ -532,4 +660,75 @@ fn flat_chunk(chunk: &DataChunk) -> Cow<'_, DataChunk> {
         column.flatten(count);
     }
     Cow::Owned(flat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(values: std::ops::Range<i64>) -> DataChunk {
+        let mut column = Vector::new(LogicalType::BIGINT, values.clone().count().max(1));
+        let count = values.clone().count();
+        for (row, value) in values.enumerate() {
+            column.set_value(row, &Value::bigint(value)).unwrap();
+        }
+        DataChunk::from_columns(vec![column], count)
+    }
+
+    /// The rows `0..total` in chunks of `chunk_rows`, `batch_chunks` of them a morsel, which `threads` threads take in
+    /// turn, the threads combined last to first.
+    fn ends(total: i64, chunk_rows: i64, batch_chunks: i64, threads: usize, keep: usize) -> ResultCollection {
+        let mut locals: Vec<Ends> = (0..threads).map(|_| Ends::new(keep)).collect();
+        let mut start = 0;
+        while start < total {
+            let batch = (start / chunk_rows / batch_chunks) as usize;
+            let end = (start + chunk_rows).min(total);
+            locals[batch % threads].append(batch, &chunk(start..end));
+            start = end;
+        }
+        let mut all = Ends::new(keep);
+        for local in locals.into_iter().rev() {
+            all.combine(local);
+        }
+        all.finish(&[LogicalType::BIGINT])
+    }
+
+    #[test]
+    fn ends_are_the_first_and_last_rows() {
+        for total in [0, 1, 6, 7, 8, 13, 14, 15, 100, 1000] {
+            for chunk_rows in [1, 3, 7, 50] {
+                for batch_chunks in [1, 4] {
+                    for threads in [1, 3] {
+                        let result = ends(total, chunk_rows, batch_chunks, threads, 7);
+                        let total = total as usize;
+                        assert_eq!(result.len(), total);
+                        for row in 0..total {
+                            let value = result.get_value(0, row);
+                            if row < 7 || row + 7 >= total {
+                                assert_eq!(value.unwrap(), Value::bigint(row as i64));
+                            } else {
+                                assert!(value.is_err(), "row {row} of {total} is kept");
+                            }
+                        }
+                        assert_eq!(result.chunks().any(|chunk| chunk.is_err()), total > 14);
+                        assert_eq!(result.into_memory().is_err(), total > 14);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ends_of_morsels_out_of_order() {
+        let mut ends = Ends::new(2);
+        ends.append(5, &chunk(50..60));
+        ends.append(1, &chunk(10..20));
+        ends.append(7, &chunk(70..80));
+        ends.append(0, &chunk(0..10));
+        let result = ends.finish(&[LogicalType::BIGINT]);
+        let value = |row| result.get_value(0, row).unwrap();
+        assert_eq!(result.len(), 40);
+        assert_eq!([value(0), value(1)], [0, 1].map(Value::bigint));
+        assert_eq!([value(38), value(39)], [78, 79].map(Value::bigint));
+    }
 }
