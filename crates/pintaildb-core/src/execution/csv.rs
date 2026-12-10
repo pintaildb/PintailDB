@@ -845,7 +845,8 @@ impl CsvMorsels {
         let size = self.end;
         let target = self.nominal(index + 1);
         // the part's bytes are read before its start is known, while the parts before find theirs
-        let mut buffer = self.read(index, self.nominal(index), (target + self.slack).min(size), memory)?;
+        let to = (target + self.slack).min(size);
+        let mut buffer = self.read(index, self.nominal(index), to, memory)?;
         let Some(start) = self.wait(index)? else {
             return Ok(None);
         };
@@ -853,7 +854,7 @@ impl CsvMorsels {
             self.publish(index + 1, size);
             return Ok(None);
         }
-        let mut end = buffer.1 + buffer.0.len();
+        let mut end = to.min(buffer.1 + buffer.0.len());
         loop {
             if start < buffer.1 || start >= end {
                 // (a row that started in a part before went on past what this one read)
@@ -861,7 +862,10 @@ impl CsvMorsels {
                 buffer = self.read(usize::MAX, start, end, memory)?;
             }
             let (data, offset) = (&buffer.0, buffer.1);
-            let next = match self.next_start(scan, data, offset, start, target.max(start + 1))? {
+            // only the bytes up to `end` are looked at: a buffer that has all of the file (one that was compressed)
+            // goes on past them, and each part would go over the rest of the file
+            let seen = &data[..(end - offset).min(data.len())];
+            let next = match self.next_start(scan, seen, offset, start, target.max(start + 1))? {
                 NextStart::At(next) => next,
                 NextStart::End => size,
                 NextStart::More => {

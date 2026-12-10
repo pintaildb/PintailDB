@@ -16,6 +16,8 @@
 - `read_xlsx` takes about 40% less time on large sheets.
 - `read_csv` on several threads waits less for memory on files of many columns: counting the rows of a 5 GB file of 17
   columns takes about 20% less time.
+- `read_csv` of a large compressed file on several threads no longer looks through the rest of the file for each part of
+  it: 1 GB of CSV compressed with gzip takes 1.7 s, where it took 13 s.
 - Reading all of a hive-partitioned Parquet dataset into a result takes less than half the time, and `count(*)` of
   Parquet files reads no column of them.
 - `pintaildb -c` keeps only the rows it prints of the last query's result: `SELECT *` of a 5 GB CSV file takes about

@@ -1,6 +1,8 @@
 //! A CSV file read by threads in parts reads as it does on one thread: parts start where rows do, whether the
 //! buffers the starts are found in have quotes in them, have values that hold line ends, or have neither.
 
+use std::path::{Path, PathBuf};
+
 use pintaildb::{Connection, Database};
 
 fn one(connection: &mut Connection, sql: &str) -> Vec<String> {
@@ -12,6 +14,21 @@ fn one(connection: &mut Connection, sql: &str) -> Vec<String> {
 
 fn run(connection: &mut Connection, sql: &str) {
     connection.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The file at `path` compressed, next to it: one that is read whole, and whose parts are found in that.
+fn gzipped(connection: &mut Connection, path: &Path) -> PathBuf {
+    let compressed = PathBuf::from(format!("{}.gz", path.display()));
+    run(
+        connection,
+        &format!(
+            "COPY (SELECT content FROM read_blob('{}')) TO '{}' (FORMAT blob, COMPRESSION gzip)",
+            path.display(),
+            compressed.display()
+        ),
+    );
+    assert!(std::fs::read(&compressed).unwrap().starts_with(&[0x1f, 0x8b]));
+    compressed
 }
 
 /// Rows of an id and a text, with stretches of rows whose text is quoted, some with a delimiter and a line end in
@@ -44,18 +61,22 @@ fn parts_of_a_file_read_as_the_whole_of_it() {
         let path = directory.join(name);
         std::fs::write(&path, text).unwrap();
         // parts of 4 KB, found in buffers of 16 KB
-        let query = format!(
-            "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003), \
+        let query = |path: &Path| {
+            format!(
+                "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003), \
              count(*) FILTER (WHERE t LIKE '%\n%') \
              FROM read_csv('{}', max_line_size = 1000, buffer_size = 16000)",
-            path.display()
-        );
+                path.display()
+            )
+        };
+        let compressed = gzipped(&mut c, &path);
         run(&mut c, "SET threads = 1");
-        let whole = one(&mut c, &query);
+        let whole = one(&mut c, &query(&path));
         assert_eq!(whole[0], rows.to_string(), "{name}");
         assert_ne!(whole[5], "0", "{name}: values that hold a line end");
         run(&mut c, "SET threads = 4");
-        assert_eq!(one(&mut c, &query), whole, "{name} in parts");
+        assert_eq!(one(&mut c, &query(&path)), whole, "{name} in parts");
+        assert_eq!(one(&mut c, &query(&compressed)), whole, "{name}.gz in parts");
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
@@ -74,20 +95,22 @@ fn a_bad_row_in_a_later_part_fails_as_on_one_thread() {
     let text = text.replacen("\"quoted 50002\"", "\"quoted\"x 50002", 1);
     let path = directory.join("bad.csv");
     std::fs::write(&path, text).unwrap();
-    let query = format!(
-        "SELECT count(*), sum(id) FROM read_csv('{}', max_line_size = 1000, buffer_size = 16000, \
-         columns = {{'id': 'BIGINT', 't': 'VARCHAR', 'n': 'BIGINT'}}, header = true, quote = '\"', escape = '\"')",
-        path.display()
-    );
-    let error = |c: &mut Connection| match c.query(&query) {
-        Ok(_) => panic!("{query}: no error"),
-        Err(error) => error.to_string(),
-    };
-    run(&mut c, "SET threads = 1");
-    let whole = error(&mut c);
-    assert!(whole.contains("quoted\"x 50002"), "{whole}");
-    run(&mut c, "SET threads = 4");
-    assert_eq!(error(&mut c), whole);
+    for path in [gzipped(&mut c, &path), path] {
+        let query = format!(
+            "SELECT count(*), sum(id) FROM read_csv('{}', max_line_size = 1000, buffer_size = 16000, \
+             columns = {{'id': 'BIGINT', 't': 'VARCHAR', 'n': 'BIGINT'}}, header = true, quote = '\"', escape = '\"')",
+            path.display()
+        );
+        let error = |c: &mut Connection| match c.query(&query) {
+            Ok(_) => panic!("{query}: no error"),
+            Err(error) => error.to_string(),
+        };
+        run(&mut c, "SET threads = 1");
+        let whole = error(&mut c);
+        assert!(whole.contains("quoted\"x 50002"), "{whole}");
+        run(&mut c, "SET threads = 4");
+        assert_eq!(error(&mut c), whole);
+    }
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -127,16 +150,20 @@ fn long_rows_across_parts_read_as_on_one_thread() {
         let path = directory.join(name);
         std::fs::write(&path, text).unwrap();
         // parts of 400 KB, with 6 KB read past each
-        let query = format!(
-            "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003) \
+        let query = |path: &Path| {
+            format!(
+                "SELECT count(*), sum(id), sum(n), sum(length(t)), sum(hash(id, t) % 1000003) \
              FROM read_csv('{}', max_line_size = 100000, buffer_size = 1000000)",
-            path.display()
-        );
+                path.display()
+            )
+        };
+        let compressed = gzipped(&mut c, &path);
         run(&mut c, "SET threads = 1");
-        let whole = one(&mut c, &query);
+        let whole = one(&mut c, &query(&path));
         assert_eq!(whole[0], rows.to_string(), "{name}");
         run(&mut c, "SET threads = 4");
-        assert_eq!(one(&mut c, &query), whole, "{name} in parts");
+        assert_eq!(one(&mut c, &query(&path)), whole, "{name} in parts");
+        assert_eq!(one(&mut c, &query(&compressed)), whole, "{name}.gz in parts");
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
