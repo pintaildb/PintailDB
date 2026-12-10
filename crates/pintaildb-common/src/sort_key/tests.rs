@@ -206,6 +206,9 @@ fn sorts_a_collection() {
     assert_eq!(chunk.get_value(1, sel.get(500)), rows[500][1]);
 }
 
+// Not under Miri: crossbeam-epoch 0.9.21, which rayon uses, goes from a reference to a field to the struct around it,
+// which Stacked Borrows doesn't allow. Its development version no longer does: try without this line after an update.
+#[cfg_attr(miri, ignore)]
 #[test]
 fn sorts_on_a_pool_as_on_one_thread() {
     // keys longer than the 32 bytes of the prefix, with many ties, over several chunks: on a
