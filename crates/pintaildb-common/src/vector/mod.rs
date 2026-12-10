@@ -1103,6 +1103,10 @@ impl UnifiedFormat {
         }
     }
 
+    pub fn physical_type(&self) -> PhysicalType {
+        self.physical
+    }
+
     /// The underlying values; index them with `sel.get(i)`.
     pub fn data<T: NativeType>(&self) -> &[T] {
         assert_eq!(T::PHYSICAL, self.physical, "type mismatch reading a unified format");

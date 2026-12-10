@@ -13,7 +13,7 @@ use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, Seriali
 use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::fmt;
 use std::sync::Arc;
@@ -3018,6 +3018,52 @@ impl AggregateFunction {
         states: &mut [AggregateState],
     ) -> Result<()> {
         self.update_keyed(input, count, rows, states, None)
+    }
+
+    /// [`Self::update`] of one row into one state, for a window whose frame grows by a row at a time: the sums and
+    /// averages of numbers, and counts, which [`Self::update`] sets up more for than one row takes. False, with
+    /// `state` untouched, for the others and for a sum that overflows, which [`Self::update`] has the error of.
+    pub fn update_row(&self, input: &UnifiedFormat, row: usize, state: &mut AggregateState) -> bool {
+        use AggregateKind::*;
+        if self.user.is_some() || self.export.is_some() {
+            return false;
+        }
+        let index = input.sel.get(row);
+        let valid = input.validity.is_valid(index);
+        match (self.kind, state) {
+            (Count, AggregateState::Count(n)) => *n += i64::from(valid),
+            (SumDouble | AvgDouble, AggregateState::Double { sum, count })
+                if input.physical_type() == PhysicalType::Double =>
+            {
+                if valid {
+                    *sum += input.data::<f64>()[index];
+                    *count += 1;
+                }
+            }
+            (
+                SumInteger | SumNoOverflow | SumDecimal | AvgInteger | AvgDecimal,
+                AggregateState::Integer { sum, count },
+            ) => {
+                let value = match input.physical_type() {
+                    _ if !valid => return true,
+                    PhysicalType::Int16 => i128::from(input.data::<i16>()[index]),
+                    PhysicalType::Int32 => i128::from(input.data::<i32>()[index]),
+                    PhysicalType::Int64 => i128::from(input.data::<i64>()[index]),
+                    PhysicalType::Int128 => input.data::<i128>()[index],
+                    _ => return false,
+                };
+                let Some(total) = sum.checked_add(value) else {
+                    return false;
+                };
+                if self.kind == SumNoOverflow && i64::try_from(total).is_err() {
+                    return false;
+                }
+                *sum = total;
+                *count += 1;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// [`Self::update`] of every row of `input` into the one state of an aggregate without groups

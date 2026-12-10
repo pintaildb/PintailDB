@@ -8,14 +8,14 @@
 
 use super::expression_executor::{evaluate_scalar, execute};
 use super::physical::{PhysicalOperator, SourceState, scan_collection};
-use crate::function::aggregates::{AggregateKind, value_keys};
+use crate::function::aggregates::{AggregateKind, AggregateState, value_keys};
 use crate::planner::expression::{BoundExpr, BoundWindow, WindowFunction};
 use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::sort_key::{OrderModifiers, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{DataChunk, Vector};
+use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, UnifiedFormat, Vector};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use pintaildb_parser::ast::{WindowBoundary, WindowExclude};
 use std::collections::{HashMap, HashSet};
@@ -222,31 +222,50 @@ impl PhysicalOperator for PhysicalWindow {
                 }
             };
             crate::execution::interrupt::check()?;
-            let by_position = Evaluation::new(window, &sorted, &chunks, count)?.run()?;
-            let mut by_row = vec![Value::sql_null(); count];
-            for (position, value) in by_position.into_iter().enumerate() {
-                by_row[sorted.rows[position]] = value;
-            }
-            results.push(by_row);
+            results.push((sorted.clone(), Evaluation::new(window, &sorted, &chunks, count)?.run()?));
             if at == most_orders {
-                first_order = Some(sorted.clone());
+                first_order = Some(sorted);
             }
         }
         let first_order = first_order.expect("a window operator has windows");
+        // the results of a window with an order of its own are found by row
+        let positions: Vec<Option<Vec<u32>>> = results
+            .iter()
+            .map(|(sorted, _)| {
+                (!Arc::ptr_eq(sorted, &first_order)).then(|| {
+                    let mut positions = vec![0u32; count];
+                    for (position, &row) in sorted.rows.iter().enumerate() {
+                        positions[row] = position as u32;
+                    }
+                    positions
+                })
+            })
+            .collect();
+        let input: Vec<Vector> = (0..self.types.len() - self.windows.len())
+            .map(|c| {
+                let columns = chunks.iter().map(|chunk| (chunk.column(c).clone(), chunk.len()));
+                concatenate(&self.types[c], columns, count)
+            })
+            .collect();
         let mut output = self.output.lock();
-        for rows in first_order.rows.chunks(STANDARD_VECTOR_SIZE) {
+        for (batch, rows) in first_order.rows.chunks(STANDARD_VECTOR_SIZE).enumerate() {
             crate::execution::interrupt::check()?;
-            let mut chunk = DataChunk::new(&self.types);
-            for row in rows {
-                let source = chunks[row / STANDARD_VECTOR_SIZE];
-                let at = row % STANDARD_VECTOR_SIZE;
-                let mut values: Vec<Value> = (0..source.columns().len())
-                    .map(|c| source.column(c).get_value(at))
-                    .collect();
-                values.extend(results.iter().map(|result| result[*row].clone()));
-                chunk.append_row(&values)?;
+            let first = (batch * STANDARD_VECTOR_SIZE) as u32;
+            let sliced = |column: &Vector, sel: &SelectionVector| {
+                let mut column = column.clone();
+                column.slice(sel, rows.len());
+                column
+            };
+            let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
+            let mut columns: Vec<Vector> = input.iter().map(|column| sliced(column, &sel)).collect();
+            for ((_, result), positions) in results.iter().zip(&positions) {
+                let sel = SelectionVector::from_vec(match positions {
+                    Some(positions) => rows.iter().map(|&row| positions[row]).collect(),
+                    None => (first..first + rows.len() as u32).collect(),
+                });
+                columns.push(sliced(result, &sel));
             }
-            output.append(&chunk);
+            output.append(&DataChunk::from_columns(columns, rows.len()));
         }
         Ok(())
     }
@@ -298,6 +317,72 @@ fn out_of_range(message: &str) -> Error {
     Error::new(ErrorKind::OutOfRange, message)
 }
 
+/// The first rows of each of `columns`, as many as it comes with, in one flat vector.
+fn concatenate(ty: &LogicalType, columns: impl Iterator<Item = (Vector, usize)>, count: usize) -> Vector {
+    let mut all = Vector::new(ty.clone(), count.max(1));
+    let mut at = 0;
+    for (column, len) in columns {
+        all.copy_range_from(&column, 0, len, at, StringCopy::Reference);
+        at += len;
+    }
+    all
+}
+
+/// What `expr` is for each of the rows, by position.
+fn evaluate_sorted(expr: &BoundExpr, chunks: &[&DataChunk], rows: &[usize]) -> Result<Vector> {
+    let mut columns = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        crate::execution::interrupt::check()?;
+        columns.push((execute(expr, chunk)?, chunk.len()));
+    }
+    let mut all = concatenate(&expr.return_type, columns.into_iter(), rows.len());
+    let sel = SelectionVector::from_vec(rows.iter().map(|&row| row as u32).collect());
+    all.slice(&sel, rows.len());
+    all.flatten(rows.len());
+    Ok(all)
+}
+
+/// The results of a window, by position.
+struct Results {
+    column: Vector,
+    len: usize,
+    /// states whose results come next: numbers, finalized a vector at a time
+    pending: Vec<AggregateState>,
+}
+
+impl Results {
+    fn push(&mut self, value: &Value) -> Result<()> {
+        self.column.set_value(self.len, value)?;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// The result of `state`, with those of the states before it once they are a vector's.
+    fn push_state(&mut self, state: AggregateState, window: &BoundWindow) -> Result<()> {
+        self.pending.push(state);
+        if self.pending.len() == STANDARD_VECTOR_SIZE {
+            self.flush(window)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, window: &BoundWindow) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let function = window.aggregate.as_ref().expect("an aggregate window has a function");
+        let input_type = window.children.first().map(|c| &c.return_type);
+        let count = self.pending.len();
+        let mut column = Vector::new(window.return_type.clone(), count);
+        function.finalize_into(&self.pending, &window.return_type, input_type, &mut column)?;
+        self.column
+            .copy_range_from(&column, 0, count, self.len, StringCopy::Deep);
+        self.len += count;
+        self.pending.clear();
+        Ok(())
+    }
+}
+
 /// The value of `expr` for each of the rows, by row.
 fn evaluate(expr: &BoundExpr, chunks: &[&DataChunk]) -> Result<Vec<Value>> {
     let mut values = Vec::new();
@@ -332,7 +417,7 @@ fn order_keys(orders: &[(&BoundExpr, OrderModifiers)], chunks: &[&DataChunk], co
 struct Sorted {
     /// position -> row
     rows: Vec<usize>,
-    /// by position
+    /// the sort keys of the order, by row
     order_keys: Vec<Vec<u8>>,
     /// where each partition is
     partitions: Vec<(usize, usize)>,
@@ -350,11 +435,21 @@ impl Sorted {
         let partition_keys = order_keys(&partitions, chunks, count)?;
         let orders: Vec<(&BoundExpr, OrderModifiers)> = window.orders.iter().map(|(e, m)| (e, *m)).collect();
         let keys = order_keys(&orders, chunks, count)?;
-        let mut rows: Vec<usize> = (0..count).collect();
+        // the first 16 bytes of the two keys after each other decide most comparisons without a look at the keys
+        let prefix = |row: usize| {
+            let mut bytes = [0u8; 16];
+            let partition = &partition_keys[row];
+            let taken = partition.len().min(16);
+            bytes[..taken].copy_from_slice(&partition[..taken]);
+            let rest = keys[row].len().min(16 - taken);
+            bytes[taken..taken + rest].copy_from_slice(&keys[row][..rest]);
+            u128::from_be_bytes(bytes)
+        };
+        let mut entries: Vec<(u128, usize)> = (0..count).map(|row| (prefix(row), row)).collect();
         // a sort can't be left half way: once the query is stopped, every pair compares equal, which ends it soon
         let compared = std::cell::Cell::new(0usize);
         let stopped = std::cell::Cell::new(false);
-        rows.sort_by(|a, b| {
+        entries.sort_by(|(a_prefix, a), (b_prefix, b)| {
             if stopped.get() {
                 return std::cmp::Ordering::Equal;
             }
@@ -363,11 +458,14 @@ impl Sorted {
                 stopped.set(true);
                 return std::cmp::Ordering::Equal;
             }
-            partition_keys[*a]
-                .cmp(&partition_keys[*b])
-                .then_with(|| keys[*a].cmp(&keys[*b]))
+            a_prefix.cmp(b_prefix).then_with(|| {
+                partition_keys[*a]
+                    .cmp(&partition_keys[*b])
+                    .then_with(|| keys[*a].cmp(&keys[*b]))
+            })
         });
         crate::execution::interrupt::check()?;
+        let rows: Vec<usize> = entries.into_iter().map(|(_, row)| row).collect();
         let mut partitions = Vec::new();
         let mut peers = vec![(0, 0); count];
         let mut partition_start = 0;
@@ -384,10 +482,9 @@ impl Sorted {
                 partition_start = position;
             }
         }
-        let order_keys = rows.iter().map(|row| keys[*row].clone()).collect();
         Ok(Self {
             rows,
-            order_keys,
+            order_keys: keys,
             partitions,
             peers,
         })
@@ -406,10 +503,12 @@ enum Boundary {
 struct Evaluation<'a> {
     window: &'a BoundWindow,
     sorted: &'a Sorted,
-    /// by child, by position
+    /// by child, by position; none for an aggregate, which has its argument below
     children: Vec<Vec<Value>>,
     /// an aggregate's argument, by position: partitions share it, so it is built once
     input: Option<Vector>,
+    /// `input`, to read a row at a time
+    unified: Option<UnifiedFormat>,
     /// `value_keys` of `input`, for what compares it: DISTINCT, `min` and `max`
     input_keys: Option<Vec<Vec<u8>>>,
     /// by position: whether FILTER lets the row in
@@ -425,20 +524,19 @@ impl<'a> Evaluation<'a> {
     fn new(window: &'a BoundWindow, sorted: &'a Sorted, chunks: &[&DataChunk], count: usize) -> Result<Self> {
         let by_position =
             |values: Vec<Value>| -> Vec<Value> { sorted.rows.iter().map(|r| values[*r].clone()).collect() };
-        let mut children = Vec::with_capacity(window.children.len());
-        for child in &window.children {
-            children.push(by_position(evaluate(child, chunks)?));
-        }
-        let input = match (&window.aggregate, window.children.first()) {
-            (Some(_), Some(child)) => {
-                let mut vector = Vector::new(child.return_type.clone(), count.max(1));
-                for (position, value) in children[0].iter().enumerate() {
-                    vector.set_value(position, value)?;
-                }
-                Some(vector)
+        let mut children = Vec::new();
+        let mut input = None;
+        for (at, child) in window.children.iter().enumerate() {
+            if window.aggregate.is_none() {
+                children.push(by_position(evaluate(child, chunks)?));
+            } else if at == 0 {
+                input = Some(evaluate_sorted(child, chunks, &sorted.rows)?);
+            } else {
+                // not read, but it may fail
+                chunks.iter().try_for_each(|chunk| execute(child, chunk).map(|_| ()))?;
             }
-            _ => None,
-        };
+        }
+        let unified = input.as_ref().map(|input| input.to_unified(count));
         let compares = window.distinct
             || window
                 .aggregate
@@ -507,6 +605,7 @@ impl<'a> Evaluation<'a> {
             sorted,
             children,
             input,
+            unified,
             input_keys,
             filtered_in,
             arg_keys,
@@ -516,16 +615,35 @@ impl<'a> Evaluation<'a> {
         })
     }
 
-    fn run(&self) -> Result<Vec<Value>> {
+    fn run(&self) -> Result<Vector> {
         let count = self.sorted.rows.len();
-        let mut result = Vec::with_capacity(count);
+        let mut result = Results {
+            column: Vector::new(self.window.return_type.clone(), count.max(1)),
+            len: 0,
+            pending: Vec::new(),
+        };
+        // a rank goes by the peers alone; offsets are still looked at, for the errors of those that can't be
+        let framed = !matches!(
+            self.window.function,
+            WindowFunction::RowNumber
+                | WindowFunction::Rank
+                | WindowFunction::DenseRank
+                | WindowFunction::PercentRank
+                | WindowFunction::CumeDist
+        ) || self.arg_keys.is_some()
+            || !matches!((&self.start, &self.end), (Boundary::Fixed, Boundary::Fixed));
         for &(begin, end) in &self.sorted.partitions {
             check_at(begin)?;
             let groups = self.peer_groups(begin, end);
-            let frames = self.frames(begin, end, &groups)?;
+            let frames = if framed {
+                self.frames(begin, end, &groups)?
+            } else {
+                Vec::new()
+            };
             self.run_partition(begin, end, &groups, &frames, &mut result)?;
         }
-        Ok(result)
+        result.flush(self.window)?;
+        Ok(result.column)
     }
 
     /// The groups of peers of a partition.
@@ -592,8 +710,15 @@ impl<'a> Evaluation<'a> {
                 Ok(Some(offset as usize))
             };
             let search = |key: &Vec<u8>, after_equals: bool| -> usize {
-                let rows = &keys[valid_begin..valid_end];
-                valid_begin + rows.partition_point(|k| if after_equals { k <= key } else { k < key })
+                let rows = &self.sorted.rows[valid_begin..valid_end];
+                valid_begin
+                    + rows.partition_point(|&row| {
+                        if after_equals {
+                            keys[row] <= *key
+                        } else {
+                            keys[row] < *key
+                        }
+                    })
             };
             let frame_begin = match window.start {
                 WindowBoundary::UnboundedPreceding | WindowBoundary::Invalid => begin,
@@ -663,7 +788,7 @@ impl<'a> Evaluation<'a> {
         };
         let key = values[position].as_ref();
         if let Some(key) = key {
-            let own = &self.sorted.order_keys[position];
+            let own = &self.sorted.order_keys[self.sorted.rows[position]];
             if preceding && key > own {
                 return Err(out_of_range("Invalid RANGE PRECEDING value"));
             }
@@ -712,7 +837,7 @@ impl<'a> Evaluation<'a> {
         end: usize,
         groups: &[(usize, usize)],
         frames: &[(usize, usize)],
-        result: &mut Vec<Value>,
+        result: &mut Results,
     ) -> Result<()> {
         use WindowFunction::*;
         let window = self.window;
@@ -725,45 +850,51 @@ impl<'a> Evaluation<'a> {
                 for position in begin..end {
                     let rows = self.frame_rows(frames[position - begin], position, false);
                     work.add(rows.len())?;
-                    result.push(self.ranking_in_frame(position, &rows)?);
+                    result.push(&self.ranking_in_frame(position, &rows)?)?;
                 }
                 Ok(())
             }
             RowNumber => {
-                result.extend((begin..end).map(|p| Value::bigint((p - begin + 1) as i64)));
+                let out = &mut result.column.data_mut::<i64>()[begin..end];
+                for (index, slot) in out.iter_mut().enumerate() {
+                    *slot = index as i64 + 1;
+                }
+                result.len = end;
                 Ok(())
             }
             Ntile => {
                 for position in begin..end {
                     check_at(position)?;
-                    result.push(ntile(&self.children[0][position], end - begin, position - begin)?);
+                    result.push(&ntile(&self.children[0][position], end - begin, position - begin)?)?;
                 }
                 Ok(())
             }
-            Rank | DenseRank | PercentRank | CumeDist => {
-                let count = (end - begin) as i64;
-                let mut group = 0;
-                for position in begin..end {
-                    check_at(position)?;
-                    let peers = self.sorted.peers[position];
-                    if peers.0 >= groups[group].1 {
-                        group += 1;
-                    }
-                    let rank = (peers.0 - begin + 1) as i64;
-                    result.push(match window.function {
-                        Rank => Value::bigint(rank),
-                        DenseRank => Value::bigint(group as i64 + 1),
-                        PercentRank if count > 1 => Value::double((rank - 1) as f64 / (count - 1) as f64),
-                        PercentRank => Value::double(0.0),
-                        _ => Value::double((peers.1 - begin) as f64 / count as f64),
+            Rank | DenseRank => {
+                let out = &mut result.column.data_mut::<i64>()[begin..end];
+                for (index, &(from, to)) in groups.iter().enumerate() {
+                    let rank = if window.function == Rank { from - begin } else { index };
+                    out[from - begin..to - begin].fill(rank as i64 + 1);
+                }
+                result.len = end;
+                Ok(())
+            }
+            PercentRank | CumeDist => {
+                let count = end - begin;
+                let out = &mut result.column.data_mut::<f64>()[begin..end];
+                for &(from, to) in groups {
+                    out[from - begin..to - begin].fill(match window.function {
+                        CumeDist => (to - begin) as f64 / count as f64,
+                        _ if count > 1 => (from - begin) as f64 / (count - 1) as f64,
+                        _ => 0.0,
                     });
                 }
+                result.len = end;
                 Ok(())
             }
             Lag | Lead => {
                 for position in begin..end {
                     check_at(position)?;
-                    result.push(self.lead_lag(position, begin, end, frames[position - begin])?);
+                    result.push(&self.lead_lag(position, begin, end, frames[position - begin])?)?;
                 }
                 Ok(())
             }
@@ -780,7 +911,7 @@ impl<'a> Evaluation<'a> {
                             n.and_then(|n| rows.get(usize::try_from(n - 1).ok()?))
                         }
                     };
-                    result.push(row.map_or_else(null, |row| self.children[0][*row].clone()));
+                    result.push(&row.map_or_else(null, |row| self.children[0][*row].clone()))?;
                 }
                 Ok(())
             }
@@ -869,7 +1000,7 @@ impl<'a> Evaluation<'a> {
         Ok(target.map_or_else(default, |row| self.children[0][row].clone()))
     }
 
-    fn run_aggregate(&self, begin: usize, frames: &[(usize, usize)], result: &mut Vec<Value>) -> Result<()> {
+    fn run_aggregate(&self, begin: usize, frames: &[(usize, usize)], result: &mut Results) -> Result<()> {
         let window = self.window;
         let function = window.aggregate.as_ref().expect("an aggregate window has a function");
         let count = self.sorted.rows.len();
@@ -879,10 +1010,14 @@ impl<'a> Evaluation<'a> {
         let incremental = window.exclude == WindowExclude::NoOther && !window.distinct && self.arg_keys.is_none();
         let mut states = [function.kind.initial_state()];
         let mut previous: Option<(usize, usize)> = None;
+        // the result of the frame before, where a state is more than numbers
+        let mut last: Option<Value> = None;
         let mut work = Work::default();
+        let mut rows: Vec<(usize, usize)> = Vec::new();
         for (index, frame) in frames.iter().enumerate() {
             let position = begin + index;
-            let mut rows: Vec<(usize, usize)>;
+            let same = incremental && previous == Some(*frame);
+            rows.clear();
             if incremental {
                 let extends = previous.filter(|(from, to)| *from == frame.0 && *to <= frame.1 && *from < *to);
                 let from = match extends {
@@ -892,36 +1027,49 @@ impl<'a> Evaluation<'a> {
                         frame.0
                     }
                 };
-                rows = (from..frame.1)
-                    .filter(|p| self.filtered_in[*p])
-                    .map(|p| (p, 0))
-                    .collect();
+                rows.extend((from..frame.1).filter(|p| self.filtered_in[*p]).map(|p| (p, 0)));
                 previous = Some(*frame);
             } else {
                 states = [function.kind.initial_state()];
-                rows = self
-                    .frame_rows(*frame, position, false)
-                    .into_iter()
-                    .map(|p| (p, 0))
-                    .collect();
+                rows.extend(self.frame_rows(*frame, position, false).into_iter().map(|p| (p, 0)));
                 if let Some(keys) = keys.filter(|_| window.distinct) {
                     let mut seen = HashSet::new();
-                    let is_null = |p: usize| self.children[0][p].is_null();
+                    let is_null = |p: usize| input.is_some_and(|input| !input.is_valid(p));
                     rows.retain(|(p, _)| !is_null(*p) && seen.insert(&keys[*p]));
                 }
             }
             // the check goes by the rows summed, not by the frames: a frame that slides is summed again at each row
             work.add(rows.len())?;
-            if !rows.is_empty() {
+            let added = match (rows.as_slice(), &self.unified) {
+                ([], _) => true,
+                ([(row, _)], Some(input)) => function.update_row(input, *row, &mut states[0]),
+                _ => false,
+            };
+            if !added {
                 function.update_keyed(input, count, &rows, &mut states, keys)?;
             }
-            result.push(function.finalize(&states[0], &window.return_type, input_type)?);
+            if let AggregateState::Count(_)
+            | AggregateState::Integer { .. }
+            | AggregateState::Double { .. }
+            | AggregateState::Deviation(_) = &states[0]
+            {
+                result.push_state(states[0].clone(), window)?;
+                continue;
+            }
+            // the states before it may have been numbers, as a deviation's are from its first row on
+            result.flush(window)?;
+            let value = match last.take().filter(|_| same) {
+                Some(value) => value,
+                None => function.finalize(&states[0], &window.return_type, input_type)?,
+            };
+            result.push(&value)?;
+            last = Some(value);
         }
         Ok(())
     }
 
     /// `WindowFillExecutor`: NULLs become what a line through their neighbours says.
-    fn run_fill(&self, begin: usize, end: usize, result: &mut Vec<Value>) -> Result<()> {
+    fn run_fill(&self, begin: usize, end: usize, result: &mut Results) -> Result<()> {
         let window = self.window;
         let values = &self.children[0];
         // the order to measure along: the argument's, or else the window's
@@ -936,8 +1084,7 @@ impl<'a> Evaluation<'a> {
             .iter()
             .map(|p| (*p, finite(&along[*p]), finite(&values[*p])))
             .collect();
-        let start = result.len();
-        result.extend(values[begin..end].iter().cloned());
+        let mut all = values[begin..end].to_vec();
         // the neighbours with values, up to an order value that does not count
         let neighbours = |side: &mut dyn Iterator<Item = &(usize, Option<f64>, Option<f64>)>| {
             let mut found = Vec::new();
@@ -1016,9 +1163,9 @@ impl<'a> Evaluation<'a> {
             } else {
                 like(&window.return_type, filled)?
             };
-            result[start + (*position - begin)] = value;
+            all[*position - begin] = value;
         }
-        Ok(())
+        all.iter().try_for_each(|value| result.push(value))
     }
 }
 
