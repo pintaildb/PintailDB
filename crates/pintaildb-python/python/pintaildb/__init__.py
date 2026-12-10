@@ -1,4 +1,4 @@
-"""PintailDB: an in-process analytical SQL database.
+"""PintailDB: a fast analytical SQL database that runs inside Python, written in Rust.
 
     import pintaildb
 
