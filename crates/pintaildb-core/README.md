@@ -157,6 +157,7 @@ Every source file, by module.
 | `execution/join_filter.rs` | `JoinFilter` and `TopNFilter`: key ranges and Bloom filters pushed from a hash join's build side, or a Top-N bound, into the probe-side scan. |
 | `execution/json_inference.rs` | `infer` with `InferOptions`: the schema `read_json` derives from a sample of records. |
 | `execution/json_scan.rs` | `read_json` and related scans: `JsonFormat`, `JsonScanData`, `read_records`, `read_sample_records`, error handling. |
+| `execution/json_writer.rs` | The text of rows in a JSON file, from the typed data of their columns. |
 | `execution/match_recognize.rs` | The MATCH_RECOGNIZE operator: `PatternNode`, `Slot`, `Navigation`, `MatchExpression`; sorts by partition, walks the pattern and emits ONE ROW or ALL ROWS PER MATCH. |
 | `execution/merge.rs` | `PhysicalMergeInto`: routes each joined row to its first matching MERGE action and rewrites the table once. |
 | `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
