@@ -146,6 +146,13 @@ function included(file) {
 		.replace(/\]\((?![a-z]+:|#)([^)]+)\)/gi, `](${REPOSITORY}/blob/main/$1)`);
 }
 
+/** The newest released version: the first section of the changelog that has a number. */
+export function latestVersion() {
+	const version = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8').match(/^## (\d+\.\d+\.\d+)$/m)?.[1];
+	if (!version) throw new Error('CHANGELOG.md has no section of a version');
+	return version;
+}
+
 /** A page of the manual, rendered, with what the layout around it needs. */
 export function page(route) {
 	const file = files.get(route);

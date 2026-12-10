@@ -1,4 +1,4 @@
-import { highlight } from '$lib/server/content.js';
+import { highlight, latestVersion } from '$lib/server/content.js';
 
 const QUERY = `CALL dbgen(sf = 0.1);   -- generate the TPC-H tables
 
@@ -25,11 +25,12 @@ const INSTALL = {
 		code: 'wget -qO- https://pintaildb.github.io/pintaildb/install.sh | bash\npintaildb',
 		lang: 'bash'
 	},
-	rust: { label: 'Rust', code: '[dependencies]\npintail = { git = "https://github.com/pintaildb/pintaildb" }', lang: 'toml' }
+	rust: { label: 'Rust', code: '[dependencies]\npintaildb = { git = "https://github.com/pintaildb/pintaildb" }', lang: 'toml' }
 };
 
 export function load() {
 	return {
+		version: latestVersion(),
 		query: highlight(QUERY, 'sql'),
 		result: RESULT,
 		install: Object.entries(INSTALL).map(([id, i]) => ({ id, label: i.label, html: highlight(i.code, i.lang), code: i.code }))
