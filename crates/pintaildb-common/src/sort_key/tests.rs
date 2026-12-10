@@ -441,3 +441,37 @@ fn nulls_over_values_have_the_key_of_nulls() {
         }
     }
 }
+
+/// Keys in one buffer are those made one by one, over several chunks, and what they all start with is counted.
+#[test]
+fn keys_in_one_buffer_are_the_keys_of_the_rows() {
+    let column = |values: &[Option<&str>]| {
+        let mut vector = Vector::new(LogicalType::VARCHAR, values.len());
+        for (row, value) in values.iter().enumerate() {
+            match value {
+                Some(text) => vector.set_value(row, &Value::varchar(*text)).unwrap(),
+                None => vector.set_null(row, true),
+            }
+        }
+        vector
+    };
+    let modifiers = OrderModifiers::ASC_NULLS_LAST;
+    let parts = [
+        column(&[Some("abcd"), Some("abc")]),
+        column(&[Some("abx"), Some("abcd")]),
+    ];
+    let mut keys = SortKeys::default();
+    assert_eq!(keys.common_prefix(), 0);
+    let mut expected = Vec::new();
+    for part in &parts {
+        keys.append(&[(part, modifiers)], 2).unwrap();
+        expected.extend(create_sort_keys(&[(part, modifiers)], 2).unwrap());
+    }
+    assert!(keys.iter().eq(expected.iter().map(Vec::as_slice)));
+    // the byte of a value that is not NULL, then "ab"
+    assert_eq!(keys.common_prefix(), 3);
+    keys.append(&[(&column(&[None]), modifiers)], 1).unwrap();
+    assert_eq!((keys.len(), keys.common_prefix()), (5, 0));
+    let empty = SortKeys::empty(3);
+    assert_eq!((empty.len(), empty.common_prefix(), &empty[2]), (3, 0, &[][..]));
+}

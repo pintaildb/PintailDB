@@ -10,10 +10,10 @@ use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
-use pintaildb_common::sort_key::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
+use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
 use pintaildb_common::value::{Value, ValueData};
-use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector};
+use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::fmt;
 use std::sync::Arc;
@@ -2905,24 +2905,39 @@ fn ordered_as_stored(ty: &LogicalType) -> bool {
 }
 
 pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
-    let modifiers = OrderModifiers {
-        order: OrderType::Ascending,
-        nulls: NullOrder::NullsLast,
-    };
-    // `dtime_tz_t::operator<`: a TIMETZ orders by its instant
-    if input.logical_type().id() == LogicalTypeId::TimeTz {
-        let mut instants = Vector::new(LogicalType::UBIGINT, count.max(1));
-        for row in 0..count {
-            let value = input.get_value(row);
-            let instant = match value.data() {
-                ValueData::Int64(bits) => Value::ubigint(pintaildb_common::types::TimeTz(*bits as u64).sort_key()),
-                _ => Value::null(LogicalType::UBIGINT),
-            };
-            instants.set_value(row, &instant)?;
-        }
-        return create_sort_keys(&[(&instants, modifiers)], count);
+    let instants = timetz_instants(input, count)?;
+    create_sort_keys(
+        &[(instants.as_ref().unwrap_or(input), OrderModifiers::ASC_NULLS_LAST)],
+        count,
+    )
+}
+
+/// [`value_keys`] in one buffer.
+pub fn value_key_buffer(input: &Vector, count: usize) -> Result<SortKeys> {
+    let instants = timetz_instants(input, count)?;
+    let mut keys = SortKeys::default();
+    keys.append(
+        &[(instants.as_ref().unwrap_or(input), OrderModifiers::ASC_NULLS_LAST)],
+        count,
+    )?;
+    Ok(keys)
+}
+
+/// The instants of a TIMETZ vector, by which its values order (`dtime_tz_t::operator<`); `None` for other types.
+fn timetz_instants(input: &Vector, count: usize) -> Result<Option<Vector>> {
+    if input.logical_type().id() != LogicalTypeId::TimeTz {
+        return Ok(None);
     }
-    create_sort_keys(&[(input, modifiers)], count)
+    let mut instants = Vector::new(LogicalType::UBIGINT, count.max(1));
+    for row in 0..count {
+        let value = input.get_value(row);
+        let instant = match value.data() {
+            ValueData::Int64(bits) => Value::ubigint(pintaildb_common::types::TimeTz(*bits as u64).sort_key()),
+            _ => Value::null(LogicalType::UBIGINT),
+        };
+        instants.set_value(row, &instant)?;
+    }
+    Ok(Some(instants))
 }
 
 /// Keeps the values of `rows` that are not NULL in the states of a median, as numbers of 8 bytes rather than as
@@ -3359,7 +3374,7 @@ impl AggregateFunction {
         Ok(true)
     }
 
-    /// `update`, with the `value_keys` of `input` when the caller has them. A window updates one
+    /// `update`, with the [`value_key_buffer`] of `input` when the caller has them. A window updates one
     /// state many times from the same input, so `min`/`max` must not encode all of it each time.
     pub fn update_keyed(
         &self,
@@ -3367,7 +3382,7 @@ impl AggregateFunction {
         count: usize,
         rows: &[(usize, usize)],
         states: &mut [AggregateState],
-        keys: Option<&[Vec<u8>]>,
+        keys: Option<&SortKeys>,
     ) -> Result<()> {
         use AggregateKind::*;
         if self.kind == User && input.is_none() {
@@ -3545,32 +3560,36 @@ impl AggregateFunction {
                 }
             }
             Min | Max => {
-                let encoded;
-                let keys = match keys {
-                    Some(keys) => keys,
-                    None => {
-                        encoded = value_keys(input, count)?;
-                        &encoded
-                    }
-                };
                 let u = input.to_unified(count);
-                for &(row, group) in rows {
-                    if !u.is_valid(row) {
-                        continue;
-                    }
+                let mut take = |row: usize, group: usize, key: &[u8]| {
                     let AggregateState::Extreme(current) = &mut states[group] else {
                         unreachable!("a min/max state");
                     };
                     let better = current.as_ref().is_none_or(|extreme| {
                         if self.kind == Min {
-                            keys[row] < extreme.0
+                            key < extreme.0.as_slice()
                         } else {
-                            keys[row] > extreme.0
+                            key > extreme.0.as_slice()
                         }
                     });
-                    if better {
-                        *current = Some(Box::new((keys[row].clone(), input.get_value(row))));
+                    match current {
+                        _ if !better => {}
+                        Some(extreme) => {
+                            extreme.0.clear();
+                            extreme.0.extend_from_slice(key);
+                            extreme.1 = input.get_value(row);
+                        }
+                        None => *current = Some(Box::new((key.to_vec(), input.get_value(row)))),
                     }
+                };
+                let valid = rows.iter().filter(|&&(row, _)| u.is_valid(row));
+                if let Some(keys) = keys {
+                    valid.for_each(|&(row, group)| take(row, group, &keys[row]));
+                } else {
+                    // the rows of a constant have one key
+                    let constant = input.vector_type() == VectorType::Constant;
+                    let keys = value_key_buffer(input, if constant { count.min(1) } else { count })?;
+                    valid.for_each(|&(row, group)| take(row, group, &keys[if constant { 0 } else { row }]));
                 }
             }
             First | Last | AnyValue => {
@@ -3918,7 +3937,7 @@ mod tests {
                             rows.push((row, (random() % groups as u64) as usize));
                         }
                     }
-                    let keys = value_keys(&input, count).expect("keys");
+                    let keys = value_key_buffer(&input, count).expect("keys");
                     function
                         .update_keyed(Some(&input), count, &rows, &mut by_bytes, None)
                         .expect("by bytes");
