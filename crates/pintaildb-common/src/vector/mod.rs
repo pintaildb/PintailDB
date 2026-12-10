@@ -5,6 +5,7 @@ mod buffer;
 mod cache;
 mod chunk;
 mod copy;
+mod gather;
 mod selection;
 mod validity;
 
@@ -12,6 +13,7 @@ pub use buffer::StringBuffer;
 pub use cache::VectorCache;
 pub use chunk::DataChunk;
 pub use copy::StringCopy;
+pub use gather::ChunkRows;
 pub use selection::SelectionVector;
 pub use validity::ValidityMask;
 
@@ -74,29 +76,67 @@ enum Repr {
     },
 }
 
+/// What tells a function, what it gave for the rows of a dictionary's child, and the cache that stands for that.
+type Derived = (Box<[u8]>, Vector, Arc<DictionaryHashes>);
+
 /// The hashes of the rows of a dictionary's child, computed the first time they are asked for and shared by
 /// every slice of the dictionary (`DictionaryVector::GetCachedHashes`).
 #[derive(Debug)]
 pub struct DictionaryHashes {
+    /// what no other cache has, also after this one is gone
+    id: u64,
     rows: usize,
     /// the rows hashed without the cache so far
     asked: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Vec<u64>>,
+    /// what functions gave for every row of the child, by what tells the function, each with a cache of its own
+    derived: std::sync::Mutex<Vec<Derived>>,
 }
 
 impl DictionaryHashes {
+    /// The most vectors [`Self::derived`] keeps, which are looked through one by one.
+    const MAX_DERIVED: usize = 64;
+
     /// A cache for a child of `rows` rows.
     pub fn new(rows: usize) -> Arc<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Arc::new(DictionaryHashes {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rows,
             asked: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
+            derived: std::sync::Mutex::default(),
         })
+    }
+
+    /// The flat vector that `compute` gives for the rows of the child, which it is asked for once per `name`, and the
+    /// cache that stands for it (`ExecuteFunctionState::output_dictionary`). `compute` must depend on nothing but the
+    /// child and `name`. `None` for another `name` once there are [`Self::MAX_DERIVED`].
+    pub fn derived(
+        &self,
+        name: &[u8],
+        compute: impl FnOnce() -> crate::Result<Vector>,
+    ) -> crate::Result<Option<(Vector, Arc<DictionaryHashes>)>> {
+        let mut derived = self.derived.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, values, cache)) = derived.iter().find(|(known, ..)| **known == *name) {
+            return Ok(Some((values.clone(), cache.clone())));
+        }
+        if derived.len() >= Self::MAX_DERIVED {
+            return Ok(None);
+        }
+        let (values, cache) = (compute()?, Self::new(self.rows));
+        derived.push((name.into(), values.clone(), cache.clone()));
+        Ok(Some((values, cache)))
     }
 
     /// The number of rows of the child.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// A number no other cache has or had, for the name of something derived from several.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether hashing `count` more rows should fill the cache: once the rows asked for reach half of the child's,
@@ -475,6 +515,26 @@ impl Vector {
         }
     }
 
+    /// [`Self::slice`] of one of several vectors by the same `sel` and `count`: `composed` has the selections of the
+    /// dictionaries before it, each with what it became.
+    pub(super) fn slice_sharing(
+        &mut self,
+        sel: &SelectionVector,
+        count: usize,
+        composed: &mut Vec<(SelectionVector, SelectionVector)>,
+    ) {
+        let Repr::Dictionary { sel: current, .. } = &mut self.repr else {
+            self.slice(sel, count);
+            return;
+        };
+        if let Some((_, result)) = composed.iter().find(|(before, _)| before.shares_indices(current)) {
+            *current = result.clone();
+            return;
+        }
+        let result = current.compose(sel, count);
+        composed.push((std::mem::replace(current, result.clone()), result));
+    }
+
     /// Rows `start..start + count` as a vector of their own, sharing what it can: a dictionary keeps
     /// its child, and a flat vector of fixed-width values or strings copies only its values (the
     /// strings stay in this vector's buffer).
@@ -564,7 +624,7 @@ impl Vector {
     }
 
     /// The hash cache of a dictionary vector, with its child ([`Self::set_dictionary_hashes`]).
-    pub fn dictionary_hashes(&self) -> Option<(&SelectionVector, &Vector, &DictionaryHashes)> {
+    pub fn dictionary_hashes(&self) -> Option<(&SelectionVector, &Vector, &Arc<DictionaryHashes>)> {
         match &self.repr {
             Repr::Dictionary {
                 sel,

@@ -416,7 +416,8 @@ LINE 1: SELECT * FROM no_such_table
 ```
 
 A query can be stopped from another thread: `con.interrupt_handle()` gives a handle whose `interrupt()` makes the
-running query fail with an `Interrupt` error.
+running query fail with an `Interrupt` error. An interrupt that comes before the query starts is not kept for it. When
+it should be, make an `InterruptHandle` for the query and run it in `con.with_interrupt(&handle, |con| ...)`.
 
 ## Threads
 

@@ -4,7 +4,7 @@
 //! The network side is async (tokio, pgwire); the engine is not. Each client session owns one
 //! [`pintaildb::Connection`], used only on blocking threads. A SELECT's rows stream to the client while the query runs
 //! ([`pintaildb::Connection::query_stream`]), so a large result is never all in memory, and a Postgres cancel request
-//! interrupts the query through the connection's [`pintaildb::InterruptHandle`]. See `docs/PINTAILDB_SERVER_DESIGN.md`.
+//! interrupts the query through its run's [`pintaildb::InterruptHandle`]. See `docs/PINTAILDB_SERVER_DESIGN.md`.
 
 mod audit;
 pub mod backup;
@@ -22,6 +22,7 @@ pub mod metrics;
 mod oidc;
 mod pgtypes;
 mod quota;
+mod runs;
 mod session;
 mod tls;
 
@@ -42,7 +43,7 @@ use pgwire::api::{ErrorHandler, PgWireServerHandlers};
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
-use pintaildb::{Database, InterruptHandle};
+use pintaildb::Database;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,15 +54,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
-/// What every session of a server shares: its configuration, its open databases, the interrupt handles that
-/// cancel requests reach, and the limits on sessions and running queries.
+/// What every session of a server shares: its configuration, its open databases, the runs that cancel
+/// requests and shutdown interrupt, and the limits on sessions and running queries.
 pub struct Server {
     config: Config,
     /// the TLS of `config.tls`, and its certificates as PEM for SCRAM channel binding
     tls: Option<(TlsAcceptor, Vec<u8>)>,
     databases: Mutex<HashMap<String, Arc<Database>>>,
-    /// the running sessions by their `BackendKeyData` (process id and secret key)
-    sessions: Mutex<HashMap<(i32, Vec<u8>), InterruptHandle>>,
+    /// the queries taken and the backup being written, which cancel requests and shutdown interrupt
+    runs: Arc<runs::Runs>,
     /// a permit per client session (`limits.max_connections`)
     connections: Arc<Semaphore>,
     /// a permit per running query (`limits.max_running_queries`)
@@ -74,8 +75,6 @@ pub struct Server {
     stopping: tokio::sync::watch::Sender<bool>,
     /// the tasks of the client connections, which shutdown ends
     clients: Mutex<JoinSet<()>>,
-    /// the connection writing a backup, which shutdown interrupts
-    backup_interrupt: Mutex<Option<InterruptHandle>>,
     /// the Flight SQL sessions by their bearer token
     flight_sessions: Mutex<HashMap<String, Arc<flight::FlightSession>>>,
     /// the audit log of `config.audit`
@@ -184,7 +183,7 @@ impl Server {
         Ok(Arc::new(Self {
             tls,
             databases: Mutex::default(),
-            sessions: Mutex::default(),
+            runs: Arc::default(),
             connections: Arc::new(Semaphore::new(config.limits.max_connections)),
             queries: Arc::new(Semaphore::new(config.limits.max_running_queries)),
             metrics: Metrics::default(),
@@ -192,7 +191,6 @@ impl Server {
             serving: AtomicBool::new(false),
             stopping: tokio::sync::watch::Sender::new(false),
             clients: Mutex::default(),
-            backup_interrupt: Mutex::default(),
             flight_sessions: Mutex::default(),
             audit,
             oidc,
@@ -682,15 +680,9 @@ impl Server {
             sessions_closed: self.session_count(),
             ..Shutdown::default()
         };
-        for interrupt in lock(&self.sessions).values() {
-            interrupt.interrupt();
-        }
-        for session in std::mem::take(&mut *lock(&self.flight_sessions)).into_values() {
-            session.interrupt();
-        }
-        if let Some(interrupt) = lock(&self.backup_interrupt).as_ref() {
-            interrupt.interrupt();
-        }
+        // the queries that run, those taken that have not started, and a backup
+        self.runs.stop();
+        drop(std::mem::take(&mut *lock(&self.flight_sessions)));
         // ending a connection's task drops its session; a query on a blocking thread stops at its next interrupt check
         let mut clients = std::mem::take(&mut *lock(&self.clients));
         clients.abort_all();
@@ -733,21 +725,6 @@ impl Server {
             Err(error) => report.errors.push(("*".into(), error.to_string())),
         }
         report
-    }
-
-    fn register_session(&self, key: (i32, Vec<u8>), interrupt: InterruptHandle) {
-        lock(&self.sessions).insert(key, interrupt);
-    }
-
-    fn unregister_session(&self, key: &(i32, Vec<u8>)) {
-        lock(&self.sessions).remove(key);
-    }
-
-    /// A Postgres `CancelRequest`: interrupts the query of the session with that key, if there is one.
-    fn cancel(&self, key: &(i32, Vec<u8>)) {
-        if let Some(interrupt) = lock(&self.sessions).get(key) {
-            interrupt.interrupt();
-        }
     }
 }
 
@@ -1194,6 +1171,8 @@ struct Cancels(Arc<Server>);
 #[async_trait::async_trait]
 impl CancelHandler for Cancels {
     async fn on_cancel_request(&self, request: CancelRequest) {
-        self.0.cancel(&(request.pid, request.secret_key.to_bytes().to_vec()));
+        self.0
+            .runs
+            .cancel(&(request.pid, request.secret_key.to_bytes().to_vec()));
     }
 }

@@ -22,11 +22,20 @@
   to a directory above it gave the rows of the same files 33 times over. A `**` at the end of a path gives all the
   files, where it gave none.
 
+### Server
+
+- A query that was cancelled, or whose server was stopped, just before it started now stops. It ran to its end. A cancel
+  that comes while a session runs nothing no longer stops the next statement of its transaction.
+
 ### Performance
 
+- `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
+  into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
+  the time. Rows with equal keys keep the order they came in, as before.
 - `COPY ... TO` a CSV file writes typed columns and works on all threads: 7 million rows of 17 columns, 1 GB of CSV, are
-  written in about 1 s, where they took 16 s. JSON files take about a quarter of the time they took. The files are the
-  same as before.
+  written in about 1 s, where they took 16 s. The files are the same as before.
+- `COPY ... TO` a JSON file writes typed columns, nested ones too, and works on all threads: 7 million rows of 17
+  columns, 2.4 GB of JSON, are written in about 2.5 s. The files are the same as before.
 - `COPY ... TO` a Parquet file works on whole columns and on all threads, and takes about a twentieth of the time: 7
   million rows of 17 columns are written in about 1 to 1.5 s, where they took 28 s. Partitioned files gain as much. The
   files are the same as before, whatever the number of threads.

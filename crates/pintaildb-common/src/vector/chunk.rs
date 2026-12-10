@@ -96,8 +96,10 @@ impl DataChunk {
 
     /// Keeps only rows `sel[0..count]` (`DataChunk::Slice`).
     pub fn slice(&mut self, sel: &SelectionVector, count: usize) {
+        // columns that select by the same indices do after it as well, and those are composed once
+        let mut composed = Vec::new();
         for c in &mut self.columns {
-            c.slice(sel, count);
+            c.slice_sharing(sel, count, &mut composed);
         }
         self.count = count;
     }
