@@ -105,6 +105,14 @@ pub fn append_integer(out: &mut Vec<u8>, value: i64) {
 
 /// Appends what [`format_double`] gives.
 pub fn append_double(out: &mut Vec<u8>, value: f64) {
+    if !append_short_double(out, value) {
+        out.extend_from_slice(format_double(value).as_bytes());
+    }
+}
+
+/// Appends a number of few digits as the shortest text that reads as it, with at least one decimal; `false`, with
+/// nothing appended, of any other.
+pub fn append_short_double(out: &mut Vec<u8>, value: f64) -> bool {
     // A number of at most 4 decimals and 15 digits in all: no other decimal of so few digits reads as the same DOUBLE,
     // so its digits are the shortest there are. The product is off by less than a unit of them, which rounding undoes.
     const SCALE: f64 = 10_000.0;
@@ -118,9 +126,9 @@ pub fn append_double(out: &mut Vec<u8>, value: f64) {
         append_padded(out, whole, 1);
         out.push(b'.');
         append_fraction(out, decimals, 4);
-        return;
+        return true;
     }
-    out.extend_from_slice(format_double(value).as_bytes());
+    false
 }
 
 /// Appends the digits after a decimal point, `width` of them without the zeros at their end, but at least one.

@@ -2760,7 +2760,7 @@ impl CsvWriteOptions {
 
     /// The JSON of a value, with the dates and timestamps in it, also inside structs and lists, in the formats of
     /// the COPY (`JSONCopyToJSONFunctionData`).
-    fn formatted_json(&self, value: &Value) -> Result<Json> {
+    pub(super) fn formatted_json(&self, value: &Value) -> Result<Json> {
         if let Some(text) = self.formatted_temporal(value)? {
             return Ok(Json::Str(text));
         }
@@ -2825,16 +2825,7 @@ impl CsvWriteOptions {
             }
             return Ok(());
         }
-        for &row in rows {
-            let mut items = Vec::with_capacity(columns.len());
-            for &column in columns {
-                let value = chunk.get_value(column, row);
-                items.push((names[column].clone(), self.formatted_json(&value)?));
-            }
-            out.extend_from_slice(self.separator());
-            out.extend_from_slice(Json::Object(items).text().as_bytes());
-        }
-        Ok(())
+        self.write_json_rows(out, chunk, rows, columns, names)
     }
 }
 
