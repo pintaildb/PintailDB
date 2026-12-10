@@ -1,9 +1,10 @@
 # pintaildb: PintailDB for Python
 
-PintailDB is an in-process analytical SQL database. This package runs it inside Python through a DB API 2.0
-(PEP 249) connection, with results as Python values or as Arrow for pyarrow, pandas and Polars, dataframes read as
-tables by name, relations built a step at a time, and Python functions callable from SQL. The native part is
-written in Rust over the `pintaildb` crate with PyO3 and `pyo3-arrow`, and built with maturin.
+PintailDB is a fast analytical SQL database written in Rust. This package runs it inside Python, with no server to
+start, through a DB API 2.0 (PEP 249) connection, with results as Python values or as Arrow for pyarrow, pandas and
+Polars, dataframes read as tables by name, relations built a step at a time, and Python functions callable from
+SQL. The native part is written in Rust over the `pintaildb` crate with PyO3 and `pyo3-arrow`, and built with
+maturin.
 
 ```bash
 pip install pintaildb
