@@ -24,6 +24,9 @@
 
 ### Performance
 
+- `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
+  into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
+  the time. Rows with equal keys keep the order they came in, as before.
 - `COPY ... TO` a CSV file writes typed columns and works on all threads: 7 million rows of 17 columns, 1 GB of CSV, are
   written in about 1 s, where they took 16 s. JSON files take about a quarter of the time they took. The files are the
   same as before.
