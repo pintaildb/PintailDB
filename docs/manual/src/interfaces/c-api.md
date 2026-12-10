@@ -7,20 +7,29 @@ Its functions are declared in the header `pintaildb.h` and are all named `pintai
 
 ### From a release
 
-Each [release](https://github.com/pintaildb/pintaildb/releases) has an archive for Linux (x86_64) and macOS (Apple
-silicon) with everything you need:
+Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux, macOS and Windows with
+everything you need. This is the one for macOS on Apple silicon, with `VERSION` for the release's version:
 
 ```text
-pintaildb-v0.1.1-aarch64-apple-darwin/
+pintaildb-vVERSION-aarch64-apple-darwin/
   bin/pintaildb
   include/pintaildb.h
   lib/libpintaildb_capi.dylib      (libpintaildb_capi.so on Linux)
-  lib/libpintaildb_capi.a
 ```
 
 ```bash
-tar xzf pintaildb-v0.1.1-aarch64-apple-darwin.tar.gz
+tar xf pintaildb-vVERSION-aarch64-apple-darwin.tar.xz
 ```
+
+The static library is in an archive of its own, with the header:
+
+```text
+pintaildb-vVERSION-aarch64-apple-darwin-static/
+  include/pintaildb.h
+  lib/libpintaildb_capi.a
+```
+
+Up to release 0.1.1, one `.tar.gz` archive has both libraries.
 
 ### From source
 
@@ -53,8 +62,9 @@ The `-rpath` option records where the shared library is, so the program finds it
 system looks for libraries. On Linux, `$ORIGIN` means the folder the program is in; the single quotes keep the
 shell from expanding it.
 
-To link the static library instead, give its path (`pintail/lib/libpintaildb_capi.a`) in place of `-lpintaildb_capi`.
-It needs some system libraries as well. On macOS this links:
+To link the static library instead, unpack its archive as `pintail/` and give the library's path
+(`pintail/lib/libpintaildb_capi.a`) in place of `-lpintaildb_capi`. It needs some system libraries as well. On macOS
+this links:
 
 ```bash
 cc -std=c11 -Ipintail/include example.c pintail/lib/libpintaildb_capi.a \

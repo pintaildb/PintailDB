@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Release archives
+
+- The archives are smaller: the one for macOS on Apple silicon is about 20 MB, where it was 193 MB. The binaries have no
+  line tables, and the archives for Linux and macOS are `.tar.xz` files.
+- The static C library is in an archive of its own, whose name ends in `-static`.
+
 ## 0.1.1
 
 ### Python
