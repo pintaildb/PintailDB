@@ -63,7 +63,7 @@ use pintaildb::{ArrowStreamItem, Connection, ErrorKind, InterruptHandle, Logical
 use prost::Message;
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -81,7 +81,6 @@ const FIRST_SESSION: i32 = 1 << 28;
 pub(crate) struct FlightSession {
     who: Who,
     connection: Mutex<Connection>,
-    interrupt: InterruptHandle,
     /// when a call last used the session, as milliseconds since `opened`
     last_used: AtomicU64,
     opened: Instant,
@@ -91,8 +90,9 @@ pub(crate) struct FlightSession {
     next_handle: AtomicU64,
     /// the id of the session's open transaction, if one; it changes only while the connection is held
     transaction: Mutex<Option<Bytes>>,
-    /// the ticket of the query the session runs, while it runs: what `CancelFlightInfo` looks for
-    running: Mutex<Option<Bytes>>,
+    /// the ticket of the query the session runs, while it runs, and what interrupts it: what `CancelFlightInfo` looks
+    /// for
+    running: Mutex<Option<(Bytes, InterruptHandle)>>,
     /// the results of statements run when their `FlightInfo` was asked for, by handle, until their ticket is read
     ran: Mutex<HashMap<u64, Vec<RecordBatch>>>,
     /// whether a token's `databases_claim` logged its user in, the user not in `[[users]]`
@@ -153,28 +153,23 @@ impl FlightSession {
     /// Interrupts the session's query if it runs a ticket of `info`.
     fn cancel(&self, info: &FlightInfo) -> CancelStatus {
         let running = crate::lock(&self.running);
-        let runs_it = running.as_ref().is_some_and(|ticket| {
+        let named = running.as_ref().filter(|(ticket, _)| {
             info.endpoint
                 .iter()
                 .any(|endpoint| endpoint.ticket.as_ref().is_some_and(|t| t.ticket == *ticket))
         });
-        if runs_it {
-            // under the lock the query clears `running` with, so the flag is not left set for the next statement
-            self.interrupt.interrupt();
-            CancelStatus::Cancelling
-        } else {
-            CancelStatus::NotCancellable
+        match named {
+            Some((_, interrupt)) => {
+                interrupt.interrupt();
+                CancelStatus::Cancelling
+            }
+            None => CancelStatus::NotCancellable,
         }
     }
 
     /// Records why the session ends; the first reason given is kept.
     pub(crate) fn end(&self, why: Ended) {
         let _ = self.ended.set(why);
-    }
-
-    /// Interrupts the query the session runs, if one.
-    pub(crate) fn interrupt(&self) {
-        self.interrupt.interrupt();
     }
 }
 
@@ -509,7 +504,6 @@ impl Flight {
                 client,
                 audit: self.server.audit.clone(),
             },
-            interrupt: connection.interrupt_handle(),
             connection: Mutex::new(connection),
             last_used: AtomicU64::new(0),
             opened: Instant::now(),
@@ -717,7 +711,8 @@ impl Flight {
                 let _ = sender.blocking_send(Item::End(Err(refused)));
                 return;
             }
-            *crate::lock(&running.running) = Some(ticket);
+            // the handle of this run
+            *crate::lock(&running.running) = Some((ticket, connection.interrupt_handle()));
             let started = Instant::now();
             running.statements.fetch_add(1, Ordering::Relaxed);
             let (mut rows, mut bytes) = (0usize, 0usize);
@@ -741,12 +736,7 @@ impl Flight {
             server.metrics.query(QueryOutcome::of(kind), Some(started.elapsed()));
             server.metrics.sent(rows, bytes);
             log_statement(&running.who, &sql, started, rows as u64, kind);
-            {
-                // a cancel that came as the query ended must not stop the next statement of a transaction
-                let mut ticket = crate::lock(&running.running);
-                *ticket = None;
-                running.interrupt.clear();
-            }
+            *crate::lock(&running.running) = None;
             let _ = sender.blocking_send(Item::End(result.map_err(|error| status(&error))));
         });
         tokio::spawn(async move {
@@ -1184,10 +1174,11 @@ async fn run<T: Send + 'static>(
 ) -> Result<T, Status> {
     // a client that gives up on the call (its deadline passed, it went away) drops this future: the guard then
     // interrupts the work if it runs, or the work is skipped if it has not started
-    let call = Arc::new(Mutex::new(Call::Waiting));
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let run = server.runs.begin(None);
     let _abandon = Abandon {
-        call: call.clone(),
-        session: session.clone(),
+        abandoned: abandoned.clone(),
+        interrupt: run.interrupt.clone(),
     };
     let permit = server
         .query_permit(&session.who.database)
@@ -1196,52 +1187,27 @@ async fn run<T: Send + 'static>(
     let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut connection = crate::lock(&session.connection);
-        {
-            let mut state = crate::lock(&call);
-            if *state == Call::Abandoned {
-                return None;
-            }
-            *state = Call::Running;
+        if abandoned.load(Ordering::Relaxed) {
+            return None;
         }
-        let value = work(&mut connection);
-        // under the lock the guard interrupts with, so an interrupt that came as the work ended is not left set
-        // for the session's next statement
-        let mut state = crate::lock(&call);
-        *state = Call::Done;
-        session.interrupt.clear();
-        Some(value)
+        Some(connection.with_interrupt(&run.interrupt, work))
     })
     .await
     .map_err(|error| Status::internal(error.to_string()))?;
     done.ok_or_else(|| Status::cancelled("the client gave up on the call"))
 }
 
-/// Where the work of a call is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Call {
-    Waiting,
-    Running,
-    Done,
-    Abandoned,
-}
-
-/// Dropped with the future of a call: when the call did not end, interrupts its work or keeps it from starting.
+/// Dropped with the future of a call: interrupts its work, or keeps it from starting. The handle is the call's own, so
+/// once the work has ended this stops nothing.
 struct Abandon {
-    call: Arc<Mutex<Call>>,
-    session: Arc<FlightSession>,
+    abandoned: Arc<AtomicBool>,
+    interrupt: InterruptHandle,
 }
 
 impl Drop for Abandon {
     fn drop(&mut self) {
-        let mut state = crate::lock(&self.call);
-        match *state {
-            Call::Done => {}
-            Call::Running => {
-                self.session.interrupt.interrupt();
-                *state = Call::Abandoned;
-            }
-            Call::Waiting | Call::Abandoned => *state = Call::Abandoned,
-        }
+        self.abandoned.store(true, Ordering::Relaxed);
+        self.interrupt.interrupt();
     }
 }
 

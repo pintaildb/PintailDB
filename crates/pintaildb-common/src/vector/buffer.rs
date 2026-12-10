@@ -98,6 +98,16 @@ pub struct StringBuffer {
 }
 
 impl StringBuffer {
+    /// A buffer that keeps all of `buffers` alive.
+    pub(crate) fn of_all(mut buffers: Vec<Arc<StringBuffer>>) -> Self {
+        buffers.sort_unstable_by_key(Arc::as_ptr);
+        buffers.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        Self {
+            heap: StringHeap::default(),
+            keep_alive: Mutex::new(buffers),
+        }
+    }
+
     /// Bytes its strings took so far, for memory accounting.
     pub fn allocated(&self) -> usize {
         self.heap.allocated()

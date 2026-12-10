@@ -339,7 +339,7 @@ pub struct SingleFileBlockManager {
     /// of an encrypted file: how, with the key
     encryption: Option<FileEncryption>,
     /// keeps other processes from writing the file while it is open here (a local file's)
-    _lock: Option<std::sync::Arc<super::file_lock::FileLock>>,
+    _lock: Option<super::file_lock::FileLock>,
 }
 
 #[derive(Debug)]

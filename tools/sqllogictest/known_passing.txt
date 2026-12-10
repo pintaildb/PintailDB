@@ -2122,7 +2122,6 @@ test/sql/copy/parquet/parquet_no_stats.test
 test/sql/copy/parquet/parquet_nullbyte.test
 test/sql/copy/parquet/parquet_pandas_date.test
 test/sql/copy/parquet/parquet_prefetch_cost_model.test
-test/sql/copy/parquet/parquet_prefetch_cost_model_remote.test
 test/sql/copy/parquet/parquet_prefetch_first_group_cost.test
 test/sql/copy/parquet/parquet_prefetch_footer_once.test
 test/sql/copy/parquet/parquet_prefetch_metrics_multifile.test

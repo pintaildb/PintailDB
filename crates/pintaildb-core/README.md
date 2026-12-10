@@ -147,7 +147,7 @@ Every source file, by module.
 | `execution/csv_state_machine.rs` | The CSV `Machine` with its `State`s, `Transitions`, `Dialect` and `Sink`, and `detect_new_line`. |
 | `execution/csv_writer.rs` | The lines of a CSV file, from the typed data of their columns. |
 | `execution/cte_fanout.rs` | `Schedule`: how a materialized CTE hands rows to scans, streaming to direct consumers and storing for the rest. |
-| `execution/external_sort.rs` | `SortSpill`: ORDER BY beyond `memory_limit`, sorting runs to temporary files and merging them stably. |
+| `execution/external_sort.rs` | `SortRows`: the rows of an ORDER BY, gathered on several threads, sorted in memory or, beyond `memory_limit`, in runs that go to temporary files and are merged stably. |
 | `execution/file_system.rs` | Globbing and whole or ranged file reads through the statement's virtual file system: `FileReader`, `StatementFiles`, `file_stats`, `~`/`file:` paths, `file_search_path`, compressed files. |
 | `execution/group_table.rs` | `GroupTable`: the hash table of an aggregate's groups over row-format rows, with salted entries and states kept by group id. |
 | `execution/group_table/tests.rs` | Unit tests of `GroupTable`. |

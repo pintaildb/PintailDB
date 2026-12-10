@@ -20,7 +20,7 @@ use crate::catalog::{
     ColumnDefinition, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry, TableCatalogEntry,
     TableConstraint, TableCursor, TableSource,
 };
-use crate::execution::external_sort::SortSpill;
+use crate::execution::external_sort::{LocalRows, MORSEL_ROWS, SortRows, SortedScan};
 use crate::execution::group_table::GroupTable;
 use crate::execution::result_stream::{ResultSender, StreamItem};
 use crate::execution::run_plan;
@@ -36,8 +36,8 @@ use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{
-    NullOrder, OrderModifiers, OrderType, RowKey, RowKeyMap, RowKeySet, create_row_key_buffer, create_row_keys,
-    create_sort_keys, sort_collection,
+    NullOrder, OrderModifiers, OrderType, RowKey, RowKeyMap, RowKeySet, SortedRows, create_row_key_buffer,
+    create_row_keys, create_sort_keys, sort_collection,
 };
 use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::LogicalType;
@@ -3370,16 +3370,15 @@ pub(super) fn scan_collection(collection: &Mutex<ColumnDataCollection>, state: &
 /// `PhysicalOrder`: gathers its input (sink), sorts it, and emits it in order (source).
 #[derive(Debug)]
 pub struct PhysicalOrder {
-    /// what its rows take of the memory limit
-    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub orders: Vec<(usize, OrderModifiers)>,
     /// `PhysicalTopN`: the limit and the offset of the rows it gives
     pub top: Option<(u64, u64)>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub data: Mutex<ColumnDataCollection>,
-    /// the runs of a sort past the memory limit; a Top-N keeps few rows and does not spill
-    spill: Option<Mutex<SortSpill>>,
+    /// the rows of a Top-N
+    data: Mutex<ColumnDataCollection>,
+    /// the rows of a sort
+    rows: SortRows,
     /// a Top-N's boundary (`TopNHeap`'s boundary value): the sort key of the last row it keeps, once
     /// it has as many rows as it needs, so that rows that sort after it are not kept
     boundary: Mutex<Option<Vec<u8>>>,
@@ -3417,12 +3416,12 @@ fn rows_of_collection(collection: &ColumnDataCollection, offset: u64, count: u64
 impl PhysicalOrder {
     pub fn new(orders: Vec<BoundOrderByNode>, top: Option<(u64, u64)>, child: Box<dyn PhysicalOperator>) -> Self {
         let types = child.types().to_vec();
+        let orders: Vec<_> = orders.iter().map(|o| (reference_index(&o.expr), o.modifiers)).collect();
         Self {
-            buffered: Buffered::new(MemoryTag::OrderBy),
-            orders: orders.iter().map(|o| (reference_index(&o.expr), o.modifiers)).collect(),
+            rows: SortRows::new(types.clone(), orders.clone()),
+            orders,
             top,
             data: Mutex::new(ColumnDataCollection::new(types.clone())),
-            spill: (top.is_none() && SortSpill::can_spill(&types)).then(Mutex::default),
             boundary: Mutex::default(),
             dynamic: None,
             types,
@@ -3456,13 +3455,7 @@ impl PhysicalOperator for PhysicalOrder {
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
         let Some((limit, offset)) = self.top else {
-            let mut data = self.data.lock();
-            data.append(chunk);
-            if let Some(spill) = &self.spill {
-                return spill.lock().sink(&mut data, chunk, &self.orders);
-            }
-            self.buffered.add_chunk(chunk);
-            return check_buffered(&data);
+            return self.rows.sink(chunk);
         };
         let keep = limit.saturating_add(offset);
         // rows that sort after the boundary never get in: a tie comes after the rows kept, as the
@@ -3508,40 +3501,73 @@ impl PhysicalOperator for PhysicalOrder {
         check_buffered(&data)
     }
     fn finalize(&self) -> Result<()> {
+        let Some((limit, offset)) = self.top else {
+            return self.rows.finish();
+        };
         let mut data = self.data.lock();
-        if let Some(spill) = &self.spill {
-            let mut spill = spill.lock();
-            if spill.spilled() {
-                let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(self.types.clone()));
-                return spill.finish(rows, &self.orders);
-            }
-        }
         // on the workers, the sort uses them all; a query on one thread sorts on its own thread
         let sorted = if super::temporary::current().threads() > 1 {
             super::workers::install(|| sort_collection(&data, &self.orders))?
         } else {
             sort_collection(&data, &self.orders)?
         };
-        *data = sorted;
-        if let Some((limit, offset)) = self.top {
-            *data = rows_of_collection(&data, offset, limit);
-        }
+        *data = rows_of_collection(&sorted, offset, limit);
+        Ok(())
+    }
+    /// A sort takes its rows from all threads. (A Top-N looks at each row against its boundary, in order.)
+    fn parallel_sink(&self) -> bool {
+        self.top.is_none()
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        Box::new(self.rows.start_thread())
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let local: &mut LocalRows = local.downcast_mut().expect("sort local state");
+        self.rows.sink_on_thread(local, batch, chunk)
+    }
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        self.rows
+            .end_thread(*local.downcast::<LocalRows>().expect("sort local state"));
         Ok(())
     }
     fn is_source(&self) -> bool {
         true
     }
     fn source_state(&self) -> SourceState {
-        Box::new(0usize)
+        if self.top.is_some() {
+            Box::new(0usize)
+        } else {
+            Box::new(SortedScan::default())
+        }
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        if let Some(spill) = &self.spill {
-            let mut spill = spill.lock();
-            if spill.spilled() {
-                return spill.next_chunk();
-            }
+        if self.top.is_some() {
+            return Ok(scan_collection(&self.data, state));
         }
-        Ok(scan_collection(&self.data, state))
+        match self.rows.sorted() {
+            Some(rows) => {
+                let scan: &mut SortedScan = state.downcast_mut().expect("sort scan state");
+                Ok(scan.next_chunk(&rows))
+            }
+            None => self.rows.next_merged(),
+        }
+    }
+    /// The sorted rows, a row group a morsel, in order.
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        let rows = self.rows.sorted()?;
+        let morsels = rows.len().div_ceil(MORSEL_ROWS);
+        (morsels > 1).then(|| (Box::new(rows) as SharedSourceState, morsels))
+    }
+    fn parallel_chunks(
+        &self,
+        state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let rows: &Arc<SortedRows> = state.downcast_ref().expect("sorted rows");
+        let start = index * MORSEL_ROWS;
+        let end = rows.len().min(start + MORSEL_ROWS);
+        rows.gather(start..end).into_iter().try_for_each(emit)
     }
 }
 
