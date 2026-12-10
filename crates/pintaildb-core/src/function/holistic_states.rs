@@ -147,16 +147,23 @@ pub fn layout(kind: Holistic, arguments: &[LogicalType], result: &LogicalType) -
     })
 }
 
-#[derive(Clone, Copy, Default)]
-struct Dev {
-    count: u64,
-    mean: f64,
-    dsquared: f64,
+/// `StddevState`, of the variances and the standard deviations
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Dev {
+    pub(super) count: u64,
+    pub(super) mean: f64,
+    pub(super) dsquared: f64,
+}
+
+/// The aggregates whose state is a [`Dev`].
+pub(super) fn is_deviation(kind: Holistic) -> bool {
+    use Holistic::*;
+    matches!(kind, StddevSamp | StddevPop | VarSamp | VarPop | Sem)
 }
 
 impl Dev {
     /// `STDDevBaseOperation::Execute`
-    fn update(&mut self, input: f64) {
+    pub(super) fn update(&mut self, input: f64) {
         self.count += 1;
         let differential = (input - self.mean) / self.count as f64;
         let mean = self.mean + differential;
@@ -165,7 +172,7 @@ impl Dev {
     }
 
     /// `STDDevBaseOperation::Combine`
-    fn combine(&mut self, source: &Dev) -> Result<()> {
+    pub(super) fn combine(&mut self, source: &Dev) -> Result<()> {
         if self.count == 0 {
             *self = *source;
         } else if source.count > 0 {
@@ -180,7 +187,7 @@ impl Dev {
         Ok(())
     }
 
-    fn value(&self) -> Value {
+    pub(super) fn value(&self) -> Value {
         Value::struct_value(vec![
             ("count".into(), Value::ubigint(self.count)),
             ("mean".into(), Value::double(self.mean)),
@@ -212,6 +219,20 @@ impl Dev {
             (self.dsquared / self.count as f64).sqrt()
         } else {
             0.0
+        }
+    }
+
+    /// `Finalize` of the aggregate `kind`; `None` for NULL.
+    pub(super) fn result(&self, kind: Holistic) -> Option<f64> {
+        use Holistic::*;
+        let n = self.count as f64;
+        match kind {
+            VarSamp if self.count > 1 => Some(self.dsquared / (n - 1.0)),
+            StddevSamp if self.count > 1 => Some((self.dsquared / (n - 1.0)).sqrt()),
+            VarPop if self.count > 0 => Some(self.variance()),
+            StddevPop if self.count > 0 => Some(self.population()),
+            Sem if self.count > 0 => Some((self.dsquared / n).sqrt() / n.sqrt()),
+            _ => None,
         }
     }
 }
@@ -1501,24 +1522,7 @@ pub fn finalize(kind: Holistic, value: &Value, result: &LogicalType, constants: 
         },
         State::Text(v) => v.map_or_else(null, Value::varchar),
         State::Product(v) => v.map_or_else(null, Value::double),
-        State::Dev(dev) => {
-            let n = dev.count as f64;
-            let value = match kind {
-                VarSamp if dev.count > 1 => dev.dsquared / (n - 1.0),
-                StddevSamp if dev.count > 1 => (dev.dsquared / (n - 1.0)).sqrt(),
-                VarPop if dev.count > 0 => {
-                    if dev.count > 1 {
-                        dev.dsquared / n
-                    } else {
-                        0.0
-                    }
-                }
-                StddevPop if dev.count > 0 => dev.population(),
-                Sem if dev.count > 0 => (dev.dsquared / n).sqrt() / n.sqrt(),
-                _ => return Ok(null()),
-            };
-            Value::double(value)
-        }
+        State::Dev(dev) => dev.result(kind).map_or_else(null, Value::double),
         State::Covar(covar) => match kind {
             CovarPop if covar.count > 0 => Value::double(covar.co_moment / covar.count as f64),
             CovarSamp if covar.count > 1 => Value::double(covar.co_moment / (covar.count - 1) as f64),
