@@ -5016,7 +5016,11 @@ impl PhysicalAggregate {
             if let Some(ranges) = &self.perfect_hash {
                 table.enable_direct(ranges);
             }
-            let (ids, new_rows) = match table.find_or_create_direct(&groups)? {
+            let mut found = table.find_or_create_direct(&groups)?;
+            if found.is_none() {
+                found = table.find_or_create_learned(&groups)?;
+            }
+            let (ids, new_rows) = match found {
                 Some(found) => found,
                 // hashed there: of a run of rows with the same group, only the first is
                 None => table.find_or_create_runs(&groups)?,
@@ -5293,24 +5297,34 @@ impl PhysicalAggregate {
         )))
     }
 
-    fn aggregate_input(aggregate: &BoundAggregate, chunk: &DataChunk) -> Result<AggregateInput> {
-        let filtered = match &aggregate.filter {
-            Some(filter) => {
-                let (sel, count) = select(filter, chunk)?;
-                Some((0..count).map(|r| sel.get(r)).collect())
+    /// What `aggregate` reads from a chunk. `rows` are those its condition lets through, where they are known.
+    fn aggregate_input(
+        aggregate: &BoundAggregate,
+        chunk: &DataChunk,
+        rows: Option<Vec<usize>>,
+    ) -> Result<AggregateInput> {
+        let rows_of = |condition: &BoundExpr, known: Option<Vec<usize>>| -> Result<Vec<usize>> {
+            if let Some(rows) = known {
+                return Ok(rows);
             }
-            None => None,
+            let (sel, count) = select(condition, chunk)?;
+            Ok((0..count).map(|r| sel.get(r)).collect())
         };
-        // `CASE WHEN c THEN x END` of a column, to an aggregate that skips NULLs: the column, of the rows where `c` holds
         if let Some((when, column)) = case_of_column(aggregate) {
-            let (sel, count) = select(when, chunk)?;
+            // `CASE WHEN c THEN x END` of a column, to an aggregate that skips NULLs: the column, of the rows where `c`
+            // holds
             return Ok(AggregateInput {
-                filtered: Some((0..count).map(|r| sel.get(r)).collect()),
+                filtered: Some(rows_of(when, rows)?),
                 input: Some(execute(column, chunk)?),
                 distinct_keys: None,
                 order_keys: None,
             });
         }
+        let filtered = aggregate
+            .filter
+            .as_ref()
+            .map(|filter| rows_of(filter, rows))
+            .transpose()?;
         let input = aggregate.children.first().map(|c| execute(c, chunk)).transpose()?;
         let distinct_input = match (&aggregate.distinct_key, aggregate.children.first(), &input) {
             // the shared input of `MultiStageAggregateRewriter`: a volatile argument is evaluated once per row, and
@@ -5731,9 +5745,105 @@ impl PhysicalAggregate {
         let inputs = self
             .aggregates
             .iter()
-            .map(|a| Self::aggregate_input(a, chunk))
+            .zip(self.rows_by_joined_condition(chunk)?)
+            .map(|(a, rows)| Self::aggregate_input(a, chunk, rows))
             .collect::<Result<Vec<_>>>()?;
         Ok((vectors, inputs))
+    }
+
+    /// Per aggregate, the rows its condition lets through (that of its FILTER or its CASE), where several have one that
+    /// compares a string of the same joined rows with a constant: which conditions hold is told once per build row, and
+    /// one pass over the chunk gives each of them its rows. `None` for the other aggregates.
+    fn rows_by_joined_condition(&self, chunk: &DataChunk) -> Result<Vec<Option<Vec<usize>>>> {
+        let mut rows: Vec<Option<Vec<usize>>> = self.aggregates.iter().map(|_| None).collect();
+        let of_joined_string = |condition: &BoundExpr| {
+            let BoundExprKind::Comparison { left, right, .. } = &condition.kind else {
+                return false;
+            };
+            let column = match (&left.kind, &right.kind) {
+                (BoundExprKind::Reference(column), BoundExprKind::Constant(_))
+                | (BoundExprKind::Constant(_), BoundExprKind::Reference(column)) => column,
+                _ => return false,
+            };
+            let column = chunk.column(*column);
+            column.physical_type() == pintaildb_common::types::PhysicalType::Varchar
+                && column.dictionary_hashes().is_some()
+        };
+        let conditions: Vec<(usize, &BoundExpr)> = self
+            .aggregates
+            .iter()
+            .enumerate()
+            .filter_map(|(at, a)| Some((at, a.filter.as_ref().or_else(|| Some(case_of_column(a)?.0))?)))
+            .filter(|(_, condition)| of_joined_string(condition))
+            .take(u64::BITS as usize)
+            .collect();
+        if conditions.len() < 2 {
+            return Ok(rows);
+        }
+        let results = conditions
+            .iter()
+            .map(|&(at, condition)| Ok((at, execute(condition, chunk)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // the results by build row, of those that select by the same indices as the first
+        let mut joined = Vec::with_capacity(results.len());
+        let mut build_rows: &[u32] = &[];
+        for (at, result) in &results {
+            let Some((sel, child, cache)) = result.dictionary_hashes() else {
+                continue;
+            };
+            let Some(indices) = sel.indices().map(|indices| &indices[..chunk.len()]) else {
+                continue;
+            };
+            if joined.is_empty() {
+                build_rows = indices;
+            }
+            if std::ptr::eq(build_rows, indices) {
+                joined.push((*at, child, cache));
+            }
+        }
+        if joined.len() < 2 {
+            return Ok(rows);
+        }
+        // a byte that no name of a function or a comparison starts with, then the other results
+        let mut name = vec![0x11u8];
+        for (_, _, cache) in &joined[1..] {
+            name.extend_from_slice(&cache.id().to_le_bytes());
+        }
+        let cache = joined[0].2;
+        let derived = cache.derived(&name, || {
+            let mut masks = Vector::new(LogicalType::UBIGINT, cache.rows().max(1));
+            masks.prepare_flat(cache.rows());
+            let out = &mut masks.data_mut::<u64>()[..cache.rows()];
+            out.fill(0);
+            for (bit, (_, child, _)) in joined.iter().enumerate() {
+                let holds = child.to_unified(cache.rows());
+                let data = holds.data::<bool>();
+                for (row, mask) in out.iter_mut().enumerate() {
+                    *mask |= u64::from(holds.is_valid(row) && data[holds.sel.get(row)]) << bit;
+                }
+            }
+            Ok(masks)
+        })?;
+        let Some((masks, _)) = derived else {
+            return Ok(rows);
+        };
+        let masks = masks.to_unified(cache.rows());
+        let masks = masks.data::<u64>();
+        let mut lists: Vec<Vec<usize>> = joined
+            .iter()
+            .map(|_| Vec::with_capacity(chunk.len() / joined.len() * 2))
+            .collect();
+        for (row, &build_row) in build_rows.iter().enumerate() {
+            let mut mask = masks[build_row as usize];
+            while mask != 0 {
+                lists[mask.trailing_zeros() as usize].push(row);
+                mask &= mask - 1;
+            }
+        }
+        for ((at, ..), list) in joined.iter().zip(lists) {
+            rows[*at] = Some(list);
+        }
+        Ok(rows)
     }
 
     /// Whether the states of threads can wait to be put together by partition: one grouping set with

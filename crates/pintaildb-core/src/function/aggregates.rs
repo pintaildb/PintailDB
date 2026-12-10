@@ -2665,7 +2665,7 @@ fn add_integers<T: NativeType + Into<i128>>(
     let data = u.data::<T>();
     // few groups: a sum and a count per group in a loop of its own, then into the states; where an addition
     // overflows, the rows go into the states one by one after all, for the error of the one that does
-    if states.len() <= LOCAL_SUM_GROUPS && rows.len() >= states.len() {
+    if states.len() <= LOCAL_SUM_GROUPS && rows.len() >= states.len() * 4 {
         let mut sums = vec![0i128; states.len()];
         let mut seen = vec![0u64; states.len()];
         let mut overflow = false;
@@ -2763,9 +2763,10 @@ fn add_integers<T: NativeType + Into<i128>>(
             return Ok(());
         }
     }
+    let (indices, all_valid) = (u.sel.indices(), u.validity.all_valid());
     for &(row, group) in rows {
-        let index = u.sel.get(row);
-        if !u.validity.is_valid(index) {
+        let index = indices.map_or_else(|| u.sel.get(row), |indices| indices[row] as usize);
+        if !all_valid && !u.validity.is_valid(index) {
             continue;
         }
         let AggregateState::Integer { sum, count: seen } = &mut states[group] else {

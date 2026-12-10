@@ -78,6 +78,8 @@ enum Repr {
 /// every slice of the dictionary (`DictionaryVector::GetCachedHashes`).
 #[derive(Debug)]
 pub struct DictionaryHashes {
+    /// what no other cache has, also after this one is gone
+    id: u64,
     rows: usize,
     /// the rows hashed without the cache so far
     asked: std::sync::atomic::AtomicUsize,
@@ -92,7 +94,9 @@ impl DictionaryHashes {
 
     /// A cache for a child of `rows` rows.
     pub fn new(rows: usize) -> Arc<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Arc::new(DictionaryHashes {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rows,
             asked: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
@@ -123,6 +127,11 @@ impl DictionaryHashes {
     /// The number of rows of the child.
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// A number no other cache has or had, for the name of something derived from several.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     /// Whether hashing `count` more rows should fill the cache: once the rows asked for reach half of the child's,
