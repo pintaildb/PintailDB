@@ -162,6 +162,7 @@ Every source file, by module.
 | `execution/morsel_order.rs` | `MorselOrder`: puts what threads make of the morsels of a pipeline in the order of the morsels. |
 | `execution/metric_catalog.rs` | The profiler metrics listed by `pintaildb_available_metrics()`. |
 | `execution/multi_file.rs` | Virtual columns of multi-file scans (`filename`, `file_row_number`, ...): `VirtualColumn`, `append_virtual_columns`, `bind_virtual_columns`. |
+| `execution/ordered_rows.rs` | `OrderedRows`: the rows threads gather from the morsels of a pipeline, in the order one thread would have gathered them. |
 | `execution/parquet.rs` | Parquet reading and writing through the `parquet` crate: `ParquetScanData`, schemas, page pruning, UTF-8 validation, INT96 handling, conversions between Arrow and vectors. |
 | `execution/parquet_int96.rs` | `Int96Columns`: rereads INT96 timestamp columns from their raw day and nanoseconds, detecting out-of-range values. |
 | `execution/parquet_page_index.rs` | `page_ranges`, `RowRange`: uses a file's ColumnIndex and OffsetIndex to skip pages a filter rules out. |
@@ -190,8 +191,8 @@ Every source file, by module.
 | `execution/tpc_generate.rs` | `scan`: `dbgen(...)` and `dsdgen(...)` in FROM, creating and filling the benchmark tables. |
 | `execution/upsert.rs` | `upsert`: INSERT ... ON CONFLICT, deduplicating input keys and updating or inserting rows. |
 | `execution/user_copy.rs` | `PhysicalUserCopyTo`: COPY TO through a copy function a client registered. |
-| `execution/window.rs` | `PhysicalWindow`: gathers input, sorts per window and evaluates frames, incrementally for frames with a fixed start. |
-| `execution/workers.rs` | The shared worker threads for parallel query work: `install`, `run_all`, `scoped`. |
+| `execution/window.rs` | `PhysicalWindow`: gathers input, sorts per window and evaluates frames, incrementally for frames with a fixed start; each step on all threads for enough rows. |
+| `execution/workers.rs` | The shared worker threads for parallel query work: `install`, `run_all`, `scoped`, `parts`. |
 | `execution/zone_map.rs` | Zone maps: `groups_to_scan`, `never_true`, `group_never_true`: skip row groups whose min/max rule out a filter. |
 
 ### function/

@@ -68,7 +68,9 @@ fn empty_chunk() -> DataChunk {
 pub struct PhysicalCrossProduct {
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub right: Mutex<ColumnDataCollection>,
+    right: Mutex<ColumnDataCollection>,
+    /// the right rows once all of them are there, for the threads to read without a lock
+    finished: OnceLock<ColumnDataCollection>,
     /// what the right rows take of the memory limit
     buffered: Buffered,
 }
@@ -91,8 +93,15 @@ impl PhysicalCrossProduct {
             types,
             children,
             right: Mutex::new(right),
+            finished: OnceLock::new(),
             buffered: Buffered::new(MemoryTag::ColumnData),
         }
+    }
+
+    fn right_rows(&self) -> &ColumnDataCollection {
+        self.finished
+            .get()
+            .expect("the right side of a cross product is done before its left side runs")
     }
 }
 
@@ -122,17 +131,28 @@ impl PhysicalOperator for PhysicalCrossProduct {
         right.append(chunk);
         check_buffered(&right)
     }
+    fn finalize(&self) -> Result<()> {
+        let mut right = self.right.lock();
+        let types = right.types().to_vec();
+        let rows = std::mem::replace(&mut *right, ColumnDataCollection::new(types));
+        self.finished.set(rows).expect("the right side is done once");
+        Ok(())
+    }
+    /// Each thread walks its own chunks against the right rows.
+    fn parallel_operator(&self) -> bool {
+        true
+    }
     fn operator_state(&self) -> OperatorState {
         Box::new(CrossProductState::default())
     }
     /// Without right rows nothing comes out, whatever the input (`CrossProductExecutor::Execute` returns
     /// `FINISHED` on an empty RHS), so the input stops: a source without end is not read to its end.
     fn is_finished(&self) -> bool {
-        self.right.lock().is_empty()
+        self.right_rows().is_empty()
     }
     fn execute_stateful(&self, input: &DataChunk, state: &mut OperatorState) -> Result<(DataChunk, OperatorResult)> {
         let state = state.downcast_mut::<CrossProductState>().expect("cross product state");
-        let right = self.right.lock();
+        let right = self.right_rows();
         // NextValue
         state.position += 1;
         let size = match state.current {

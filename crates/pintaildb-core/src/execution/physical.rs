@@ -12,6 +12,7 @@
 use super::constraints;
 use super::expression_executor::{execute, select};
 use super::join_filter::{mask_of, select_blocks};
+use super::ordered_rows::OrderedRows;
 use super::result_collection::{Ends, Gatherer, ResultCollection};
 use super::temporary::OperatorMemory;
 use super::upsert::upsert;
@@ -3074,21 +3075,17 @@ impl PhysicalOperator for PhysicalLateralJoin {
 /// `PhysicalUnion`: collects the rows of its children, and emits them in that order.
 #[derive(Debug)]
 pub struct PhysicalUnion {
-    /// what its rows take of the memory limit
-    pub buffered: Buffered,
     pub types: Vec<LogicalType>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    data: Mutex<ColumnDataCollection>,
+    rows: OrderedRows,
 }
 
 impl PhysicalUnion {
     pub fn new(types: Vec<LogicalType>, children: Vec<Box<dyn PhysicalOperator>>) -> Self {
-        let data = Mutex::new(ColumnDataCollection::new(types.clone()));
         Self {
+            rows: OrderedRows::new(types.clone()),
             types,
             children,
-            data,
-            buffered: Buffered::new(MemoryTag::ColumnData),
         }
     }
 }
@@ -3110,10 +3107,28 @@ impl PhysicalOperator for PhysicalUnion {
         (0..self.children.len()).collect()
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        self.buffered.add_chunk(chunk);
-        let mut data = self.data.lock();
-        data.append_dense(chunk);
-        check_buffered(&data)
+        self.rows.sink(chunk)
+    }
+    fn parallel_sink_input(&self, _input: usize) -> bool {
+        true
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        self.rows.start_thread()
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        self.rows.sink_on_thread(local, batch, chunk)
+    }
+    fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        self.rows.end_thread(local);
+        Ok(())
+    }
+    fn finish_input(&self, _input: usize) -> Result<()> {
+        self.rows.end_input();
+        Ok(())
+    }
+    fn finalize(&self) -> Result<()> {
+        self.rows.finish();
+        Ok(())
     }
     fn is_source(&self) -> bool {
         true
@@ -3122,7 +3137,16 @@ impl PhysicalOperator for PhysicalUnion {
         Box::new(0usize)
     }
     fn get_data(&self, state: &mut SourceState) -> Result<Option<DataChunk>> {
-        Ok(scan_collection(&self.data, state))
+        let next = state.downcast_mut::<usize>().expect("union scan state");
+        let chunk = self.rows.chunks().get(*next).cloned();
+        *next += 1;
+        Ok(chunk)
+    }
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        self.rows.parallel_source()
+    }
+    fn parallel_chunk(&self, state: &SharedSourceState, index: usize) -> Result<Option<DataChunk>> {
+        Ok(OrderedRows::parallel_chunk(state, index))
     }
 }
 
@@ -3384,10 +3408,35 @@ pub struct PhysicalOrder {
     boundary: Mutex<Option<Vec<u8>>>,
     /// the filter of the boundary that the scans below apply (`PhysicalTopN::dynamic_filter`)
     pub dynamic: Option<Arc<super::join_filter::TopNFilter>>,
+    /// a Top-N on threads: their boundary, and the rows they kept
+    threads: TopNThreads,
 }
 
 /// A Top-N sorts what it has when it has twice what it needs, and at least this.
 const TOP_N_MIN_BUFFERED_ROWS: u64 = 1 << 12;
+
+/// A Top-N that keeps more rows than this takes them from one thread: each thread keeps as many.
+const TOP_N_PARALLEL_ROWS: u64 = 1 << 16;
+
+/// What the threads of a Top-N share. Their rows have the morsel they came from as a column after their own, which is
+/// the last of their orders. A thread takes its morsels in order, so that no two rows of different threads tie, and
+/// the rows kept are those that one thread would have kept.
+#[derive(Debug, Default)]
+struct TopNThreads {
+    /// the smallest boundary of the threads
+    boundary: SleepingMutex<Option<Arc<Vec<u8>>>>,
+    /// how often `boundary` changed: a thread looks at it only when it did
+    changes: AtomicUsize,
+    kept: Mutex<Vec<ColumnDataCollection>>,
+}
+
+/// The rows a thread of a Top-N has.
+struct LocalTopN {
+    data: ColumnDataCollection,
+    /// the boundary as the thread last saw it, after so many changes
+    boundary: Option<Arc<Vec<u8>>>,
+    changes: usize,
+}
 
 /// The rows of a collection after the first `offset`, at most `count` of them.
 fn rows_of_collection(collection: &ColumnDataCollection, offset: u64, count: u64) -> ColumnDataCollection {
@@ -3424,9 +3473,96 @@ impl PhysicalOrder {
             data: Mutex::new(ColumnDataCollection::new(types.clone())),
             boundary: Mutex::default(),
             dynamic: None,
+            threads: TopNThreads::default(),
             types,
             children: vec![child],
         }
+    }
+
+    /// The orders of a Top-N on threads: its own, then the morsel.
+    fn thread_orders(&self) -> Vec<(usize, OrderModifiers)> {
+        let mut orders = self.orders.clone();
+        orders.push((self.types.len(), OrderModifiers::ASC_NULLS_LAST));
+        orders
+    }
+
+    /// A Top-N's next rows on a thread: as [`Self::sink`], with a boundary the threads share.
+    fn sink_top_n(&self, local: &mut LocalTopN, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let (limit, offset) = self.top.expect("a Top-N");
+        let keep = limit.saturating_add(offset);
+        if keep == 0 {
+            return Ok(());
+        }
+        let orders = self.thread_orders();
+        let mut columns = chunk.columns().to_vec();
+        columns.push(Vector::constant(&Value::bigint(batch as i64)));
+        let mut rows = DataChunk::from_columns(columns, chunk.len());
+        if self.threads.changes.load(Ordering::Acquire) != local.changes {
+            let boundary = self.threads.boundary.lock();
+            local.boundary = boundary.clone();
+            local.changes = self.threads.changes.load(Ordering::Relaxed);
+        }
+        if let Some(bound) = &local.boundary {
+            let columns: Vec<(&Vector, OrderModifiers)> = orders.iter().map(|&(c, m)| (rows.column(c), m)).collect();
+            let selected = pintaildb_common::sort_key::rows_sorting_before(&columns, rows.len(), bound)?;
+            if selected.is_empty() {
+                return Ok(());
+            }
+            if selected.len() < rows.len() {
+                let count = selected.len();
+                rows.slice(&SelectionVector::from_vec(selected), count);
+            }
+        }
+        local.data.append(&rows);
+        let held = local.data.len() as u64;
+        let first_boundary = local.boundary.is_none() && held >= keep;
+        if first_boundary || held > keep.saturating_mul(2).max(TOP_N_MIN_BUFFERED_ROWS) {
+            local.data = rows_of_collection(&sort_collection(&local.data, &orders)?, 0, keep);
+            if local.data.len() as u64 == keep {
+                self.lower_boundary(local, &orders)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last row a thread keeps is the boundary of all, if it sorts before the one they have.
+    fn lower_boundary(&self, local: &mut LocalTopN, orders: &[(usize, OrderModifiers)]) -> Result<()> {
+        let last = local.data.chunk(local.data.chunk_count() - 1);
+        let mut one = last.clone();
+        one.slice(&SelectionVector::from_vec(vec![last.len() as u32 - 1]), 1);
+        let columns: Vec<(&Vector, OrderModifiers)> = orders.iter().map(|&(c, m)| (one.column(c), m)).collect();
+        let key = create_sort_keys(&columns, 1)?.pop().expect("one row has one key");
+        let mut boundary = self.threads.boundary.lock();
+        if boundary.as_ref().is_none_or(|bound| key < **bound) {
+            *boundary = Some(Arc::new(key));
+            self.threads.changes.fetch_add(1, Ordering::Release);
+            // under the lock, so that the scans' filter only gets smaller too
+            if let (Some(dynamic), Some(&(column, _))) = (&self.dynamic, self.orders.first()) {
+                dynamic.set(one.get_value(column, 0));
+            }
+        }
+        local.boundary = boundary.clone();
+        local.changes = self.threads.changes.load(Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The rows the threads of a Top-N kept, in order, before those a thread sank on its own after them.
+    fn take_top_n(&self, data: &mut ColumnDataCollection, keep: u64) -> Result<()> {
+        let kept = std::mem::take(&mut *self.threads.kept.lock());
+        let mut kept = kept.into_iter().filter(|rows| !rows.is_empty());
+        let Some(mut rows) = kept.next() else {
+            return Ok(());
+        };
+        kept.for_each(|others| rows.combine(others));
+        let sorted = sort_collection(&rows, &self.thread_orders())?;
+        let mut all = ColumnDataCollection::new(self.types.clone());
+        for chunk in rows_of_collection(&sorted, 0, keep).chunks() {
+            let columns = chunk.columns()[..self.types.len()].to_vec();
+            all.append(&DataChunk::from_columns(columns, chunk.len()));
+        }
+        all.combine(std::mem::replace(data, ColumnDataCollection::new(self.types.clone())));
+        *data = all;
+        Ok(())
     }
 
     /// The sort key of each row of `chunk`.
@@ -3505,6 +3641,7 @@ impl PhysicalOperator for PhysicalOrder {
             return self.rows.finish();
         };
         let mut data = self.data.lock();
+        self.take_top_n(&mut data, limit.saturating_add(offset))?;
         // on the workers, the sort uses them all; a query on one thread sorts on its own thread
         let sorted = if super::temporary::current().threads() > 1 {
             super::workers::install(|| sort_collection(&data, &self.orders))?
@@ -3514,18 +3651,39 @@ impl PhysicalOperator for PhysicalOrder {
         *data = rows_of_collection(&sorted, offset, limit);
         Ok(())
     }
-    /// A sort takes its rows from all threads. (A Top-N looks at each row against its boundary, in order.)
+    /// A sort takes its rows from all threads, and so does a Top-N of few rows.
     fn parallel_sink(&self) -> bool {
-        self.top.is_none()
+        self.top
+            .is_none_or(|(limit, offset)| limit.saturating_add(offset) <= TOP_N_PARALLEL_ROWS)
     }
     fn local_sink_state(&self) -> LocalSinkState {
-        Box::new(self.rows.start_thread())
+        if self.top.is_none() {
+            return Box::new(self.rows.start_thread());
+        }
+        if let Some(dynamic) = &self.dynamic {
+            dynamic.pass_ties();
+        }
+        let mut types = self.types.clone();
+        types.push(LogicalType::BIGINT);
+        Box::new(LocalTopN {
+            data: ColumnDataCollection::new(types),
+            boundary: None,
+            changes: 0,
+        })
     }
     fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        if self.top.is_some() {
+            return self.sink_top_n(local.downcast_mut().expect("Top-N local state"), batch, chunk);
+        }
         let local: &mut LocalRows = local.downcast_mut().expect("sort local state");
         self.rows.sink_on_thread(local, batch, chunk)
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {
+        if self.top.is_some() {
+            let local = *local.downcast::<LocalTopN>().expect("Top-N local state");
+            self.threads.kept.lock().push(local.data);
+            return Ok(());
+        }
         self.rows
             .end_thread(*local.downcast::<LocalRows>().expect("sort local state"));
         Ok(())

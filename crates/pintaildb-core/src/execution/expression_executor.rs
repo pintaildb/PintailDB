@@ -972,15 +972,28 @@ fn execute_coalesce(children: &[BoundExpr], return_type: &LogicalType, input: &D
         if remaining.is_empty() {
             break;
         }
-        let values = execute(child, &slice_rows(input, &remaining))?;
+        let mut values = execute(child, &slice_rows(input, &remaining))?;
         let unified = values.to_unified(remaining.len());
-        let mut next = Vec::new();
-        for (i, &row) in remaining.iter().enumerate() {
-            if unified.is_valid(i) {
-                result.set_value(row as usize, &values.get_value(i))?;
-            } else {
-                next.push(row);
+        let (mut found, mut positions, mut next) = (Vec::new(), Vec::new(), Vec::new());
+        if unified.validity.all_valid() {
+            // no row is left for the arguments after this one
+            if remaining.len() == input.len() && values.logical_type() == return_type {
+                return Ok(values);
             }
+            found = std::mem::take(&mut remaining);
+        } else {
+            for (i, &row) in remaining.iter().enumerate() {
+                if unified.is_valid(i) {
+                    found.push(row);
+                    positions.push(i as u32);
+                } else {
+                    next.push(row);
+                }
+            }
+            values.slice(&SelectionVector::from_vec(positions), found.len());
+        }
+        if !found.is_empty() {
+            scatter(&values, &found, &mut result)?;
         }
         remaining = next;
     }

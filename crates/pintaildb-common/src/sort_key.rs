@@ -686,6 +686,13 @@ impl SortKeys {
         Ok(())
     }
 
+    /// Adds the keys of `other` after these.
+    pub fn combine(&mut self, other: &Self) {
+        let before = self.bytes.len();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.ends.extend(other.ends.iter().map(|end| before + end));
+    }
+
     pub fn len(&self) -> usize {
         self.ends.len()
     }

@@ -73,6 +73,9 @@ pub struct TopNFilter {
     pub nulls_first: bool,
     /// the first sort key of the last row the Top-N keeps, once it keeps as many as it needs
     boundary: parking_lot::RwLock<Option<Value>>,
+    /// Whether rows that sort as the boundary does pass, whatever `comparison` says: for a Top-N on threads, where one
+    /// of them may come before the boundary's row in the input
+    ties_pass: AtomicBool,
     /// a join's bound of its build keys rather than a Top-N's (`CreateDynamicMinMaxFilters`), which the plan shows
     /// as one of the scan's `Dynamic Filters` once the join has it
     pub join_bound: bool,
@@ -92,6 +95,7 @@ impl TopNFilter {
             comparison,
             nulls_first,
             boundary: parking_lot::RwLock::new(None),
+            ties_pass: AtomicBool::new(false),
             join_bound: false,
         }
     }
@@ -102,6 +106,11 @@ impl TopNFilter {
         let mut filter = Self::new(ty, !lower, false, false);
         filter.join_bound = true;
         filter
+    }
+
+    /// The Top-N takes its rows from threads: to be told before it sets a boundary.
+    pub fn pass_ties(&self) {
+        self.ties_pass.store(true, Ordering::Relaxed);
     }
 
     /// The boundary, once there is one.
@@ -124,10 +133,16 @@ impl TopNFilter {
 
     /// What a row passes, with `input` its sort key, or `None` while every row does.
     pub fn expression_on(&self, input: BoundExpr) -> Option<BoundExpr> {
+        use pintaildb_parser::ast::ComparisonOp as C;
         let boundary = self.boundary.read().clone()?;
+        let op = match self.comparison {
+            C::LessThan if self.ties_pass.load(Ordering::Relaxed) => C::LessThanOrEqual,
+            C::GreaterThan if self.ties_pass.load(Ordering::Relaxed) => C::GreaterThanOrEqual,
+            op => op,
+        };
         let compare = BoundExpr::new(
             BoundExprKind::Comparison {
-                op: self.comparison,
+                op,
                 left: Box::new(input.clone()),
                 right: Box::new(BoundExpr::constant(boundary)),
             },
