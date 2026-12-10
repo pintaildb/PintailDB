@@ -11,6 +11,12 @@
   the second on the connection's own database, and `python -m pintaildb notebook` is the shell's command.
 - The package's page on PyPI is written for its users: features, examples, supported platforms and links.
 
+### Files
+
+- A `**` in the path of files to read, and a directory given as the path, no longer go into links to directories: a link
+  to a directory above it gave the rows of the same files 33 times over. A `**` at the end of a path gives all the
+  files, where it gave none.
+
 ### Performance
 
 - `read_xlsx` takes about 40% less time on large sheets.

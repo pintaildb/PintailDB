@@ -109,7 +109,15 @@ impl FileHandle for LocalFile {
     }
 }
 
-fn entries(directory: &str) -> Vec<(String, bool)> {
+/// An entry of a directory.
+struct Entry {
+    name: String,
+    /// a directory, or a link to one
+    is_directory: bool,
+    is_link: bool,
+}
+
+fn entries(directory: &str) -> Vec<Entry> {
     let path = if directory.is_empty() { "." } else { directory };
     let Ok(listing) = std::fs::read_dir(path) else {
         return Vec::new();
@@ -117,8 +125,16 @@ fn entries(directory: &str) -> Vec<(String, bool)> {
     listing
         .flatten()
         .map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            (name, entry.path().is_dir())
+            let file_type = entry.file_type().ok();
+            let is_link = file_type.is_some_and(|t| t.is_symlink());
+            Entry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                is_directory: match file_type {
+                    Some(file_type) if !is_link => file_type.is_dir(),
+                    _ => entry.path().is_dir(),
+                },
+                is_link,
+            }
         })
         .collect()
 }
@@ -137,10 +153,16 @@ fn walk(directory: &str, segments: &[&str], result: &mut Vec<String>) {
         return;
     };
     if segment == "**" {
+        // `CrawlDirectoryLevel`: the links in the directories it goes through are passed over, as one to a directory
+        // above it would give the same files again and again
         walk(directory, rest, result);
-        for (name, is_directory) in entries(directory) {
-            if is_directory {
-                walk(&join(directory, &name), segments, result);
+        for entry in entries(directory).into_iter().filter(|entry| !entry.is_link) {
+            let path = join(directory, &entry.name);
+            if entry.is_directory {
+                walk(&path, segments, result);
+            } else if rest.is_empty() {
+                // a `**` at the end is for all the files
+                result.push(path);
             }
         }
         return;
@@ -156,7 +178,7 @@ fn walk(directory: &str, segments: &[&str], result: &mut Vec<String>) {
         }
         return;
     }
-    for (name, is_directory) in entries(directory) {
+    for Entry { name, is_directory, .. } in entries(directory) {
         if !glob_match(name.as_bytes(), segment.as_bytes()) {
             continue;
         }
@@ -350,6 +372,38 @@ mod tests {
         fs.create_directory(&format!("{dir}/c"), &NoOpener).unwrap();
         fs.remove_file(&format!("{dir}/y.tsv"), &NoOpener).unwrap();
         assert!(!fs.file_exists(&format!("{dir}/y.tsv"), &NoOpener).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `**` goes into no link, where one to a directory above it would give the same files over and over; the other
+    /// segments of a pattern do, and where it starts may be a link.
+    #[cfg(unix)]
+    #[test]
+    fn crawls_pass_over_links() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("links");
+        std::fs::create_dir_all(format!("{dir}/data/a")).unwrap();
+        std::fs::create_dir_all(format!("{dir}/other")).unwrap();
+        for file in ["data/x.csv", "data/a/y.csv", "other/z.csv"] {
+            std::fs::write(format!("{dir}/{file}"), "").unwrap();
+        }
+        symlink(format!("{dir}/data"), format!("{dir}/data/loop")).unwrap();
+        symlink(format!("{dir}/other"), format!("{dir}/data/other")).unwrap();
+        symlink(format!("{dir}/other/z.csv"), format!("{dir}/data/z.csv")).unwrap();
+        symlink(format!("{dir}/data"), format!("{dir}/start")).unwrap();
+        let glob = |pattern: &str| -> Vec<String> {
+            let found = LocalFileSystem.glob(&format!("{dir}/{pattern}"), &NoOpener).unwrap();
+            found.iter().map(|path| path[dir.len() + 1..].to_string()).collect()
+        };
+        // a link to a file is one of the files a name matches, and not one of all the files
+        assert_eq!(glob("data/**/*.csv"), ["data/a/y.csv", "data/x.csv", "data/z.csv"]);
+        assert_eq!(glob("data/**"), ["data/a/y.csv", "data/x.csv"]);
+        assert_eq!(glob("start/**/*.csv"), ["start/a/y.csv", "start/x.csv", "start/z.csv"]);
+        assert_eq!(glob("data/other/**"), ["data/other/z.csv"]);
+        assert_eq!(
+            glob("data/*/*.csv"),
+            ["data/a/y.csv", "data/loop/x.csv", "data/loop/z.csv", "data/other/z.csv"]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
