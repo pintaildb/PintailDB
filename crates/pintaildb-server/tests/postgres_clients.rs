@@ -768,16 +768,22 @@ async fn shutdown_lets_sessions_that_end_in_the_grace_period_go_on_their_own() {
     assert_eq!(report.sessions_closed, 0);
 }
 
+/// A query that runs for hours unless something stops it.
+const LONG_QUERY: &str = "SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3";
+
+/// The configuration of a test that runs [`LONG_QUERY`] and stops it. The end of a test waits for the queries still
+/// running, so one that its interrupt missed is stopped by its deadline: the test then fails instead of hanging.
+fn interrupt_config() -> Config {
+    let mut config = test_config();
+    config.limits.statement_timeout_ms = 30_000;
+    config
+}
+
 #[tokio::test]
 async fn shutdown_interrupts_the_queries_still_running() {
-    let (server, address) = start_server(test_config()).await;
+    let (server, address) = start_server(interrupt_config()).await;
     let client = connect(address).await;
-    let running = tokio::spawn(async move {
-        client
-            .simple_query("SELECT count(*) FROM range(1000000000000) t(i) WHERE i % 7 = 3")
-            .await
-            .is_err()
-    });
+    let running = tokio::spawn(async move { client.simple_query(LONG_QUERY).await.is_err() });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let started = Instant::now();
     let report = server.shutdown(Duration::from_millis(100)).await;
@@ -786,6 +792,91 @@ async fn shutdown_interrupts_the_queries_still_running() {
     assert_eq!(report.sessions_closed, 1);
     assert!(running.await.unwrap());
     assert_eq!(sample(&server.render_metrics(), "pintaildb_queries_running"), 0.0);
+}
+
+/// Runs `test` on a runtime with one thread for blocking work, so a test that holds it ([`hold_queries`]) decides when
+/// a query the server has taken starts.
+fn with_one_query_thread(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+/// Holds the thread the queries run on until the sender given back is dropped.
+async fn hold_queries() -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (holding, held) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = holding.send(());
+        let _ = released.recv();
+    });
+    held.await.unwrap();
+    release
+}
+
+/// Waits until `server` has taken a query: it has its turn, and starts once a thread is free.
+async fn query_taken(server: &Server) {
+    while sample(&server.render_metrics(), "pintaildb_queries_running") == 0.0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Shutdown interrupts a query once. One the server has taken but not started yet must not lose that.
+#[test]
+fn shutdown_interrupts_a_query_that_has_not_started() {
+    with_one_query_thread(async {
+        let (server, address) = start_server(interrupt_config()).await;
+        let client = connect(address).await;
+        simple_rows(&client, "SELECT 0").await;
+        let release = hold_queries().await;
+        let running = tokio::spawn(async move { client.simple_query(LONG_QUERY).await.is_err() });
+        query_taken(&server).await;
+        let stopping = server.clone();
+        let shutdown = tokio::spawn(async move { stopping.shutdown(Duration::ZERO).await });
+        // shutdown closes the connection after it interrupted the query: only then does the query start
+        assert!(running.await.unwrap());
+        drop(release);
+        let report = shutdown.await.unwrap();
+        assert!(report.queries_ended, "{report:?}");
+        assert_eq!(sample(&server.render_metrics(), "pintaildb_queries_running"), 0.0);
+    });
+}
+
+/// As for shutdown, one cancel request stops a query the server has taken, started or not; a cancel that comes while
+/// the session runs nothing stops nothing, in a transaction too.
+#[test]
+fn a_cancel_request_stops_a_query_that_has_not_started() {
+    with_one_query_thread(async {
+        let (server, address) = start_server(interrupt_config()).await;
+        let client = connect(address).await;
+        let cancel = client.cancel_token();
+        for begin in ["SELECT 0", "BEGIN"] {
+            simple_rows(&client, begin).await;
+            let release = hold_queries().await;
+            let query = client.simple_query(LONG_QUERY);
+            let canceller = async {
+                query_taken(&server).await;
+                cancel.cancel_query(NoTls).await.unwrap();
+                // the server reads the request; were this too short, the cancel would find the query running
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(release);
+            };
+            let (result, ()) = tokio::join!(query, canceller);
+            let error = result.unwrap_err();
+            assert_eq!(sqlstate(&error), "57014", "{error:?}");
+            // not its deadline
+            let message = error.as_db_error().unwrap().message();
+            assert!(message.contains("Interrupted!"), "after {begin}: {message}");
+        }
+        client.batch_execute("ROLLBACK; BEGIN").await.unwrap();
+        cancel.cancel_query(NoTls).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = simple_rows(&client, "SELECT count(*) FROM range(10000)").await;
+        assert_eq!(rows, [[Some("10000".to_string())]]);
+    });
 }
 
 #[tokio::test]

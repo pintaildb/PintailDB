@@ -89,8 +89,8 @@ certificate):
   gives a ticket holding the SQL; `DoGet` runs it under `max_running_queries` and streams a batch
   per chunk. A client that stops reading interrupts the query. Since phase 228 a client that gives up on any other
   call (its deadline passes, it goes away) interrupts the statement the call runs, or keeps it from starting, so the
-  session's connection is free again: an update, an ingest, a prepare, a metadata query. The interrupt is cleared
-  under the lock it is set with as the statement ends, so it never stops the session's next statement.
+  session's connection is free again: an update, an ingest, a prepare, a metadata query. Each call has an
+  interrupt handle of its own (§7), so it never stops the session's next statement.
 - **Updates:** `DoPut(CommandStatementUpdate)` returns the rows changed.
 - Statements are counted in `/metrics` and logged as the Postgres ones are; shutdown ends idle
   sessions at once and interrupts running ones.
@@ -109,8 +109,8 @@ certificate):
   that names none or another is refused, not run inside it; a prepared statement runs only in the transaction it
   was prepared in. A failed commit leaves no transaction open. `GetSqlInfo` says transactions, no savepoints.
 - **Cancel (phase 204):** `CancelFlightInfo`, and the older `CancelQuery`, interrupt the session's query if it
-  runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The interrupt flag is
-  cleared as the query ends, so a late cancel can't stop the next statement of a transaction.
+  runs a ticket of the `FlightInfo` (`CANCELLING`), and answer `NOT_CANCELLABLE` otherwise. The handle it
+  interrupts is the query's own (§7), so a late cancel can't stop the next statement of a transaction.
 - **Schema and poll (phase 223, `src/flight_service.rs`):** `GetSchema` (ADBC's `ExecuteSchema`) gives the schema
   `GetFlightInfo` gives, so a query is prepared and not run; `PollFlightInfo` (ADBC's incremental execution) gives
   the `FlightInfo`, complete at once (no next descriptor, progress 1), since a query runs only when its ticket is
@@ -306,6 +306,10 @@ Until then: cap result size with a setting, and return an error past it.
   in `interrupt::check()`) to `pintaildb-common`, plus a `Connection::interrupt_handle()` that the server
   keeps per session. The Postgres `CancelRequest` (sent on a new connection with the session's key)
   and Flight's cancel both set it.
+  Since phase 494 the handle is not the session's but one per run (`src/runs.rs`): a query from when the server takes
+  it, or a backup. Its statements run under that handle (`Connection::with_interrupt`). A statement outside a
+  transaction clears the connection's own handle as it starts, so a cancel or a shutdown that came after the server
+  took a query and before it started was lost, and the query ran to its end.
 - **Memory:** `memory_limit` is per database in the engine. The server sets it per database file
   and keeps the sum below the machine's RAM. Spilling goes to a per-database temp directory.
   **Gap (found 2026-12-03, phase 188):** the engine accepts `memory_limit` but tracks nothing

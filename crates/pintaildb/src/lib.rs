@@ -457,6 +457,25 @@ impl Connection {
         self.context.interrupt_handle()
     }
 
+    /// Runs `body`, whose statements `handle` interrupts in place of the connection's own handle. An interrupt that
+    /// comes before they start counts too: it stops the first of them, where a statement clears one left on the
+    /// connection's own handle. With a new handle for each piece of work, an interrupt is neither lost nor left for the
+    /// next piece. A statement that fails clears the handle, so `body` can still clean up.
+    pub fn with_interrupt<T>(&mut self, handle: &InterruptHandle, body: impl FnOnce(&mut Connection) -> T) -> T {
+        /// Puts the handle there was back, also when `body` panics.
+        struct Restore<'a>(&'a mut Connection, Option<(InterruptHandle, bool)>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(previous) = self.1.take() {
+                    self.0.context.end_run(previous);
+                }
+            }
+        }
+        let previous = self.context.begin_run(handle.clone());
+        let run = Restore(self, Some(previous));
+        body(&mut *run.0)
+    }
+
     /// `ClientContext::GetConnectionId`: what tells this connection apart from the others of the process.
     pub fn connection_id(&self) -> u64 {
         self.context.connection_id()

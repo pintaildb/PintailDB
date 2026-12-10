@@ -22,6 +22,11 @@
   to a directory above it gave the rows of the same files 33 times over. A `**` at the end of a path gives all the
   files, where it gave none.
 
+### Server
+
+- A query that was cancelled, or whose server was stopped, just before it started now stops. It ran to its end. A cancel
+  that comes while a session runs nothing no longer stops the next statement of its transaction.
+
 ### Performance
 
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted

@@ -2226,6 +2226,8 @@ pub struct ClientContext {
     id: u64,
     /// `ClientContext::interrupt_state`: set from another thread to stop the running query
     interrupt: pintaildb_core::execution::interrupt::InterruptHandle,
+    /// whether `interrupt` is the handle of a caller's run, which no statement of the run clears as it starts
+    interrupt_of_run: bool,
     /// the statement ran side-effecting CTEs before what is planned now, which its statistics don't see
     after_dml_ctes: bool,
     /// the transaction BEGIN started (`TransactionContext`); without one, each statement is its
@@ -2567,6 +2569,7 @@ impl ClientContext {
             db,
             id,
             interrupt: Default::default(),
+            interrupt_of_run: false,
             after_dml_ctes: false,
             transaction: None,
             settings: SettingValues::default(),
@@ -3580,6 +3583,24 @@ impl ClientContext {
     /// `ClientContext::Interrupt`, from another thread: a handle that stops the query the connection runs.
     pub fn interrupt_handle(&self) -> pintaildb_core::execution::interrupt::InterruptHandle {
         self.interrupt.clone()
+    }
+
+    /// Has the next statements run under `handle`, the interrupt handle of a run of the caller's. An interrupt that
+    /// came before a statement of the run started stops it: only a failed statement clears the handle. Gives back what
+    /// [`Self::end_run`] takes to put the handle there was back.
+    pub fn begin_run(
+        &mut self,
+        handle: pintaildb_core::execution::interrupt::InterruptHandle,
+    ) -> (pintaildb_core::execution::interrupt::InterruptHandle, bool) {
+        (
+            std::mem::replace(&mut self.interrupt, handle),
+            std::mem::replace(&mut self.interrupt_of_run, true),
+        )
+    }
+
+    /// Ends the run [`Self::begin_run`] began, which gave `previous`.
+    pub fn end_run(&mut self, previous: (pintaildb_core::execution::interrupt::InterruptHandle, bool)) {
+        (self.interrupt, self.interrupt_of_run) = previous;
     }
 
     pub fn connection_id(&self) -> u64 {
@@ -4747,8 +4768,9 @@ impl ClientContext {
         if interrupt::state().is_active() {
             return self.run_statement_inner(statement);
         }
-        // `RunFunctionInTransactionInternal`: a statement that starts a transaction of its own starts uninterrupted
-        if self.transaction.is_none() {
+        // `RunFunctionInTransactionInternal`: a statement that starts a transaction of its own starts uninterrupted,
+        // but for an interrupt of the run it is part of
+        if self.transaction.is_none() && !self.interrupt_of_run {
             self.interrupt.clear();
         }
         let limit = self.setting_text("max_execution_time").parse::<u64>().unwrap_or(0);
