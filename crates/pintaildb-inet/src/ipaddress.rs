@@ -137,10 +137,7 @@ fn parse_ipv6(input: &[u8]) -> Result<IpAddress, String> {
                 c += 1;
             }
             if c < size && input[c] != b'/' {
-                return Err(error(
-                    input,
-                    "IPv4 format can only be used for the final 2 quibbles.",
-                ));
+                return Err(error(input, "IPv4 format can only be used for the final 2 quibbles."));
             }
             let ipv4 = parse_ipv4(&input[start..c])?;
             if parsed + 2 > IPV6_NUM_QUIBBLE {
@@ -379,7 +376,10 @@ mod tests {
     fn formats_as_the_extension() {
         assert_eq!(round_trip("127.000.0000.1"), "127.0.0.1");
         assert_eq!(round_trip("127.0.0.1/17"), "127.0.0.1/17");
-        assert_eq!(round_trip("2001:DB8:100::C59B:CEF3:A0D1:6DE4"), "2001:db8:100:0:c59b:cef3:a0d1:6de4");
+        assert_eq!(
+            round_trip("2001:DB8:100::C59B:CEF3:A0D1:6DE4"),
+            "2001:db8:100:0:c59b:cef3:a0d1:6de4"
+        );
         assert_eq!(round_trip("2001:db8:0:0:0:cef3:35:363/96"), "2001:db8::cef3:35:363/96");
         assert_eq!(round_trip("0:0:0:0:0:0:0:1"), "::1");
         assert_eq!(round_trip("::"), "::");
@@ -402,7 +402,9 @@ mod tests {
         assert!(parse_error("1.2.3.4/33").ends_with("Expected a number between 0 and 32"));
         assert!(parse_error("2001:db8:100:0:c59b:cef3:a0d1").ends_with("Expected 8 sets of 4 hex digits."));
         assert!(parse_error(":::1234:5678").ends_with("Encountered more than two consecutive colons"));
-        assert!(parse_error("2001:DB8:100:30::C59B:CEF3:A0D1:6DE4").ends_with("Invalid double-colon, too many hex digits."));
+        assert!(
+            parse_error("2001:DB8:100:30::C59B:CEF3:A0D1:6DE4").ends_with("Invalid double-colon, too many hex digits.")
+        );
         // the IPv4 part is named in its own error, as the extension names it
         assert_eq!(
             parse_error("::ffff:0:192.0.268.128/96"),

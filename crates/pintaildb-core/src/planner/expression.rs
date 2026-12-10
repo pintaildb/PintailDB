@@ -289,7 +289,11 @@ pub(crate) const CONSISTENT_WITHIN_QUERY_FUNCTIONS: &[&str] = &[
 /// because its bind reads the session's `TimeZone` or `Calendar`: those of TIMESTAMPTZ (but not the epoch parts,
 /// `nanosecond`, `isinf`, `isfinite` and `strftime(format, ts)`), `timezone(zone, value)` and
 /// `make_timestamptz` of its parts.
-pub(crate) fn is_consistent_within_query(name: &str, arguments: &[pintaildb_common::types::LogicalType], icu: bool) -> bool {
+pub(crate) fn is_consistent_within_query(
+    name: &str,
+    arguments: &[pintaildb_common::types::LogicalType],
+    icu: bool,
+) -> bool {
     use pintaildb_common::types::LogicalTypeId;
     if CONSISTENT_WITHIN_QUERY_FUNCTIONS.contains(&name) {
         return true;

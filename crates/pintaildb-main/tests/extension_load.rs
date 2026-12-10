@@ -90,7 +90,10 @@ fn load_and_call() {
     // the bind reads the setting the extension added
     context.query("SET demo_greeting = 'Hi'").unwrap();
     assert_eq!(text(&mut context, "SELECT current_setting('demo_greeting')"), "Hi");
-    assert_eq!(text(&mut context, "SELECT demo_hello(s) FROM (VALUES ('a'), ('b')) t(s)"), "Hi, a!,Hi, b!");
+    assert_eq!(
+        text(&mut context, "SELECT demo_hello(s) FROM (VALUES ('a'), ('b')) t(s)"),
+        "Hi, a!,Hi, b!"
+    );
     let loaded = context.query("SELECT 1").map(|_| ()).and(Ok(()));
     assert!(loaded.is_ok());
 }
@@ -102,7 +105,10 @@ fn errors_and_panics_are_query_errors() {
     load(&mut context, &demo_file(&dir)).unwrap();
     assert!(error(&mut context, "SELECT demo_error('boom')").contains("boom"));
     let panicked = error(&mut context, "SELECT demo_panic(1)");
-    assert!(panicked.contains("the extension panicked: demo_panic was called"), "{panicked}");
+    assert!(
+        panicked.contains("the extension panicked: demo_panic was called"),
+        "{panicked}"
+    );
     assert!(error(&mut context, "SELECT demo_add(9223372036854775807, 1)").contains("Overflow"));
     // the database goes on
     assert_eq!(text(&mut context, "SELECT demo_add(1, 1)"), "2");
@@ -115,14 +121,26 @@ fn table_functions_and_aggregates() {
     load(&mut context, &demo_file(&dir)).unwrap();
     assert_eq!(text(&mut context, "SELECT i FROM demo_range(10, step := 3)"), "0,3,6,9");
     assert_eq!(text(&mut context, "SELECT label FROM demo_range(2)"), "row 0,row 1");
-    assert_eq!(text(&mut context, "SELECT sum(square) FROM demo_range(5000)"), "41654167500");
+    assert_eq!(
+        text(&mut context, "SELECT sum(square) FROM demo_range(5000)"),
+        "41654167500"
+    );
     assert_eq!(text(&mut context, "SELECT count(*) FROM demo_range(5000)"), "5000");
     assert!(error(&mut context, "SELECT * FROM demo_range(5, step := 0)").contains("step must be positive"));
     assert_eq!(
-        text(&mut context, "SELECT demo_product(x) FROM (VALUES (2.0), (3.0), (NULL), (4.0)) t(x)"),
+        text(
+            &mut context,
+            "SELECT demo_product(x) FROM (VALUES (2.0), (3.0), (NULL), (4.0)) t(x)"
+        ),
         "24.0"
     );
-    assert_eq!(text(&mut context, "SELECT demo_product(x) IS NULL FROM (VALUES (NULL::DOUBLE)) t(x)"), "true");
+    assert_eq!(
+        text(
+            &mut context,
+            "SELECT demo_product(x) IS NULL FROM (VALUES (NULL::DOUBLE)) t(x)"
+        ),
+        "true"
+    );
     assert_eq!(
         text(
             &mut context,
@@ -154,10 +172,19 @@ fn copy_round_trip() {
         context.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     assert_eq!(text(&mut context, "SELECT count(*) FROM b"), "3");
-    assert_eq!(text(&mut context, "SELECT count(*) FROM (FROM a EXCEPT ALL FROM b)"), "0");
-    assert_eq!(text(&mut context, "SELECT count(*) FROM (FROM b EXCEPT ALL FROM a)"), "0");
+    assert_eq!(
+        text(&mut context, "SELECT count(*) FROM (FROM a EXCEPT ALL FROM b)"),
+        "0"
+    );
+    assert_eq!(
+        text(&mut context, "SELECT count(*) FROM (FROM b EXCEPT ALL FROM a)"),
+        "0"
+    );
     // read_demo_bin, and the replacement scan of a name ending in .demo_bin
-    let read = format!("SELECT count(*) FROM (FROM big EXCEPT ALL FROM read_demo_bin('{}'))", big.display());
+    let read = format!(
+        "SELECT count(*) FROM (FROM big EXCEPT ALL FROM read_demo_bin('{}'))",
+        big.display()
+    );
     assert_eq!(text(&mut context, &read), "0");
     let replaced = format!("SELECT count(*) FROM (FROM a EXCEPT ALL FROM '{}')", file.display());
     assert_eq!(text(&mut context, &replaced), "0");
@@ -176,22 +203,46 @@ fn refused_files() {
     };
     let mut other_abi = Footer::new("demo", "1.0.0");
     other_abi.abi_version = pintaildb_extension_abi::abi_version(pintaildb_extension_abi::ABI_VERSION_MAJOR + 1, 0);
-    refuse(&mut context, &extension_file(&dir, "abi.pintaildb_extension", Some(other_abi)), "ABI");
+    refuse(
+        &mut context,
+        &extension_file(&dir, "abi.pintaildb_extension", Some(other_abi)),
+        "ABI",
+    );
     let mut newer_minor = Footer::new("demo", "1.0.0");
     newer_minor.abi_version = pintaildb_extension_abi::abi_version(
         pintaildb_extension_abi::ABI_VERSION_MAJOR,
         pintaildb_extension_abi::ABI_VERSION_MINOR + 1,
     );
-    refuse(&mut context, &extension_file(&dir, "minor.pintaildb_extension", Some(newer_minor)), "ABI");
+    refuse(
+        &mut context,
+        &extension_file(&dir, "minor.pintaildb_extension", Some(newer_minor)),
+        "ABI",
+    );
     let mut platform = Footer::new("demo", "1.0.0");
     platform.platform = "plan9_mips".into();
-    refuse(&mut context, &extension_file(&dir, "platform.pintaildb_extension", Some(platform)), "plan9_mips");
-    refuse(&mut context, &extension_file(&dir, "bare.pintaildb_extension", None), "footer");
+    refuse(
+        &mut context,
+        &extension_file(&dir, "platform.pintaildb_extension", Some(platform)),
+        "plan9_mips",
+    );
+    refuse(
+        &mut context,
+        &extension_file(&dir, "bare.pintaildb_extension", None),
+        "footer",
+    );
     let mut signed = Footer::new("demo", "1.0.0");
     signed.signature[0] = 1;
-    refuse(&mut context, &extension_file(&dir, "signed.pintaildb_extension", Some(signed)), "signature");
+    refuse(
+        &mut context,
+        &extension_file(&dir, "signed.pintaildb_extension", Some(signed)),
+        "signature",
+    );
     let renamed = Footer::new("other", "1.0.0");
-    refuse(&mut context, &extension_file(&dir, "other.pintaildb_extension", Some(renamed)), "other");
+    refuse(
+        &mut context,
+        &extension_file(&dir, "other.pintaildb_extension", Some(renamed)),
+        "other",
+    );
     refuse(&mut context, &dir.join("missing.pintaildb_extension"), "not found");
     // none of them added anything
     assert!(error(&mut context, "SELECT demo_add(1, 2)").contains("demo_add"));

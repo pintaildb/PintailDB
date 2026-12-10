@@ -885,15 +885,16 @@ impl SecretManager {
                 persist_type: entry.persist_type,
             };
             let name = quoted(&secret.name);
-            self.create_secret_with(&bound, settings, connection, false).map_err(|error| {
-                Error::new(
-                    error.kind,
-                    format!(
-                        "Exception thrown while trying to refresh secret {name}. To fix this, please recreate or \
+            self.create_secret_with(&bound, settings, connection, false)
+                .map_err(|error| {
+                    Error::new(
+                        error.kind,
+                        format!(
+                            "Exception thrown while trying to refresh secret {name}. To fix this, please recreate or \
                          remove the secret and try again. Error: '{error}'",
-                    ),
-                )
-            })?;
+                        ),
+                    )
+                })?;
             refreshed = true;
             let Some(new_entry) = self.lookup_secret(path, secret_type, settings, connection)? else {
                 continue;

@@ -274,12 +274,7 @@ pub fn resolve(env: &Environment, request: &ChainRequest) -> Result<Resolved> {
         }
         require_credentials = validation != "none";
     }
-    let region = resolve_region(
-        env,
-        &request.region,
-        request.s3_region_setting.as_deref(),
-        &profile,
-    );
+    let region = resolve_region(env, &request.region, request.s3_region_setting.as_deref(), &profile);
     let options = ChainOptions {
         require_credentials,
         profile: &profile,

@@ -699,7 +699,10 @@ impl UserFunctions {
     /// parameters: what a loaded extension registers, one overload at a time (and again when loaded again).
     pub fn add_aggregate_overload(&self, function: AggregateFunction) -> Result<()> {
         if function.user.is_none() {
-            return Err(Error::new(ErrorKind::Internal, "an aggregate overload that is not user-defined"));
+            return Err(Error::new(
+                ErrorKind::Internal,
+                "an aggregate overload that is not user-defined",
+            ));
         }
         let key = function.name.to_ascii_lowercase();
         let mut aggregate = self.aggregate.write();
