@@ -26,6 +26,7 @@ use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::{MEMORY_TAG_COUNT, MemoryTag};
 use pintaildb_common::string_util::bytes_to_human_readable;
+use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::{LogicalType, PhysicalType, StringT};
 use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
@@ -367,7 +368,7 @@ impl Buffered {
 #[derive(Debug)]
 pub struct OperatorMemory {
     tag: MemoryTag,
-    inner: Mutex<OperatorMemoryInner>,
+    inner: SleepingMutex<OperatorMemoryInner>,
 }
 
 #[derive(Debug, Default)]
@@ -384,7 +385,7 @@ impl OperatorMemory {
     pub fn new(tag: MemoryTag) -> Self {
         Self {
             tag,
-            inner: Mutex::default(),
+            inner: SleepingMutex::default(),
         }
     }
 

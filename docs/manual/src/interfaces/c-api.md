@@ -11,7 +11,7 @@ Each [release](https://github.com/pintaildb/pintaildb/releases) has an archive f
 silicon) with everything you need:
 
 ```text
-pintaildb-v0.1.0-aarch64-apple-darwin/
+pintaildb-v0.1.1-aarch64-apple-darwin/
   bin/pintaildb
   include/pintaildb.h
   lib/libpintaildb_capi.dylib      (libpintaildb_capi.so on Linux)
@@ -19,7 +19,7 @@ pintaildb-v0.1.0-aarch64-apple-darwin/
 ```
 
 ```bash
-tar xzf pintaildb-v0.1.0-aarch64-apple-darwin.tar.gz
+tar xzf pintaildb-v0.1.1-aarch64-apple-darwin.tar.gz
 ```
 
 ### From source

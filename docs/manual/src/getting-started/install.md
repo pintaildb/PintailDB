@@ -11,12 +11,13 @@ pyarrow, pandas and Polars are optional; install the ones you use.
 
 ## The shell and the C library
 
-Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux (x86_64) and macOS
-(Apple silicon) with the `pintaildb` shell in `bin/` and the C library (shared and static) in `lib/`:
+Each [release](https://github.com/pintaildb/pintaildb/releases) has archives for Linux (x86_64 and
+aarch64), macOS (Apple silicon and Intel) and Windows (x64), with the `pintaildb` shell in `bin/` and the C library
+(shared and static) in `lib/`:
 
 ```bash
-tar xzf pintaildb-v0.1.0-aarch64-apple-darwin.tar.gz
-./pintaildb-v0.1.0-aarch64-apple-darwin/bin/pintaildb
+tar xzf pintaildb-v0.1.1-aarch64-apple-darwin.tar.gz
+./pintaildb-v0.1.1-aarch64-apple-darwin/bin/pintaildb
 ```
 
 ## From source

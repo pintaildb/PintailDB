@@ -116,6 +116,16 @@ shows times in (by default the machine's own zone; each cursor has its own setti
 calendar. A TIMESTAMP WITH TIME ZONE value comes to Python in the zone the statement ran in. Arrow, pandas and Polars
 results still label those columns `UTC`: the instants are the same, shown in UTC.
 
+The table is for `fetchone`, `fetchmany`, `fetchall` and iteration. In a pandas frame from `df()`, HUGEINT and
+UHUGEINT columns are `float64`, with NaN for NULL, because NumPy has no 128-bit integer. This includes `sum()` of an
+integer column, which is HUGEINT. A `float64` holds integers exactly up to 2^53 (about 9 × 10^15) and rounds larger
+ones. For exact integers, cast in the query (`sum(amount)::BIGINT` gives `int64` if there are no NULLs), or use
+`fetchall()`. DECIMAL columns stay exact, as `object` columns of `decimal.Decimal`, and so do 128-bit integers inside
+a LIST or STRUCT.
+
+`arrow()` and `pl()` give HUGEINT and UHUGEINT as a decimal with 38 digits and no fraction (`decimal128(38, 0)` and
+`Decimal(38, 0)`). A UHUGEINT of 2^127 or more doesn't fit in it and comes out negative; read those with `fetchall()`.
+
 Parameters go the other way. An `int` becomes BIGINT, or HUGEINT or UHUGEINT if it is too large. A `list` or `tuple`
 becomes a LIST, and a `dict` becomes a STRUCT. An aware `datetime` becomes TIMESTAMP WITH TIME ZONE.
 

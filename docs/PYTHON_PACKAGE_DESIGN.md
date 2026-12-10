@@ -282,6 +282,9 @@ Each phase is its own branch, with the next free phase number.
    - Make the `pypi` environment in the GitHub repository's settings, with required reviewers if a person
      should approve each upload.
    - A `v*` tag then builds, tests and uploads the wheels and the sdist.
+
+   Without the trusted publisher, `tools/publish_python.sh` uploads the files of the latest successful run of the
+   workflow on main with an API token: `--dry-run` only checks them, `--test` uploads to TestPyPI.
 3. **Lowest Python version.** 3.9 (abi3-py39) matches what pandas and Polars still support; 3.10
    drops one wheel tag and nothing else.
 4. **Free-threaded CPython (3.13t).** Not in the first release; abi3 wheels don't cover it. Revisit

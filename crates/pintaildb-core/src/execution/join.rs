@@ -47,6 +47,7 @@ use parking_lot::Mutex;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::memory_tag::MemoryTag;
 use pintaildb_common::sort_key::{KeyHasher, RowKey, create_row_keys};
+use pintaildb_common::sync::SleepingMutex;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{DataChunk, SelectionVector, StringCopy, Vector};
@@ -176,7 +177,7 @@ pub struct PhysicalJoin {
     pub conditions: Vec<JoinCondition>,
     pub predicate: Option<BoundExpr>,
     pub children: Vec<Box<dyn PhysicalOperator>>,
-    pub build: Mutex<JoinBuild>,
+    pub build: SleepingMutex<JoinBuild>,
     /// the build side once all of it is there
     finished: OnceLock<FinishedBuild>,
     /// SINGLE: a left row with two matches fails, instead of taking the first one
@@ -1566,7 +1567,7 @@ impl PhysicalJoin {
             conditions,
             predicate,
             children,
-            build: Mutex::new(build),
+            build: SleepingMutex::new(build),
             finished: OnceLock::new(),
             error_on_multiple_rows: false,
             spill,

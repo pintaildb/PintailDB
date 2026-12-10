@@ -832,9 +832,11 @@ impl PyConnection {
         self.fetch_record_batch(py, batch_size)
     }
 
-    /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow).
+    /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow). HUGEINT and UHUGEINT columns are float64.
     fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.arrow(py, ARROW_BATCH_ROWS)?.call_method0("to_pandas")
+        let (types, (schema, batches)) =
+            self.with_result(py, |result| Ok((result.types.clone(), result.take_remaining(py)?)))?;
+        arrow_io::data_frame(py, &types, &schema, batches)
     }
 
     /// The same as `df`.
