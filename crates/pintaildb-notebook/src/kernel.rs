@@ -77,6 +77,8 @@ pub enum Failure {
 #[derive(Default)]
 struct Turns {
     busy: bool,
+    /// the server is stopping: no run gets a turn any more
+    closing: bool,
     /// the run on the connection now, by the page's name for it
     current: Option<String>,
     /// runs waiting for their turn
@@ -97,6 +99,8 @@ pub struct Kernel {
     latest: Mutex<u64>,
     /// when each open run started, for the elapsed time of its pages
     started: Mutex<HashMap<u64, Instant>>,
+    /// the kernel thread, which owns the connection
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Kernel {
@@ -105,7 +109,7 @@ impl Kernel {
         let connection = database.connect()?;
         let interrupt = connection.interrupt_handle();
         let (jobs, receiver) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("pintail-notebook-kernel".into())
             .spawn(move || serve_jobs(connection, receiver))
             .map_err(|e| Error::new(ErrorKind::Io, format!("cannot start the kernel thread: {e}")))?;
@@ -117,6 +121,7 @@ impl Kernel {
             cursor: Mutex::new(None),
             latest: Mutex::new(0),
             started: Mutex::new(HashMap::new()),
+            thread: Some(thread),
         })
     }
 
@@ -227,6 +232,15 @@ impl Kernel {
         }
     }
 
+    /// Stops the query that is running and closes the open result; the runs waiting for a turn, and any later ones,
+    /// fail.
+    pub fn stop(&self) {
+        lock(&self.turns).closing = true;
+        self.turn_ended.notify_all();
+        self.cancel();
+        self.close_open();
+    }
+
     /// Waits for the connection; fails with an `INTERRUPT` error when `run` is stopped while it waits.
     fn take_turn(&self, run: Option<&str>) -> Result<Turn<'_>, Failure> {
         let mut turns = lock(&self.turns);
@@ -234,6 +248,12 @@ impl Kernel {
             turns.waiting.insert(run.to_string());
         }
         loop {
+            if turns.closing {
+                if let Some(run) = run {
+                    turns.waiting.remove(run);
+                }
+                return Err(Failure::Stopped);
+            }
             if let Some(run) = run
                 && turns.stopped.remove(run)
             {
@@ -318,6 +338,19 @@ impl Kernel {
             done,
             elapsed,
         })
+    }
+}
+
+impl Drop for Kernel {
+    /// Waits for the kernel thread, so the connection is closed, and the database file with it if it was the last,
+    /// once the kernel is gone.
+    fn drop(&mut self) {
+        self.stop();
+        // the thread ends when there is nothing left to send it jobs
+        *lock(&self.jobs) = std::sync::mpsc::channel().0;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

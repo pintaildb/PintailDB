@@ -10,6 +10,7 @@ your data to a single file.
 - **Files in place:** read and write Parquet, CSV, JSON and Excel files without loading them into a database first.
 - **Remote files:** read over HTTPS and from S3, Google Cloud Storage and Azure Blob Storage.
 - **Results your way:** Python values, pandas or Polars dataframes, or Arrow tables.
+- **A notebook in the browser:** write SQL in cells and see each result as a table or a chart.
 - **In memory or on disk:** `connect()` keeps everything in memory, and `connect("shop.db")` saves it to one file,
   with transactions.
 - **Built for analytics:** columnar storage, queries on all CPU cores, and spilling to disk when data outgrows
@@ -98,6 +99,15 @@ con.create_function("shout", shout)
 con.execute("SELECT shout('hello')").fetchone()
 # ('HELLO!',)
 ```
+
+### Open a notebook
+
+```python
+nb = con.notebook()     # SQL cells, tables and charts in your browser, on this connection's database
+nb.stop()
+```
+
+From a terminal, `python -m pintaildb notebook shop.db` opens a database file.
 
 ## Supported platforms
 

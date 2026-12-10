@@ -14,11 +14,12 @@ from __future__ import annotations
 
 from importlib.metadata import PackageNotFoundError, version as _version
 
-from pintaildb._pintaildb import Connection, Relation
+from pintaildb._pintaildb import Connection, Notebook, Relation
 from pintaildb._default import (
     connect as connect,
     default_connection as default_connection,
     set_default_connection as set_default_connection,
+    notebook as notebook,
     execute as execute,
     executemany as executemany,
     fetchone as fetchone,
@@ -110,10 +111,12 @@ paramstyle = "qmark"  # `?`; `$1` and `$name` (with a dict) work too
 
 __all__ = [
     "Connection",
+    "Notebook",
     "Relation",
     "connect",
     "default_connection",
     "set_default_connection",
+    "notebook",
     "execute",
     "executemany",
     "fetchone",

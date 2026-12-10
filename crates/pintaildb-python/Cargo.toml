@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pintaildb.workspace = true
+# the notebook web app: pintaildb.notebook(), python -m pintaildb notebook
+pintaildb-notebook.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 pyo3-arrow = { version = "0.21", default-features = false }
 

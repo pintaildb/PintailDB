@@ -23,12 +23,44 @@ on:
 env:
   CARGO_TERM_COLOR: always
   PACKAGE: crates/pintaildb-python
+  # FacetViz (the notebook's charts), as in ci.yml's notebook-e2e job: web/package.json takes it from a checkout
+  # next to this one's folder (file:../../../../../facetviz)
+  FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
+  WEB_DIST: crates/pintaildb-notebook/web/dist
+  # the notebook's web app must be in the wheels: build.rs fails without it rather than serve the fallback page
+  PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
 
 permissions:
   contents: read
 
 jobs:
+  # The notebook's web app (`pintaildb.notebook()`), the same files for every platform.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build FacetViz next to the checkout
+        run: |
+          git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
+          cd "$GITHUB_WORKSPACE/../../facetviz"
+          git checkout --quiet "$FACETVIZ_REF"
+          npm ci --ignore-scripts
+          npm run build
+      - name: Build the notebook's web app
+        working-directory: crates/pintaildb-notebook/web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
+
   wheels:
+    needs: web
     name: wheel ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -57,6 +89,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
       - name: Build the wheel
         uses: PyO3/maturin-action@v1
         with:
@@ -64,6 +100,8 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
           args: --release --out dist
+          # the Linux wheels are built in a container, which gets only the variables named here
+          docker-options: -e PINTAILDB_NOTEBOOK_REQUIRE_WEB
           sccache: "true"
       - uses: actions/upload-artifact@v4
         with:
@@ -71,14 +109,21 @@ jobs:
           path: ${{ env.PACKAGE }}/dist/*.whl
 
   sdist:
+    needs: web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: notebook-web
+          path: ${{ env.WEB_DIST }}
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: ${{ env.PACKAGE }}
           command: sdist
           args: --out dist
+      - name: Check that the notebook's web app is in it
+        run: tar tzf "$PACKAGE"/dist/*.tar.gz | grep -q 'pintaildb-notebook/web/dist/index.html$'
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
@@ -152,10 +197,16 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # by name: the run's other artifact, the notebook's web app, is not for PyPI
       - uses: actions/download-artifact@v4
         with:
+          pattern: wheel-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

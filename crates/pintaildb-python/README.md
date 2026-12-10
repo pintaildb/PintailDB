@@ -90,6 +90,11 @@ function. The engine calls it a chunk at a time and the chunk goes to Python as 
 called once per row with Python values, an `arrow` function once per chunk with `pyarrow` arrays. Results come
 back as Arrow and are copied into the result vector.
 
+**The notebook is served from the same process.** `Connection.notebook` starts `pintaildb_notebook::server::Server` on
+the connection's `Database`, on threads of its own, so cells and Python work on the same tables without a file lock
+between them. It goes on until `stop()`, which is also registered with `atexit` so the database file is closed
+properly. The web app is in the wheel only when `pintaildb-notebook/web/dist` was built before it.
+
 **Engine errors keep their kind.** `pintaildb.exceptions` has the PEP 249 classes and one class per kind of engine
 error (`CatalogException`, `BinderException`, `ConstraintException`, `ConversionException`, ...), each derived
 from the PEP 249 class it belongs under, so `except pintaildb.ProgrammingError` catches a binder error.
@@ -114,10 +119,11 @@ Every source file, by part.
 | File | What it does |
 |---|---|
 | `python/pintaildb/__init__.py` | The `pintaildb` module: re-exports `Connection` and `Relation` from the native module, `connect` and the module-level functions from `_default`, and the exceptions. |
-| `python/pintaildb/_default.py` | The default connection (an in-memory database opened when first needed): `connect`, `default_connection`, `set_default_connection`, and module-level `execute`, `fetchone`, `fetchall`, ... that run on it or on `connection=`. |
+| `python/pintaildb/_default.py` | The default connection (an in-memory database opened when first needed): `connect`, `default_connection`, `set_default_connection`, `notebook`, and module-level `execute`, `fetchone`, `fetchall`, ... that run on it or on `connection=`. |
+| `python/pintaildb/__main__.py` | `python -m pintaildb notebook`: the shell's `notebook` command, run with the package. |
 | `python/pintaildb/exceptions.py` | The exceptions: the PEP 249 classes (`Error`, `DatabaseError`, `ProgrammingError`, ...) and the engine's own errors, which derive from them. |
 | `python/pintaildb/_scan.py` | `pandas_schema` and `pandas_reader`: a pandas frame's schema and an Arrow stream of some of its columns, a batch at a time, for the scan in `src/scan.rs`. |
-| `python/pintaildb/_pintaildb.pyi` | Type stubs of the native module (`Connection`, `Relation`, `connect`). |
+| `python/pintaildb/_pintaildb.pyi` | Type stubs of the native module (`Connection`, `Relation`, `Notebook`, `connect`). |
 | `python/pintaildb/py.typed` | Marks the package as typed (PEP 561). |
 
 ### Native module (`src/`)
@@ -133,6 +139,7 @@ Every source file, by part.
 | `src/params.rs` | `to_value`: Python parameters to SQL values for prepared statements. |
 | `src/pytypes.rs` | `PyTypes`: the standard-library classes (datetime, Decimal, UUID, ...) that results and parameters use, looked up once per call; date helpers. |
 | `src/udf.rs` | Python functions as SQL scalar functions (`create_function`): `PythonFunction` called per row (`native`) or per chunk with pyarrow arrays (`arrow`), results written back through Arrow. |
+| `src/notebook.rs` | `PyNotebook` (`Notebook`): the notebook web app served in the background, with `url`, `stop` and `wait`; `open_notebook` for files, and `notebook_main` for `python -m pintaildb notebook`. |
 | `src/writers.rs` | `Relation.write_csv` / `to_csv` and `write_parquet` / `to_parquet`: `CopyOptions` turns keyword arguments into `COPY ... TO` options. |
 | `src/error.rs` | Engine errors as the exceptions of `pintaildb.exceptions` (`engine`, `programming`, `closed`, `not_supported`). |
 
