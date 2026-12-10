@@ -74,7 +74,7 @@
 		<div class="glow" aria-hidden="true"></div>
 		<div class="hero-inner">
 			<div class="copy">
-				<p class="badge"><span class="dot"></span> Version 1.0 · MIT licensed</p>
+				<p class="badge"><span class="dot"></span> Version {data.version} · MIT licensed</p>
 				<h1>Analytical SQL, <span class="accent">inside your program</span></h1>
 				<p class="lead">
 					PintailDB is an in-process analytical database written in Rust. Query Parquet, CSV and JSON files where
