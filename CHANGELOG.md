@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.1
+
+### Python
+
+- `df()` gives HUGEINT and UHUGEINT columns to pandas as `float64`, where they were `decimal.Decimal` objects. This
+  includes `sum()` of an integer column. Integers beyond 2^53 are rounded: for exact ones, cast in the query
+  (`sum(amount)::BIGINT`) or use `fetchall()`. DECIMAL columns, `arrow()` and `pl()` are as before.
+- The package's page on PyPI is written for its users: features, examples, supported platforms and links.
+
+### Performance
+
+- `read_xlsx` takes about 40% less time on large sheets.
+- Grouping on several threads waits less for memory when the machine is busy, and grouping by a few
+  dictionary-compressed columns is a little faster.
+
 ## 0.1.0
 
 The first release of PintailDB, a port of the C++ baseline to Rust. It follows the C++ baseline commit `d4eea3f208d`
@@ -31,6 +46,12 @@ suite.
   `PRAGMA tpcds(n)`, and their queries and answers. TPC-H at scale factor 10 ran at 0.58× of
   C++ baseline's time in the last measurement.
 
+### Extensions
+
+- Built in, with nothing to install: files over HTTP(S), S3, Google Cloud Storage and Azure, Excel, Avro and
+  Iceberg, time zones and collations (ICU), full-text search, `INET` and text encodings.
+- Extensions of your own, written in Rust, with `LOAD 'name.pintaildb_extension'`.
+
 ### Interfaces
 
 - The `pintaildb` shell, ported from the C++ baseline's CLI (dot commands, output modes, highlighting).
@@ -46,5 +67,4 @@ suite.
 
 ### Not in 0.1.0
 
-- Extensions (`LOAD`, ICU, httpfs, ...), an event-driven executor and streaming CTEs, and the
-  C API v2. See [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).
+- An event-driven executor and streaming CTEs, and the C API v2. See [`docs/REMAINING_WORK.md`](docs/REMAINING_WORK.md).
