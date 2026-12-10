@@ -80,6 +80,82 @@ def test_pandas(con):
     assert con.execute("SELECT 1 AS a").fetchdf()["a"].tolist() == [1]
 
 
+def frames(con, query):
+    """The pandas frame of `query` from a connection and from a relation."""
+    return [con.execute(query).df(), con.execute(query).fetchdf(), con.sql(query).df(), con.sql(query).fetchdf()]
+
+
+def test_pandas_sum_is_float64(con):
+    pytest.importorskip("pandas")
+    con.execute("CREATE TABLE sales AS SELECT i % 2 AS k, i AS amount FROM range(10) t(i)")
+    for frame in frames(con, "SELECT k, sum(amount) AS total FROM sales GROUP BY k ORDER BY k"):
+        assert frame["k"].dtype == "int64"
+        assert frame["total"].dtype == "float64"
+        assert frame["total"].tolist() == [20.0, 25.0]
+
+
+@pytest.mark.parametrize(
+    "sql_type, values",
+    [
+        ("HUGEINT", [0, -1, 2**53 + 1, 2**64, -(2**70), 10**38, 2**127 - 1, -(2**127)]),
+        ("UHUGEINT", [0, 1, 2**53 + 1, 2**64, 10**38, 2**127, 2**128 - 1]),
+    ],
+)
+def test_pandas_huge_values(con, sql_type, values):
+    pytest.importorskip("pandas")
+    rows = ", ".join(f"({i}, '{value}'::{sql_type})" for i, value in enumerate(values))
+    for frame in frames(con, f"SELECT v FROM (VALUES {rows}) t(i, v) ORDER BY i"):
+        assert frame["v"].dtype == "float64"
+        # the nearest double, which beyond 2^53 may not be the integer itself
+        assert frame["v"].tolist() == [float(value) for value in values]
+
+
+@pytest.mark.parametrize("sql_type", ["HUGEINT", "UHUGEINT"])
+def test_pandas_huge_nulls_and_no_rows(con, sql_type):
+    pytest.importorskip("pandas")
+    query = f"SELECT * FROM (VALUES (1, 7::{sql_type}), (2, NULL), (3, 9)) t(i, v)"
+    for frame in frames(con, f"{query} ORDER BY i"):
+        assert frame["v"].dtype == "float64"
+        assert frame["v"].isna().tolist() == [False, True, False]
+        assert frame["v"].dropna().tolist() == [7.0, 9.0]
+    for frame in frames(con, f"SELECT NULL::{sql_type} AS v"):
+        assert frame["v"].dtype == "float64"
+        assert frame["v"].isna().tolist() == [True]
+    for frame in frames(con, f"{query} WHERE i > 3"):
+        assert len(frame) == 0
+        assert frame["v"].dtype == "float64"
+
+
+def test_pandas_huge_many_rows_and_partly_fetched(con):
+    pytest.importorskip("pandas")
+    con.execute("SELECT i::HUGEINT AS v, i AS v FROM range(10000) t(i)")
+    assert con.fetchmany(3) == [(0, 0), (1, 1), (2, 2)]
+    frame = con.df()
+    # by position: the two columns have the same name
+    assert [str(dtype) for dtype in frame.dtypes] == ["float64", "int64"]
+    assert frame.iloc[:, 0].tolist() == list(range(3, 10000))
+
+
+def test_pandas_keeps_decimals(con):
+    pytest.importorskip("pandas")
+    for frame in frames(con, "SELECT 1.50::DECIMAL(4,2) AS d, 7::DECIMAL(38,0) AS w, 7::HUGEINT AS h"):
+        assert frame["d"].tolist() == [decimal.Decimal("1.50")]
+        assert frame["w"].dtype == object
+        assert isinstance(frame["w"][0], decimal.Decimal)
+        assert frame["h"].dtype == "float64"
+
+
+def test_huge_stays_exact_outside_pandas(con):
+    query = f"SELECT {2**70 + 1}::HUGEINT AS h"
+    for table in (con.execute(query).arrow(), con.sql(query).arrow()):
+        assert table.schema.field("h").type == pa.decimal128(38, 0)
+        assert table.column("h").to_pylist() == [decimal.Decimal(2**70 + 1)]
+    pl = pytest.importorskip("polars")
+    for frame in (con.execute(query).pl(), con.sql(query).pl()):
+        assert frame.schema["h"] == pl.Decimal(38, 0)
+        assert frame["h"].to_list() == [decimal.Decimal(2**70 + 1)]
+
+
 def test_polars(con):
     pl = pytest.importorskip("polars")
     frame = con.execute("SELECT i, 'x' || i AS s FROM range(3) t(i)").pl()

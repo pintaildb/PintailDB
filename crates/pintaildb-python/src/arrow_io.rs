@@ -1,19 +1,21 @@
 //! Arrow across the Python boundary, through `pyo3-arrow` (the Arrow C data and stream interfaces in PyCapsules):
 //! results out to pyarrow, pandas and Polars, and Python dataframes in, read by name through a replacement scan.
 
+use pintaildb::arrow::array::{ArrayRef, AsArray, Float64Array};
 use pintaildb::arrow::compute::concat_batches;
-use pintaildb::arrow::datatypes::SchemaRef;
+use pintaildb::arrow::datatypes::{DataType, Decimal128Type, Float64Type, Schema, SchemaRef};
 use pintaildb::arrow::error::ArrowError;
 use pintaildb::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use pintaildb::{DataChunk, Database, Error, ErrorKind, LogicalType, Replacement, ReplacementScan};
+use pintaildb::{DataChunk, Database, Error, ErrorKind, LogicalType, LogicalTypeId, Replacement, ReplacementScan};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use pyo3_arrow::PyTable;
 use pyo3_arrow::input::AnyRecordBatch;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::lock;
 use crate::relation::PyRelation;
+use crate::{ARROW_BATCH_ROWS, error, lock};
 
 /// `batches`, of `schema`, joined into batches of `rows` rows (the last may have fewer). A result is kept in
 /// batches of a chunk each; Arrow consumers do better with fewer, larger ones.
@@ -40,6 +42,71 @@ pub fn rechunk(schema: &SchemaRef, batches: Vec<RecordBatch>, rows: usize) -> Re
         out.push(concat_batches(schema, &pending)?);
     }
     Ok(out)
+}
+
+/// The `pandas.DataFrame` of a result whose columns have the SQL types `types`, made by pyarrow.
+pub fn data_frame<'py>(
+    py: Python<'py>,
+    types: &[LogicalType],
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (schema, batches) = py
+        .detach(|| {
+            let (schema, batches) = huge_as_double(types, schema, batches)?;
+            let batches = rechunk(&schema, batches, ARROW_BATCH_ROWS)?;
+            Ok((schema, batches))
+        })
+        .map_err(|e: ArrowError| error::raise(py, "InvalidInputException", e.to_string()))?;
+    PyTable::try_new(batches, schema)?
+        .into_pyarrow(py)?
+        .call_method0("to_pandas")
+}
+
+/// `batches` with their HUGEINT and UHUGEINT columns as doubles, as the C++ baseline gives them to pandas. NumPy has
+/// no 128-bit integer, and the DECIMAL(38, 0) they are in Arrow would be a column of `decimal.Decimal` objects. The
+/// type doesn't depend on the values, so a query gives the same dtype whatever its rows are; integers beyond 2^53
+/// are rounded. DECIMAL columns stay as they are, as do 128-bit integers inside a nested type.
+fn huge_as_double(
+    types: &[LogicalType],
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+) -> Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
+    let is_huge = |ty: &LogicalType| matches!(ty.id(), LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt);
+    if !types.iter().any(is_huge) {
+        return Ok((schema.clone(), batches));
+    }
+    let fields = schema.fields().iter().zip(types).map(|(field, ty)| {
+        if is_huge(ty) {
+            Arc::new(field.as_ref().clone().with_data_type(DataType::Float64))
+        } else {
+            field.clone()
+        }
+    });
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields.collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ));
+    let batches = batches
+        .iter()
+        .map(|batch| {
+            let columns = batch.columns().iter().zip(types).map(|(array, ty)| -> ArrayRef {
+                let doubles: Float64Array = match ty.id() {
+                    LogicalTypeId::HugeInt => array
+                        .as_primitive::<Decimal128Type>()
+                        .unary::<_, Float64Type>(|v| v as f64),
+                    // the bits of the UHUGEINT, as a DECIMAL(38, 0)
+                    LogicalTypeId::UHugeInt => array
+                        .as_primitive::<Decimal128Type>()
+                        .unary::<_, Float64Type>(|v| v as u128 as f64),
+                    _ => return array.clone(),
+                };
+                Arc::new(doubles)
+            });
+            RecordBatch::try_new(schema.clone(), columns.collect())
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((schema, batches))
 }
 
 /// A reader over `batches`, for `pyo3-arrow` to export.
