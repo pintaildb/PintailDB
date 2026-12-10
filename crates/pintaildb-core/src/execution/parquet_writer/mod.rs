@@ -7,14 +7,20 @@
 //! dictionaries, pages, statistics and bloom filters, and its footer. A row group is written in the passes of
 //! `PrepareRowGroup`: analyze (build the dictionaries), prepare (levels and pages), write, and finalize.
 //!
-//! Values come in as [`Value`]s, one column at a time, in vectors of [`STANDARD_VECTOR_SIZE`] rows as
-//! `ColumnDataCollection` hands them out, because where pages end depends on that.
+//! The rows of a row group come in as chunks, and each column's as arrays of what the file holds ([`columns`]). The
+//! passes go through them in vectors of [`STANDARD_VECTOR_SIZE`] rows, as `ColumnDataCollection` hands them out, because
+//! where pages end depends on that.
+//!
+//! A row group is made by [`Layout::encode`], which needs no file, so that threads can each make one. A
+//! [`ParquetFileWriter`] then writes it, in the order of the row groups.
 
+mod columns;
 pub(crate) mod encoding;
 pub(crate) mod geoparquet;
 mod snappy;
 mod written_stats;
 
+use columns::{Column, Dictionary, Input, Item, LeafInput, Targets, insert, with_column};
 pub use encoding::BloomFilter;
 pub use geoparquet::GeoParquetVersion;
 use geoparquet::{GeoParquetFileMetadata, geometry_crs_annotation};
@@ -25,11 +31,15 @@ use encoding::{
     BssEncoder, DbpEncoder, DlbaEncoder, RleBpEncoder, Thrift, bit_width_of_count, bit_width_of_max, ttype, xxhash64,
 };
 use pintaildb_common::geometry::GeometryStats;
-use pintaildb_common::types::{LogicalType, LogicalTypeId, TimeTz};
+use pintaildb_common::types::{Interval, LogicalType, LogicalTypeId, TimeTz};
 use pintaildb_common::value::{Value, ValueData};
+use pintaildb_common::vector::DataChunk;
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use std::collections::HashMap;
 use std::io::Write;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// What `CREATED_BY` says (`PintailDB version %s (build %s)`).
 const CREATED_BY: &str = "PintailDB version v2.0.0 (build d4eea3f208d)";
@@ -273,39 +283,6 @@ impl Target {
         }
     }
 
-    fn plain_size(&self) -> usize {
-        match self {
-            Target::I32(_) | Target::U32(_) | Target::F32(_) => 4,
-            Target::I64(_) | Target::U64(_) | Target::F64(_) => 8,
-            Target::Bytes(v) => 4 + v.len(),
-            Target::Fixed(v) => v.len(),
-        }
-    }
-
-    /// What dictionaries tell values apart by: NaNs are one value, and so are the zeros (`float_na_equal`).
-    fn key(&self) -> Vec<u8> {
-        match self {
-            // `float_na_equal`: NaNs are one entry, zeros of either sign are not
-            Target::F32(v) if v.is_nan() => f32::NAN.to_le_bytes().to_vec(),
-            Target::F64(v) if v.is_nan() => f64::NAN.to_le_bytes().to_vec(),
-            other => {
-                let mut out = Vec::new();
-                other.plain(&mut out);
-                out
-            }
-        }
-    }
-
-    fn as_i64(&self) -> i64 {
-        match self {
-            Target::I32(v) => i64::from(*v),
-            Target::U32(v) => i64::from(*v),
-            Target::I64(v) => *v,
-            Target::U64(v) => *v as i64,
-            _ => 0,
-        }
-    }
-
     /// `LessThan` within one kind of target.
     fn less(&self, other: &Target) -> bool {
         match (self, other) {
@@ -368,37 +345,15 @@ impl Convert {
             Convert::U32 => Target::U32(int() as u32),
             Convert::I64 => Target::I64(int() as i64),
             Convert::U64 => Target::U64(int() as u64),
-            Convert::TimestampSec => {
-                let seconds = int() as i64;
-                if seconds == i64::MAX || seconds == -i64::MAX {
-                    Target::I64(seconds)
-                } else {
-                    Target::I64(
-                        seconds
-                            .checked_mul(1_000_000)
-                            .ok_or_else(|| Error::new(ErrorKind::Conversion, "Timestamp out of range"))?,
-                    )
-                }
-            }
-            Convert::Int96 { divide, multiply } => {
-                let raw = int() as i64;
-                let micros = raw.div_euclid(divide).saturating_mul(multiply);
-                // `TimestampToImpalaTimestamp`: nanoseconds of the day, then the Julian day
-                let days = micros.div_euclid(MICROS_PER_DAY);
-                let nanos = micros.rem_euclid(MICROS_PER_DAY) * 1000;
-                let mut bytes = nanos.to_le_bytes().to_vec();
-                bytes.extend_from_slice(&((days + 2_440_588) as u32).to_le_bytes());
-                Target::Fixed(bytes)
-            }
+            Convert::TimestampSec => Target::I64(timestamp_sec(int() as i64)?),
+            Convert::Int96 { divide, multiply } => Target::Fixed(int96_bytes(int() as i64, divide, multiply).to_vec()),
             Convert::TimeTz => {
                 let bits = match value.data() {
                     ValueData::UInt64(bits) => *bits,
                     ValueData::Int64(bits) => *bits as u64,
                     _ => return Err(io_error("a TIMETZ value without its bits")),
                 };
-                let tz = TimeTz(bits);
-                let utc = (tz.time().0 - i64::from(tz.offset()) * 1_000_000).rem_euclid(MICROS_PER_DAY);
-                Target::I64(utc)
+                Target::I64(timetz_utc(bits))
             }
             Convert::Double => Target::F64(match value.data() {
                 ValueData::UInt128(v) => *v as f64,
@@ -425,33 +380,65 @@ impl Convert {
                 let ValueData::Interval(interval) = value.data() else {
                     return Err(io_error("an INTERVAL value without its parts"));
                 };
-                if interval.days < 0 || interval.months < 0 || interval.micros < 0 {
-                    return Err(io_error("Parquet files do not support negative intervals"));
-                }
-                // `ParquetIntervalUtils::Encode`
-                let (mut days, mut micros) = (i64::from(interval.days), interval.micros);
-                if micros / 1000 > i64::from(u32::MAX) {
-                    days += micros / MICROS_PER_DAY;
-                    micros %= MICROS_PER_DAY;
-                }
-                if days > i64::from(i32::MAX) {
-                    return Err(Error::new(
-                        ErrorKind::OutOfRange,
-                        format!(
-                            "Cannot write the interval {} to Parquet, as its days plus the whole days of its time \
-                             exceed {}",
-                            value.try_to_string()?,
-                            i32::MAX
-                        ),
-                    ));
-                }
-                let mut bytes = (interval.months as u32).to_le_bytes().to_vec();
-                bytes.extend_from_slice(&(days as u32).to_le_bytes());
-                bytes.extend_from_slice(&((micros / 1000) as u32).to_le_bytes());
-                Target::Fixed(bytes)
+                Target::Fixed(interval_bytes(interval)?.to_vec())
             }
         })
     }
+}
+
+/// `ParquetTimestampSOperator`: the microseconds of a TIMESTAMP_S.
+fn timestamp_sec(seconds: i64) -> Result<i64> {
+    if seconds == i64::MAX || seconds == -i64::MAX {
+        return Ok(seconds);
+    }
+    seconds
+        .checked_mul(1_000_000)
+        .ok_or_else(|| Error::new(ErrorKind::Conversion, "Timestamp out of range"))
+}
+
+/// `TimestampToImpalaTimestamp`: nanoseconds of the day, then the Julian day.
+fn int96_bytes(raw: i64, divide: i64, multiply: i64) -> [u8; 12] {
+    let micros = raw.div_euclid(divide).saturating_mul(multiply);
+    let days = micros.div_euclid(MICROS_PER_DAY);
+    let nanos = micros.rem_euclid(MICROS_PER_DAY) * 1000;
+    let mut bytes = [0; 12];
+    bytes[..8].copy_from_slice(&nanos.to_le_bytes());
+    bytes[8..].copy_from_slice(&((days + 2_440_588) as u32).to_le_bytes());
+    bytes
+}
+
+/// `ParquetTimeTZOperator`: the time in UTC of a TIMETZ, by its bits.
+fn timetz_utc(bits: u64) -> i64 {
+    let tz = TimeTz(bits);
+    (tz.time().0 - i64::from(tz.offset()) * 1_000_000).rem_euclid(MICROS_PER_DAY)
+}
+
+/// `ParquetIntervalUtils::Encode`.
+fn interval_bytes(interval: &Interval) -> Result<[u8; 12]> {
+    if interval.days < 0 || interval.months < 0 || interval.micros < 0 {
+        return Err(io_error("Parquet files do not support negative intervals"));
+    }
+    let (mut days, mut micros) = (i64::from(interval.days), interval.micros);
+    if micros / 1000 > i64::from(u32::MAX) {
+        days += micros / MICROS_PER_DAY;
+        micros %= MICROS_PER_DAY;
+    }
+    if days > i64::from(i32::MAX) {
+        let value = Value::new(LogicalType::INTERVAL, ValueData::Interval(*interval))?;
+        return Err(Error::new(
+            ErrorKind::OutOfRange,
+            format!(
+                "Cannot write the interval {} to Parquet, as its days plus the whole days of its time exceed {}",
+                value.try_to_string()?,
+                i32::MAX
+            ),
+        ));
+    }
+    let mut bytes = [0; 12];
+    bytes[..4].copy_from_slice(&(interval.months as u32).to_le_bytes());
+    bytes[4..8].copy_from_slice(&(days as u32).to_le_bytes());
+    bytes[8..].copy_from_slice(&((micros / 1000) as u32).to_le_bytes());
+    Ok(bytes)
 }
 
 /// Which statistics a column keeps (`InitializeStats`).
@@ -670,6 +657,47 @@ impl Stats {
                     *max = Some(bytes);
                 }
             }
+        }
+    }
+
+    /// [`Self::update`] of each of `rows` of `column`, none of them NULL.
+    fn update_rows<C: Column>(&mut self, column: &C, mut rows: impl Iterator<Item = usize>) {
+        match self {
+            Stats::Empty | Stats::Bool { .. } | Stats::Decimal { .. } => {}
+            Stats::String(stats) => rows.for_each(|row| stats.update(column.get(row).bytes())),
+            Stats::Geo { has_stats, stats } => rows.for_each(|row| {
+                let _ = stats.update(column.get(row).bytes());
+                *has_stats = true;
+            }),
+            Stats::Numeric { .. } | Stats::Float { .. } | Stats::Uuid { .. } => {
+                let mut nans = 0;
+                let Some(first) = rows.by_ref().map(|row| column.get(row)).find(|item| {
+                    nans += u64::from(item.is_nan());
+                    !item.is_nan()
+                }) else {
+                    return self.add_nans(nans);
+                };
+                let (mut min, mut max) = (first, first);
+                for item in rows.map(|row| column.get(row)) {
+                    // (a NaN is neither less nor greater)
+                    nans += u64::from(item.is_nan());
+                    if item.less(min) {
+                        min = item;
+                    }
+                    if max.less(item) {
+                        max = item;
+                    }
+                }
+                self.update(&min.target());
+                self.update(&max.target());
+                self.add_nans(nans);
+            }
+        }
+    }
+
+    fn add_nans(&mut self, nans: u64) {
+        if let Stats::Float { nan_count, .. } = self {
+            *nan_count += nans;
         }
     }
 
@@ -1753,95 +1781,6 @@ fn finalize_schema(node: &Node, schemas: &mut Vec<SchemaElement>, options: &Writ
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The values of a vector, taken apart as the vectors of its nested types are
-// ---------------------------------------------------------------------------------------------------------------
-
-/// A vector of a column: its rows, and for nested types the vectors of their children.
-enum Input {
-    Leaf(Vec<Value>),
-    Struct {
-        valid: Vec<bool>,
-        children: Vec<Input>,
-    },
-    List {
-        valid: Vec<bool>,
-        lengths: Vec<usize>,
-        child: Box<Input>,
-        child_count: usize,
-    },
-}
-
-fn build_input(node: &Node, values: Vec<Value>) -> Input {
-    match node {
-        Node::Leaf(_) => Input::Leaf(values),
-        Node::Struct { children, .. } => {
-            let valid: Vec<bool> = values.iter().map(|v| !v.is_null()).collect();
-            let mut columns: Vec<Vec<Value>> = children.iter().map(|_| Vec::with_capacity(values.len())).collect();
-            for value in &values {
-                match value.data() {
-                    ValueData::Struct(parts) => {
-                        for (column, part) in columns.iter_mut().zip(parts) {
-                            column.push(part.clone());
-                        }
-                    }
-                    _ => {
-                        for column in &mut columns {
-                            column.push(Value::sql_null());
-                        }
-                    }
-                }
-            }
-            Input::Struct {
-                valid,
-                children: children
-                    .iter()
-                    .zip(columns)
-                    .map(|(child, column)| build_input(child, column))
-                    .collect(),
-            }
-        }
-        Node::List { child, .. } => {
-            let valid: Vec<bool> = values.iter().map(|v| !v.is_null()).collect();
-            let mut lengths = Vec::with_capacity(values.len());
-            let mut items = Vec::new();
-            for value in &values {
-                match value.data() {
-                    ValueData::List(entries) => {
-                        lengths.push(entries.len());
-                        items.extend(entries.iter().cloned());
-                    }
-                    _ => lengths.push(0),
-                }
-            }
-            let child_count = items.len();
-            Input::List {
-                valid,
-                lengths,
-                child: Box::new(build_input(child, items)),
-                child_count,
-            }
-        }
-        Node::Array { child, size, .. } => {
-            let valid: Vec<bool> = values.iter().map(|v| !v.is_null()).collect();
-            let mut items = Vec::with_capacity(values.len() * size);
-            for value in &values {
-                match value.data() {
-                    ValueData::List(entries) => items.extend(entries.iter().cloned()),
-                    _ => items.extend(std::iter::repeat_n(Value::sql_null(), *size)),
-                }
-            }
-            let child_count = items.len();
-            Input::List {
-                valid,
-                lengths: vec![*size; values.len()],
-                child: Box::new(build_input(child, items)),
-                child_count,
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Writing a row group
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1906,36 +1845,6 @@ struct PageWrite {
     null_count: usize,
 }
 
-/// The dictionary of a column chunk (`PrimitiveDictionary`): its values in the order they came.
-struct Dictionary {
-    values: Vec<Target>,
-    index: HashMap<Vec<u8>, u32>,
-    maximum_size: usize,
-    target_size: usize,
-    maximum_target_size: usize,
-    full: bool,
-}
-
-impl Dictionary {
-    fn insert(&mut self, value: Target) {
-        if self.full {
-            return;
-        }
-        let key = value.key();
-        if self.index.contains_key(&key) {
-            return;
-        }
-        let size = value.plain_size();
-        if self.values.len() + 1 > self.maximum_size || self.target_size + size > self.maximum_target_size {
-            self.full = true;
-            return;
-        }
-        self.target_size += size;
-        self.index.insert(key, self.values.len() as u32);
-        self.values.push(value);
-    }
-}
-
 /// `PrimitiveColumnWriterState`.
 struct LeafState {
     levels: Levels,
@@ -1954,6 +1863,8 @@ struct LeafState {
     dictionary_values: usize,
     sortedness: Sortedness,
     num_values: usize,
+    /// the values written that are not NULL
+    values_written: usize,
     enum_seen: Vec<bool>,
     /// whether every page begins at a row, as the OffsetIndex requires
     pages_start_at_rows: bool,
@@ -1962,7 +1873,8 @@ struct LeafState {
 /// `SortednessTracker`: whether the values come in order, ascending or descending.
 #[derive(Debug)]
 struct Sortedness {
-    previous: Option<Target>,
+    /// the row of the value before
+    previous: Option<usize>,
     ascending: bool,
     descending: bool,
 }
@@ -1982,21 +1894,13 @@ impl Sortedness {
         self.ascending || self.descending
     }
 
-    fn update(&mut self, value: Target) {
-        if let Some(previous) = &self.previous {
-            self.ascending = self.ascending && !greater(previous, &value);
-            self.descending = self.descending && !greater(&value, previous);
+    fn update<C: Column>(&mut self, column: &C, row: usize) {
+        if let Some(previous) = self.previous {
+            let (previous, value) = (column.get(previous), column.get(row));
+            self.ascending = self.ascending && !previous.greater(value);
+            self.descending = self.descending && !value.greater(previous);
         }
-        self.previous = Some(value);
-    }
-}
-
-/// `GreaterThan`, where NaN is above every number.
-fn greater(a: &Target, b: &Target) -> bool {
-    match (a, b) {
-        (Target::F32(x), Target::F32(y)) => !y.is_nan() && (x.is_nan() || x > y),
-        (Target::F64(x), Target::F64(y)) => !y.is_nan() && (x.is_nan() || x > y),
-        _ => b.less(a),
+        self.previous = Some(row);
     }
 }
 
@@ -2053,10 +1957,9 @@ pub fn interval_hash_normalized(interval: pintaildb_common::types::Interval) -> 
 }
 
 /// `InsertBloomFilterValue`.
-fn insert_bloom_value(bloom: &mut BloomFilter, value: &Target, interval: bool) {
-    let raw = value.raw();
-    bloom.insert(xxhash64(&raw));
-    if interval && let Some(hash) = interval_normalized_hash(&raw) {
+fn insert_bloom_value(bloom: &mut BloomFilter, value: impl Item, interval: bool) {
+    bloom.insert(value.bloom_hash());
+    if interval && let Some(hash) = interval_normalized_hash(value.bytes()) {
         bloom.insert(hash);
     }
 }
@@ -2104,31 +2007,84 @@ struct RowGroupMeta {
     total_compressed_size: i64,
 }
 
+/// What the row groups of a file are made by: its columns and its options. The files of a COPY share one.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    options: WriterOptions,
+    nodes: Vec<Node>,
+    /// of each column, if it is a VARIANT
+    variants: Vec<Option<VariantColumn>>,
+}
+
+/// A row group that is ready to be written.
+pub struct EncodedRowGroup {
+    states: Vec<State>,
+    rows: usize,
+}
+
+/// The rows of a row group: runs of rows of chunks, by the chunk, the first row and the count, and which columns of the
+/// chunks the file has.
+pub struct RowGroupRows<'a> {
+    pub pieces: Vec<(&'a DataChunk, usize, usize)>,
+    pub columns: &'a [usize],
+}
+
+impl RowGroupRows<'_> {
+    fn len(&self) -> usize {
+        self.pieces.iter().map(|(_, _, rows)| rows).sum()
+    }
+}
+
+/// `ParquetBloomFilterMemory`: what the bloom filters of columns without a dictionary take, written or not.
+#[derive(Debug, Default)]
+pub struct BloomMemory {
+    used: AtomicUsize,
+}
+
+impl BloomMemory {
+    fn reserve(&self, bytes: usize, limit: usize) -> bool {
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(used + bytes).filter(|used| *used <= limit)
+            })
+            .is_ok()
+    }
+
+    /// `TryReserve`: makes room by `flush`, which writes the bloom filters that are done.
+    fn try_reserve(&self, bytes: usize, limit: usize, flush: &mut dyn FnMut() -> Result<()>) -> bool {
+        self.reserve(bytes, limit) || (bytes <= limit && flush().is_ok() && self.reserve(bytes, limit))
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// What [`Layout::encode`] reserves the memory of bloom filters by.
+struct Blooms<'a> {
+    memory: &'a BloomMemory,
+    flush: &'a mut dyn FnMut() -> Result<()>,
+}
+
 /// A Parquet file being written (`ParquetWriter`).
 pub struct ParquetFileWriter {
     out: std::io::BufWriter<super::file_system::OutputFile>,
     path: String,
     written: u64,
-    options: WriterOptions,
-    nodes: Vec<Node>,
-    /// the rows not written yet, by column
-    buffer: Vec<Vec<Value>>,
-    buffered_bytes: usize,
+    layout: Arc<Layout>,
     row_groups: Vec<RowGroupMeta>,
     /// by leaf column and row group, with what they hold of the budget
     blooms: Vec<(usize, usize, BloomFilter, usize)>,
-    /// `ParquetBloomFilterMemory`: what fallback filters take, written or not
-    bloom_budget_used: usize,
+    bloom_memory: Arc<BloomMemory>,
     page_indexes: Vec<PageIndexEntry>,
     num_rows: i64,
     stats: Option<StatsAccumulator>,
-    /// of each column, if it is a VARIANT
-    variants: Vec<Option<VariantColumn>>,
     /// `geoparquet_data`: the GeoParquet metadata of the GEOMETRY columns written
     geoparquet: Option<GeoParquetFileMetadata>,
 }
 
 /// A VARIANT column (`VariantColumnWriter`): what it is shredded on, once that is known.
+#[derive(Debug, Clone)]
 struct VariantColumn {
     name: String,
     ty: LogicalType,
@@ -2145,9 +2101,9 @@ pub struct FinishedFile {
     pub stats: Option<WrittenFileStats>,
 }
 
-impl ParquetFileWriter {
-    pub fn create(path: &str, names: &[String], types: &[LogicalType], options: WriterOptions) -> Result<Self> {
-        let nodes = names
+impl Layout {
+    pub fn new(names: &[String], types: &[LogicalType], mut options: WriterOptions) -> Result<Self> {
+        let mut nodes = names
             .iter()
             .zip(types)
             .enumerate()
@@ -2178,29 +2134,8 @@ impl ParquetFileWriter {
                 })
             })
             .collect();
-        let file = super::file_system::OutputFile::create(path)?;
-        let mut writer = Self {
-            variants,
-            out: std::io::BufWriter::new(file),
-            path: path.to_string(),
-            written: 0,
-            options,
-            buffer: vec![Vec::new(); nodes.len()],
-            nodes,
-            buffered_bytes: 0,
-            row_groups: Vec::new(),
-            blooms: Vec::new(),
-            bloom_budget_used: 0,
-            page_indexes: Vec::new(),
-            num_rows: 0,
-            stats: None,
-            geoparquet: None,
-        };
-        if writer.options.return_stats {
-            writer.stats = Some(StatsAccumulator::new(&writer.nodes));
-        }
-        if writer.options.bloom_filters {
-            for node in &mut writer.nodes {
+        if options.bloom_filters {
+            for node in &mut nodes {
                 // `SupportsBloomFilterFallback`: not of INT96, nor of GEOMETRY
                 if let Node::Leaf(leaf) = node
                     && matches!(leaf.kind, LeafKind::Standard { convert, stats }
@@ -2210,191 +2145,82 @@ impl ParquetFileWriter {
                 }
             }
             if types.iter().any(contains_interval) {
-                writer
-                    .options
+                options
                     .key_values
                     .push(("pintaildb.interval_bloom_filter".to_string(), b"normalized-v1".to_vec()));
             }
         }
-        writer.write_bytes(b"PAR1")?;
-        Ok(writer)
+        Ok(Self {
+            options,
+            nodes,
+            variants,
+        })
     }
 
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        let path = &self.path;
-        self.out.write_all(bytes).map_err(|e| {
-            super::file_system::write_error(e, |e| io_error(format!("Could not write \"{path}\": {e}")))
-        })?;
-        self.written += bytes.len() as u64;
-        Ok(())
+    /// Whether the first row group of each file decides how its columns are stored, so that row groups have to be made
+    /// one after another ([`ParquetFileWriter::write_rows`]).
+    pub fn has_variants(&self) -> bool {
+        self.variants.iter().any(Option::is_some)
     }
 
-    /// Takes rows, by column, and writes the row groups they fill.
-    pub fn append(&mut self, columns: Vec<Vec<Value>>) -> Result<()> {
-        for (buffer, column) in self.buffer.iter_mut().zip(columns) {
-            for value in &column {
-                self.buffered_bytes += estimated_size(value);
-            }
-            buffer.extend(column);
-        }
-        // `ParquetWriteSink`: once the rows buffered reach the row group size, they are all one row group
-        let row_group_size = self.options.row_group_size.max(1);
-        if self.buffered_rows() >= row_group_size {
-            self.flush_rows(self.buffered_rows())?;
-        }
-        if let Some(limit) = self.options.row_group_size_bytes
-            && self.buffered_bytes >= limit
-            && self.buffered_rows() > 0
-        {
-            self.flush_rows(self.buffered_rows())?;
-        }
-        Ok(())
+    /// `PrepareRowGroup` of `rows`. `flush` writes the bloom filters that wait in the file to be written, to make room
+    /// in `memory` for more.
+    pub fn encode(
+        &self,
+        rows: &RowGroupRows<'_>,
+        memory: &BloomMemory,
+        flush: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<EncodedRowGroup> {
+        self.encode_with(rows, Vec::new(), memory, flush)
     }
 
-    /// Takes the rows of a batch, by column, and writes them with the rows buffered as one row group
-    /// (`ParquetWriteFlushBatch`).
-    pub fn append_row_group(&mut self, columns: Vec<Vec<Value>>) -> Result<()> {
-        for (buffer, column) in self.buffer.iter_mut().zip(columns) {
-            buffer.extend(column);
-        }
-        self.flush_rows(self.buffered_rows())
-    }
-
-    /// The path of the file.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// What the file holds so far (`ParquetWriteFileSize`).
-    pub fn bytes_written(&self) -> usize {
-        self.written as usize
-    }
-
-    /// The row groups written so far.
-    pub fn row_group_count(&self) -> usize {
-        self.row_groups.len()
-    }
-
-    /// Whether any row came in.
-    pub fn has_data(&self) -> bool {
-        self.num_rows > 0 || self.buffered_rows() > 0
-    }
-
-    /// The rows that fill the row group being buffered.
-    pub fn rows_until_row_group(&self) -> usize {
-        self.options.row_group_size.max(1) - self.buffered_rows().min(self.options.row_group_size.max(1) - 1)
-    }
-
-    fn buffered_rows(&self) -> usize {
-        self.buffer.first().map_or(0, Vec::len)
-    }
-
-    fn flush_rows(&mut self, rows: usize) -> Result<()> {
-        let mut columns = Vec::with_capacity(self.buffer.len());
-        for buffer in &mut self.buffer {
-            let rest = buffer.split_off(rows);
-            columns.push(std::mem::replace(buffer, rest));
-        }
-        self.buffered_bytes = self.buffer.iter().flatten().map(estimated_size).sum();
-        self.write_row_group(columns, rows)
-    }
-
-    /// `PrepareRowGroup` and `FlushRowGroup`.
-    fn write_row_group(&mut self, mut columns: Vec<Vec<Value>>, rows: usize) -> Result<()> {
-        if rows == 0 {
-            return Ok(());
-        }
-        self.prepare_variants(&mut columns)?;
-        let nodes = self.nodes.clone();
+    /// [`Self::encode`], where the VARIANT columns have their rows in `variants`, by column.
+    fn encode_with(
+        &self,
+        rows: &RowGroupRows<'_>,
+        mut variants: Vec<Option<Vec<Value>>>,
+        memory: &BloomMemory,
+        flush: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<EncodedRowGroup> {
+        let count = rows.len();
+        let options = &self.options;
+        let blooms = &mut Blooms { memory, flush };
         let mut leaf_index = 0;
-        let mut states = Vec::with_capacity(nodes.len());
-        for (node, values) in nodes.iter().zip(columns) {
-            // the vectors of the column, as ColumnDataCollection hands them out
-            let mut inputs = Vec::new();
-            let mut values = values.into_iter();
-            loop {
-                let chunk: Vec<Value> = values.by_ref().take(STANDARD_VECTOR_SIZE).collect();
-                if chunk.is_empty() {
-                    break;
+        let mut states = Vec::with_capacity(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            super::interrupt::check()?;
+            let mut input = Input::new(node);
+            match variants.get_mut(index).and_then(Option::take) {
+                Some(values) => input.append_values(node, &values)?,
+                None => {
+                    let column = rows.columns[index];
+                    for &(chunk, start, rows) in &rows.pieces {
+                        input.append(node, chunk.column(column), start, rows)?;
+                    }
                 }
-                let count = chunk.len();
-                inputs.push((build_input(node, chunk), count));
             }
-            let mut state = self.initialize_state(node, rows, &mut leaf_index);
-            for (input, count) in &inputs {
-                analyze(node, &mut state, input, *count, rows, self)?;
+            // the vectors of the column, as ColumnDataCollection hands them out
+            let vectors = || {
+                (0..count)
+                    .step_by(STANDARD_VECTOR_SIZE)
+                    .map(|start| start..count.min(start + STANDARD_VECTOR_SIZE))
+            };
+            let mut state = self.initialize_state(node, count, &mut leaf_index);
+            for vector in vectors() {
+                analyze(node, &mut state, &input, vector, count, options, blooms);
             }
-            finalize_analyze(node, &mut state, &self.options, &mut self.bloom_budget_used);
-            for (input, count) in &inputs {
-                prepare(node, &mut state, None, input, *count, true, &self.options)?;
+            finalize_analyze(node, &mut state, options, memory);
+            for vector in vectors() {
+                prepare(node, &mut state, None, &input, vector, true, options)?;
             }
-            begin_write(node, &mut state, &self.options);
-            for (input, count) in &inputs {
-                write(node, &mut state, input, *count, &self.options)?;
+            begin_write(node, &mut state, options)?;
+            for vector in vectors() {
+                write(node, &mut state, &input, vector, options)?;
             }
-            prepare_write(node, &mut state, &self.options)?;
+            prepare_write(node, &mut state, options)?;
             states.push(state);
         }
-        let file_offset = self.written as i64;
-        let mut metas = Vec::new();
-        let mut total_byte_size = 0;
-        let row_group = self.row_groups.len();
-        let mut nested = 0;
-        for (node, state) in nodes.iter().zip(states) {
-            self.finalize_write(node, state, &mut metas, &mut total_byte_size, row_group, &mut nested)?;
-        }
-        let total_compressed_size = self.written as i64 - file_offset;
-        self.row_groups.push(RowGroupMeta {
-            columns: metas,
-            total_byte_size,
-            num_rows: rows as i64,
-            file_offset,
-            total_compressed_size,
-        });
-        self.num_rows += rows as i64;
-        Ok(())
-    }
-
-    /// `AnalyzeSchema` of the VARIANT columns, on the first row group, and their `TransformExpression`.
-    fn prepare_variants(&mut self, columns: &mut [Vec<Value>]) -> Result<()> {
-        let mut changed = false;
-        for (index, values) in columns.iter_mut().enumerate() {
-            let Some(variant) = self.variants.get_mut(index).and_then(Option::as_mut) else {
-                continue;
-            };
-            if variant.shredding.is_none() {
-                let shredding = super::parquet_variant::analyze_shredding(values)?
-                    .unwrap_or_else(|| LogicalType::new(LogicalTypeId::Variant));
-                self.options
-                    .shredding
-                    .insert(variant.name.to_lowercase(), shredding.clone());
-                self.nodes[index] = create_node(
-                    Vec::new(),
-                    &variant.ty,
-                    &variant.name,
-                    0,
-                    1,
-                    variant.can_have_nulls,
-                    &self.options,
-                    Some(&self.options.field_ids),
-                )?;
-                variant.shredding = Some(shredding);
-                changed = true;
-            }
-            let shredding = variant.shredding.as_ref();
-            let ty = node_type(&self.nodes[index]).clone();
-            for value in values.iter_mut() {
-                *value = if value.is_null() {
-                    Value::null(ty.clone())
-                } else {
-                    super::parquet_variant::to_parquet_variant(value, shredding, &ty)?
-                };
-            }
-        }
-        if changed && self.stats.is_some() {
-            self.stats = Some(StatsAccumulator::new(&self.nodes));
-        }
-        Ok(())
+        Ok(EncodedRowGroup { states, rows: count })
     }
 
     fn initialize_state(&self, node: &Node, rows: usize, leaf_index: &mut usize) -> State {
@@ -2415,14 +2241,11 @@ impl ParquetFileWriter {
                             } else {
                                 enc::RLE_DICTIONARY
                             },
-                            Some(Dictionary {
-                                values: Vec::new(),
-                                index: HashMap::new(),
-                                maximum_size: self.options.dictionary_size_limit.unwrap_or(rows / 5),
-                                target_size: 0,
+                            Some(Dictionary::new(
+                                leaf,
+                                self.options.dictionary_size_limit.unwrap_or(rows / 5),
                                 maximum_target_size,
-                                full: false,
-                            }),
+                            )),
                             Stats::new(*stats),
                         )
                     }
@@ -2454,6 +2277,7 @@ impl ParquetFileWriter {
                     sortedness: Sortedness::default(),
                     pages_start_at_rows: true,
                     num_values: 0,
+                    values_written: 0,
                     enum_seen: vec![false; enum_count],
                 }))
             }
@@ -2473,6 +2297,145 @@ impl ParquetFileWriter {
                 child: Box::new(self.initialize_state(child, rows, leaf_index)),
             },
         }
+    }
+}
+
+impl ParquetFileWriter {
+    /// Starts the file `path`. The bloom filters of its row groups are counted in `bloom_memory`.
+    pub fn create(path: &str, layout: Arc<Layout>, bloom_memory: Arc<BloomMemory>) -> Result<Self> {
+        let file = super::file_system::OutputFile::create(path)?;
+        let stats = layout
+            .options
+            .return_stats
+            .then(|| StatsAccumulator::new(&layout.nodes));
+        let mut writer = Self {
+            out: std::io::BufWriter::new(file),
+            path: path.to_string(),
+            written: 0,
+            layout,
+            row_groups: Vec::new(),
+            blooms: Vec::new(),
+            bloom_memory,
+            page_indexes: Vec::new(),
+            num_rows: 0,
+            stats,
+            geoparquet: None,
+        };
+        writer.write_bytes(b"PAR1")?;
+        Ok(writer)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let path = &self.path;
+        self.out.write_all(bytes).map_err(|e| {
+            super::file_system::write_error(e, |e| io_error(format!("Could not write \"{path}\": {e}")))
+        })?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// The path of the file.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// What the file holds so far (`ParquetWriteFileSize`).
+    pub fn bytes_written(&self) -> usize {
+        self.written as usize
+    }
+
+    /// The row groups written so far.
+    pub fn row_group_count(&self) -> usize {
+        self.row_groups.len()
+    }
+
+    /// Makes a row group of `rows` and writes it, where the file has VARIANT columns ([`Layout::has_variants`]).
+    pub fn write_rows(&mut self, rows: &RowGroupRows<'_>) -> Result<()> {
+        let variants = self.prepare_variants(rows)?;
+        let (layout, memory) = (Arc::clone(&self.layout), Arc::clone(&self.bloom_memory));
+        let row_group = layout.encode_with(rows, variants, &memory, &mut || self.flush_blooms())?;
+        self.write_row_group(row_group)
+    }
+
+    /// `FlushRowGroup`.
+    pub fn write_row_group(&mut self, row_group: EncodedRowGroup) -> Result<()> {
+        let EncodedRowGroup { states, rows } = row_group;
+        if rows == 0 {
+            return Ok(());
+        }
+        let layout = Arc::clone(&self.layout);
+        let file_offset = self.written as i64;
+        let mut metas = Vec::new();
+        let mut total_byte_size = 0;
+        let row_group = self.row_groups.len();
+        let mut nested = 0;
+        for (node, state) in layout.nodes.iter().zip(states) {
+            self.finalize_write(node, state, &mut metas, &mut total_byte_size, row_group, &mut nested)?;
+        }
+        let total_compressed_size = self.written as i64 - file_offset;
+        self.row_groups.push(RowGroupMeta {
+            columns: metas,
+            total_byte_size,
+            num_rows: rows as i64,
+            file_offset,
+            total_compressed_size,
+        });
+        self.num_rows += rows as i64;
+        Ok(())
+    }
+
+    /// `AnalyzeSchema` of the VARIANT columns, on the first row group, and their `TransformExpression`: their rows, by
+    /// column.
+    fn prepare_variants(&mut self, rows: &RowGroupRows<'_>) -> Result<Vec<Option<Vec<Value>>>> {
+        let mut changed = false;
+        let layout = Arc::make_mut(&mut self.layout);
+        let mut columns = Vec::with_capacity(layout.nodes.len());
+        for index in 0..layout.nodes.len() {
+            let Some(variant) = layout.variants[index].as_mut() else {
+                columns.push(None);
+                continue;
+            };
+            let mut values: Vec<Value> = rows
+                .pieces
+                .iter()
+                .flat_map(|&(chunk, start, count)| (start..start + count).map(move |row| (chunk, row)))
+                .map(|(chunk, row)| chunk.get_value(rows.columns[index], row))
+                .collect();
+            if variant.shredding.is_none() {
+                let shredding = super::parquet_variant::analyze_shredding(&values)?
+                    .unwrap_or_else(|| LogicalType::new(LogicalTypeId::Variant));
+                layout
+                    .options
+                    .shredding
+                    .insert(variant.name.to_lowercase(), shredding.clone());
+                layout.nodes[index] = create_node(
+                    Vec::new(),
+                    &variant.ty,
+                    &variant.name,
+                    0,
+                    1,
+                    variant.can_have_nulls,
+                    &layout.options,
+                    Some(&layout.options.field_ids),
+                )?;
+                variant.shredding = Some(shredding);
+                changed = true;
+            }
+            let shredding = variant.shredding.as_ref();
+            let ty = node_type(&layout.nodes[index]).clone();
+            for value in &mut values {
+                *value = if value.is_null() {
+                    Value::null(ty.clone())
+                } else {
+                    super::parquet_variant::to_parquet_variant(value, shredding, &ty)?
+                };
+            }
+            columns.push(Some(values));
+        }
+        if changed && self.stats.is_some() {
+            self.stats = Some(StatsAccumulator::new(&self.layout.nodes));
+        }
+        Ok(columns)
     }
 
     /// `FinalizeWrite`: the pages of every leaf to the file, and their metadata.
@@ -2604,7 +2567,7 @@ impl ParquetFileWriter {
             }
             meta.statistics = Some(footer);
             if let Some(geo_stats) = stats.geo_stats() {
-                let version = self.options.geoparquet_version;
+                let version = self.layout.options.geoparquet_version;
                 // the native statistics, and those of the GeoParquet metadata
                 let has_real_stats = matches!(
                     version,
@@ -2644,7 +2607,7 @@ impl ParquetFileWriter {
             if meta.data_page_offset == 0 && page.page_type == DATA_PAGE {
                 meta.data_page_offset = offset;
             }
-            if self.options.write_page_index && page.page_type == DATA_PAGE {
+            if self.layout.options.write_page_index && page.page_type == DATA_PAGE {
                 // `AddPageToPageIndex`
                 index
                     .locations
@@ -2670,7 +2633,7 @@ impl ParquetFileWriter {
             self.write_bytes(&page.compressed)?;
         }
         // a chunk of a single page has no page index: its statistics describe that page
-        if self.options.write_page_index && state.pages_start_at_rows && index.locations.len() > 1 {
+        if self.layout.options.write_page_index && state.pages_start_at_rows && index.locations.len() > 1 {
             finalize_page_index(&pages, &mut index);
             self.page_indexes.push(index);
         }
@@ -2692,35 +2655,18 @@ impl ParquetFileWriter {
             if keep {
                 self.blooms.push((state.column, row_group, bloom, state.bloom_reserved));
             } else {
-                self.bloom_budget_used -= state.bloom_reserved;
+                self.bloom_memory.release(state.bloom_reserved);
             }
         }
         Ok(meta)
     }
 
-    /// `ParquetBloomFilterMemory::TryReserve`: makes room by writing the bloom filters that are done.
-    fn try_reserve(&mut self, bytes: usize) -> bool {
-        let limit = self.options.bloom_filter_fallback_max_bytes;
-        if self.bloom_budget_used + bytes <= limit {
-            self.bloom_budget_used += bytes;
-            return true;
-        }
-        if bytes > limit || self.flush_blooms().is_err() {
-            return false;
-        }
-        if self.bloom_budget_used + bytes <= limit {
-            self.bloom_budget_used += bytes;
-            return true;
-        }
-        false
-    }
-
     /// `FlushBloomFilters`, by column and then by row group.
-    fn flush_blooms(&mut self) -> Result<()> {
+    pub fn flush_blooms(&mut self) -> Result<()> {
         let mut blooms = std::mem::take(&mut self.blooms);
         blooms.sort_by_key(|(column, row_group, _, _)| (*column, *row_group));
         for (column, row_group, bloom, reserved) in blooms {
-            self.bloom_budget_used -= reserved;
+            self.bloom_memory.release(reserved);
             let offset = self.written as i64;
             let mut t = Thrift::new();
             t.begin();
@@ -2743,10 +2689,8 @@ impl ParquetFileWriter {
         Ok(())
     }
 
-    /// `ParquetWriter::Finalize`: the rest of the rows, the bloom filters and the footer.
+    /// `ParquetWriter::Finalize`: the bloom filters and the footer.
     pub fn finish(mut self) -> Result<FinishedFile> {
-        let rows = self.buffered_rows();
-        self.flush_rows(rows)?;
         self.flush_blooms()?;
         // the ColumnIndex of every column chunk, then the OffsetIndex of every one
         let indexes = std::mem::take(&mut self.page_indexes);
@@ -2767,12 +2711,15 @@ impl ParquetFileWriter {
             }
         }
         // `GeoParquetFileMetadata::Write`: the `geo` key of the footer
-        if self.options.geoparquet_conversion
-            && self.options.geoparquet_version != GeoParquetVersion::None
+        if self.layout.options.geoparquet_conversion
+            && self.layout.options.geoparquet_version != GeoParquetVersion::None
             && let Some(geoparquet) = self.geoparquet.take()
             && let Some(json) = geoparquet.write()?
         {
-            self.options.key_values.push(("geo".to_string(), json.into_bytes()));
+            Arc::make_mut(&mut self.layout)
+                .options
+                .key_values
+                .push(("geo".to_string(), json.into_bytes()));
         }
         let footer = self.footer();
         self.write_bytes(&footer)?;
@@ -2801,18 +2748,19 @@ impl ParquetFileWriter {
         let mut schemas = vec![SchemaElement {
             repetition: Some(REQUIRED),
             name: "pintaildb_schema".to_string(),
-            num_children: Some(self.nodes.len() as i32),
+            num_children: Some(self.layout.nodes.len() as i32),
             ..Default::default()
         }];
         let leaves: usize = self
+            .layout
             .nodes
             .iter()
-            .map(|node| finalize_schema(node, &mut schemas, &self.options))
+            .map(|node| finalize_schema(node, &mut schemas, &self.layout.options))
             .sum();
-        let codec = self.options.codec.thrift();
+        let codec = self.layout.options.codec.thrift();
         let mut t = Thrift::new();
         t.begin();
-        t.i32(1, self.options.version);
+        t.i32(1, self.layout.options.version);
         t.list(2, ttype::STRUCT, schemas.len());
         for schema in &schemas {
             t.element_struct(|t| schema.write(t));
@@ -2842,9 +2790,9 @@ impl ParquetFileWriter {
                 t.i64(6, row_group.total_compressed_size);
             });
         }
-        if !self.options.key_values.is_empty() {
-            t.list(5, ttype::STRUCT, self.options.key_values.len());
-            for (key, value) in &self.options.key_values {
+        if !self.layout.options.key_values.is_empty() {
+            t.list(5, ttype::STRUCT, self.layout.options.key_values.len());
+            for (key, value) in &self.layout.options.key_values {
                 t.element_struct(|t| {
                     t.binary(1, key.as_bytes());
                     t.binary(2, value);
@@ -2924,16 +2872,6 @@ fn page_header(page: &PageWrite) -> Vec<u8> {
     t.out
 }
 
-/// About what a value takes in memory, for `row_group_size_bytes`.
-fn estimated_size(value: &Value) -> usize {
-    match value.data() {
-        ValueData::Bytes(bytes) => 16 + bytes.len(),
-        ValueData::List(items) | ValueData::Struct(items) => 16 + items.iter().map(estimated_size).sum::<usize>(),
-        ValueData::Int128(_) | ValueData::UInt128(_) | ValueData::Interval(_) => 16,
-        _ => 8,
-    }
-}
-
 fn has_dictionary(leaf: &Leaf, state: &LeafState) -> bool {
     match leaf.kind {
         LeafKind::Enum(_) => true,
@@ -2945,68 +2883,47 @@ fn has_dictionary(leaf: &Leaf, state: &LeafState) -> bool {
 fn dictionary_size(leaf: &Leaf, state: &LeafState) -> usize {
     match leaf.kind {
         LeafKind::Enum(_) => state.enum_seen.iter().filter(|seen| **seen).count(),
-        _ => state.dictionary.as_ref().map_or(0, |d| d.values.len()),
+        _ => state.dictionary.as_ref().map_or(0, |d| d.len),
     }
 }
 
-fn converted_value(leaf: &Leaf, value: &Value) -> Result<Target> {
-    match &leaf.kind {
-        LeafKind::Standard { convert, .. } => convert.apply(value),
-        _ => Err(io_error("not a standard Parquet column")),
-    }
-}
-
-/// `Analyze`: the dictionaries of the leaves, and the bloom filters of those that outgrow them.
+/// `Analyze`: the dictionaries of the leaves, and the bloom filters of those that outgrow them. `vector` is a vector's
+/// worth of the rows of `input`, of the `rows` of the row group.
 fn analyze(
     node: &Node,
     state: &mut State,
     input: &Input,
-    count: usize,
+    vector: Range<usize>,
     rows: usize,
-    writer: &mut ParquetFileWriter,
-) -> Result<()> {
+    options: &WriterOptions,
+    blooms: &mut Blooms<'_>,
+) {
     match (node, state, input) {
-        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(values)) => {
-            let LeafKind::Standard { .. } = leaf.kind else {
-                return Ok(());
+        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(input)) => {
+            let Some(mut dictionary) = state.dictionary.take() else {
+                return;
             };
-            if state.dictionary.is_none() {
-                return Ok(());
-            }
-            let values = &values[..count.min(values.len())];
-            // `TracksSortedness`
-            let full = state.dictionary.as_ref().is_some_and(|d| d.full);
-            let track = leaf.bloom_fallback
-                && leaf.tracks_sortedness()
-                && state.sortedness.is_sorted()
-                && (!full || state.bloom.is_some());
-            if !track {
-                state.sortedness.ascending &= !leaf.bloom_fallback || leaf.tracks_sortedness();
-                state.sortedness.descending &= !leaf.bloom_fallback || leaf.tracks_sortedness();
-            }
-            let all_valid = values.iter().all(|v| !v.is_null());
-            if all_valid {
-                if track {
-                    for value in values {
-                        if !state.sortedness.is_sorted() {
-                            break;
+            // a full dictionary takes no values, and without a bloom filter nothing else does
+            if !dictionary.full || state.bloom.is_some() {
+                let mut values = std::mem::replace(&mut dictionary.values, Targets::Bool(Vec::new()));
+                macro_rules! analyze_each {
+                    ($($kind:ident),*) => {
+                        match (&input.values, &mut values) {
+                            $((Targets::$kind(column), Targets::$kind(values)) => analyze_column(
+                                leaf, state, &mut dictionary, values, input, column, vector, rows, options, blooms,
+                            ),)*
+                            _ => {}
                         }
-                        state.sortedness.update(converted_value(leaf, value)?);
-                    }
+                    };
                 }
-                for value in values {
-                    analyze_value(leaf, state, converted_value(leaf, value)?, rows, writer);
-                }
-            } else {
-                for value in values.iter().filter(|v| !v.is_null()) {
-                    let target = converted_value(leaf, value)?;
-                    if track {
-                        state.sortedness.update(target.clone());
-                    }
-                    analyze_value(leaf, state, target, rows, writer);
+                analyze_each!(I32, U32, I64, U64, F32, F64, Bytes, Fixed);
+                if dictionary.full {
+                    dictionary.clear(leaf);
+                } else {
+                    dictionary.values = values;
                 }
             }
-            Ok(())
+            state.dictionary = Some(dictionary);
         }
         (
             Node::Struct { children, .. },
@@ -3014,63 +2931,109 @@ fn analyze(
             Input::Struct { children: inputs, .. },
         ) => {
             for ((child, state), input) in children.iter().zip(states).zip(inputs) {
-                analyze(child, state, input, count, rows, writer)?;
+                analyze(child, state, input, vector.clone(), rows, options, blooms);
             }
-            Ok(())
         }
         (
             Node::List { child, .. } | Node::Array { child, .. },
             State::List { child: state, .. },
             Input::List {
-                child: input,
-                child_count,
-                ..
+                child: input, offsets, ..
             },
-        ) => analyze(child, state, input, *child_count, rows, writer),
-        _ => Ok(()),
+        ) => {
+            let vector = offsets[vector.start]..offsets[vector.end];
+            analyze(child, state, input, vector, rows, options, blooms);
+        }
+        _ => {}
     }
 }
 
-/// `AnalyzeValue`: `CountAnalyzedValue` and `InsertAnalyzedValue`.
-fn analyze_value(leaf: &Leaf, state: &mut LeafState, value: Target, rows: usize, writer: &mut ParquetFileWriter) {
+/// [`analyze`] of a standard leaf, whose values are `column`; `values` are those of `dictionary`, taken out of it.
+#[allow(clippy::too_many_arguments)]
+fn analyze_column<C: Column>(
+    leaf: &Leaf,
+    state: &mut LeafState,
+    dictionary: &mut Dictionary,
+    values: &mut C,
+    input: &LeafInput,
+    column: &C,
+    vector: Range<usize>,
+    rows: usize,
+    options: &WriterOptions,
+    blooms: &mut Blooms<'_>,
+) {
+    // `TracksSortedness`
+    let track = leaf.bloom_fallback
+        && leaf.tracks_sortedness()
+        && state.sortedness.is_sorted()
+        && (!dictionary.full || state.bloom.is_some());
+    if !track {
+        state.sortedness.ascending &= !leaf.bloom_fallback || leaf.tracks_sortedness();
+        state.sortedness.descending &= !leaf.bloom_fallback || leaf.tracks_sortedness();
+    }
     let interval = leaf.bloom_entries_per_value() == 2;
-    let dictionary = state.dictionary.as_mut().expect("a dictionary");
-    if !dictionary.full {
-        state.dictionary_values += 1;
-        let before = dictionary.full;
-        dictionary.insert(value.clone());
-        if !dictionary.full {
-            return;
-        }
-        if !before {
-            start_bloom_fallback(leaf, state, rows, writer);
+    let all_valid = input.validity.all_valid(vector.clone());
+    if all_valid && track {
+        for row in vector.clone() {
+            if !state.sortedness.is_sorted() {
+                break;
+            }
+            state.sortedness.update(column, row);
         }
     }
-    if let Some(bloom) = state.bloom.as_mut() {
-        insert_bloom_value(bloom, &value, interval);
+    for row in vector {
+        if !all_valid {
+            if !input.validity.is_valid(row) {
+                continue;
+            }
+            if track {
+                state.sortedness.update(column, row);
+            }
+        }
+        // `AnalyzeValue`: `CountAnalyzedValue` and `InsertAnalyzedValue`
+        let value = column.get(row);
+        if !dictionary.full {
+            state.dictionary_values += 1;
+            if insert(dictionary, values, value) {
+                continue;
+            }
+            start_bloom_fallback(leaf, state, dictionary, values, rows, options, blooms);
+        }
+        match state.bloom.as_mut() {
+            Some(bloom) => insert_bloom_value(bloom, value, interval),
+            // nothing takes the rest of the values, and `track` is of no use without the filter
+            None => return,
+        }
     }
 }
 
 /// `StartBloomFilterFallback`: a dictionary that is full hands its values to a bloom filter for all the rows.
-fn start_bloom_fallback(leaf: &Leaf, state: &mut LeafState, rows: usize, writer: &mut ParquetFileWriter) {
+fn start_bloom_fallback<C: Column>(
+    leaf: &Leaf,
+    state: &mut LeafState,
+    dictionary: &Dictionary,
+    values: &C,
+    rows: usize,
+    options: &WriterOptions,
+    blooms: &mut Blooms<'_>,
+) {
     const MIN_PREFIX_VALUES: usize = 1024;
     const MIN_COLUMN_TO_FILTER_RATIO: usize = 4;
     if !leaf.bloom_fallback {
         return;
     }
-    let fpp = writer.options.bloom_filter_fpp;
+    let fpp = options.bloom_filter_fpp;
     let entries = leaf.bloom_entries_per_value();
-    let dictionary = state.dictionary.as_ref().expect("a dictionary");
     // `SkipBloomFilterFallback`
     if state.dictionary_values >= MIN_PREFIX_VALUES {
         if state.sortedness.is_sorted() {
             return;
         }
-        let distinct = estimate_distinct_values(dictionary.values.len() + 1, state.dictionary_values, rows);
+        let distinct = estimate_distinct_values(dictionary.len + 1, state.dictionary_values, rows);
         let Some(filter_size) = BloomFilter::size(distinct as u64 * entries, fpp) else {
             return;
         };
-        let value_size = dictionary.target_size / dictionary.values.len().max(1);
+        let value_size = dictionary.target_size / dictionary.len.max(1);
         if filter_size * MIN_COLUMN_TO_FILTER_RATIO > value_size * rows {
             return;
         }
@@ -3083,25 +3046,22 @@ fn start_bloom_fallback(leaf: &Leaf, state: &mut LeafState, rows: usize, writer:
         return;
     };
     let reservation = size + size / 2;
-    if !writer.try_reserve(reservation) {
+    let limit = options.bloom_filter_fallback_max_bytes;
+    if !blooms.memory.try_reserve(reservation, limit, blooms.flush) {
         return;
     }
     let mut bloom = BloomFilter { data: vec![0; size] };
-    let interval = entries == 2;
     let mut seedable = true;
-    let dictionary = state.dictionary.as_mut().expect("a dictionary");
-    for value in &dictionary.values {
+    for value in (0..dictionary.len).map(|at| values.get(at)) {
         // `CanSeedBloomFilter`: a NaN can't be looked up, so the filter would pass over it
-        seedable &= !matches!(value, Target::F32(v) if v.is_nan()) && !matches!(value, Target::F64(v) if v.is_nan());
-        insert_bloom_value(&mut bloom, value, interval);
+        seedable &= !value.is_nan();
+        insert_bloom_value(&mut bloom, value, entries == 2);
     }
-    dictionary.values.clear();
-    dictionary.index.clear();
     if seedable {
         state.bloom = Some(bloom);
         state.bloom_reserved = reservation;
     } else {
-        writer.bloom_budget_used -= reservation;
+        blooms.memory.release(reservation);
     }
 }
 
@@ -3117,14 +3077,14 @@ fn contains_interval(ty: &LogicalType) -> bool {
 }
 
 /// `FinalizeAnalyze`: dictionary encoding, or else what is better than PLAIN.
-fn finalize_analyze(node: &Node, state: &mut State, options: &WriterOptions, budget: &mut usize) {
+fn finalize_analyze(node: &Node, state: &mut State, options: &WriterOptions, memory: &BloomMemory) {
     match (node, state) {
         (Node::Leaf(leaf), State::Leaf(state)) => {
             let LeafKind::Standard { convert, .. } = leaf.kind else {
                 return;
             };
             let dictionary = state.dictionary.as_ref().expect("standard columns have a dictionary");
-            if dictionary.values.is_empty() || dictionary.full {
+            if dictionary.len == 0 || dictionary.full {
                 state.dictionary = None;
                 state.encoding = if options.version == 1 {
                     enc::PLAIN
@@ -3137,25 +3097,25 @@ fn finalize_analyze(node: &Node, state: &mut State, options: &WriterOptions, bud
                     }
                 };
             } else {
-                state.key_bit_width = bit_width_of_count(dictionary.values.len() as u64);
+                state.key_bit_width = bit_width_of_count(dictionary.len as u64);
             }
             if state.bloom.is_some() && state.sortedness.is_sorted() {
                 state.bloom = None;
-                *budget -= std::mem::take(&mut state.bloom_reserved);
+                memory.release(std::mem::take(&mut state.bloom_reserved));
             }
             if let Some(bloom) = state.bloom.as_mut() {
                 bloom.fold_to_target(options.bloom_filter_fpp);
-                *budget -= state.bloom_reserved - bloom.data.len();
+                memory.release(state.bloom_reserved - bloom.data.len());
                 state.bloom_reserved = bloom.data.len();
             }
         }
         (Node::Struct { children, .. }, State::Struct { children: states, .. }) => {
             for (child, state) in children.iter().zip(states) {
-                finalize_analyze(child, state, options, budget);
+                finalize_analyze(child, state, options, memory);
             }
         }
         (Node::List { child, .. } | Node::Array { child, .. }, State::List { child: state, .. }) => {
-            finalize_analyze(child, state, options, budget)
+            finalize_analyze(child, state, options, memory)
         }
         _ => {}
     }
@@ -3172,11 +3132,13 @@ fn handle_repeat_levels(levels: &mut Levels, parent: Option<&Levels>) {
     }
 }
 
-/// `HandleDefineLevels`.
+/// `HandleDefineLevels`, where row `i` is not NULL if `valid(i)`.
+#[allow(clippy::too_many_arguments)]
 fn handle_define_levels(
     levels: &mut Levels,
     parent: Option<&Levels>,
     valid: &dyn Fn(usize) -> bool,
+    all_valid: bool,
     count: usize,
     define_value: u16,
     null_value: u16,
@@ -3205,6 +3167,10 @@ fn handle_define_levels(
         }
         return Ok(());
     }
+    if all_valid {
+        levels.definition.resize(levels.definition.len() + count, define_value);
+        return Ok(());
+    }
     for i in 0..count {
         if valid(i) {
             levels.definition.push(define_value);
@@ -3219,25 +3185,14 @@ fn handle_define_levels(
     Ok(())
 }
 
-/// `GetRowSize`.
-fn row_size(leaf: &Leaf, state: &LeafState, value: &Value) -> usize {
+/// `GetRowSize` of row `row` of a leaf.
+fn row_size(leaf: &Leaf, state: &LeafState, input: &LeafInput, row: usize) -> usize {
     match &leaf.kind {
-        LeafKind::Standard { convert, .. } => {
+        LeafKind::Standard { .. } => {
             if matches!(state.encoding, enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY) {
                 return state.key_bit_width.div_ceil(8) as usize;
             }
-            match convert {
-                Convert::Bytes | Convert::Text => {
-                    4 + match value.data() {
-                        ValueData::Bytes(bytes) => bytes.len(),
-                        _ => value.try_to_string().map(|s| s.len()).unwrap_or(0),
-                    }
-                }
-                Convert::I32 | Convert::U32 | Convert::F32 => 4,
-                Convert::Int96 { .. } | Convert::Interval => 12,
-                Convert::Uuid => 16,
-                _ => 8,
-            }
+            with_column!(&input.values, column => column.get(row).plain_size(), 0)
         }
         LeafKind::Boolean => 1,
         LeafKind::Enum(values) => bit_width_of_count(values.len() as u64).div_ceil(8) as usize,
@@ -3245,18 +3200,21 @@ fn row_size(leaf: &Leaf, state: &LeafState, value: &Value) -> usize {
     }
 }
 
-/// `Prepare`: the levels, and where pages begin.
+/// `Prepare`: the levels, and where pages begin, of a vector's worth of the rows of `input`.
 fn prepare(
     node: &Node,
     state: &mut State,
     parent: Option<&Levels>,
     input: &Input,
-    count: usize,
+    vector: Range<usize>,
     can_span: bool,
     options: &WriterOptions,
 ) -> Result<()> {
+    let count = vector.len();
     match (node, state, input) {
-        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(values)) => {
+        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(input)) => {
+            let is_valid = |i: usize| vector.start + i < vector.end && input.validity.is_valid(vector.start + i);
+            let all_valid = input.validity.all_valid(vector.clone());
             let vcount = match parent {
                 Some(parent) => parent.definition.len() - state.levels.definition.len(),
                 None => count,
@@ -3267,7 +3225,8 @@ fn prepare(
             handle_define_levels(
                 &mut state.levels,
                 parent,
-                &|i| values.get(i).is_some_and(|v| !v.is_null()),
+                &is_valid,
+                all_valid,
                 count,
                 max_define,
                 max_define.saturating_sub(1),
@@ -3276,10 +3235,13 @@ fn prepare(
             state.num_values += vcount;
             let limit = options.data_page_size_limit;
             let check_parent_empty = parent.is_some_and(|p| !p.is_empty.is_empty());
-            let all_valid = values.iter().take(count).all(|v| !v.is_null());
             let fixed = leaf.constant_size();
             if !check_parent_empty && all_valid && fixed {
-                let size = values.first().map_or(0, |v| row_size(leaf, state, v));
+                let size = if count == 0 {
+                    0
+                } else {
+                    row_size(leaf, state, input, vector.start)
+                };
                 let page = state.page_info.last_mut().expect("a page");
                 if page.estimated_page_size + size * vcount < limit {
                     page.row_count += vcount;
@@ -3307,9 +3269,8 @@ fn prepare(
                     page.empty_count += 1;
                     continue;
                 }
-                let value = values.get(vector_index);
-                if value.is_some_and(|v| !v.is_null()) {
-                    let size = row_size(leaf, state, value.expect("checked"));
+                if is_valid(vector_index) {
+                    let size = row_size(leaf, state, input, vector.start + vector_index);
                     let page = state.page_info.last_mut().expect("a page");
                     page.estimated_page_size += size;
                     if page.estimated_page_size >= limit && (can_span || (i == 0 && !options.write_page_index)) {
@@ -3338,7 +3299,7 @@ fn prepare(
                 children: states,
             },
             Input::Struct {
-                valid,
+                validity,
                 children: inputs,
             },
         ) => {
@@ -3352,7 +3313,8 @@ fn prepare(
             handle_define_levels(
                 levels,
                 parent,
-                &|i| valid.get(i).copied().unwrap_or(false),
+                &|i| vector.start + i < vector.end && validity.is_valid(vector.start + i),
+                validity.all_valid(vector.clone()),
                 count,
                 DEFINE_VALID,
                 schema.max_define.saturating_sub(1),
@@ -3360,7 +3322,7 @@ fn prepare(
             )?;
             *own_null_count = levels.null_count;
             for ((child, state), input) in children.iter().zip(states).zip(inputs) {
-                prepare(child, state, Some(levels), input, count, can_span, options)?;
+                prepare(child, state, Some(levels), input, vector.clone(), can_span, options)?;
             }
             Ok(())
         }
@@ -3379,10 +3341,9 @@ fn prepare(
                 child: state,
             },
             Input::List {
-                valid,
-                lengths,
+                validity,
+                offsets,
                 child: input,
-                child_count,
             },
         ) => {
             let vcount = match parent {
@@ -3413,9 +3374,10 @@ fn prepare(
                     levels.definition.push(parent.definition[at]);
                     levels.repetition.push(first_repeat);
                     levels.is_empty.push(true);
-                } else if valid.get(vector_index).copied().unwrap_or(false) {
+                } else if vector_index < count && validity.is_valid(vector.start + vector_index) {
                     *num_values += 1;
-                    let length = lengths[vector_index];
+                    let row = vector.start + vector_index;
+                    let length = offsets[row + 1] - offsets[row];
                     if length == 0 {
                         levels.definition.push(max_define);
                         levels.is_empty.push(true);
@@ -3444,7 +3406,8 @@ fn prepare(
                 vector_index += 1;
             }
             *parent_index += vcount;
-            prepare(child, state, Some(levels), input, *child_count, false, options)
+            let vector = offsets[vector.start]..offsets[vector.end];
+            prepare(child, state, Some(levels), input, vector, false, options)
         }
         (
             Node::Array { schema, child, size },
@@ -3456,10 +3419,9 @@ fn prepare(
                 child: state,
             },
             Input::List {
-                valid,
+                validity,
+                offsets,
                 child: input,
-                child_count,
-                ..
             },
         ) => {
             let vcount = match parent {
@@ -3498,7 +3460,7 @@ fn prepare(
                     && parent.definition[at] != DEFINE_VALID
                 {
                     push(levels, first_repeat, parent.definition[at], false);
-                } else if valid.get(vector_index).copied().unwrap_or(false) {
+                } else if vector_index < count && validity.is_valid(vector.start + vector_index) {
                     *num_values += 1;
                     push(levels, first_repeat, DEFINE_VALID, false);
                 } else {
@@ -3509,7 +3471,8 @@ fn prepare(
                 vector_index += 1;
             }
             *parent_index += vcount;
-            prepare(child, state, Some(levels), input, *child_count, false, options)
+            let vector = offsets[vector.start]..offsets[vector.end];
+            prepare(child, state, Some(levels), input, vector, false, options)
         }
         _ => Err(io_error("a Parquet column writer without its state")),
     }
@@ -3527,7 +3490,7 @@ fn page_encoder(leaf: &Leaf, state: &LeafState, info: &PageInfo) -> PageEncoder 
         LeafKind::FixedDecimal => PageEncoder::Plain,
         LeafKind::Standard { convert, .. } => match state.encoding {
             enc::PLAIN_DICTIONARY | enc::RLE_DICTIONARY => {
-                let size = state.dictionary.as_ref().map_or(0, |d| d.values.len());
+                let size = state.dictionary.as_ref().map_or(0, |d| d.len);
                 let bit_width = bit_width_of_count(size as u64);
                 PageEncoder::Dictionary {
                     encoder: Box::new(RleBpEncoder::new(bit_width)),
@@ -3553,7 +3516,7 @@ fn page_encoder(leaf: &Leaf, state: &LeafState, info: &PageInfo) -> PageEncoder 
 }
 
 /// `BeginWrite`.
-fn begin_write(node: &Node, state: &mut State, options: &WriterOptions) {
+fn begin_write(node: &Node, state: &mut State, options: &WriterOptions) -> Result<()> {
     match (node, state) {
         (Node::Leaf(leaf), State::Leaf(state)) => {
             if state.page_info.last().is_some_and(|p| p.row_count == 0) {
@@ -3597,17 +3560,18 @@ fn begin_write(node: &Node, state: &mut State, options: &WriterOptions) {
                 });
             }
             state.pages = pages;
-            next_page(leaf, state, options);
+            next_page(leaf, state, options)
         }
         (Node::Struct { children, .. }, State::Struct { children: states, .. }) => {
             for (child, state) in children.iter().zip(states) {
-                begin_write(child, state, options);
+                begin_write(child, state, options)?;
             }
+            Ok(())
         }
         (Node::List { child, .. } | Node::Array { child, .. }, State::List { child: state, .. }) => {
             begin_write(child, state, options)
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -3632,13 +3596,13 @@ fn write_levels(out: &mut Vec<u8>, levels: &[u16], max_value: u16, offset: usize
 }
 
 /// `NextPage`: flushes the page before, and starts the next with its levels.
-fn next_page(leaf: &Leaf, state: &mut LeafState, options: &WriterOptions) {
+fn next_page(leaf: &Leaf, state: &mut LeafState, options: &WriterOptions) -> Result<()> {
     if state.current_page > 0 {
-        flush_page(state, options);
+        flush_page(state, options)?;
     }
     if state.current_page >= state.pages.len() {
         state.current_page = state.pages.len() + 1;
-        return;
+        return Ok(());
     }
     let info = state.page_info[state.current_page].clone();
     let no_nulls = state.levels.null_count + state.levels.parent_null_count == 0;
@@ -3660,12 +3624,13 @@ fn next_page(leaf: &Leaf, state: &mut LeafState, options: &WriterOptions) {
         info.row_count,
         no_nulls,
     );
+    Ok(())
 }
 
 /// `FlushPage`: the encoder's last bytes, then compression.
-fn flush_page(state: &mut LeafState, options: &WriterOptions) {
+fn flush_page(state: &mut LeafState, options: &WriterOptions) -> Result<()> {
     if state.current_page == 0 || state.current_page > state.pages.len() {
-        return;
+        return Ok(());
     }
     let page = &mut state.pages[state.current_page - 1];
     flush_encoder(&mut page.encoder, &mut page.buffer);
@@ -3673,9 +3638,12 @@ fn flush_page(state: &mut LeafState, options: &WriterOptions) {
     if let (Some(page_stats), Some(stats)) = (page.page_stats.as_ref(), state.stats.as_mut()) {
         stats.merge(page_stats);
     }
+    // (it may hold as much as the page)
+    page.encoder = PageEncoder::Plain;
     page.uncompressed_size = page.buffer.len();
     let data = std::mem::take(&mut page.buffer);
-    page.compressed = options.codec.compress(data).unwrap_or_default();
+    page.compressed = options.codec.compress(data)?;
+    Ok(())
 }
 
 /// `FlushPageState`.
@@ -3716,26 +3684,30 @@ fn flush_encoder(encoder: &mut PageEncoder, out: &mut Vec<u8>) {
     }
 }
 
-/// `Write`: the values of a vector, page by page.
-fn write(node: &Node, state: &mut State, input: &Input, count: usize, options: &WriterOptions) -> Result<()> {
+/// `Write`: a vector's worth of the rows of `input`, page by page.
+fn write(
+    node: &Node,
+    state: &mut State,
+    input: &Input,
+    mut vector: Range<usize>,
+    options: &WriterOptions,
+) -> Result<()> {
     match (node, state, input) {
-        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(values)) => {
-            let mut remaining = count;
-            let mut offset = 0;
-            while remaining > 0 {
+        (Node::Leaf(leaf), State::Leaf(state), Input::Leaf(input)) => {
+            while !vector.is_empty() {
                 let page_index = state.current_page - 1;
                 let Some(page) = state.pages.get(page_index) else {
                     return Err(io_error("Writes are not correctly aligned!?"));
                 };
-                let write_count = remaining.min(page.max_write_count - page.write_count);
-                write_values(leaf, state, page_index, &values[offset..offset + write_count], options)?;
+                let write_count = vector.len().min(page.max_write_count - page.write_count);
+                let rows = vector.start..vector.start + write_count;
+                vector.start += write_count;
+                write_values(leaf, state, page_index, input, rows, options);
                 let page = &mut state.pages[page_index];
                 page.write_count += write_count;
                 if page.write_count == page.max_write_count {
-                    next_page(leaf, state, options);
+                    next_page(leaf, state, options)?;
                 }
-                offset += write_count;
-                remaining -= write_count;
             }
             Ok(())
         }
@@ -3745,7 +3717,7 @@ fn write(node: &Node, state: &mut State, input: &Input, count: usize, options: &
             Input::Struct { children: inputs, .. },
         ) => {
             for ((child, state), input) in children.iter().zip(states).zip(inputs) {
-                write(child, state, input, count, options)?;
+                write(child, state, input, vector.clone(), options)?;
             }
             Ok(())
         }
@@ -3753,11 +3725,9 @@ fn write(node: &Node, state: &mut State, input: &Input, count: usize, options: &
             Node::List { child, .. } | Node::Array { child, .. },
             State::List { child: state, .. },
             Input::List {
-                child: input,
-                child_count,
-                ..
+                child: input, offsets, ..
             },
-        ) => write(child, state, input, *child_count, options),
+        ) => write(child, state, input, offsets[vector.start]..offsets[vector.end], options),
         _ => Err(io_error("a Parquet column writer without its state")),
     }
 }
@@ -3767,14 +3737,16 @@ fn write_values(
     leaf: &Leaf,
     state: &mut LeafState,
     page_index: usize,
-    values: &[Value],
+    input: &LeafInput,
+    rows: Range<usize>,
     options: &WriterOptions,
-) -> Result<()> {
+) {
     let LeafState {
         pages,
         stats: chunk_stats,
         dictionary,
         enum_seen,
+        values_written,
         ..
     } = state;
     let page = &mut pages[page_index];
@@ -3784,22 +3756,15 @@ fn write_values(
         Some(stats) => Some(stats),
         None => chunk_stats.as_mut(),
     };
-    match &leaf.kind {
-        LeafKind::Boolean => {
-            let PageEncoder::Boolean { byte, position } = &mut page.encoder else {
-                return Ok(());
-            };
-            let Some(Stats::Bool { min, max }) = stats else {
-                return Ok(());
-            };
-            // like C++, once a page has seen both values the statistics stop changing
-            for value in values {
-                let ValueData::Bool(flag) = value.data() else {
-                    continue;
-                };
-                *max |= *flag;
-                *min &= *flag;
-                *byte |= u8::from(*flag) << *position;
+    let validity = &input.validity;
+    let all_valid = validity.all_valid(rows.clone());
+    let valid_rows = || rows.clone().filter(|row| all_valid || validity.is_valid(*row));
+    match (&input.values, &mut page.encoder, stats) {
+        (Targets::Bool(values), PageEncoder::Boolean { byte, position }, Some(Stats::Bool { min, max })) => {
+            for flag in valid_rows().map(|row| values[row]) {
+                *max |= flag;
+                *min &= flag;
+                *byte |= u8::from(flag) << *position;
                 *position += 1;
                 if *position == 8 {
                     out.push(*byte);
@@ -3808,42 +3773,29 @@ fn write_values(
                 }
             }
         }
-        LeafKind::Enum(_) => {
-            let PageEncoder::Dictionary {
+        (
+            Targets::Enum(values),
+            PageEncoder::Dictionary {
                 encoder,
                 written,
                 bit_width,
-            } = &mut page.encoder
-            else {
-                return Ok(());
-            };
-            for value in values {
-                let Some(index) = value.as_i128() else {
-                    continue;
-                };
-                if value.is_null() {
-                    continue;
-                }
+            },
+            _,
+        ) => {
+            for index in valid_rows().map(|row| values[row]) {
                 if !*written {
                     out.push(*bit_width as u8);
                     encoder.begin_write();
                     *written = true;
                 }
-                encoder.write_value(out, index as u32);
+                encoder.write_value(out, index);
                 if let Some(seen) = enum_seen.get_mut(index as usize) {
                     *seen = true;
                 }
             }
         }
-        LeafKind::FixedDecimal => {
-            let Some(Stats::Decimal { min, max }) = stats else {
-                return Ok(());
-            };
-            for value in values {
-                if value.is_null() {
-                    continue;
-                }
-                let unscaled = value.as_i128().unwrap_or(0);
+        (Targets::Decimal(values), _, Some(Stats::Decimal { min, max })) => {
+            for unscaled in valid_rows().map(|row| values[row]) {
                 if min.is_none_or(|m| unscaled < m) {
                     *min = Some(unscaled);
                 }
@@ -3853,70 +3805,89 @@ fn write_values(
                 out.extend_from_slice(&unscaled.to_be_bytes());
             }
         }
-        LeafKind::Standard { convert, .. } => {
-            let stats_per_value = !matches!(page.encoder, PageEncoder::Dictionary { .. })
+        (values, encoder, stats) => {
+            let LeafKind::Standard { convert, .. } = leaf.kind else {
+                return;
+            };
+            let stats_per_value = !matches!(encoder, PageEncoder::Dictionary { .. })
                 || matches!(convert, Convert::F32 | Convert::F64)
                 || options.write_page_index;
-            let mut stats = stats;
-            for value in values {
-                if value.is_null() {
-                    continue;
+            let positions = dictionary
+                .as_ref()
+                .map_or(&[][..], |dictionary| &dictionary.positions[*values_written..]);
+            with_column!(values, column => {
+                if stats_per_value && let Some(stats) = stats {
+                    if all_valid {
+                        stats.update_rows(column, rows.clone());
+                    } else {
+                        stats.update_rows(column, valid_rows());
+                    }
                 }
-                let target = convert.apply(value)?;
-                if stats_per_value && let Some(stats) = stats.as_deref_mut() {
-                    stats.update(&target);
+                let count = if all_valid { rows.len() } else { valid_rows().count() };
+                *values_written += count;
+                if count == 0 {
+                    return;
                 }
-                match &mut page.encoder {
-                    PageEncoder::Dictionary {
-                        encoder,
-                        written,
-                        bit_width,
-                    } => {
+                match encoder {
+                    PageEncoder::Plain if all_valid => column.plain_rows(rows, out),
+                    PageEncoder::Plain | PageEncoder::Boolean { .. } => {
+                        valid_rows().for_each(|row| column.get(row).plain(out));
+                    }
+                    PageEncoder::Dictionary { encoder, written, bit_width } => {
                         if !*written {
                             out.push(*bit_width as u8);
                             encoder.begin_write();
                             *written = true;
                         }
-                        let index = dictionary
-                            .as_ref()
-                            .and_then(|d| d.index.get(&target.key()).copied())
-                            .unwrap_or(0);
-                        encoder.write_value(out, index);
+                        // each value's position is known since it went in
+                        positions[..count].iter().for_each(|position| encoder.write_value(out, *position));
                     }
                     PageEncoder::Dbp { encoder, initialized } => {
-                        if !*initialized {
-                            encoder.begin_write(out, target.as_i64());
-                            *initialized = true;
-                        } else {
-                            encoder.write_value(out, target.as_i64());
+                        for value in valid_rows().map(|row| column.get(row).bits()) {
+                            if *initialized {
+                                encoder.write_value(out, value);
+                            } else {
+                                encoder.begin_write(out, value);
+                                *initialized = true;
+                            }
                         }
                     }
                     PageEncoder::Dlba { encoder, initialized } => {
-                        let bytes = target.raw();
-                        if !*initialized {
-                            encoder.begin_write(out, &bytes);
-                            *initialized = true;
-                        } else {
-                            encoder.write_value(out, &bytes);
+                        for value in valid_rows().map(|row| column.get(row).bytes()) {
+                            if *initialized {
+                                encoder.write_value(out, value);
+                            } else {
+                                encoder.begin_write(out, value);
+                                *initialized = true;
+                            }
                         }
                     }
-                    PageEncoder::Bss(encoder) => encoder.write_value(&target.raw()),
-                    _ => target.plain(out),
+                    PageEncoder::Bss(encoder) => {
+                        valid_rows().for_each(|row| encoder.write_value(column.get(row).bits() as u64));
+                    }
                 }
-            }
+            }, {});
         }
     }
-    Ok(())
 }
 
 /// `PrepareWrite`: the last page, and the dictionary page in front of the others.
 fn prepare_write(node: &Node, state: &mut State, options: &WriterOptions) -> Result<()> {
     match (node, state) {
         (Node::Leaf(leaf), State::Leaf(state)) => {
-            flush_page(state, options);
+            flush_page(state, options)?;
             if has_dictionary(leaf, state) {
                 flush_dictionary(leaf, state, options)?;
             }
+            // what the file writer needs is in the pages and the counts
+            state.dictionary = state.dictionary.take().map(|mut dictionary| {
+                let len = dictionary.len;
+                dictionary.clear(leaf);
+                dictionary.len = len;
+                dictionary
+            });
+            state.levels.definition = Vec::new();
+            state.levels.repetition = Vec::new();
             Ok(())
         }
         (Node::Struct { children, .. }, State::Struct { children: states, .. }) => {
@@ -3953,22 +3924,22 @@ fn flush_dictionary(leaf: &Leaf, state: &mut LeafState, options: &WriterOptions)
         }
         LeafKind::Standard { convert, .. } => {
             let dictionary = state.dictionary.as_ref().expect("a dictionary");
-            count = dictionary.values.len();
+            count = dictionary.len;
             if options.bloom_filters {
                 state.bloom =
                     BloomFilter::create(count as u64 * leaf.bloom_entries_per_value(), options.bloom_filter_fpp);
             }
             let interval = leaf.bloom_entries_per_value() == 2;
             let stats_from_dictionary = !matches!(convert, Convert::F32 | Convert::F64) && !options.write_page_index;
-            for value in &dictionary.values {
+            with_column!(&dictionary.values, column => {
                 if stats_from_dictionary && let Some(stats) = state.stats.as_mut() {
-                    stats.update(value);
+                    stats.update_rows(column, 0..count);
                 }
                 if let Some(bloom) = state.bloom.as_mut() {
-                    insert_bloom_value(bloom, value, interval);
+                    (0..count).for_each(|at| insert_bloom_value(bloom, column.get(at), interval));
                 }
-                value.plain(&mut data);
-            }
+                column.plain_rows(0..count, &mut data);
+            }, {});
         }
         _ => return Ok(()),
     }

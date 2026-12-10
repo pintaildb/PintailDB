@@ -168,7 +168,9 @@ Every source file, by module.
 | `execution/parquet_schema.rs` | The `schema` option of `read_parquet`: `SchemaParser`, `SchemaColumn`, `SchemaKey`, mapping columns by field id or name with defaults. |
 | `execution/parquet_typed.rs` | `typed_vector`, `dictionary_vector`: copies whole Arrow arrays of simple types (numbers, BOOLEAN, DATE, TIMESTAMP, DECIMAL, VARCHAR) into vectors. |
 | `execution/parquet_variant.rs` | Decodes and encodes the Parquet VARIANT encoding (metadata dictionary, binary values, shredded `typed_value`). |
-| `execution/parquet_writer/mod.rs` | `ParquetFileWriter`, `WriterOptions`, `Codec`, `FinishedFile`: the Parquet writer with its encodings, dictionaries, pages, statistics, bloom filters and footer. |
+| `execution/parquet_copy.rs` | `PhysicalCopyToParquet`: `COPY ... TO` Parquet files, whose row groups are encoded on several threads and written in order. |
+| `execution/parquet_writer/mod.rs` | `Layout`, `ParquetFileWriter`, `WriterOptions`, `Codec`, `FinishedFile`: the Parquet writer with its encodings, dictionaries, pages, statistics, bloom filters and footer. |
+| `execution/parquet_writer/columns.rs` | `Input`, `Dictionary`: the values of a row group as typed columns, and a column's dictionary. |
 | `execution/parquet_writer/encoding.rs` | Thrift compact protocol, `RleBpEncoder`, `DbpEncoder`, `DlbaEncoder` and other value/level encodings, split-block bloom filters. |
 | `execution/parquet_writer/geoparquet.rs` | `GeoParquetVersion`: GeoParquet `geo` metadata, GEOMETRY logical type CRS and geospatial statistics. |
 | `execution/parquet_writer/snappy.rs` | `compress`: Snappy compression of Parquet pages. |

@@ -41,22 +41,27 @@ pub fn bit_width_of_count(count: u64) -> u32 {
 }
 
 /// `ParquetDecodeUtils::BitPackAligned`: the low `width` bits of each value, least significant bit first.
-fn bit_pack(values: &[u64], width: u32, out: &mut Vec<u8>) {
+fn bit_pack(values: impl ExactSizeIterator<Item = u64>, width: u32, out: &mut Vec<u8>) {
     if width == 0 {
         return;
     }
-    let total_bits = values.len() * width as usize;
-    let start = out.len();
-    out.resize(start + total_bits.div_ceil(8), 0);
-    let mut bit = 0usize;
-    for &value in values {
-        for b in 0..width {
-            if (value >> b) & 1 == 1 {
-                out[start + (bit >> 3)] |= 1 << (bit & 7);
-            }
-            bit += 1;
+    let end = out.len() + (values.len() * width as usize).div_ceil(8);
+    out.reserve(end - out.len() + 8);
+    let mask = u64::MAX >> (64 - width);
+    // the bits that don't fill a word yet
+    let (mut word, mut bits) = (0u64, 0u32);
+    for value in values {
+        let value = value & mask;
+        word |= value << bits;
+        bits += width;
+        if bits >= 64 {
+            out.extend_from_slice(&word.to_le_bytes());
+            bits -= 64;
+            word = if bits == 0 { 0 } else { value >> (width - bits) };
         }
     }
+    let rest = end - out.len();
+    out.extend_from_slice(&word.to_le_bytes()[..rest]);
 }
 
 /// `RleBpEncoder`: runs of at least four equal values as RLE runs, the rest bit-packed in blocks of 256.
@@ -148,8 +153,7 @@ impl RleBpEncoder {
             self.rle_count = 0;
         } else if self.bp_block_count != 0 {
             varint(out, ((Self::BP_BLOCK_SIZE / 8) as u64) << 1 | 1);
-            let values: Vec<u64> = self.bp_block.iter().map(|&v| u64::from(v)).collect();
-            bit_pack(&values, self.bit_width, out);
+            bit_pack(self.bp_block.iter().map(|&v| u64::from(v)), self.bit_width, out);
             self.bp_block_count = 0;
         }
     }
@@ -227,7 +231,7 @@ impl DbpEncoder {
         out.extend_from_slice(&widths);
         for (miniblock, width) in widths.iter().enumerate().take(miniblocks) {
             let part = &values[miniblock * Self::VALUES_IN_MINIBLOCK..(miniblock + 1) * Self::VALUES_IN_MINIBLOCK];
-            bit_pack(part, u32::from(*width), out);
+            bit_pack(part.iter().copied(), u32::from(*width), out);
         }
         self.count += block_count as u64;
         self.min_delta = i64::MAX;
@@ -283,9 +287,11 @@ impl BssEncoder {
         }
     }
 
-    pub fn write_value(&mut self, bytes: &[u8]) {
-        for (i, &byte) in bytes.iter().enumerate().take(self.width) {
-            self.buffer[i * self.total_value_count + self.count] = byte;
+    /// A value by its bits.
+    #[inline]
+    pub fn write_value(&mut self, bits: u64) {
+        for i in 0..self.width {
+            self.buffer[i * self.total_value_count + self.count] = (bits >> (8 * i)) as u8;
         }
         self.count += 1;
     }
@@ -381,12 +387,10 @@ impl BloomFilter {
         let blocks = (self.data.len() / Self::BLOCK) as u64;
         let block = (((hash >> 32) * blocks) >> 32) as usize;
         let key = hash as u32;
-        for (word, salt) in Self::SALT.iter().enumerate() {
+        let words = &mut self.data[block * Self::BLOCK..(block + 1) * Self::BLOCK];
+        for (word, salt) in words.chunks_exact_mut(4).zip(&Self::SALT) {
             let bit = key.wrapping_mul(*salt) >> 27;
-            let at = block * Self::BLOCK + word * 4;
-            let mut value = u32::from_le_bytes(self.data[at..at + 4].try_into().expect("four bytes"));
-            value |= 1 << bit;
-            self.data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            word[bit as usize / 8] |= 1 << (bit % 8);
         }
     }
 }
@@ -394,6 +398,39 @@ impl BloomFilter {
 /// `XXH64` with seed 0, as Parquet's bloom filters hash the plain encoding of a value.
 pub fn xxhash64(bytes: &[u8]) -> u64 {
     twox_hash::XxHash64::oneshot(0, bytes)
+}
+
+const XXHASH_PRIMES: [u64; 5] = [
+    0x9e37_79b1_85eb_ca87,
+    0xc2b2_ae3d_27d4_eb4f,
+    0x1656_67b1_9e37_79f9,
+    0x85eb_ca77_c2b2_ae63,
+    0x27d4_eb2f_1656_67c5,
+];
+
+#[inline]
+fn xxhash64_finish(mut hash: u64) -> u64 {
+    let [_, prime2, prime3, ..] = XXHASH_PRIMES;
+    hash = (hash ^ (hash >> 33)).wrapping_mul(prime2);
+    hash = (hash ^ (hash >> 29)).wrapping_mul(prime3);
+    hash ^ (hash >> 32)
+}
+
+/// [`xxhash64`] of the four bytes of `value`, little endian.
+#[inline]
+pub fn xxhash64_u32(value: u32) -> u64 {
+    let [prime1, prime2, prime3, _, prime5] = XXHASH_PRIMES;
+    let hash = prime5.wrapping_add(4) ^ u64::from(value).wrapping_mul(prime1);
+    xxhash64_finish(hash.rotate_left(23).wrapping_mul(prime2).wrapping_add(prime3))
+}
+
+/// [`xxhash64`] of the eight bytes of `value`, little endian.
+#[inline]
+pub fn xxhash64_u64(value: u64) -> u64 {
+    let [prime1, prime2, _, prime4, prime5] = XXHASH_PRIMES;
+    let round = value.wrapping_mul(prime2).rotate_left(31).wrapping_mul(prime1);
+    let hash = prime5.wrapping_add(8) ^ round;
+    xxhash64_finish(hash.rotate_left(27).wrapping_mul(prime1).wrapping_add(prime4))
 }
 
 /// Thrift's compact protocol, as the generated `write` methods of `parquet_types.cpp` use it.
@@ -535,6 +572,40 @@ mod tests {
         encoder.write_many(&mut out, 1, 10);
         encoder.finish_write(&mut out);
         assert_eq!(out, [20, 1]);
+    }
+
+    /// Packing by words gives what packing bit by bit does, for every width.
+    #[test]
+    fn bit_packing_of_every_width() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for width in 0..=64u32 {
+            for count in [0, 1, 7, 8, 63, 256] {
+                let values: Vec<u64> = (0..count)
+                    .map(|_| {
+                        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        state ^ (state >> 29)
+                    })
+                    .collect();
+                let mut expected = vec![0u8; (values.len() * width as usize).div_ceil(8)];
+                for (i, value) in values.iter().enumerate() {
+                    for b in (0..width as usize).filter(|b| (value >> b) & 1 == 1) {
+                        let bit = i * width as usize + b;
+                        expected[bit / 8] |= 1 << (bit % 8);
+                    }
+                }
+                let mut out = Vec::new();
+                bit_pack(values.iter().copied(), width, &mut out);
+                assert_eq!(out, expected, "{count} values of {width} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn hashes_of_numbers_are_those_of_their_bytes() {
+        for value in [0, 1, 0x1234_5678_9abc_def0, u64::MAX] {
+            assert_eq!(xxhash64_u64(value), xxhash64(&value.to_le_bytes()));
+            assert_eq!(xxhash64_u32(value as u32), xxhash64(&(value as u32).to_le_bytes()));
+        }
     }
 
     #[test]
