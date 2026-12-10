@@ -147,8 +147,111 @@ fn compare_dictionary(
     Ok(true)
 }
 
+/// [`compare_dictionary`] of strings of the rows of a join's build side with a constant, which are compared once for
+/// all the chunks that have them: the result is a dictionary of booleans by build row.
+fn compare_joined_strings(
+    left: &Vector,
+    right: &Vector,
+    result: &mut Vector,
+    count: usize,
+    op: ComparisonType,
+) -> Result<bool> {
+    let (input, constant, left_is_input) = match (left.dictionary_hashes(), right.dictionary_hashes()) {
+        (Some(input), None) if right.vector_type() == VectorType::Constant => (input, right, true),
+        (None, Some(input)) if left.vector_type() == VectorType::Constant => (input, left, false),
+        _ => return Ok(false),
+    };
+    let (sel, child, cache) = input;
+    let value = constant.to_unified(1);
+    if child.logical_type().id() != LogicalTypeId::Varchar
+        || constant.logical_type().id() != LogicalTypeId::Varchar
+        || !value.is_valid(0)
+        || !(cache.get().is_some() || cache.worth_filling(count))
+    {
+        return Ok(false);
+    }
+    // the operator and the side, in a byte no name of a type starts with, then the constant
+    let mut name = vec![(op as u8) << 1 | u8::from(left_is_input)];
+    name.extend_from_slice(value.str_at(0));
+    let derived = cache.derived(&name, || {
+        let mut values = Vector::new(LogicalType::BOOLEAN, cache.rows().max(1));
+        if left_is_input {
+            compare_strings(child, constant, &mut values, cache.rows(), op);
+        } else {
+            compare_strings(constant, child, &mut values, cache.rows(), op);
+        }
+        Ok(values)
+    })?;
+    let Some((values, cache)) = derived else {
+        return Ok(false);
+    };
+    *result = values;
+    result.slice(sel, count);
+    result.set_dictionary_hashes(cache);
+    Ok(true)
+}
+
+/// `expr`, a call of `function`, of one column of the rows of a join's build side and constants: the function runs once
+/// per build row for all the chunks that have them (`ExecuteFunctionState::output_dictionary`). `None` for other
+/// arguments, and for a function that can fail, which must only see the rows that are asked for, or that gives
+/// something else each time.
+fn function_of_joined_rows(
+    expr: &BoundExpr,
+    function: &crate::function::ScalarFunction,
+    arguments: &DataChunk,
+) -> Result<Option<Vector>> {
+    let mut input = None;
+    for (at, argument) in arguments.columns().iter().enumerate() {
+        match argument.dictionary_hashes() {
+            Some(joined) if input.is_none() => input = Some((at, joined)),
+            None if argument.vector_type() == VectorType::Constant => {}
+            _ => return Ok(None),
+        }
+    }
+    let Some((at, (sel, child, cache))) = input else {
+        return Ok(None);
+    };
+    let (count, rows) = (arguments.len(), cache.rows());
+    let nested = matches!(
+        expr.return_type.physical_type(),
+        PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+    );
+    if function.bound.is_some()
+        || function.random.is_some()
+        || function.null_on_zero
+        || function.error_on_zero
+        || nested
+        || !(cache.get().is_some() || cache.worth_filling(count))
+        || expr.is_volatile()
+        || crate::optimizer::rewriter::can_throw(expr)
+    {
+        return Ok(None);
+    }
+    // a byte that no other name starts with, then all that the result depends on but the column
+    let mut name = format!(
+        "\u{10}{:p} {} {at} {:?}",
+        function.function as *const (), function.name, expr.return_type
+    );
+    for (_, constant) in arguments.columns().iter().enumerate().filter(|&(i, _)| i != at) {
+        name.push_str(&format!(" {:?} {:?}", constant.logical_type(), constant.get_value(0)));
+    }
+    let derived = cache.derived(name.as_bytes(), || {
+        let mut columns = arguments.columns().to_vec();
+        columns[at] = child.clone();
+        let mut values = Vector::new(expr.return_type.clone(), rows.max(1));
+        (function.function)(&DataChunk::from_columns(columns, rows), &mut values)?;
+        values.flatten(rows);
+        Ok(values)
+    })?;
+    Ok(derived.map(|(mut values, cache)| {
+        values.slice(sel, count);
+        values.set_dictionary_hashes(cache);
+        values
+    }))
+}
+
 fn compare(left: &Vector, right: &Vector, result: &mut Vector, count: usize, op: ComparisonType) -> Result<()> {
-    if compare_dictionary(left, right, result, count, op)? {
+    if compare_joined_strings(left, right, result, count, op)? || compare_dictionary(left, right, result, count, op)? {
         return Ok(());
     }
     match left.physical_type() {
@@ -1232,6 +1335,9 @@ pub fn execute(expr: &BoundExpr, input: &DataChunk) -> Result<Vector> {
                 for row in 0..count {
                     result.set_value(row, &Value::double(engine.next_random()))?;
                 }
+                return Ok(result);
+            }
+            if let Some(result) = function_of_joined_rows(expr, function, &arguments)? {
                 return Ok(result);
             }
             let callback = |arguments: &DataChunk, result: &mut Vector| match &function.bound {

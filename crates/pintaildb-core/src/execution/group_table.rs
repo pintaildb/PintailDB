@@ -8,13 +8,15 @@
 //! An entry is C++'s `ht_entry_t`: the upper 16 bits of the hash as a salt, and here the group's id plus one in
 //! the lower 48 bits, where C++ has a pointer to the row; 0 is an empty entry.
 
+use std::sync::Arc;
+
 use pintaildb_common::Result;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::comparison::ComparisonType;
 use pintaildb_common::hash::{NULL_HASH, combine_hash, hash_vector};
 use pintaildb_common::row::{RowMatcher, RowPtr, RowValidity, TupleDataCollection, TupleDataLayout};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{DataChunk, SelectionVector};
+use pintaildb_common::vector::{DataChunk, DictionaryHashes, SelectionVector, Vector};
 
 use crate::planner::logical::PerfectHashGroup;
 
@@ -50,6 +52,10 @@ pub struct GroupTable {
     scratch: Scratch,
     /// for groups of small integer ranges, the groups by the slot their values make
     direct: Option<DirectIndex>,
+    /// for groups of several integers whose ranges the plan does not tell, the same by the ranges of the rows so far
+    learned: LearnedIndex,
+    /// for groups that are columns of a join's build rows, the groups by build row
+    joined: Option<JoinedIndex>,
     /// Whether no group is in `entries` yet: every group so far came from [`Self::find_or_create_runs`] with a
     /// value above those before it, so that no lookup was needed to tell it was new. The first chunk that is not
     /// in that order puts the groups in the entries ([`Self::index`]), and lookups go on from there.
@@ -91,6 +97,118 @@ struct DirectIndex {
     ids: Vec<u32>,
 }
 
+/// The groups of a table by the rows of the build sides of joins that their values come from
+/// (`AggregateDictionaryState`, of one column): the group of a build row, or of a combination of rows of several build
+/// sides, is looked up the first time a row has it. It has only ids the table gave out.
+#[derive(Debug)]
+struct JoinedIndex {
+    /// the dictionaries of the columns, held so that no other can take their place
+    caches: Vec<Arc<DictionaryHashes>>,
+    /// per column, the first one that selects by the same indices, itself if none before it does: the columns that are
+    /// their own stand for the build sides
+    sides: Vec<usize>,
+    /// by build row, the id of its group plus one; 0 for a row that has none yet. Of several build sides, by the
+    /// combination of their rows, the last side's running fastest.
+    ids: Vec<u32>,
+}
+
+/// The most combinations of rows of several build sides that a [`JoinedIndex`] has ids for.
+const MAX_COMBINATIONS: usize = 1 << 16;
+
+/// A [`DirectIndex`] of ranges that grow with the rows that come, for as long as it is worth its while.
+#[derive(Debug, Default)]
+struct LearnedIndex {
+    index: Option<DirectIndex>,
+    /// whether the groups are looked up by their hash from here on
+    off: bool,
+    /// how many times the ranges were made or grew
+    changes: u32,
+    /// the rows looked for, and those whose slot had no group
+    asked: usize,
+    missed: usize,
+}
+
+impl LearnedIndex {
+    /// The most bits its slots take: its ids are a megabyte at most.
+    const MAX_BITS: u32 = 18;
+    /// The most times its ranges change. Each takes up twice the values it did at least, so a few columns stay below.
+    const MAX_CHANGES: u32 = 32;
+    /// The rows after which it goes if the slots of a quarter of them had no group.
+    const TRIAL_ROWS: usize = 1 << 15;
+
+    /// Ranges that also take the values of `groups`, or none if those would need too many bits.
+    fn grown(&self, groups: &DataChunk) -> Option<Vec<PerfectHashGroup>> {
+        let before = self.index.as_ref().map(|index| &index.ranges);
+        let mut ranges = Vec::with_capacity(groups.column_count());
+        for (at, column) in groups.columns().iter().enumerate() {
+            let (type_min, values) = integer_range(column, groups.len())?;
+            let before = before.map(|ranges| ranges[at]);
+            let range = match (values, before) {
+                (None, before) => before.unwrap_or(PerfectHashGroup { min: 0, bits: 1 }),
+                (Some((min, max)), Some(before))
+                    if min >= before.min && max <= before.min + (1i128 << before.bits) - 2 =>
+                {
+                    before
+                }
+                (Some((min, max)), before) => {
+                    let last = before.map(|before| before.min + (1i128 << before.bits) - 2);
+                    let low = before.map_or(min, |before| before.min.min(min));
+                    let high = last.map_or(max, |last| last.max(max));
+                    // offsets 1 to `2^bits - 1` for the values, with room where they grew
+                    let bits = 128 - (high - low + 1).leading_zeros();
+                    if bits > Self::MAX_BITS {
+                        return None;
+                    }
+                    let room = (1i128 << bits) - 1 - (high - low + 1);
+                    let below = match before {
+                        Some(before) if min >= before.min => 0,
+                        Some(_) => room,
+                        None => room / 2,
+                    };
+                    PerfectHashGroup {
+                        min: (low - below).max(type_min),
+                        bits,
+                    }
+                }
+            };
+            ranges.push(range);
+        }
+        (ranges.iter().map(|range| range.bits).sum::<u32>() <= Self::MAX_BITS).then_some(ranges)
+    }
+}
+
+/// The least value of the type of an integer `column`, and the least and greatest of its first `count` rows, if one is
+/// not NULL. `None` for another type.
+fn integer_range(column: &Vector, count: usize) -> Option<(i128, Option<(i128, i128)>)> {
+    let format = column.to_unified(count);
+    macro_rules! range {
+        ($t:ty) => {{
+            let data = format.data::<$t>();
+            let (mut min, mut max) = (<$t>::MAX, <$t>::MIN);
+            for row in 0..count {
+                let index = format.sel.get(row);
+                if format.validity.is_valid(index) {
+                    min = min.min(data[index]);
+                    max = max.max(data[index]);
+                }
+            }
+            let values = (min <= max).then(|| (i128::from(min), i128::from(max)));
+            Some((i128::from(<$t>::MIN), values))
+        }};
+    }
+    match column.physical_type() {
+        PhysicalType::Int8 => range!(i8),
+        PhysicalType::Int16 => range!(i16),
+        PhysicalType::Int32 => range!(i32),
+        PhysicalType::Int64 => range!(i64),
+        PhysicalType::UInt8 => range!(u8),
+        PhysicalType::UInt16 => range!(u16),
+        PhysicalType::UInt32 => range!(u32),
+        PhysicalType::UInt64 => range!(u64),
+        _ => None,
+    }
+}
+
 /// No slot: groups of types the ranges do not fit.
 const NO_SLOT: u32 = u32::MAX;
 
@@ -98,6 +216,22 @@ impl DirectIndex {
     /// The slot of each row of `groups`, or [`NO_SLOT`]: per column `bits` bits of the value's offset from the
     /// minimum plus one, where 0 is NULL. An error for a value out of its range.
     fn slots(&self, groups: &DataChunk) -> Result<Vec<u32>> {
+        let (slots, in_range) = self.slots_in_range(groups);
+        if !in_range {
+            let bits: u32 = self.ranges.iter().map(|range| range.bits).sum();
+            return Err(pintaildb_common::Error::new(
+                pintaildb_common::ErrorKind::DataCorruption,
+                format!(
+                    "Perfect hash aggregate: aggregate group exceeded total groups {}.",
+                    1u64 << bits
+                ),
+            ));
+        }
+        Ok(slots)
+    }
+
+    /// [`Self::slots`], and whether every value was in its range.
+    fn slots_in_range(&self, groups: &DataChunk) -> (Vec<u32>, bool) {
         let count = groups.len();
         let mut slots = vec![0u32; count];
         let mut shift = 0;
@@ -111,7 +245,7 @@ impl DirectIndex {
                 ($t:ty) => {{
                     let data = format.data::<$t>();
                     let Ok(min) = <$t>::try_from(range.min) else {
-                        return Ok(vec![NO_SLOT; count]);
+                        return (vec![NO_SLOT; count], true);
                     };
                     let max = <$t>::try_from(last).unwrap_or(<$t>::MAX);
                     let all_valid = format.validity.all_valid();
@@ -125,6 +259,7 @@ impl DirectIndex {
                             // under 2^20 apart, so their difference in 64 bits is exact, wrapped or not
                             *slot |= ((value as i64).wrapping_sub(min as i64) as u32 + 1) << shift;
                         } else {
+                            *slot = NO_SLOT;
                             out_of_range = true;
                         }
                     }
@@ -139,20 +274,11 @@ impl DirectIndex {
                 PhysicalType::UInt16 => offsets!(u16),
                 PhysicalType::UInt32 => offsets!(u32),
                 PhysicalType::UInt64 => offsets!(u64),
-                _ => return Ok(vec![NO_SLOT; count]),
+                _ => return (vec![NO_SLOT; count], true),
             }
             shift += range.bits;
         }
-        if out_of_range {
-            return Err(pintaildb_common::Error::new(
-                pintaildb_common::ErrorKind::DataCorruption,
-                format!(
-                    "Perfect hash aggregate: aggregate group exceeded total groups {}.",
-                    1u64 << shift
-                ),
-            ));
-        }
-        Ok(slots)
+        (slots, !out_of_range)
     }
 }
 
@@ -208,6 +334,8 @@ impl GroupTable {
             hash_is_key,
             scratch: Scratch::default(),
             direct: None,
+            learned: LearnedIndex::default(),
+            joined: None,
             unindexed: true,
             last_key: 0,
             ordered: Vec::new(),
@@ -315,35 +443,87 @@ impl GroupTable {
     /// [`Self::find_or_create`] for a table with a [`DirectIndex`]: rows whose slot has a group have it, and the
     /// others, hashed, look for theirs in the table, whose slots then have them. `None` for a table without one.
     pub fn find_or_create_direct(&mut self, groups: &DataChunk) -> Result<Option<(Vec<usize>, Vec<u32>)>> {
-        let Some(direct) = &self.direct else {
+        let Some(mut direct) = self.direct.take() else {
             return Ok(None);
         };
-        let count = groups.len();
-        let slots = direct.slots(groups)?;
-        let mut ids = vec![0usize; count];
+        let found = direct
+            .slots(groups)
+            .and_then(|slots| self.find_by_slots(groups, &slots, &mut direct));
+        self.direct = Some(direct);
+        let (ids, new_rows, _) = found?;
+        Ok(Some((ids, new_rows)))
+    }
+
+    /// [`Self::find_or_create_direct`] of groups of several integers, by ranges made from the rows. `None`, with nothing
+    /// done, for other groups, and where those take too many slots or most rows are of new groups.
+    pub fn find_or_create_learned(&mut self, groups: &DataChunk) -> Result<Option<(Vec<usize>, Vec<u32>)>> {
+        if self.learned.off || groups.column_count() < 2 || groups.is_empty() {
+            return Ok(None);
+        }
+        let mut learned = std::mem::take(&mut self.learned);
+        let mut slots = learned.index.as_ref().map(|index| index.slots_in_range(groups));
+        if !matches!(slots, Some((_, true))) {
+            learned.changes += 1;
+            let ranges = learned
+                .grown(groups)
+                .filter(|_| learned.changes <= LearnedIndex::MAX_CHANGES);
+            let Some(ranges) = ranges else {
+                self.learned.off = true;
+                return Ok(None);
+            };
+            let bits: u32 = ranges.iter().map(|range| range.bits).sum();
+            let index = DirectIndex {
+                ranges,
+                ids: vec![0; 1 << bits],
+            };
+            slots = Some(index.slots_in_range(groups));
+            learned.index = Some(index);
+        }
+        let (Some((slots, true)), Some(index)) = (slots, &mut learned.index) else {
+            unreachable!("ranges made for the rows have them");
+        };
+        // an error leaves an index without ids
+        let (ids, new_rows, missed) = self.find_by_slots(groups, &slots, index)?;
+        learned.asked += groups.len();
+        learned.missed += missed;
+        learned.off = learned.asked >= LearnedIndex::TRIAL_ROWS && learned.missed * 4 > learned.asked;
+        if learned.off {
+            learned.index = None;
+        }
+        self.learned = learned;
+        Ok(Some((ids, new_rows)))
+    }
+
+    /// The groups of rows with these `slots` in `index`, the first rows of new ones, and how many rows' slots had none.
+    fn find_by_slots(
+        &mut self,
+        groups: &DataChunk,
+        slots: &[u32],
+        index: &mut DirectIndex,
+    ) -> Result<(Vec<usize>, Vec<u32>, usize)> {
+        let mut ids = vec![0usize; slots.len()];
         let mut misses: Vec<u32> = Vec::new();
-        for (row, &slot) in slots.iter().enumerate() {
-            match direct.ids.get(slot as usize) {
-                Some(&id) if id != 0 => ids[row] = id as usize - 1,
+        for (row, (id, &slot)) in ids.iter_mut().zip(slots).enumerate() {
+            match index.ids.get(slot as usize) {
+                Some(&known) if known != 0 => *id = known as usize - 1,
                 _ => misses.push(row as u32),
             }
         }
         if misses.is_empty() {
-            return Ok(Some((ids, Vec::new())));
+            return Ok((ids, Vec::new(), 0));
         }
         let mut missed = groups.clone();
         missed.slice(&SelectionVector::from_vec(misses.clone()), misses.len());
         let hashes = Self::hash(&missed)?;
         let (found, new_rows) = self.find_or_create(&missed, &hashes)?;
-        let direct = self.direct.as_mut().expect("checked above");
         for (&row, &id) in misses.iter().zip(&found) {
             ids[row as usize] = id;
-            if let (Some(entry), Ok(id)) = (direct.ids.get_mut(slots[row as usize] as usize), u32::try_from(id + 1)) {
+            if let (Some(entry), Ok(id)) = (index.ids.get_mut(slots[row as usize] as usize), u32::try_from(id + 1)) {
                 *entry = id;
             }
         }
         let new_rows = new_rows.into_iter().map(|index| misses[index as usize]).collect();
-        Ok(Some((ids, new_rows)))
+        Ok((ids, new_rows, misses.len()))
     }
 
     /// Room for `groups` groups in all, so that a table that is to get them grows once rather than doubling its
@@ -370,6 +550,12 @@ impl GroupTable {
         }
         if let Some(direct) = &mut self.direct {
             direct.ids.fill(0);
+        }
+        if let Some(index) = &mut self.learned.index {
+            index.ids.fill(0);
+        }
+        if let Some(joined) = &mut self.joined {
+            joined.ids.fill(0);
         }
     }
 
@@ -521,6 +707,104 @@ impl GroupTable {
         }
         self.scratch = scratch;
         Ok((ids, new_rows))
+    }
+
+    /// [`Self::find_or_create`] of groups whose columns all come from the build sides of joins: only build rows, or
+    /// combinations of those of a few small build sides, that no row had before are hashed and looked up. `None` for
+    /// other groups, with nothing done, and for those of one integer, which are found by their hash alone.
+    pub fn find_or_create_joined(&mut self, groups: &DataChunk) -> Result<Option<(Vec<usize>, Vec<u32>)>> {
+        let count = groups.len();
+        if self.hash_is_key || self.len() + count >= u32::MAX as usize {
+            return Ok(None);
+        }
+        let mut columns: Vec<(&Arc<DictionaryHashes>, &[u32])> = Vec::with_capacity(groups.column_count());
+        for column in groups.columns() {
+            let Some((sel, _, cache)) = column.dictionary_hashes() else {
+                return Ok(None);
+            };
+            let Some(indices) = sel.indices() else {
+                return Ok(None);
+            };
+            columns.push((cache, &indices[..count]));
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let same = |a: usize, b: usize| {
+            let ((a, a_rows), (b, b_rows)) = (columns[a], columns[b]);
+            a.rows() == b.rows() && (std::ptr::eq(a_rows, b_rows) || a_rows == b_rows)
+        };
+        // columns that select by the same indices in one chunk may not in the next
+        let known = self.joined.as_ref().is_some_and(|joined| {
+            joined.caches.len() == columns.len()
+                && joined.caches.iter().zip(&columns).all(|(a, (b, _))| Arc::ptr_eq(a, b))
+                && joined
+                    .sides
+                    .iter()
+                    .enumerate()
+                    .all(|(at, &side)| at == side || same(at, side))
+        });
+        if !known {
+            let mut sides: Vec<usize> = Vec::with_capacity(columns.len());
+            let mut combinations = 1usize;
+            for (at, (cache, _)) in columns.iter().enumerate() {
+                let side = (0..at).find(|&before| sides[before] == before && same(at, before));
+                sides.push(side.unwrap_or(at));
+                if side.is_none() {
+                    combinations = combinations.saturating_mul(cache.rows());
+                }
+            }
+            if combinations > MAX_COMBINATIONS && sides.iter().any(|&side| side != 0) {
+                return Ok(None);
+            }
+            self.joined = Some(JoinedIndex {
+                caches: columns.iter().map(|(cache, _)| Arc::clone(cache)).collect(),
+                sides,
+                ids: vec![0; combinations],
+            });
+        }
+        let mut joined = self.joined.take().expect("set above");
+        let combined: Vec<u32>;
+        let build_rows = if joined.sides.iter().all(|&side| side == 0) {
+            columns[0].1
+        } else {
+            let mut slots = vec![0u32; count];
+            for (_, &(cache, indices)) in columns.iter().enumerate().filter(|&(at, _)| joined.sides[at] == at) {
+                let rows = cache.rows() as u32;
+                for (slot, &index) in slots.iter_mut().zip(indices) {
+                    *slot = *slot * rows + index;
+                }
+            }
+            combined = slots;
+            &combined[..]
+        };
+        // the first row of each build row that has no group yet, marked until it gets one
+        let mut firsts: Vec<u32> = Vec::new();
+        for (row, &build_row) in build_rows.iter().enumerate() {
+            let id = &mut joined.ids[build_row as usize];
+            if *id == 0 {
+                *id = u32::MAX;
+                firsts.push(row as u32);
+            }
+        }
+        let mut new_rows = Vec::new();
+        if !firsts.is_empty() {
+            let mut values = groups.clone();
+            values.slice(&SelectionVector::from_vec(firsts.clone()), firsts.len());
+            // an error leaves no index behind, so none of the marks
+            let hashes = Self::hash(&values)?;
+            let (ids, new) = self.find_or_create(&values, &hashes)?;
+            for (&row, id) in firsts.iter().zip(ids) {
+                joined.ids[build_rows[row as usize] as usize] = id as u32 + 1;
+            }
+            new_rows.extend(new.into_iter().map(|at| firsts[at as usize]));
+        }
+        let ids = build_rows
+            .iter()
+            .map(|&build_row| joined.ids[build_row as usize] as usize - 1)
+            .collect();
+        self.joined = Some(joined);
+        Ok(Some((ids, new_rows)))
     }
 
     /// Rows `added` of `groups`, in ascending order, as the rows of the next groups.
