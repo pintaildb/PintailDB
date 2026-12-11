@@ -32,11 +32,13 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }
+pintaildb-extension = "0.1"
 ```
 
-The SDK is not published on crates.io yet, so it comes from the PintailDB repository. If you have a checkout
-of it, `pintaildb-extension = { path = "../pintaildb/crates/pintaildb-extension" }` works too.
+The SDK, [`pintaildb-extension`](https://crates.io/crates/pintaildb-extension), comes from crates.io, so your
+extension can live in a repository of its own. `cargo add pintaildb-extension` adds the same line. To build
+against PintailDB's newest unreleased code instead, use
+`pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }`.
 
 ## A first function
 
@@ -91,10 +93,10 @@ cargo build --release
 That gives `target/release/libtextstats.dylib` on macOS, `libtextstats.so` on Linux, or `textstats.dll` on
 Windows. PintailDB loads a library only once it has a short footer that names the extension, its version, the
 platform it was built for and the interface version. The tool `pintaildb-pack` adds the footer. Install it from
-the PintailDB repository once:
+crates.io once:
 
 ```bash
-cargo install --git https://github.com/pintaildb/pintaildb pintaildb-ext-host --bin pintaildb-pack
+cargo install pintaildb-ext-host --bin pintaildb-pack
 ```
 
 Then pack the library, with the same name and version as in `export_extension!`:

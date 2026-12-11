@@ -65,11 +65,10 @@ A release build takes several minutes, and some gigabytes of disk for `target/`.
 
 ## Rust
 
-The crates are not on crates.io yet. Add the `pintaildb` crate from git:
+Add the [`pintaildb`](https://crates.io/crates/pintaildb) crate from crates.io:
 
-```toml
-[dependencies]
-pintaildb = { git = "https://github.com/pintaildb/pintaildb" }
+```bash
+cargo add pintaildb
 ```
 
 ## Server with Docker
