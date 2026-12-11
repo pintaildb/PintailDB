@@ -19,6 +19,7 @@ zstd.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+miniz_oxide.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 
