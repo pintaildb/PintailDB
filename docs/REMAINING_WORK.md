@@ -1441,3 +1441,58 @@ casts removed, the file system API taking a `Context`, LogStorage renamed LogSin
 2. Items 41–43 are the largest pieces of work that have no code at all.
 3. Items 45–51 come after the test suite reaches ≥ 85%.
 4. Items 56–84 (upstream) before moving `rust-port-baseline`; 67, 68, 74, 75 and 78 also close gaps of earlier items.
+
+## Phase plan (2026-12-11)
+
+The order agreed on 2026-12-11 for closing the gap with the C++ baseline. P1–P22 are labels, not phase numbers:
+each phase takes the next free number (highest + 1) when it starts. Failing-file counts are from
+[`STATUS.md`](STATUS.md) of 2026-12-11. Sizes: S a day or less, M a few days, L a week or more.
+
+Stage 1, quick wins on the current baseline
+
+| # | Phase | Items | Failing files | Size |
+|---|---|---|---|---|
+| P1 | The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying | 49 | 40 out of the count | S |
+| P2 | Small directories: secrets, settings, vacuum, progress, `multi_file`, connect | 37, 38, 12, 29, 7, 44 | ~16 | M |
+| P3 | Parser and errors: error carets, `errors_as_json`, `preserve_identifier_case` | 29a | 13 | M |
+| P4 | Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON | 40, 40a, 28 | ~17 | M |
+
+Stage 2, the largest test directories
+
+| # | Phase | Items | Failing files | Size |
+|---|---|---|---|---|
+| P5 | COPY and CSV: sniffer and rejects-table differences, streamed compressed reads, `read_csv`'s `schema` | 1 (+ 67) | 30 | L |
+| P6 | Storage: ALP/ALPRD analyze, string statistics, per-column `USING COMPRESSION`, `MemoryTag` accounting | 9 | 30 | L |
+| P7 | SQL export and DDL rendering | 39 | 15 | M |
+| P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
+| P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |
+| P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |
+| P11 | Optimizer test shapes, indexes, table functions | 14–18, 30 | ~30 | M |
+
+Stage 3, the design gaps of [`CPP_COMPARISON.md`](CPP_COMPARISON.md)
+
+| # | Phase | Why | Size |
+|---|---|---|---|
+| P12 | Spilled holistic aggregates and window builds; window functions no longer quadratic | aggregate and window failures, memory-limit tests; item 74 | L |
+| P13 | An event-driven executor in place of pipelines run one after another | the streaming CTE exchange (15 `sql/cte` files), independent pipelines at once (the 2× goal); item 55 | L |
+| P14 | Row groups in memory, with UPDATE and DELETE in place | a small UPDATE of a large table costs far more than in C++ | L |
+| P15 | Versioned catalog sets and an undo buffer | transaction start cost grows with the catalog | L |
+| P16 | Typed kernels for string, date, list, regexp and JSON functions | no `Value` per row on hot paths; speed | L |
+| P17 | Results streamed while the query runs, in the Rust and C APIs | items 41 and 43 | M |
+
+Stage 4, C++ main, then the marker
+
+| # | Phase | Items | Size |
+|---|---|---|---|
+| P18 | Encodings as functions, compressed CSV and JSON through a block reader; the rest of item 68 (the encoder is in, phase 511) | 67, 68 | M |
+| P19 | GEOGRAPHY and DECIMAL wider than 38 digits (storage and serialization version v2.1.0) | 56, 57 | L |
+| P20 | SQL and parser: syntax error recovery, `DROP MACRO` with parameter types, `JOIN TRANSACTION`, empty column names, the new system functions | 58–66 | L |
+| P21 | The new optimizer passes and window fusion | 78–82 | L |
+| P22 | `rust-port-baseline` moved to C++ main, `Deflater::InHouse` the default, `known_passing.txt` and `STATUS.md` regenerated | 69–77, 83–84 as they come up | M |
+
+Alongside: the performance plan in `tpch-timing/PERFORMANCE_PLAN.md` (scans of one row group, hash join and group-by
+finish, CTE finish; P13 and P16 feed it), and items 52–53 (Miri and ThreadSanitizer in CI, a difftest harness).
+
+Why this order: stages 1 and 2 remove most of the 382 failing files on the baseline the port already has. Stage 3
+changes how data and plans are held, which is easier before about 1,300 test files change upstream. Stage 4 ends with
+the marker move, so it happens once, on code that is already close to the C++ baseline.
