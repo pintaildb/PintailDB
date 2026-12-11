@@ -2038,14 +2038,46 @@ impl PhysicalOperator for PhysicalRange {
         if *done >= self.count {
             return Ok(None);
         }
-        let count = (self.count - *done).min(STANDARD_VECTOR_SIZE as u64) as usize;
+        let chunk = self.chunk_at(*done);
+        *done += chunk.len() as u64;
+        Ok(Some(chunk))
+    }
+    /// Threads make the values of a range of at least two morsels, each of [`RANGE_MORSEL_ROWS`] (as C++'s
+    /// `range` makes those of the morsels of its `ParallelTableFunction` state).
+    fn parallel_source(&self) -> Option<(SharedSourceState, usize)> {
+        let morsels = self.count.div_ceil(RANGE_MORSEL_ROWS);
+        (morsels >= 2).then(|| (Box::new(()) as SharedSourceState, morsels as usize))
+    }
+    fn parallel_chunks(
+        &self,
+        _state: &SharedSourceState,
+        index: usize,
+        emit: &mut dyn FnMut(DataChunk) -> Result<()>,
+    ) -> Result<()> {
+        let mut done = index as u64 * RANGE_MORSEL_ROWS;
+        let end = self.count.min(done + RANGE_MORSEL_ROWS);
+        while done < end {
+            let chunk = self.chunk_at(done);
+            done += chunk.len() as u64;
+            emit(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+/// The values of a morsel of [`PhysicalRange`]: those of a row group, in full chunks.
+const RANGE_MORSEL_ROWS: u64 = 60 * STANDARD_VECTOR_SIZE as u64;
+
+impl PhysicalRange {
+    /// The chunk of the values from the one at position `done` on.
+    fn chunk_at(&self, done: u64) -> DataChunk {
+        let count = (self.count - done).min(STANDARD_VECTOR_SIZE as u64) as usize;
         let mut column = Vector::new(LogicalType::BIGINT, count);
-        let first = self.start + *done as i128 * self.increment;
+        let first = self.start + done as i128 * self.increment;
         for (i, slot) in column.data_mut::<i64>().iter_mut().enumerate().take(count) {
             *slot = (first + i as i128 * self.increment) as i64;
         }
-        *done += count as u64;
-        Ok(Some(DataChunk::from_columns(vec![column], count)))
+        DataChunk::from_columns(vec![column], count)
     }
 }
 

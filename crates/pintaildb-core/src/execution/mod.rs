@@ -1263,6 +1263,10 @@ impl Pipeline<'_> {
                     d.sink.batch_done_local(consumer_local, base + index)?;
                 }
             }
+            if failed.load(Ordering::Relaxed) {
+                // another thread failed, or the query was stopped: what this one sank goes with the query, unmerged
+                return Ok(());
+            }
             // what the consumers' operators hold back, as a batch after all others of this thread
             let last = base + morsels;
             for ((d, mut consumer_local), mut consumer_states) in
