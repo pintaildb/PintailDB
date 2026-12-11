@@ -708,13 +708,21 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 29. Query progress bar (`sql/progress`: 1 of 1 failing)
   - [ ] `test_verify_progress` needs `pintaildb_functions()` to list each overload as a row, as C++ does (1779
     rows against C++'s 3342; aggregates are 138 against 1185)
-- [ ] 29a. The parser and errors (`sql/parser`: 9 failing, 87.0%; `sql/error`: 4 failing, 82.6%)
+- [ ] 29a. The parser and errors (`sql/parser`: 2 failing, 97.0%; `sql/error`: 0 failing, 1 skipped)
   - [x] `has_error` as the HAS_ERROR operator (a macro of its name shadows it, exported as `system.main.has_error`);
     TRY and HAS_ERROR refuse volatile arguments, aggregates and windows; ORDER BY `*` and `COLUMNS(..)`, of a set
     operation too; one `_` between digits in DOUBLE and FLOAT casts (not when sniffing a CSV), and in the test
     runner's typed comparison; `invoke`'s errors and `alias()` of its parameters; `cast_to_type` keeping the target
     collation; a call folded to NULL keeping its arguments' collation
-  - [ ] error locations (carets), `errors_as_json`, AT clauses, `preserve_identifier_case`
+  - [x] syntax error hints (`PEGSyntaxError`): "Did you mean", "Missing", "Unexpected" and "Expected", found by
+    re-parsing with one token changed; table names quoted in transaction conflicts; candidate tables named as far
+    as a catalog-qualified reference; PARTITIONED BY and SORTED BY refused before WITH; AT clauses checked as
+    constants and refused ("Catalog type does not support time travel"); `@` as abs; the COLUMNS lambda error and
+    a non-VARCHAR list; UNPACK of an expression per column, its checks, and in a function's ORDER BY; an unknown
+    COPY format is a Catalog error (phase 521)
+  - [ ] `invalid_utf8_parser_location`: "Invalid UTF-8 in query" needs the query as bytes; the runner and the API
+    take `&str`, so the invalid byte is replaced before the parser sees it
+  - [ ] `parsed_data_statement_roundtrip`: stops at `CREATE EXTENSION REPOSITORY` (the C++ repositories, item 49e)
 
 ## Phase 5: Functions
 
@@ -1477,7 +1485,7 @@ Stage 1, quick wins on the current baseline
 |---|---|---|---|---|
 | P1 | ✅ The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
 | P2 | ✅ Small directories: secrets, settings, vacuum, progress, `multi_file`, connect (phase 519) | 37, 38, 12, 29, 7, 44 | 12 failing: 8 pass, 1 skipped, 3 left in their items | M |
-| P3 | Parser and errors: error carets, `errors_as_json`, `preserve_identifier_case` | 29a | 13 | M |
+| P3 | ✅ Parser and errors: syntax error hints, AT clauses, `@`, UNPACK (phase 521) | 29a | 13 failing: 10 pass, 1 skipped, 2 left in their item | M |
 | P4 | Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON | 40, 40a, 28 | ~17 | M |
 
 Stage 2, the largest test directories

@@ -870,6 +870,9 @@ pub(super) fn arithmetic_operators() -> Vec<ScalarFunctionSet> {
             ));
         }
     }
+    // `AbsOperatorFun`: the prefix operator `@` is abs
+    let mut abs_operator = abs.clone();
+    abs_operator.name = "@".to_string();
     let mut concat_operator = ScalarFunctionSet::new("||");
     concat_operator.add(
         ScalarFunction::new(
@@ -898,6 +901,7 @@ pub(super) fn arithmetic_operators() -> Vec<ScalarFunctionSet> {
         remainder,
         fp_divide,
         abs,
+        abs_operator,
         concat_operator,
     ];
     let checks: [(&str, super::ScalarCallback); 3] =
