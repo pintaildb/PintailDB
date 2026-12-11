@@ -260,3 +260,55 @@ fn a_streaming_query_can_be_interrupted() {
     assert_eq!(error.kind, ErrorKind::Interrupt);
     assert!(error.to_string().contains("Interrupted!"), "{error}");
 }
+
+/// Two streams of `range` at once, whose reader reads neither while it waits for the second one's first chunk (as
+/// Python's `execute` of two cursors does): the first stream, its buffer full, must not hold the threads the second
+/// one needs.
+#[test]
+fn a_stream_whose_reader_waits_leaves_the_threads_to_another() {
+    const BIG: &str = "SELECT i, i * 2 AS j FROM range(5000000) t(i)";
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).max(2);
+    let database = Database::open_in_memory().unwrap();
+    let (second_started, wait_for_second) = std::sync::mpsc::channel::<()>();
+    let first = {
+        let mut connection = database.connect().unwrap();
+        connection.query(&format!("SET threads = {threads}")).unwrap();
+        std::thread::spawn(move || {
+            let mut waited = false;
+            let mut rows = 0;
+            connection.query_stream(BIG, |item| {
+                if let StreamItem::Chunk(chunk) = item {
+                    rows += chunk.len();
+                    if !waited {
+                        // the reader reads no more of this stream until the other one gave its first chunk
+                        waited = true;
+                        wait_for_second.recv_timeout(Duration::from_secs(60)).map_err(|_| {
+                            pintaildb::Error::new(ErrorKind::Interrupt, "the second stream never started")
+                        })?;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok::<usize, pintaildb::Error>(rows)
+        })
+    };
+    let mut connection = database.connect().unwrap();
+    connection.query(&format!("SET threads = {threads}")).unwrap();
+    // let the first stream fill its buffer and keep its threads busy first
+    std::thread::sleep(Duration::from_millis(200));
+    let mut signal = Some(second_started);
+    let mut rows = 0;
+    connection
+        .query_stream(BIG, |item| {
+            if let StreamItem::Chunk(chunk) = item {
+                rows += chunk.len();
+                if let Some(signal) = signal.take() {
+                    let _ = signal.send(());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, 5_000_000);
+    assert_eq!(first.join().unwrap().expect("the first stream finishes"), 5_000_000);
+}
