@@ -29,6 +29,11 @@
 
 ### Performance
 
+- The first query that needs statistics of a new table with LIST, ARRAY, MAP or STRUCT columns gathers them from typed
+  columns on all threads, where it took each value by itself: 7 million rows of a struct and a list took over 20 s of CPU
+  and take about 1 s. The statistics are the same.
+- `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the whole
+  file when the others had passed on their rows before it.
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
   into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
   the time. Rows with equal keys keep the order they came in, as before.

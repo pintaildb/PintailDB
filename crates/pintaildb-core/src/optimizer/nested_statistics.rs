@@ -1,0 +1,331 @@
+//! The statistics of LIST, ARRAY, MAP and STRUCT columns, with those of what is in them, from typed vectors: what
+//! merging the statistics of each value gives.
+
+use super::statistics::{empty_stats, has_ordered_statistics, list_type, union, unknown, value_stats};
+use crate::catalog::{ColumnStatistics, ListLengths, StringStatistics};
+use crate::execution::{temporary, workers};
+use pintaildb_common::column_data::ColumnDataCollection;
+use pintaildb_common::comparison::DuckOrd;
+use pintaildb_common::types::{ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use pintaildb_common::vector::{UnifiedFormat, Vector, VectorType};
+use std::cmp::Ordering;
+
+type Stats = ColumnStatistics;
+
+/// A thread works on no fewer chunks than this.
+const LEAST_CHUNKS: usize = 8;
+
+/// The statistics of `column` of `rows`, which is of type `ty`; `None` of no rows.
+pub(super) fn column_stats(rows: &ColumnDataCollection, column: usize, ty: &LogicalType) -> Option<Stats> {
+    let chunks = rows.chunk_count();
+    let threads = temporary::current().threads().min(chunks / LEAST_CHUNKS).max(1);
+    let part = |thread: usize| {
+        (chunks * thread / threads..chunks * (thread + 1) / threads)
+            .map(|index| rows.chunk(index))
+            .filter(|chunk| !chunk.is_empty())
+            .map(|chunk| {
+                let all: Vec<u32> = (0..chunk.len() as u32).collect();
+                vector_stats(chunk.column(column), ty, &all)
+            })
+            .reduce(union)
+    };
+    let parts = if threads == 1 {
+        vec![part(0)]
+    } else {
+        workers::scoped(threads, part)
+    };
+    parts.into_iter().flatten().reduce(union)
+}
+
+/// The statistics of the values of `vector` at `rows`.
+fn vector_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats {
+    use LogicalTypeId as T;
+    if rows.is_empty() {
+        return empty_stats(ty);
+    }
+    if !matches!(ty.id(), T::List | T::Map | T::Array | T::Struct) {
+        return leaf_stats(vector, ty, rows);
+    }
+    // the rows of a nested vector live in its children: through to the vector that has them
+    if let Some((sel, child)) = vector.dictionary() {
+        let inner: Vec<u32> = rows.iter().map(|row| sel.get(*row as usize) as u32).collect();
+        return vector_stats(child, ty, &inner);
+    }
+    let constant = vector.vector_type() == VectorType::Constant;
+    let valid: Vec<u32> = rows
+        .iter()
+        .map(|row| if constant { 0 } else { *row })
+        .filter(|row| vector.validity().is_valid(*row as usize))
+        .collect();
+    // A NULL has no children and neither has an empty list, whose statistics merge with those of the others.
+    let with_empty =
+        |stats: Stats, ty: &LogicalType, any: bool| if any { union(stats, empty_stats(ty)) } else { stats };
+    let nulls = valid.len() < rows.len();
+    let mut lists = list_type(ty).then(ListLengths::empty);
+    let children = if ty.id() == T::Struct {
+        ty.struct_children()
+            .iter()
+            .zip(vector.struct_children())
+            .map(|((_, ty), child)| with_empty(vector_stats(child, ty, &valid), ty, nulls))
+            .collect()
+    } else {
+        let child_type = ty.child_type().cloned().unwrap_or(LogicalType::SQLNULL);
+        let mut inner = Vec::new();
+        let mut any_empty = nulls;
+        let child = if ty.id() == T::Array {
+            let size = ty.array_size().unwrap_or(0);
+            inner.reserve(valid.len() * size as usize);
+            for row in &valid {
+                inner.extend(row * size..(row + 1) * size);
+            }
+            vector.array_child()
+        } else {
+            let entries = vector.data::<ListEntry>();
+            for row in &valid {
+                let entry = entries[*row as usize];
+                any_empty |= entry.length == 0;
+                inner.extend((entry.offset..entry.offset + entry.length).map(|child| child as u32));
+                lists = lists.map(|lists| lists.merge(&ListLengths::of_length(entry.length), true));
+            }
+            vector.list_child()
+        };
+        vec![with_empty(
+            vector_stats(child, &child_type, &inner),
+            &child_type,
+            any_empty,
+        )]
+    };
+    Stats {
+        can_be_null: nulls,
+        can_be_valid: !valid.is_empty(),
+        children,
+        lists,
+        ..unknown()
+    }
+}
+
+/// [`vector_stats`] of a type without children.
+fn leaf_stats(vector: &Vector, ty: &LogicalType, rows: &[u32]) -> Stats {
+    use PhysicalType as P;
+    let strings = matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob);
+    let ordered = has_ordered_statistics(ty);
+    if ty.id() == LogicalTypeId::Geometry || (strings && ty.collation().is_some()) {
+        // these have an order, or statistics, of their own
+        return rows
+            .iter()
+            .map(|row| value_stats(&vector.get_value(*row as usize), ty))
+            .reduce(union)
+            .unwrap_or_else(|| empty_stats(ty));
+    }
+    let end = rows.iter().max().map_or(0, |row| *row as usize + 1);
+    let unified = &vector.to_unified(end);
+    let valid: Vec<u32> = rows
+        .iter()
+        .copied()
+        .filter(|row| unified.is_valid(*row as usize))
+        .collect();
+    let mut stats = Stats {
+        can_be_null: valid.len() < rows.len(),
+        can_be_valid: !valid.is_empty(),
+        ..unknown()
+    };
+    if valid.is_empty() {
+        return stats;
+    }
+    let bounds = if strings {
+        let (bounds, found) = string_stats(unified, &valid, ty.id() == LogicalTypeId::Varchar);
+        stats.strings = Some(found);
+        Some(bounds)
+    } else {
+        match vector.physical_type() {
+            _ if !ordered => None,
+            P::Bool => Some(bounds_of::<bool>(unified, &valid)),
+            P::Int8 => Some(bounds_of::<i8>(unified, &valid)),
+            P::Int16 => Some(bounds_of::<i16>(unified, &valid)),
+            P::Int32 => Some(bounds_of::<i32>(unified, &valid)),
+            P::Int64 => Some(bounds_of::<i64>(unified, &valid)),
+            P::Int128 => Some(bounds_of::<i128>(unified, &valid)),
+            P::UInt8 => Some(bounds_of::<u8>(unified, &valid)),
+            P::UInt16 => Some(bounds_of::<u16>(unified, &valid)),
+            P::UInt32 => Some(bounds_of::<u32>(unified, &valid)),
+            P::UInt64 => Some(bounds_of::<u64>(unified, &valid)),
+            P::UInt128 => Some(bounds_of::<u128>(unified, &valid)),
+            P::Float => Some(bounds_of::<f32>(unified, &valid)),
+            P::Double => Some(bounds_of::<f64>(unified, &valid)),
+            _ => None,
+        }
+    };
+    if let Some((min, max)) = bounds.filter(|_| ordered) {
+        stats.min = Some(vector.get_value(min as usize));
+        stats.max = Some(vector.get_value(max as usize));
+    }
+    stats
+}
+
+/// The rows of the smallest and of the largest value, the first of those that are equal. There is a row.
+fn bounds_of<T: NativeType + DuckOrd>(unified: &UnifiedFormat, rows: &[u32]) -> (u32, u32) {
+    let data = unified.data::<T>();
+    let at = |row: u32| data[unified.sel.get(row as usize)];
+    let (mut min, mut max) = ((rows[0], at(rows[0])), (rows[0], at(rows[0])));
+    for &row in &rows[1..] {
+        let value = at(row);
+        if value.duck_cmp(&min.1) == Ordering::Less {
+            min = (row, value);
+        } else if value.duck_cmp(&max.1) == Ordering::Greater {
+            max = (row, value);
+        }
+    }
+    (min.0, max.0)
+}
+
+/// [`bounds_of`] strings, and the statistics only strings have.
+fn string_stats(unified: &UnifiedFormat, rows: &[u32], varchar: bool) -> ((u32, u32), StringStatistics) {
+    let first = unified.str_at(rows[0] as usize);
+    let (mut min, mut max) = ((rows[0], first), (rows[0], first));
+    let (mut shortest, mut longest, mut ascii) = (first.len(), first.len(), true);
+    for &row in rows {
+        let text = unified.str_at(row as usize);
+        if text < min.1 {
+            min = (row, text);
+        } else if text > max.1 {
+            max = (row, text);
+        }
+        shortest = shortest.min(text.len());
+        longest = longest.max(text.len());
+        ascii = ascii && text.is_ascii();
+    }
+    let strings = StringStatistics {
+        bounds: Some((min.1.to_vec(), max.1.to_vec())),
+        has_unicode: varchar && !ascii,
+        min_length: Some(shortest as u64),
+        max_length: Some(longest as u64),
+        total_length: None,
+    };
+    ((min.0, max.0), strings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pintaildb_common::value::{Value, ValueData};
+    use pintaildb_common::vector::{DataChunk, SelectionVector};
+
+    fn list(ty: &LogicalType, items: Vec<Value>) -> Value {
+        Value::list(ty.clone(), items).unwrap()
+    }
+
+    /// What [`column_stats`] has to give: the statistics of each value, merged.
+    fn of_each(rows: &ColumnDataCollection, ty: &LogicalType) -> Option<ColumnStatistics> {
+        (0..rows.len())
+            .map(|row| value_stats(&rows.get_value(0, row), ty))
+            .reduce(union)
+    }
+
+    fn check(ty: &LogicalType, value: impl Fn(usize) -> Value) {
+        const ROWS: usize = 500;
+        let mut vector = Vector::new(ty.clone(), ROWS);
+        for row in 0..ROWS {
+            vector.set_value(row, &value(row)).unwrap();
+        }
+        for picked in [
+            (0..ROWS).collect::<Vec<_>>(),
+            (0..ROWS).rev().step_by(3).collect(),
+            vec![7],
+            vec![0, 0, 0],
+            vec![11, 22],
+        ] {
+            let sel = SelectionVector::from_vec(picked.iter().map(|row| *row as u32).collect());
+            let mut chunk = DataChunk::from_columns(vec![vector.clone()], ROWS);
+            chunk.slice(&sel, picked.len());
+            for flat in [false, true] {
+                if flat {
+                    chunk.flatten();
+                }
+                let mut rows = ColumnDataCollection::new(vec![ty.clone()]);
+                for _ in 0..3 {
+                    rows.append_shared(&chunk);
+                }
+                assert_eq!(
+                    format!("{:?}", column_stats(&rows, 0, ty)),
+                    format!("{:?}", of_each(&rows, ty)),
+                    "{ty}, {} rows",
+                    picked.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_statistics_are_those_of_each_value() {
+        let null = |ty: &LogicalType| Value::null(ty.clone());
+        let doubles = [1.5, -0.0, 0.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -3.25];
+        check(&LogicalType::list(LogicalType::DOUBLE), |row| match row % 11 {
+            0 => null(&LogicalType::list(LogicalType::DOUBLE)),
+            n => list(
+                &LogicalType::DOUBLE,
+                (1..n)
+                    .map(|at| match (row + at) % 8 {
+                        7 => null(&LogicalType::DOUBLE),
+                        at => Value::double(doubles[at]),
+                    })
+                    .collect(),
+            ),
+        });
+        for ty in [LogicalType::VARCHAR, LogicalType::BLOB] {
+            let texts = [
+                "",
+                "a",
+                "é",
+                "a string too long to be inline",
+                "a string too long to be in",
+                "Z",
+            ];
+            let of = |text: &str| match ty.id() {
+                LogicalTypeId::Blob => Value::blob(text.as_bytes().to_vec()),
+                _ => Value::varchar(text),
+            };
+            let lists = LogicalType::list(ty.clone());
+            check(&LogicalType::list(lists.clone()), |row| {
+                let inner = (0..row % 4).map(|at| of(texts[(row * 7 + at) % texts.len()])).collect();
+                match row % 11 {
+                    0 => null(&LogicalType::list(lists.clone())),
+                    1 => list(&lists, vec![null(&lists)]),
+                    _ => list(&lists, vec![list(&ty, inner), list(&ty, vec![null(&ty)])]),
+                }
+            });
+        }
+        let pair = LogicalType::struct_type(vec![
+            ("i".to_string(), LogicalType::INTEGER),
+            ("l".to_string(), LogicalType::list(LogicalType::BOOLEAN)),
+            ("v".to_string(), LogicalType::INTERVAL),
+        ]);
+        check(&pair, |row| match row % 11 {
+            0 => null(&pair),
+            n => Value::struct_value(vec![
+                (
+                    "i".to_string(),
+                    match n {
+                        3 => null(&LogicalType::INTEGER),
+                        _ => Value::integer(row as i32 * 37 % 101 - 50),
+                    },
+                ),
+                (
+                    "l".to_string(),
+                    list(&LogicalType::BOOLEAN, vec![Value::boolean(row % 2 == 0); n % 3]),
+                ),
+                ("v".to_string(), null(&LogicalType::INTERVAL)),
+            ]),
+        });
+        let triple = LogicalType::array(LogicalType::BIGINT, 3);
+        check(&triple, |row| match row % 11 {
+            0 => null(&triple),
+            n => {
+                let items = (0..3).map(|at| match (n + at) % 5 {
+                    0 => null(&LogicalType::BIGINT),
+                    _ => Value::bigint((row * 31 + at) as i64 % 97 - 40),
+                });
+                Value::new(triple.clone(), ValueData::List(items.collect())).unwrap()
+            }
+        });
+    }
+}

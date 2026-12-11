@@ -9,6 +9,9 @@ pub mod compare;
 pub mod diff;
 pub mod engine;
 pub mod parser;
+#[cfg(feature = "reference-api")]
+#[path = "../../../third_party/cpp-baseline/reference_ffi.rs"]
+mod reference_ffi;
 pub mod report;
 pub mod runner;
 

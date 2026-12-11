@@ -848,8 +848,9 @@ impl PhysicalOperator for PhysicalCopyToParquet {
                 self.add_morsel(&mut incoming, morsel)?;
             }
         }
-        // before this thread reads more rows, so that no more wait than the threads can take
-        self.run_row_groups()
+        // Before this thread reads more rows, so that no more wait than the threads can take. The rows of other morsels may
+        // have waited for this one, and the threads that brought them found nothing more to do: they take part.
+        self.run_row_groups_on_threads()
     }
     fn combine_local(&self, _local: LocalSinkState) -> Result<()> {
         // `batch_done_local` took the rows of every morsel

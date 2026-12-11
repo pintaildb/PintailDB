@@ -101,7 +101,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
             Box::new(PintailEngine),
             format!("pintail {}", env!("CARGO_PKG_VERSION")),
         )),
-        #[cfg(feature = "reference")]
+        #[cfg(feature = "reference-api")]
         EngineKind::Reference => {
             use sqllogictest::engine::ReferenceEngine;
             Ok((
@@ -109,7 +109,7 @@ fn engine(kind: EngineKind) -> Result<(Box<dyn Engine>, String), String> {
                 format!("C++ baseline {}", ReferenceEngine::version()),
             ))
         }
-        #[cfg(not(feature = "reference"))]
+        #[cfg(not(feature = "reference-api"))]
         EngineKind::Reference => {
             Err("the reference engine is not compiled in; rebuild with `--features reference`".into())
         }

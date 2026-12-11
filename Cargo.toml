@@ -63,7 +63,8 @@ unicode-segmentation = "1.13"
 walkdir = "2.5"
 # the IANA time zone database, bundled (the time zones of ICU)
 rustyline = { version = "19", default-features = false, features = ["with-file-history", "custom-bindings"] }
-libduckdb-sys = { version = "1.20000.1", features = ["bundled", "parquet", "json"] }
+# Without default features: the `reference` features of tools/sqllogictest add `bundled`, `parquet` and `json`.
+libduckdb-sys = { version = "1.20000.1", default-features = false, features = ["capi-v1"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
