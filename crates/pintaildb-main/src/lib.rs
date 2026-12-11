@@ -4039,23 +4039,32 @@ impl ClientContext {
         // `BindingMode::PREPARE`: parameters bind as `BoundParameterExpression`s, which take the types their uses
         // give them
         let mut parameters = Arc::new(ParameterValues::inferring(declared.clone()));
+        // `Binder::Bind(ExplainStatement &)`: the statement explained is bound, which checks it and gives its
+        // parameters their types; the result is `explain_key` and `explain_value` whatever it explains
+        let explained = match &statement {
+            Statement::Explain { statement, .. } => Some(&**statement),
+            _ => None,
+        };
+        let bound_statement = explained.unwrap_or(&statement);
         // these run without the binder, and have no parameters
-        let client_statement = configuring_select(&statement).is_some()
+        let client_statement = configuring_select(bound_statement).is_some()
             || matches!(
-                statement,
+                bound_statement,
                 Statement::SetVariable { .. }
                     | Statement::ResetVariable { .. }
                     | Statement::Pragma(_)
                     | Statement::Create(_)
                     | Statement::Drop(_)
                     | Statement::Vacuum { .. }
-            );
+            )
+            // `EXPLAIN EXECUTE name`: the prepared statement it names is bound when it runs
+            || (explained.is_some() && matches!(bound_statement, Statement::Execute { .. }));
         let mut bound_at_prepare = false;
         let mut result_types = None;
         let mut columns = None;
         let mut parameter_types = HashMap::new();
         if !client_statement {
-            let mut bound = self.bind_to_prepare(&statement, &parameters);
+            let mut bound = self.bind_to_prepare(bound_statement, &parameters);
             parameter_types = parameters.inferred_types();
             if bound
                 .as_ref()
@@ -4067,7 +4076,7 @@ impl ClientContext {
                     declared,
                     ..ParameterValues::default()
                 });
-                bound = self.bind_to_prepare(&statement, &parameters);
+                bound = self.bind_to_prepare(bound_statement, &parameters);
             }
             match bound {
                 // `ParameterNotResolvedException`: bound again with the values on execution; the parameters after
@@ -4106,6 +4115,14 @@ impl ClientContext {
         // binds a statement with parameters again whenever it runs, so it takes any statement with parameters to be
         // one
         if !bound_at_prepare || has_parameters {
+            result_types = None;
+        }
+        if explained.is_some() {
+            columns = Some((
+                vec!["explain_key".to_string(), "explain_value".to_string()],
+                vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
+            ));
+            // the plan it shows depends on the data, as one that reads the database does
             result_types = None;
         }
         Ok(Arc::new(PreparedStatementData {
@@ -9277,6 +9294,53 @@ mod tests {
             c.execute_prepared(&prepared, &[Value::integer(1)]).unwrap().row_count(),
             0
         );
+    }
+
+    #[test]
+    fn prepared_explain() {
+        let mut c = join_tables();
+        let text = |result: &MaterializedQueryResult, col: usize| result.value(col, 0).try_to_string().unwrap();
+        // `Binder::Bind(ExplainStatement &)`: two VARCHAR columns, whatever is explained
+        let prepared = c.prepare("EXPLAIN SELECT b FROM r WHERE b = ?").unwrap();
+        let (names, types) = prepared.result_columns().unwrap();
+        assert_eq!(names, ["explain_key", "explain_value"]);
+        assert_eq!(types, [LogicalType::VARCHAR, LogicalType::VARCHAR]);
+        assert_eq!(prepared.parameter_names(), ["1"]);
+        // the plan is of the statement with the value bound
+        let result = c.execute_prepared(&prepared, &[Value::integer(30)]).unwrap();
+        assert_eq!(text(&result, 0), "physical_plan");
+        assert!(text(&result, 1).contains("30"), "{}", text(&result, 1));
+        assert!(
+            c.execute_prepared(&prepared, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("Values were not provided")
+        );
+        // by name, and EXPLAIN ANALYZE, which runs it
+        let prepared = c.prepare("EXPLAIN ANALYZE SELECT a FROM l WHERE k = $key").unwrap();
+        let values = HashMap::from([("key".to_string(), Value::integer(2))]);
+        let result = c.execute_prepared_named(&prepared, values).unwrap();
+        assert_eq!(text(&result, 0), "analyzed_plan");
+        // without parameters, and with an empty list of values
+        let prepared = c.prepare("EXPLAIN SELECT 1").unwrap();
+        assert_eq!(c.execute_prepared(&prepared, &[]).unwrap().row_count(), 1);
+        // the statement explained is checked when prepared
+        assert!(
+            c.prepare("EXPLAIN SELECT * FROM nope")
+                .unwrap_err()
+                .to_string()
+                .contains("does not exist")
+        );
+        // the grammar has no PREPARE ... AS EXPLAIN, as the C++ baseline's hasn't
+        let error = c.query("PREPARE e AS EXPLAIN SELECT 1").unwrap_err().to_string();
+        assert!(
+            error.contains("EXPLAIN_STATEMENT is not a preparable statement"),
+            "{error}"
+        );
+        // EXPLAIN EXECUTE of a prepared statement
+        run(&mut c, "PREPARE s AS SELECT a FROM l WHERE k = ?");
+        let prepared = c.prepare("EXPLAIN EXECUTE s(1)").unwrap();
+        assert_eq!(text(&c.execute_prepared(&prepared, &[]).unwrap(), 0), "physical_plan");
     }
 
     #[test]

@@ -215,6 +215,25 @@ def test_explain_and_sql_query(people):
     assert "Scan" in rel.explain()
 
 
+def test_explain_with_params(con):
+    con.execute("CREATE TABLE t AS SELECT range AS i FROM range(100)")
+    by_position = con.sql("SELECT * FROM t WHERE i > ?", params=[90])
+    assert "Scan" in by_position.explain()
+    by_name = con.sql("SELECT * FROM t WHERE i > $low", params={"low": 90})
+    assert "Scan" in by_name.explain()
+    # the values carry over to relations built from it
+    assert "Scan" in by_position.union(con.sql("SELECT * FROM t WHERE i < ?", params=[5])).explain()
+
+
+def test_explain_statement_through_prepare(con):
+    con.execute("CREATE TABLE t AS SELECT range AS i FROM range(100)")
+    rows = con.execute("EXPLAIN SELECT * FROM t WHERE i > ?", [90]).fetchall()
+    assert rows[0][0] == "physical_plan"
+    rel = con.sql("EXPLAIN SELECT * FROM t")
+    assert rel.columns == ["explain_key", "explain_value"]
+    assert "Scan" in rel.fetchall()[0][1]
+
+
 def test_show_and_repr(people, capsys):
     text = repr(people.project("id", "name").order("id").limit(2))
     assert "│ id      │" not in text  # names are centred
