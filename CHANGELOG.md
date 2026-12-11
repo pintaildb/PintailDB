@@ -36,6 +36,10 @@
   columns it took 9 s on one thread and takes 0.7 s. A bound that is a zero still has the sign of the first zero of
   the column. `min` and `max` of FLOAT, DOUBLE and BOOLEAN compare the values themselves, and those of strings look at
   the bytes stored with a string before they read it.
+- `CREATE TABLE AS` and `INSERT` keep the statistics of a table in memory as they write its rows, as C++ does, so
+  that the first query to need them doesn't read the table: of 7 million rows of 17 columns they take 0.2 s more to
+  write and the first `COPY` of them to a Parquet file takes 0.65 s, where it took 1.2 s. A table with a GEOMETRY,
+  VARIANT or collated VARCHAR column, or rows that went to disk, still has them found by the first query.
 - `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the
   whole file when the others had passed on their rows before it.
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted

@@ -1124,6 +1124,17 @@ impl TableCatalogEntry {
         self.storage.read().len()
     }
 
+    /// Whether its rows go to a database file, whose statistics of them a query takes once they are there.
+    pub fn written_to_file(&self) -> bool {
+        self.ahead.read().as_ref().is_some_and(|slot| slot.read().is_some())
+    }
+
+    /// The rows in memory, and the position in the table of the first of them: those before are in `source`.
+    pub fn rows_in_memory_from(&self) -> (parking_lot::RwLockReadGuard<'_, ColumnDataCollection>, usize) {
+        let in_source = self.source.read().as_ref().map_or(0, |source| source.row_count());
+        (self.storage.read(), in_source)
+    }
+
     /// Roughly what its rows in memory take, for `memory_limit` (C++ counts the blocks of an in-memory table as
     /// IN_MEMORY_TABLE): a value of a fixed width per column, a string by its entry, a validity bit each.
     pub fn bytes_in_memory(&self) -> usize {
