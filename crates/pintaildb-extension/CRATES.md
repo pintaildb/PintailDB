@@ -81,6 +81,7 @@ used under its MIT licence. PintailDB is not affiliated with or endorsed by Duck
 ## Links
 
 - [Writing an extension](https://pintaildb.github.io/pintaildb/extensions/writing/)
+- [An extension template](https://github.com/pintaildb/pintaildb-extension-template): a complete extension in a repository of its own, with tests and releases
 - [The `pintaildb` crate](https://crates.io/crates/pintaildb)
 - [API documentation](https://docs.rs/pintaildb-extension)
 - [Source code](https://github.com/pintaildb/pintaildb)

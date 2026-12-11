@@ -8,6 +8,10 @@ table. It is a shared library, written in Rust with PintailDB's extension SDK, t
 This page builds a small extension step by step, `textstats`, then covers each kind of thing an extension
 can add. You need Rust 1.95 or newer and a PintailDB shell to load the result in.
 
+To start from a complete project instead, use the [extension template](https://github.com/pintaildb/pintaildb-extension-template) on GitHub. It is `textstats`
+in a repository of its own, with a scalar function, a table function and an aggregate, a test, and
+workflows that test it on each push and release it for each platform. Click **Use this template** to copy it.
+
 PintailDB extensions use PintailDB's own binary interface. Extensions built for other databases do not load
 in PintailDB, and PintailDB extensions do not load elsewhere.
 
@@ -146,6 +150,17 @@ Some things to know about loading:
   build, start a new shell.
 - From Python, Rust, C or the server, run the same two statements, `SET allow_unsigned_extensions = true`
   and `LOAD`, on a connection.
+
+## Share it
+
+An extension file is native code, so it loads only on the platform it was built for, and you share one file
+for each platform. Build each one on that platform, since `pintaildb-pack` writes the platform it runs on
+into the footer, and give the files names that say which is which. Users download the one for their system
+and `LOAD` it by its path.
+
+The [extension template](https://github.com/pintaildb/pintaildb-extension-template) does this with GitHub Actions: pushing a tag such as `v0.1.0` builds the
+extension for Linux, macOS and Windows and attaches the files to a release, as in
+[its first release](https://github.com/pintaildb/pintaildb-extension-template/releases/tag/v0.1.0).
 
 ## Columns and types
 
