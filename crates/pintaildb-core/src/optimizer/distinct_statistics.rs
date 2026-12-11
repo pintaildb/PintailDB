@@ -9,6 +9,7 @@
 //! as rows are appended, and samples a chunk only when it is a full vector.
 
 use crate::catalog::TableCatalogEntry;
+use pintaildb_common::Result;
 use pintaildb_common::STANDARD_VECTOR_SIZE;
 use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::hash::hash_vector;
@@ -283,6 +284,28 @@ impl DistinctState {
         true
     }
 
+    /// `Update`: all `count` rows of `vector`, not a sample of them, as VACUUM and ANALYZE count them. False if they
+    /// can't be hashed.
+    pub fn update_all(&mut self, vector: &Vector, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Ok(hashes) = hash_vector(vector, count) else {
+            return false;
+        };
+        let unified = vector.to_unified(count);
+        let hash_data = hashes.to_unified(count);
+        let hash_values = hash_data.data::<u64>();
+        for row in 0..count {
+            if unified.is_valid(row) {
+                self.log.insert(hash_values[hash_data.sel.get(row)]);
+            }
+        }
+        self.total_count += count as u64;
+        self.sample_count += count as u64;
+        true
+    }
+
     /// `Merge`.
     pub fn merge(&mut self, other: &Self) {
         self.log.merge(&other.log);
@@ -324,6 +347,19 @@ pub fn table_column_distinct(table: &TableCatalogEntry, column: usize) -> Option
         return None;
     }
     Some(state.count())
+}
+
+/// `PhysicalVacuum`: the [`DistinctState`] of all rows of column `column` of `table`, if its type has one.
+pub fn analyze_column(table: &TableCatalogEntry, column: usize) -> Result<Option<DistinctState>> {
+    if !type_is_supported(&table.columns[column].ty) {
+        return Ok(None);
+    }
+    let mut state = DistinctState::default();
+    let mut failed = false;
+    table.for_each_chunk(column, |_, vector, count| {
+        failed = failed || !state.update_all(vector, count);
+    })?;
+    Ok((!failed).then_some(state))
 }
 
 /// [`DistinctState`] of column `column` of `rows`, from their chunks, if its type has one.

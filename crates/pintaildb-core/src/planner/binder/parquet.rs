@@ -128,7 +128,7 @@ impl Binder<'_> {
                 if value.is_null() {
                     return Err(binder_error(format!("{name} cannot take NULL list as parameter")));
                 }
-                paths = Some(file_entries(&value)?);
+                paths = Some(file_entries(&value, &name)?);
                 continue;
             }
             let option = argument.name.to_lowercase();
@@ -246,7 +246,7 @@ impl Binder<'_> {
         }
         let entries = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
         // `ParquetReader::LoadMetadata`: a footer length given for a file must fit in it
-        for (path, footer_size, _) in &entries {
+        for (path, footer_size, _, _, encryption_key) in &entries {
             if let Some(length) = footer_size {
                 let size = crate::execution::file_system::file_size(path).unwrap_or(0);
                 if *length == 0 || *length > u64::from(u32::MAX) || size < 12 + *length {
@@ -256,18 +256,42 @@ impl Binder<'_> {
                     ));
                 }
             }
+            // `ParquetReader::LoadMetadata` / `ParseParquetFooter`, from the last 8 bytes: the footer's length, and
+            // PAR1 or PARE for a footer that is encrypted
+            if (footer_size.is_some() || *encryption_key) && !pintaildb_common::file_system::is_remote(path) {
+                self.check_file_access(path)?;
+                let Some(tail) = file_tail(path) else { continue };
+                let stored = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+                if &tail[4..] == b"PAR1" {
+                    if *encryption_key {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("File '{path}' is not encrypted, but 'encryption_config' was set"),
+                        ));
+                    }
+                    if footer_size.is_some_and(|length| length != stored) {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "Parquet footer length stored in file is not equal to footer length provided",
+                        ));
+                    }
+                }
+            }
         }
         // what each file given as a STRUCT says of its columns, for leaving files out by the filters
         let given_file_statistics: Vec<(String, Vec<GivenStatistics>)> = entries
             .iter()
-            .filter(|(_, _, statistics)| !statistics.is_empty())
-            .map(|(path, _, statistics)| (path.clone(), statistics.clone()))
+            .filter(|(_, _, statistics, ..)| !statistics.is_empty())
+            .map(|(path, _, statistics, ..)| (path.clone(), statistics.clone()))
             .collect();
-        let patterns: Vec<String> = entries.into_iter().map(|(path, ..)| path).collect();
+        let patterns: Vec<(String, bool)> = entries
+            .into_iter()
+            .map(|(path, _, _, literal, _)| (path, literal))
+            .collect();
         let mut files = Vec::new();
-        for pattern in &patterns {
+        for (pattern, literal) in &patterns {
             self.check_file_access(pattern)?;
-            let found = file_system::try_glob_or_directory(pattern, "parquet")?;
+            let found = super::copy::expand_file(pattern, *literal, "parquet")?;
             if found.is_empty() && !allow_empty {
                 return Err(Error::new(
                     ErrorKind::Io,
@@ -1339,50 +1363,53 @@ fn parse_field_ids(
     Ok(ids)
 }
 
-/// A file of a Parquet scan: its path or pattern, its `footer_size` and its `column_statistics`.
-type FileEntry = (String, Option<u64>, Vec<GivenStatistics>);
+/// A file of a Parquet scan: its path or pattern, its `footer_size`, its `column_statistics`, whether it is taken
+/// as it is (given as a STRUCT) rather than as a pattern, and whether it was given an `encryption_key`.
+type FileEntry = (String, Option<u64>, Vec<GivenStatistics>, bool, bool);
 
 /// The files of a Parquet scan: paths, or STRUCTs of a `filename` and the options of that file
 /// (`OpenFileInfo::extended_info`), of which `footer_size` is kept, and `column_statistics`: what the file's
 /// columns hold, in the form of the option of that name, which leaves the file out where a filter can't be true.
-fn file_entries(value: &Value) -> Result<Vec<FileEntry>> {
-    let ValueData::List(items) = value.data() else {
-        return Ok(strings(value)?
-            .into_iter()
-            .map(|path| (path, None, Vec::new()))
-            .collect());
+fn file_entries(value: &Value, function: &str) -> Result<Vec<FileEntry>> {
+    let entry = |item: &Value| -> Result<FileEntry> {
+        let (path, options) = super::copy::file_entry(item, function)?;
+        let Some(options) = options else {
+            return Ok((path, None, Vec::new(), false, false));
+        };
+        let option = |name: &str| {
+            options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        };
+        let footer_size = match option("footer_size") {
+            Some(size) => Some(
+                size.try_to_string()?
+                    .parse::<u64>()
+                    .map_err(|_| binder_error("footer_size must be an unsigned integer"))?,
+            ),
+            None => None,
+        };
+        let statistics = match option("column_statistics") {
+            Some(given) => column_statistics_option("column_statistics", given)?,
+            None => Vec::new(),
+        };
+        Ok((path, footer_size, statistics, true, option("encryption_key").is_some()))
     };
-    items
-        .iter()
-        .map(|item| {
-            let ValueData::Struct(children) = item.data() else {
-                return Ok((super::copy::text(item)?, None, Vec::new()));
-            };
-            let fields = item.logical_type().struct_children();
-            let field = |name: &str| {
-                fields
-                    .iter()
-                    .position(|(field, _)| field.eq_ignore_ascii_case(name))
-                    .map(|at| &children[at])
-            };
-            let path = field("filename")
-                .ok_or_else(|| binder_error("a file given as a STRUCT needs a 'filename'"))
-                .and_then(super::copy::text)?;
-            let footer_size = match field("footer_size") {
-                Some(size) if !size.is_null() => Some(
-                    size.try_to_string()?
-                        .parse::<u64>()
-                        .map_err(|_| binder_error("footer_size must be an unsigned integer"))?,
-                ),
-                _ => None,
-            };
-            let statistics = match field("column_statistics") {
-                Some(given) => column_statistics_option("column_statistics", given)?,
-                None => Vec::new(),
-            };
-            Ok((path, footer_size, statistics))
-        })
-        .collect()
+    match value.data() {
+        ValueData::List(items) => items.iter().map(entry).collect(),
+        _ => Ok(vec![entry(value)?]),
+    }
+}
+
+/// The last 8 bytes of a local file, if it has them.
+fn file_tail(path: &str) -> Option<[u8; 8]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(-8)).ok()?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail).ok()?;
+    Some(tail)
 }
 
 /// The zones of the columns of the files given with `column_statistics`, by file and by the position of the
