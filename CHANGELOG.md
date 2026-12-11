@@ -7,6 +7,12 @@
 - `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
   through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
   `Relation.explain()` of a relation made with `params=`.
+- `LOAD` of a file that is not a `.pintaildb_extension` file fails with a Permission Error that says so. It gave
+  "IO Error: Extension ... not found", or "LOAD statements is not yet ported" for a path without a folder.
+- `LOAD` of a name that is neither built in nor installed fails with "Extension "name" not found." and the known
+  extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
+- `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
+  `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
 
 ### Python
 

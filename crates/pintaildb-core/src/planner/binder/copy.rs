@@ -1995,7 +1995,7 @@ impl Binder<'_> {
         if let Some(path) = self.parquet_copy_path(info)? {
             self.check_file_access(&path)?;
             if !info.is_from {
-                verify_not_extension(&path)?;
+                crate::execution::file_system::verify_not_extension(&path)?;
             }
             return if info.is_from {
                 self.bind_copy_from_parquet(info, &path)
@@ -2006,7 +2006,7 @@ impl Binder<'_> {
         let (path, tsv) = self.copy_target(info)?;
         self.check_file_access(&path)?;
         if !info.is_from {
-            verify_not_extension(&path)?;
+            crate::execution::file_system::verify_not_extension(&path)?;
         }
         if !info.is_from && info.format.eq_ignore_ascii_case("blob") {
             return self.bind_copy_to_blob(info, path);
@@ -3420,22 +3420,6 @@ fn quoted_columns(value: &Value, names: &[String]) -> Result<Vec<bool>> {
         result[position] = true;
     }
     Ok(result)
-}
-
-/// `OpenerFileSystem::VerifyCanAccessExtension`: what ends with `.pintaildb_extension`, or has a
-/// `.pintaildb_extension.` part, is written only by INSTALL.
-fn verify_not_extension(path: &str) -> Result<()> {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
-    if name.ends_with(".pintaildb_extension") || name.contains(".pintaildb_extension.") {
-        return Err(pintaildb_common::Error::new(
-            pintaildb_common::ErrorKind::Permission,
-            format!(
-                "File '{path}' cannot be opened for writing since files ending with '.pintaildb_extension' are \
-                 reserved for PintailDB extensions, and these can only be installed through the INSTALL command"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 impl Binder<'_> {

@@ -255,6 +255,29 @@ const DEFAULT_EXTENSIONS: [(&str, &str); 30] = [
     ("unity_catalog", "Adds support for connecting to Unity Catalog"),
 ];
 
+/// `ExtensionHelper::CreateSuggestions`: the message of a `LOAD` or `INSTALL` of `name`, an extension that is not
+/// there, with the closest names of the extensions and aliases it knows; and whether `name` is one of them.
+pub fn extension_suggestions(name: &str) -> (String, bool) {
+    let lower = name.to_lowercase();
+    let scores = DEFAULT_EXTENSIONS
+        .iter()
+        .map(|(name, _)| *name)
+        .chain(EXTENSION_ALIASES.iter().map(|(alias, _)| *alias))
+        .map(|candidate| {
+            let rating = pintaildb_common::string_util::similarity_rating(candidate, &lower);
+            (candidate.to_string(), rating)
+        })
+        .collect();
+    let closest = pintaildb_common::string_util::top_n_strings(scores);
+    if closest.contains(&lower) {
+        return (format!("Extension \"{name}\" is an existing extension.\n"), true);
+    }
+    (
+        pintaildb_common::string_util::candidates_message(&closest, "Candidate extensions"),
+        false,
+    )
+}
+
 /// `internal_aliases` of `extension_alias.cpp`: (alias, extension).
 const EXTENSION_ALIASES: [(&str, &str); 10] = [
     ("http", "httpfs"),

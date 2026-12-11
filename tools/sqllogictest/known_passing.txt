@@ -4,6 +4,7 @@
 test/common/test_cast_hugeint.test
 test/common/test_cast_struct.test
 test/common/test_local_file_urls.test
+test/extension/load_error.test
 test/fuzzer/afl/alter_if_exists.test
 test/fuzzer/afl/analyze_empty_table.test
 test/fuzzer/afl/case_map_cast.test
@@ -2501,7 +2502,10 @@ test/sql/export/parquet/export_parquet_map.test
 test/sql/export/parquet/export_parquet_struct.test
 test/sql/export/parquet/export_parquet_union.test
 test/sql/export/parquet_export.test
+test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test
+test/sql/extensions/load_arbitrary_path.test
+test/sql/extensions/permissions_duckdb_extension.test
 test/sql/extensions/require_direct_load.test
 test/sql/filter/between_nested_exponential.test
 test/sql/filter/default_boolean_selection.test
