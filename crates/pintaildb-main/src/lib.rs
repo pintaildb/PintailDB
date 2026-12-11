@@ -147,6 +147,9 @@ pub struct DatabaseInstance {
     loaded_extensions: Mutex<Vec<pintaildb_ext_host::LoadedExtension>>,
     /// what the rows of its tables in memory take of `memory_limit` (IN_MEMORY_TABLE), as of the last statement
     table_memory: Mutex<Option<storage::buffer_pool::Offloadable>>,
+    /// `DBConfig::db_cache_entry`: what a cache of open databases gave it to hold, which goes only once the database
+    /// has gone, its checkpoint at the end included (the last field, so the last to drop)
+    cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// What `ATTACH` can say of a file.
@@ -617,7 +620,14 @@ impl DatabaseInstance {
             replacement_scans: RwLock::new(new_replacement_scans(extension_scans)),
             loaded_extensions: Mutex::new(Vec::new()),
             table_memory: Mutex::new(None),
+            cache_entry: Mutex::new(None),
         }
+    }
+
+    /// Gives the database `entry` to hold until it has gone (`DBConfig::db_cache_entry`): a cache of open databases
+    /// keeps a weak reference to it, which tells a database that is shutting down from one that has shut down.
+    pub fn set_cache_entry(&self, entry: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.cache_entry.lock() = Some(entry);
     }
 
     pub fn new() -> Arc<Self> {

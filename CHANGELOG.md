@@ -13,6 +13,13 @@
 - A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
   ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
   `arrow()` after the last rows give none, where they ran the query again.
+- Two `pintaildb.connect()` calls on the same file in one process are connections to one database, as cursors are, so
+  each sees the other's commits. They opened two separate databases on the file, and the one to close last undid the
+  other's commits. Connecting with another `read_only` than the open database has raises `ConnectionException`.
+  `Database::open_shared` in the Rust API does the same.
+- `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
+  goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
+  the connection object.
 
 ### Performance
 
