@@ -1,9 +1,11 @@
 [package]
 name = "pintaildb-ext-host"
-description = "The loader of PintailDB's extensions: checks a .pintaildb_extension file, opens it, and registers what it adds"
+description = "The extension loader and pintaildb-pack tool of PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [[bin]]

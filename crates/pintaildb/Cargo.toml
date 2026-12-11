@@ -1,16 +1,22 @@
 [package]
 name = "pintaildb"
-description = "An analytical SQL database engine, ported from the C++ baseline to Rust"
+description = "An embedded analytical SQL database: a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
+keywords = ["database", "sql", "analytics", "olap", "arrow"]
+categories = ["database-implementations"]
+# the test fixtures are database files, 36 MB of them: over the 10 MB a crate may have
+exclude = ["tests/**"]
 
 [dependencies]
 pintaildb-common.workspace = true
 pintaildb-core.workspace = true
 # the extensions linked in: all of pintaildb-main's defaults, excel through the feature below
-pintaildb-main = { path = "../pintaildb-main", default-features = false, features = [
+pintaildb-main = { path = "../pintaildb-main", version = "=0.1.2", default-features = false, features = [
     "httpfs",
     "aws",
     "azure",

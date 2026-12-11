@@ -1,9 +1,11 @@
 [package]
 name = "pintaildb-avro"
-description = "read_avro and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension"
+description = "Read and write Apache Avro files with SQL in PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

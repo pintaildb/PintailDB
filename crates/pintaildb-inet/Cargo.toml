@@ -1,9 +1,11 @@
 [package]
 name = "pintaildb-inet"
-description = "The INET type and html_escape/html_unescape for PintailDB: a port of the C++ baseline's inet extension (pintaildb-inet)"
+description = "The INET type for IPv4 and IPv6 addresses for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]

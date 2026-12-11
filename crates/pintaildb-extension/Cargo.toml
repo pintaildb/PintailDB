@@ -1,9 +1,11 @@
 [package]
 name = "pintaildb-extension"
-description = "The SDK of PintailDB's loadable extensions: safe traits over the extension ABI, and export_extension!"
+description = "Write loadable extensions for PintailDB, a Rust port of DuckDB"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme = "CRATES.md"
 license.workspace = true
 
 [dependencies]
