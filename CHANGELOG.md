@@ -28,6 +28,9 @@
 - A `**` in the path of files to read, and a directory given as the path, no longer go into links to directories: a link
   to a directory above it gave the rows of the same files 33 times over. A `**` at the end of a path gives all the
   files, where it gave none.
+- A database file can be opened again as soon as it is closed. It could fail with "Conflicting lock is held by another
+  process" when a program started from this one still had the file open, or when another thread opened it while it was
+  being closed.
 
 ### Server
 
@@ -64,14 +67,13 @@
   Parquet files reads no column of them.
 - `pintaildb -c` keeps only the rows it prints of the last query's result: `SELECT *` of a 5 GB CSV file takes about
   140 MB of memory, where it took 9 GB, and about 25% less time.
-- Window functions, and aggregates of a `CASE` expression, are faster: several TPC-DS queries take 20 to 50% fewer CPU
-  cycles.
+- Window functions are faster, and so are aggregates of a `CASE` expression: several TPC-DS queries take 20 to 50% fewer
+  CPU cycles. Window functions, `UNION ALL`, `ORDER BY ... LIMIT` of up to 65,536 rows and cross products also run on
+  all threads, where one thread did their work, and give their rows in the same order as before: the 99 TPC-DS queries
+  take about 28% less time on 8 threads, 2.5 s where they took 3.4 s.
 - Joins with small tables are faster, and so are grouping by their columns and sums with a condition on them. A scan
   skips the row groups that no key of the join can match. The 99 TPC-DS queries take about 15% fewer CPU cycles in
   total, and the one that gains most takes 40 ms on one thread, where it took 250 ms.
-- Window functions, `UNION ALL`, `ORDER BY ... LIMIT` of up to 65,536 rows and cross products run on all threads, where
-  one thread did their work. The rows come out in the same order as before. The 99 TPC-DS queries take about 28% less
-  time on 8 threads, 2.5 s where they took 3.4 s.
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
