@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 ### Installing
 
@@ -30,10 +30,10 @@
 ### Performance
 
 - The first query that needs statistics of a new table with LIST, ARRAY, MAP or STRUCT columns gathers them from typed
-  columns on all threads, where it took each value by itself: 7 million rows of a struct and a list took over 20 s of CPU
-  and take about 1 s. The statistics are the same.
-- `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the whole
-  file when the others had passed on their rows before it.
+  columns on all threads, where it took each value by itself: 7 million rows of a struct and a list took over 20 s of
+  CPU and take about 1 s. The statistics are the same.
+- `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the
+  whole file when the others had passed on their rows before it.
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
   into a CSV or a Parquet file in about 1.5 s, where they took 3.5 s, and sorting two columns of them takes a third of
   the time. Rows with equal keys keep the order they came in, as before.
@@ -55,6 +55,12 @@
   140 MB of memory, where it took 9 GB, and about 25% less time.
 - Window functions, and aggregates of a `CASE` expression, are faster: several TPC-DS queries take 20 to 50% fewer CPU
   cycles.
+- Joins with small tables are faster, and so are grouping by their columns and sums with a condition on them. A scan
+  skips the row groups that no key of the join can match. The 99 TPC-DS queries take about 15% fewer CPU cycles in
+  total, and the one that gains most takes 40 ms on one thread, where it took 250 ms.
+- Window functions, `UNION ALL`, `ORDER BY ... LIMIT` of up to 65,536 rows and cross products run on all threads, where
+  one thread did their work. The rows come out in the same order as before. The 99 TPC-DS queries take about 28% less
+  time on 8 threads, 2.5 s where they took 3.4 s.
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.

@@ -1,6 +1,6 @@
 # Status and compatibility
 
-PintailDB is at version **0.1.1**.
+PintailDB is at version **0.1.2**.
 
 ## How it is tested
 

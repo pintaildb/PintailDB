@@ -835,7 +835,7 @@ SELECT version();
 ```
 
 ```text
-v0.1.1
+v0.1.2
 ```
 
 ## write_log
