@@ -1,12 +1,16 @@
 # Remaining work
 
 What is still missing from the roadmap in [`RUST_PORT_PLAN.md`](../../RUST_PORT_PLAN.md) §6.
-The test numbers come from [`STATUS.md`](STATUS.md) at baseline `d4eea3f208d`.
+The test numbers come from [`STATUS.md`](STATUS.md): the corpus run of 2026-12-11 on main `0ed22f01`, at baseline
+`d4eea3f208d`.
 
-- Overall: 5666 of 6367 test files pass (**93.0%** of the 6090 that run), on 2026-12-03. The v1 target is ≥ 90%.
-- Phases 0–11 have code, and their gates are met: `test/parquet` is at 87.4% (97 of 111, gate 80%) since
-  `bound_schema` (phase 82). `sql/cte` is at 84.5% against 85%, and counts as met for v1 (decided 2026-11-26; see item 23). The failing-file counts in the items below are from earlier runs; `STATUS.md` has the current ones.
-- Phase 12 is partly done. Phases 13 and 14 have not started.
+- Overall: 5942 of 6367 test files pass, 383 fail, 42 are skipped (**93.9%** of the 6325 that run), on 2026-12-11.
+  The v1 target is ≥ 90%.
+- Phases 0–11 have code, and their gates are met: all of `test/parquet` is at 88.4% (99 of 112, gate 80%).
+  `sql/cte` is at 85.4% (88 of 103), over its 85% gate (before, it counted as met at 84%; see item 23).
+  The failing-file counts in the items below are from the 2026-12-11 run unless an item gives another date.
+- Phase 12 is partly done. Phase 13 is under way: item 45 is done, items 46–48 are in progress.
+  Phase 14 has 49a–49c done.
 - In git, the branches named "Phase 13"–"Phase 21" are rounds of fixes against the test suite.
   They are not the plan's Phase 13 (Performance) or Phase 14 (Extensions).
 
@@ -14,7 +18,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 11: File formats and I/O
 
-- [ ] 1. COPY TO/FROM failures (`sql/copy`: 162 failing, 74.1% pass; target ≥ 85%)
+- [ ] 1. COPY TO/FROM failures (`sql/copy`: 30 failing, 95.4% pass; target ≥ 85%)
   - [x] `PARTITION_BY` for CSV and JSON (Parquet had it), `PARTITION_BY *`, `PARTITIONED_BY` alias
   - [x] the `ORDER BY` option of COPY TO, and its checks against `USE_TMP_FILE` / `PER_THREAD_OUTPUT`
   - [x] `ORDER_BY` as C++ writes it: each run of buffered rows sorted (with its terms' collations) into a file of its
@@ -48,7 +52,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] the agreement of `columns` with `types`, unnamed after named arguments, subqueries, aggregates and windows
     in table function arguments; rejects-table lines made valid UTF-8 as `Utf8Proc::MakeValid` does
   - [ ] the other CSV sniffer, rejects-table and error-message differences (about 40 files under `sql/copy/csv` fail)
-- [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 41 failing, 71.7%)
+- [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 8 failing, 94.6%)
   - [x] `json_normalize`, `json_deep_merge`, `json_merge_patch_diff`
   - [x] `json_each` / `json_tree`, with columns as arguments (LATERAL) and the hidden `json`, `root`, `rowid`
   - [x] escaped quotes and backslashes in quoted JSON path keys; no wildcards in `json_set`/`json_remove`/...
@@ -76,7 +80,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `case_insensitive_keys`, duplicate keys as errors, `RemoveDuplicateStructKeys`, keys that differ in case made
     unique column names; `read_single_json_file`; the format detected from the first line (`DetectFormatAndRecordType`)
   - [ ] map inference (`map_inference_threshold`, `field_appearance_threshold`): objects with many or inconsistent keys
-- [ ] 3. Parquet reader/writer: missing types, filter pushdown, delta encoding (all of `test/parquet`: 16 of 111 failing, 85.6%; gate 80%)
+- [ ] 3. Parquet reader/writer: missing types, filter pushdown, delta encoding (all of `test/parquet`: 13 of 112 failing, 88.4%; gate 80%)
   - [x] `utf8_validation` (`strict`, `replace`, `ignore`): strings read as bytes and repaired, their bounds not used;
     exact VARCHAR bounds that are not UTF-8 ignored; `decode(BLOB, error_option)`
   - [x] TIME values outside a day are errors, TIMETZ wraps into the day; INT96 timestamps read as microseconds (no
@@ -124,13 +128,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] prefetch / read-ahead metrics and EXPLAIN shapes of Parquet scans (~20 files)
   - [x] duplicate column names (`_1`, `_2`, ... when read, deduplicated when written) and nameless columns (`C0`, ...)
   - [ ] `write_timestamp_as_int96`, `parquet_metadata` logical type names (`Float16Type()`)
-- [ ] 4. Parquet VARIANT, including shredding (`parquet/variant`: 15 failing, 68%)
+- [ ] 4. Parquet VARIANT, including shredding (`parquet/variant`: 2 failing, 95.7%)
   - [x] reading, writing, auto-shredding, the `SHREDDING` option, VARIANT to JSON
   - [ ] the key dictionary in insertion order (`VariantNode` keeps keys sorted, so bytes differ from C++)
   - [x] `vector_type`, VARIANT ordering and comparison (`variant_comparator`)
   - [ ] `stats()` of VARIANT, `vector_type` of shredded and unnested vectors as C++ has them, case-sensitive shredded
     extraction, `debug_delta_only_variant_encoding_enabled`
-- [ ] 5. `EXPORT DATABASE` / `IMPORT DATABASE` (`sql/export`: 4 failing, 1 skipped for ICU)
+- [ ] 5. `EXPORT DATABASE` / `IMPORT DATABASE` (`sql/export`: 1 failing, 27 of 28 pass)
   - [x] a COPY of each table, `schema.sql` and `load.sql` as C++ writes them, IMPORT of the two, an attached source database
   - [ ] macro dependencies (`export_macros`, `export_generated_columns`), `enable_external_access`
   - [x] HUGEINT and UHUGEINT written as VARCHAR to Parquet, as `ParquetWriteSelect` does for an EXPORT
@@ -138,12 +142,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 6. `COPY FROM DATABASE` (`sql/copy_database`: 11 of 12 pass)
   - [x] `(SCHEMA)`, `(DATA)` and `PRAGMA copy_database`, read in one database and appended in the other
   - [ ] `currval('db.schema.seq')` of a sequence in another database
-- [ ] 7. MultiFileReader: hive partitioning, `union_by_name`, filename column (`sql/multi_file`: 4 failing)
-- [ ] 8. GeoParquet (`geoparquet`: 7 failing)
+- [ ] 7. MultiFileReader: hive partitioning, `union_by_name`, filename column (`sql/multi_file`: 3 of 4 failing)
+- [x] 8. GeoParquet (`geoparquet`: all 8 pass)
 
 ## Phase 9: Storage engine
 
-- [ ] 9. Remaining storage failures (`sql/storage`: 142 failing, 76.3%; target ≥ 85%)
+- [ ] 9. Remaining storage failures (`sql/storage`: 30 failing, 95.1%; target ≥ 85%)
   - [x] files in older storage versions: `ATTACH (STORAGE_VERSION ...)`, `storage_compatibility_version`, the
     header numbers, C++'s version gates in the generated and hand-written serializers, compressions by version
   - [x] DICTIONARY and FSST segments for files before v1.3.0; reading and writing ZSTD segments
@@ -306,7 +310,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `partial_delete_checkpoint_mask`, `partial_delete_pending_compress`, `noop_string_update_memory`,
     `pintaildb_memory_convert_to_persistent`, `compact_update_allocation`, `test_update_string_heap_compaction`,
     `materialized_cte_prepared`)
-- [ ] 10. `ATTACH`/`DETACH` and multi-database features (`sql/attach`: 47 failing, 52.5%)
+- [ ] 10. `ATTACH`/`DETACH` and multi-database features (`sql/attach`: 10 failing, 90.5%)
   - [x] the search path (`CatalogSearchPath`): `SET schema`, `SET search_path`, `USE`, RESET; unqualified names
     looked up along it and created in its default schema; `current_schema(s)`, `current_query()`, SHOW SCHEMAS
   - [x] COPY, casts to a database's types and `PRAGMA table_info('db.t')` run in the database they name
@@ -330,12 +334,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
     The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
     autoloading on (httpfs is compiled in), or `force_mbedtls_unsafe`, as in C++'s `GetEncryptionUtil` (phase 375)
 - [x] 11. Files that C++ baseline v69 can read and write (`sql/storage_version`: all pass)
-- [ ] 12. `VACUUM` (`sql/vacuum`: 1 failing)
+- [ ] 12. `VACUUM` (`sql/vacuum`: 1 of 2 failing)
 - [ ] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify
 
 ## Phase 7: Optimizer
 
-- [ ] 14. Filter pushdown and pullup (`optimizer/pushdown`: 2 of 44 failing, 2026-12-01)
+- [ ] 14. Filter pushdown and pullup (`optimizer/pushdown`: 2 of 44 failing)
   - [x] `PushdownOuterJoin`: a filter of `coalesce(l, r)` over the keys of a FULL join's `l = r` goes to both
     sides as a filter of `l` and of `r`; `GenerateEquivalentFilters`: `expr = constant` again for the other
     columns of its equivalence set; an inner join's conditions go through the filter combiner with the filters
@@ -392,7 +396,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     it at bind time (extracts, substring, unary `+`/`-`, `list_value`, ICU date parts of TIMESTAMPTZ)
   - [x] `CanThrow` of aggregates and window functions: `sum`/`avg` of HUGEINT and wide DECIMAL, `string_agg`, the
     `n` variants of min/max/arg_min/arg_max, `ntile`, ... (common subplans, window pushdown)
-- [ ] 15. Statistics propagation (`optimizer/statistics`: 1 of 52 failing, 2026-12-01)
+- [ ] 15. Statistics propagation (`optimizer/statistics`: 1 of 52 failing)
   - [x] a physical FILTER keeps its parentheses outside the text renderer (`PhysicalFilter::ParamsToString`), so JSON
     shows `(k <= 999)` (`statistics_early_join_range`)
   - [x] `PlanExtremumRewrite`: an uncorrelated `x < ANY (subquery)` (`>`, `<=`, `>=`, and ALL through them) of one
@@ -478,7 +482,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     groups skipped by the elements of a LIST and the values of a MAP (`list_contains`, `m[k]`), and by the bloom
     filter of those leaves (`TryGetNestedBloomFilterLeaf`)
   - [ ] EXPLAIN ANALYZE metrics of other operators (EXPLAIN-shape files under `test/optimizer`, `sql/optimizer`)
-- [ ] 16. Join order and cardinality estimation (`optimizer/joins`: 1 of 37 failing)
+- [ ] 16. Join order and cardinality estimation (`optimizer/joins`: 1 of 43 failing)
   - [x] NOT LIKE of a column without NULLs keeps 80% of the rows (`test_negated_filter_cardinality`)
   - [x] the filter statistics pass runs only for filters across tables, not for the conditions of inner joins
     (`HasMultiBindingFilter`); a filter across both sides with an IN the rewriter makes a join stays above the
@@ -572,7 +576,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] the binder gives a recursive CTE with a nested `WITH` in its recursive part (`recursive_cte_limit`, issue
     #20838; `recursive_cte_key_finalize_reads`, `recursive_cte_large_payload`) a table index a projection or a CTE
     scan of it also has
-- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 9 failing of 185, 95.0% pass)
+- [ ] 18. Optimizer-dependent SQL tests (`sql/optimizer`: 11 failing of 185, 94.1% pass)
   - [ ] what the 9 still need (2026-12-02): `invoke` kept as a call, not inlined at bind time (`or_range_merge`);
     volatile aggregate filters computed in a projection below the ungrouped aggregate, which EXPLAIN shows from
     the physical plan (`cse_volatile_aggregate_filter`); RE2's `PossibleMatchRange` (`regex_range_filter`);
@@ -647,7 +651,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 6: SQL surface
 
-- [ ] 21. `MATCH_RECOGNIZE` (`sql/match_recognize`: 24 of 29 pass)
+- [ ] 21. `MATCH_RECOGNIZE` (`sql/match_recognize`: 26 of 29 pass)
   - [x] its own operator (`execution/match_recognize.rs`): C++'s pattern program and memoised matcher, PARTITION BY /
     ORDER BY, MEASURES with RUNNING / FINAL, navigation, CLASSIFIER(), MATCH_NUMBER(), aggregates over the match
     (DISTINCT, FILTER, ORDER BY, through macros), ONE ROW / ALL ROWS (WITH UNMATCHED ROWS, OMIT EMPTY MATCHES),
@@ -655,12 +659,12 @@ Each item gives the number of failing files in `test/` that it should fix, where
     against `memory_limit`
   - [ ] `max_execution_time` (not in pintail at all; `limits` runs into the timeout), window functions in
     `pintaildb_functions()` (`clauses`, `scope`), UNNEST in a measure, `->` resolved as a JSON operator in a measure
-- [ ] 22. Triggers (`sql/trigger`: 26 of 28 pass)
+- [ ] 22. Triggers (`sql/trigger`: 26 of 28 pass, 2 skipped)
   - [x] CREATE / DROP TRIGGER with the checks of `BindCreateTriggerInfo`, `pintaildb_triggers()`, BEFORE and
     AFTER statement triggers, AFTER row triggers with NEW / OLD, REFERENCING transition tables,
     UPDATE OF, COPY FROM, RETURNING, dependencies (DROP, ALTER, CASCADE), the WAL and checkpoints
   - [ ] the write-write conflict of a concurrent rename; a trigger body in a data-modifying CTE
-- [ ] 23. CTEs: recursive, materialized, `USING KEY` (`sql/cte`: 16 failing, 84 of 100 pass)
+- [ ] 23. CTEs: recursive, materialized, `USING KEY` (`sql/cte`: 15 failing, 88 of 103 pass)
   - For v1 the gate counts as met at 84%, decided on 2026-11-26. Every failing file gets the right rows in its result
     queries before it fails; what fails are EXPLAIN and log checks of execution internals that C++ added from June
     to October 2026, after the gate was set: the streaming CTE exchange (7 files), `PhysicalRecursiveCTE`
@@ -669,7 +673,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     transaction, whether the query reads it or not; RETURNING rows as a table; WITH before INSERT/UPDATE/DELETE;
     prepared; EXPLAIN as C++'s `PIPELINE_DEPENDENT` CTE; refused below the top level and in views
   - [ ] the EXPLAIN shapes of materialized CTEs, and their runtime filters
-- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 4 of 115 failing, 2026-12-02)
+- [ ] 24. Subquery flattening edge cases (`sql/subquery`: 4 of 115 failing)
   - [x] `row(a, b) IN (SELECT x, y ...)` is a hash MARK join with a condition per column, not a nested loop join on
     a row predicate: a row without a match is NULL only where some build row compares to it as unknown, neither
     equal nor unequal in a column (`InitializeUncorrelatedMarkJoin`, `MarkJoinChunkHasUnknown`); a row that is not
@@ -683,10 +687,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
-- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 46 failing)
+- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 14 failing, 92.0%)
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
-- [ ] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: 3 failing)
-- [ ] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (`explain` 7, `profiling` 3, `detailed_profiler` 1)
+- [x] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: all 3 pass)
+- [ ] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (failing: `explain` 3 of 9, `profiling` 3 of 3; `detailed_profiler` passes)
   - [x] the `graphviz`, `mermaid`, `html` (the viewer page, `html_template.html`) and `compact` formats; EXPLAIN
     ANALYZE in any format but text renders the profile (`QUERY`, `RESULT_COLLECTOR`, `EXPLAIN_ANALYZE` above the
     plan, with estimates), in text with the `Summary` box of its total time; without a FORMAT it follows
@@ -694,8 +698,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     values of `profiling_renderer_settings` and a `profiling_output` of another file type are errors
   - [ ] profile files in `html`, `compact`, `graphviz`, `mermaid` and `yaml` (only `json` is written), the SQL
     highlighting of the HTML page, and the bytes read and written of a query (`tree_renderer_branches`)
-- [ ] 29. Query progress bar (`sql/progress`: 1 failing)
-- [ ] 29a. The parser and errors (`sql/parser`: 23 failing, 66.7%; `sql/error`: 12 failing, 47.8%)
+- [ ] 29. Query progress bar (`sql/progress`: 1 of 1 failing)
+- [ ] 29a. The parser and errors (`sql/parser`: 9 failing, 87.0%; `sql/error`: 4 failing, 82.6%)
   - [x] `has_error` as the HAS_ERROR operator (a macro of its name shadows it, exported as `system.main.has_error`);
     TRY and HAS_ERROR refuse volatile arguments, aggregates and windows; ORDER BY `*` and `COLUMNS(..)`, of a set
     operation too; one `_` between digits in DOUBLE and FLOAT casts (not when sniffing a CSV), and in the test
@@ -705,7 +709,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 5: Functions
 
-- [ ] 30. Scalar and table functions (`sql/function`: 51 failing, 87.7%; `sql/table_function`: 31 failing)
+- [ ] 30. Scalar and table functions (`sql/function`: 7 failing, 98.5%; `sql/table_function`: 7 failing, 89.4%)
   - [x] `remap_struct`, `struct_values`, `parse_formatted_bytes`, `equi_width_bins`, `is_histogram_other_bin`;
     `date_part` of a list of parts, the time zone parts of TIMESTAMP and TIME, `date_trunc` of an INTERVAL by
     ISO year, week and day parts; `list_where` past the end of the list; `map_concat`'s type from its non-empty
@@ -777,7 +781,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     the external-resource and profiling table functions; `pintaildb_constraints()` lists a primary key's implied
     NOT NULL after the declared constraints (the catalog keeps NOT NULL per column, not in order); a view's
     columns as bound when it was created
-- [ ] 31. Aggregates (`sql/aggregate`: 34 failing, 84.3%; target ≥ 90%)
+- [ ] 31. Aggregates (`sql/aggregate`: 14 failing, 93.6%; target ≥ 90%)
   - [x] `histogram(x, bins)` and `histogram_exact`, with the "other values" bucket; stddev and variance are
     infinite rather than out of range; the moments, covariances, regressions and Kahan sums computed with C++'s
     update and finalize, so their results are C++'s to the bit
@@ -803,11 +807,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
     COMBINE; `to_aggregate_state` with an ORDER BY spec and its checks
   - [ ] the sketches of approx_count_distinct, approx_quantile and approx_top_k, `lttb`, the states of files before
     v1.5 (`LEGACY_AGGREGATE_STATE`)
-- [ ] 32. Window functions (`sql/window`: 14 failing, 84.6%; target ≥ 85%)
+- [ ] 32. Window functions (`sql/window`: 7 failing, 92.4%; target ≥ 85%)
   - [x] `fill` as `WindowFillExecutor`: only finite values count and the search stops at an order value that
     does not, interpolated integers clamped to their endpoints, values a type cannot hold (past a DECIMAL's
     width, an integer's range, a coarse timestamp's) NULL; FILTER refused on window functions
-- [ ] 33. `pragma_*` functions and PRAGMA statements (`sql/pragma`: 20 failing, 65.5%)
+- [ ] 33. `pragma_*` functions and PRAGMA statements (`sql/pragma`: 10 failing, 82.8%, 5 of them in `pragma/profiling`)
   - [x] SHOW TABLES over the search path, SHOW TABLES FROM a database, a schema or both
   - [x] PRAGMA version, platform, functions, database_size, storage_info and metadata_info as the queries C++
     rewrites them to; a pragma no function has is a Catalog Error, and one called with the wrong arguments a
@@ -815,7 +819,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 
 ## Phase 4: Types and casts
 
-- [ ] 34a. GEOMETRY (`sql/types/geo`: 30 of 42 pass)
+- [ ] 34a. GEOMETRY (`sql/types/geo`: 37 of 42 pass)
   - [x] WKB as stored, WKT in and out (with EWKT's SRID), BLOB and VARCHAR casts, `ST_GeomFromWKB`, `ST_AsWKB`,
     `ST_AsText`, `ST_Intersects_Extent` / `&&`, `vertex_extract` and the `.x`/`.y`/`.z`/`.m` syntax
   - [x] CRS type parameters (AUTH:CODE, PROJJSON, WKT2:2019, the OGC:CRS84/CRS83 defaults), `ST_CRS`, `ST_SetCRS`
@@ -824,7 +828,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] shredded GEOMETRY columns
   - [x] `GeometryStats`: in `stats()`, in database files (extent, types, flags), and `vertex_extract`'s bounds
   - [ ] `ST_GeomFromWKB`'s types from BLOB min/max (pintail keeps no string statistics), GeoParquet, the spatial extension's blob format
-- [ ] 34. Remaining type and cast failures (`sql/types`: 39 failing, 92.6%; `sql/cast`: 2 failing)
+- [ ] 34. Remaining type and cast failures (`sql/types`: 10 failing, 98.2%, 5 of them in `types/geo`; `sql/cast`: all 51 pass)
   - [x] UNNEST with `recursive`, `max_depth` and `keep_parent_names`, of structs at the root of a select list,
     refused nested; a cast to NULL of anything that is NULL
   - [x] DOUBLE to VARCHAR of powers of two from 2^53 (fmt's fallback shifts its denominator by the boundary bits);
@@ -833,11 +837,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
     DECIMAL leaves in JSON); `FLOAT(precision)`; type parameters described as C++ does (DECIMAL and BOOLEAN
     literals, NULL refused by name, VARCHAR with two, a user type with any); built-in types qualified by `main`, a
     missing schema of a type as a missing type
-- [ ] 35. The VARIANT type (`sql/variant`: 2 failing)
+- [x] 35. The VARIANT type (`sql/variant`: both pass)
 
 ## Phase 12: Catalog, settings, APIs and shell
 
-- [ ] 36. Catalog failures (`sql/catalog`: 176 of 180 pass, 1 skipped, 2026-12-06)
+- [ ] 36. Catalog failures (`sql/catalog`: 175 of 180 pass, 1 skipped)
   - [x] `SystemCatalogScanner` (phase 285): `pintaildb_tables()`, `pintaildb_views()` and `pintaildb_columns()` take the
     filters on their identity columns that can't throw, show them as `Filters`, and EXPLAIN ANALYZE shows the
     catalogs, schemas and entries scanned. Their rows are still computed while binding, so the filters prune rows,
@@ -853,9 +857,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] `sequence_wal_last_value_concurrent`: the WAL logs a sequence's shared state at commit, not the
     transaction's own snapshot (`PushSequenceUsage`), so an open transaction's `nextval` leaks into it
   - [ ] `test_extension_suggestion`: expects json not loaded; pintail links json in
-- [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 35 failing, 2 erroring)
-- [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 16 failing, 0%)
-- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 85 of 101 pass, 2026-12-05)
+- [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 4 failing, 92.9%)
+- [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 2 failing, 14 of 17 pass, 1 skipped)
+- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 86 of 101 pass)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
     statement verification
@@ -873,8 +877,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] WHEN NOT MATCHED BY SOURCE and CSV/JSON scans stay unsupported, as in C++; data-modifying CTEs
   - [ ] the text of C++ where tests match it (`AS r(column0, ...)` table aliases, its formatter,
     result-type casts); the `*_plan` tests compare C++ plans
-- [ ] 40. Logging and error messages (`sql/logging` 8, `sql/error` 13, `test/logging` 2)
-- [ ] 40a. The query profiler (`sql/pragma/profiling`: 29 of 36 pass)
+- [ ] 40. Logging and error messages (failing: `sql/logging` 7 of 24, `sql/error` 4 of 23, `test/logging` 2 of 2)
+- [ ] 40a. The query profiler (`sql/pragma/profiling`: 5 failing)
   - [x] `enable_profiling = 'json'`, `profiling_output`, `tracked_metrics` (globs), `profiling_coverage`,
     `legacy_metrics_format`; the grouped JSON of `ToResultTree` with the operator tree
   - [x] measured: query time, CPU time, intermediate rows and size bytes, rows scanned, planner, optimizer
@@ -1020,7 +1024,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `Relation` from Rust closures and its own query plans rather than SQL text
 - [ ] 44. Connection tests (`sql/connect`: 2 failing, 5 skipped)
 
-## Phase 13: Performance (not started)
+## Phase 13: Performance (under way)
 
 - [x] 45. Benchmarks: `tools/benchmark` (`benchmark_runner`) ports the C++ baseline's runner and reads its
   `.benchmark` files (templates, includes, arguments, caches, `result`/`result_query`/`assert`); the
@@ -1044,7 +1048,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
     key per row, aggregate states not behind an enum per row, selective reads of dictionary strings and of
     DELTA_FOR / RLE / ALP segments, morsels smaller than a row group
 - [ ] 48. v1 gate: TPC-H SF10 geometric mean ≤ 1.5× C++ baseline, and no query slower than 3×. The runner
-  prints the gate after `--engine=both`. On TPC-H SF1 (8 threads, all 22 answers correct) pintail is at
+  prints the gate after `--engine=both`. Latest (phase 495, 2026-12-11, SF1 against the C++ baseline's 2.0.1 build on a file it
+  wrote): TPC-H 0.65× at 1 thread and 0.76× at 8; TPC-DS 0.97× at 1 thread and 1.24× at 8.
+  Earlier numbers: on TPC-H SF1 (8 threads, all 22 answers correct) pintail is at
   1.53× (none above 3×: Q21 2.7×; Q02 0.5×, Q08 0.95×), from 12.7× at the start of item 47.
   SF10, both engines on the file C++ wrote: 0.58× on 2026-11-22 after part 71, all 22 answers correct (none above
   3×: Q18 1.10×, Q13 0.97×, Q16 0.84×, Q09 0.81×; Q06 0.32×, Q15 0.21×), with the load average 5 at the start and 18
@@ -1152,7 +1158,7 @@ the same ABI as a loaded one.
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
     PintailDB key
-  - [ ] mark the C++ baseline's `sql/extensions` tests (11 failing) as not applying: they test the C++ baseline's own extensions
+  - [ ] mark the C++ baseline's `sql/extensions` tests (10 failing, and 30 under `test/extension`) as not applying: they test the C++ baseline's own extensions
 - [x] 50. ICU: time zones and collations, built in (phases 181, 190, 197 and 389). All `sql/timezone` files pass
   (`test_icu_calendar_properties` with `--slow`). Phase 389 added what the remaining ICU tests reach:
   - `make_timestamptz` and `make_timestamp` errors as ICU raises them, `date_sub` of TIMESTAMPTZ with ICU's
@@ -1336,6 +1342,6 @@ the same ABI as a loaded one.
 
 ## Suggested order
 
-1. Items 1–3, 9–10 and 14–18 cover the most failing files: about 1,000 between them.
+1. Items 1–3, 9–10 and 14–18 cover the most failing files: about 110 between them (2026-12-11).
 2. Items 41–43 are the largest pieces of work that have no code at all.
 3. Items 45–51 come after the test suite reaches ≥ 85%.
