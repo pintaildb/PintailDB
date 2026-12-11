@@ -333,6 +333,10 @@ mod tests {
     }
 
     #[test]
+    // 160 MB written and read a byte at a time: Miri took hours over it, and CI stopped the job. Under Miri every
+    // block comes from the system allocator (the mapping code is macOS only, and not built for Miri), so the test
+    // would check nothing of this file there.
+    #[cfg_attr(miri, ignore)]
     fn blocks_kept_past_the_hot_ones_are_given_out_again_whole() {
         let a = PintailAllocator;
         // more bytes than are kept hot, freed together: the first are kept as they are, the rest marked reusable
