@@ -4,7 +4,7 @@
     python3 tools/function_docs.py import [../cpp-baseline]
         Reads the C++ baseline's functions.json files into
         crates/pintaildb-core/src/function/descriptions.json, the file to edit from then on. Names are
-        renamed as third_party/cpp-baseline/names.tsv says. Entries already in descriptions.json are kept as
+        renamed as tools/sqllogictest/names.tsv says. Entries already in descriptions.json are kept as
         they are (edits win); only functions it lacks are added.
 
     python3 tools/function_docs.py rust
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / 'crates/pintaildb-core/src/function/descriptions.json'
 RUST = ROOT / 'crates/pintaildb-core/src/function/descriptions.rs'
 PAGES = ROOT / 'docs/manual/src/functions'
-NAMES = ROOT / 'third_party/cpp-baseline/names.tsv'
+NAMES = ROOT / 'tools/sqllogictest/names.tsv'
 
 # the folder of a functions.json -> the group (page) of the reference
 GROUPS = {

@@ -1,6 +1,6 @@
 //! The C++ baseline's tests call its functions and expect its messages by the baseline's own names
 //! (its system functions, its C API, its product name); PintailDB has renamed them. The map is
-//! `third_party/cpp-baseline/names.tsv`: before a test runs on pintail, the names it lists are
+//! `tools/sqllogictest/names.tsv`: before a test runs on pintail, the names it lists are
 //! replaced by PintailDB's in the test's SQL, its expected errors and its expected results.
 //!
 //! What stays as it is:
@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const NAMES: &str = include_str!("../../../third_party/cpp-baseline/names.tsv");
+const NAMES: &str = include_str!("../names.tsv");
 
 fn names() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
