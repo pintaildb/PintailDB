@@ -693,7 +693,8 @@ impl PyRelation {
         PyRecordBatchReader::new(arrow_io::reader(schema, batches)).into_pyarrow(py)
     }
 
-    /// The rows as a `pandas.DataFrame`. HUGEINT and UHUGEINT columns are float64.
+    /// The rows as a `pandas.DataFrame`. HUGEINT, UHUGEINT and DECIMAL columns are float64, and DATE columns
+    /// `datetime64[us]`.
     fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let mut result = self.take(py)?;
         let (schema, batches) = result.take_remaining(py)?;

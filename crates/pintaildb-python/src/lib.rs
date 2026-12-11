@@ -857,7 +857,8 @@ impl PyConnection {
         self.fetch_record_batch(py, batch_size)
     }
 
-    /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow). HUGEINT and UHUGEINT columns are float64.
+    /// The rows not fetched yet as a `pandas.DataFrame` (through pyarrow). HUGEINT, UHUGEINT and DECIMAL columns are
+    /// float64, and DATE columns `datetime64[us]`.
     fn df<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (types, (schema, batches)) =
             self.with_result(py, |result| Ok((result.types.clone(), result.take_remaining(py)?)))?;

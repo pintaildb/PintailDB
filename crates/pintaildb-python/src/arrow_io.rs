@@ -1,9 +1,9 @@
 //! Arrow across the Python boundary, through `pyo3-arrow` (the Arrow C data and stream interfaces in PyCapsules):
 //! results out to pyarrow, pandas and Polars, and Python dataframes in, read by name through a replacement scan.
 
-use pintaildb::arrow::array::{ArrayRef, AsArray, Float64Array};
-use pintaildb::arrow::compute::concat_batches;
-use pintaildb::arrow::datatypes::{DataType, Decimal128Type, Float64Type, Schema, SchemaRef};
+use pintaildb::arrow::array::{ArrayRef, AsArray};
+use pintaildb::arrow::compute::{cast, concat_batches};
+use pintaildb::arrow::datatypes::{DataType, Decimal128Type, Float64Type, Schema, SchemaRef, TimeUnit};
 use pintaildb::arrow::error::ArrowError;
 use pintaildb::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use pintaildb::{DataChunk, Database, Error, ErrorKind, LogicalType, LogicalTypeId, Replacement, ReplacementScan};
@@ -53,7 +53,7 @@ pub fn data_frame<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let (schema, batches) = py
         .detach(|| {
-            let (schema, batches) = huge_as_double(types, schema, batches)?;
+            let (schema, batches) = pandas_columns(types, schema, batches)?;
             let batches = rechunk(&schema, batches, ARROW_BATCH_ROWS)?;
             Ok((schema, batches))
         })
@@ -63,25 +63,28 @@ pub fn data_frame<'py>(
         .call_method0("to_pandas")
 }
 
-/// `batches` with their HUGEINT and UHUGEINT columns as doubles, as the C++ baseline gives them to pandas. NumPy has
-/// no 128-bit integer, and the DECIMAL(38, 0) they are in Arrow would be a column of `decimal.Decimal` objects. The
-/// type doesn't depend on the values, so a query gives the same dtype whatever its rows are; integers beyond 2^53
-/// are rounded. DECIMAL columns stay as they are, as do 128-bit integers inside a nested type.
-fn huge_as_double(
+/// `batches` with the columns pandas would get as Python objects in the types the C++ baseline gives them to pandas
+/// (`NumpyResultConversion`): HUGEINT, UHUGEINT and DECIMAL as doubles, and DATE as `datetime64[us]`. NumPy has no
+/// 128-bit integer and no decimal, so pyarrow makes a `decimal.Decimal` of each such value (and a `datetime.date` of
+/// each date), which takes far longer than the query. The type doesn't depend on the values, so a query gives the
+/// same dtype whatever its rows are; integers beyond 2^53 and decimals of more digits are rounded. Values inside a
+/// nested type stay as they are.
+fn pandas_columns(
     types: &[LogicalType],
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
-    let is_huge = |ty: &LogicalType| matches!(ty.id(), LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt);
-    if !types.iter().any(is_huge) {
+    let target = |ty: &LogicalType| match ty.id() {
+        LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt | LogicalTypeId::Decimal => Some(DataType::Float64),
+        LogicalTypeId::Date => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
+        _ => None,
+    };
+    if types.iter().all(|ty| target(ty).is_none()) {
         return Ok((schema.clone(), batches));
     }
-    let fields = schema.fields().iter().zip(types).map(|(field, ty)| {
-        if is_huge(ty) {
-            Arc::new(field.as_ref().clone().with_data_type(DataType::Float64))
-        } else {
-            field.clone()
-        }
+    let fields = schema.fields().iter().zip(types).map(|(field, ty)| match target(ty) {
+        Some(data_type) => Arc::new(field.as_ref().clone().with_data_type(data_type)),
+        None => field.clone(),
     });
     let schema = Arc::new(Schema::new_with_metadata(
         fields.collect::<Vec<_>>(),
@@ -90,20 +93,30 @@ fn huge_as_double(
     let batches = batches
         .iter()
         .map(|batch| {
-            let columns = batch.columns().iter().zip(types).map(|(array, ty)| -> ArrayRef {
-                let doubles: Float64Array = match ty.id() {
-                    LogicalTypeId::HugeInt => array
-                        .as_primitive::<Decimal128Type>()
-                        .unary::<_, Float64Type>(|v| v as f64),
-                    // the bits of the UHUGEINT, as a DECIMAL(38, 0)
-                    LogicalTypeId::UHugeInt => array
-                        .as_primitive::<Decimal128Type>()
-                        .unary::<_, Float64Type>(|v| v as u128 as f64),
-                    _ => return array.clone(),
-                };
-                Arc::new(doubles)
-            });
-            RecordBatch::try_new(schema.clone(), columns.collect())
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(types)
+                .map(|(array, ty)| -> Result<ArrayRef, ArrowError> {
+                    Ok(match ty.id() {
+                        LogicalTypeId::HugeInt => Arc::new(
+                            array
+                                .as_primitive::<Decimal128Type>()
+                                .unary::<_, Float64Type>(|v| v as f64),
+                        ),
+                        // the bits of the UHUGEINT, as a DECIMAL(38, 0)
+                        LogicalTypeId::UHugeInt => Arc::new(
+                            array
+                                .as_primitive::<Decimal128Type>()
+                                .unary::<_, Float64Type>(|v| v as u128 as f64),
+                        ),
+                        _ => match target(ty) {
+                            Some(data_type) => cast(array, &data_type)?,
+                            None => array.clone(),
+                        },
+                    })
+                });
+            RecordBatch::try_new(schema.clone(), columns.collect::<Result<_, _>>()?)
         })
         .collect::<Result<_, _>>()?;
     Ok((schema, batches))
