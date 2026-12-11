@@ -18,7 +18,7 @@ use super::filter_pushdown::empty_result;
 use super::nested_statistics::column_stats;
 use super::rewriter::{fold_boolean, rewrite_expression, split_conjuncts};
 use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts};
-use crate::execution::run_plan;
+use crate::execution::{run_plan, run_plan_on_threads};
 use crate::function::binder::bind_aggregate_function;
 use crate::function::{BuiltinFunctions, constant_or_null};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
@@ -327,9 +327,26 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
     let mut aggregates = Vec::new();
     // per column where min and max are, if it has them, and then where the count is
     let mut columns = Vec::new();
+    let floating = |ty: &LogicalType| matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
+    // the row ids, after the columns, where a column of floating point numbers needs them
+    let row_id = table
+        .columns
+        .iter()
+        .any(|column| floating(&column.ty))
+        .then(|| BoundExpr::column_ref(ColumnBinding::new(0, table.columns.len()), LogicalType::BIGINT, ""));
+    // per column of floating point numbers where its first zero is, to give a bound that is zero the sign of
+    // that: threads find the bounds in any order, and -0.0 and 0.0 are equal to them
+    let mut zeros = Vec::new();
     for (index, column) in table.columns.iter().enumerate() {
         let reference = BoundExpr::column_ref(ColumnBinding::new(0, index), column.ty.clone(), "");
         let ordered = has_ordered_statistics(&column.ty);
+        // (before the bounds, which are just before the count)
+        if let Some(row_id) = row_id.as_ref().filter(|_| floating(&column.ty)) {
+            aggregates.push(aggregate("min", zero_order(reference.clone(), row_id.clone()))?);
+            zeros.push(Some(aggregates.len() - 1));
+        } else {
+            zeros.push(None);
+        }
         if ordered {
             aggregates.push(aggregate("min", reference.clone())?);
             aggregates.push(aggregate("max", reference.clone())?);
@@ -342,7 +359,8 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
             aggregates.push(aggregate("min", length.clone())?);
             aggregates.push(aggregate("max", length.clone())?);
             aggregates.push(aggregate("sum", length)?);
-            aggregates.push(aggregate("bool_or", has_unicode(reference.clone()))?);
+            // `max` of a BOOLEAN is `bool_or`, and threads can combine it in any order
+            aggregates.push(aggregate("max", has_unicode(reference.clone()))?);
             aggregates.push(aggregate("min", reference.clone())?);
             aggregates.push(aggregate("max", reference.clone())?);
         }
@@ -356,7 +374,9 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         K::Get {
             table: table.clone(),
             table_index: 0,
-            column_ids: (0..table.columns.len()).collect(),
+            column_ids: (0..table.columns.len())
+                .chain(row_id.is_some().then_some(COLUMN_IDENTIFIER_ROW_ID))
+                .collect(),
             filters: Vec::new(),
             zone_filters: Vec::new(),
             optional_filters: Vec::new(),
@@ -383,11 +403,15 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         vec![scan],
     );
     resolve_column_bindings(&mut plan).ok()?;
-    let result = run_plan(plan).ok()?;
+    let result = run_plan_on_threads(plan).ok()?;
     let as_count = |value: Value| value.try_to_string().ok()?.parse::<u64>().ok();
     let total = as_count(result.get_value(count_column, 0))?;
     let mut statistics = Vec::with_capacity(rows);
-    for (index, (ordered, count_at, strings_at)) in columns.into_iter().enumerate() {
+    for (index, ((ordered, count_at, strings_at), zero_at)) in columns.into_iter().zip(zeros).enumerate() {
+        let first_zero = zero_at.and_then(|at| match result.get_value(at, 0).data() {
+            ValueData::Int64(order) => Some(order % 2 == 0),
+            _ => None,
+        });
         let valid = as_count(result.get_value(count_at, 0))?;
         let strings = strings_at.map(|at| {
             let number = |offset: usize| as_count(result.get_value(at + offset, 0));
@@ -408,7 +432,7 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         let bound = |at: usize| {
             let value = result.get_value(at, 0);
             let usable = ordered && !value.is_null() && value.logical_type() == &table.columns[index].ty;
-            usable.then_some(value)
+            usable.then(|| with_sign_of_first_zero(value, first_zero))
         };
         statistics.push(Stats {
             lists: None,
@@ -424,6 +448,19 @@ fn compute_ordered_statistics(table: &Arc<TableCatalogEntry>, positions: Option<
         });
     }
     Some(statistics)
+}
+
+/// `value` with the sign of the first zero of its column (`negative`), if it is a zero.
+fn with_sign_of_first_zero(value: Value, negative: Option<bool>) -> Value {
+    let Some(negative) = negative else {
+        return value;
+    };
+    let signed = |zero: f64| if negative { -zero.abs() } else { zero.abs() };
+    match value.data() {
+        ValueData::Float(x) if *x == 0.0 => Value::float(signed(f64::from(*x)) as f32),
+        ValueData::Double(x) if *x == 0.0 => Value::double(signed(*x)),
+        _ => value,
+    }
 }
 
 /// Makes sure what is known of the columns of `table` is there, for rows written from here on to
@@ -1027,16 +1064,8 @@ fn string_length(input: BoundExpr) -> BoundExpr {
         args: &pintaildb_common::vector::DataChunk,
         result: &mut pintaildb_common::vector::Vector,
     ) -> pintaildb_common::Result<()> {
-        let count = args.len();
-        let strings = args.column(0).to_unified(count);
-        result.prepare_flat(count.max(1));
-        for row in 0..count {
-            if strings.is_valid(row) {
-                result.data_mut::<i64>()[row] = strings.str_at(row).len() as i64;
-            } else {
-                result.set_null(row, true);
-            }
-        }
+        // the length is in the header of each string
+        each_string(args, result, |_, header, _| header.len() as i64);
         Ok(())
     }
     internal_call("__string_length", input, LogicalType::BIGINT, run)
@@ -1048,20 +1077,40 @@ fn has_unicode(input: BoundExpr) -> BoundExpr {
         args: &pintaildb_common::vector::DataChunk,
         result: &mut pintaildb_common::vector::Vector,
     ) -> pintaildb_common::Result<()> {
-        let count = args.len();
-        let varchar = args.column(0).logical_type().id() == LogicalTypeId::Varchar;
-        let strings = args.column(0).to_unified(count);
-        result.prepare_flat(count.max(1));
-        for row in 0..count {
-            if strings.is_valid(row) {
-                result.data_mut::<bool>()[row] = varchar && !strings.str_at(row).is_ascii();
-            } else {
-                result.set_null(row, true);
-            }
+        if args.column(0).logical_type().id() == LogicalTypeId::Varchar {
+            each_string(args, result, |strings, _, row| !strings.str_at(row).is_ascii());
+        } else {
+            each_string(args, result, |_, _, _| false);
         }
         Ok(())
     }
     internal_call("__string_has_unicode", input, LogicalType::BOOLEAN, run)
+}
+
+/// `result` of `of` each string of the first column of `args` (its format, header and row), and NULL for a
+/// NULL.
+fn each_string<T: pintaildb_common::types::NativeType>(
+    args: &pintaildb_common::vector::DataChunk,
+    result: &mut pintaildb_common::vector::Vector,
+    of: impl Fn(&pintaildb_common::vector::UnifiedFormat, &pintaildb_common::types::StringT, usize) -> T,
+) {
+    let count = args.len();
+    let strings = args.column(0).to_unified(count);
+    result.prepare_flat(count.max(1));
+    let mut nulls = Vec::new();
+    let headers = strings.data::<pintaildb_common::types::StringT>();
+    let data = result.data_mut::<T>();
+    for (row, out) in data.iter_mut().enumerate().take(count) {
+        let index = strings.sel.get(row);
+        if strings.validity.is_valid(index) {
+            *out = of(&strings, &headers[index], row);
+        } else {
+            nulls.push(row);
+        }
+    }
+    for row in nulls {
+        result.set_null(row, true);
+    }
 }
 
 fn internal_call(
@@ -1073,16 +1122,69 @@ fn internal_call(
         &mut pintaildb_common::vector::Vector,
     ) -> pintaildb_common::Result<()>,
 ) -> BoundExpr {
-    let function =
-        crate::function::ScalarFunction::new(name, vec![input.return_type.clone()], return_type.clone(), run);
+    internal_call_of(name, vec![input], return_type, run)
+}
+
+fn internal_call_of(
+    name: &str,
+    inputs: Vec<BoundExpr>,
+    return_type: LogicalType,
+    run: fn(
+        &pintaildb_common::vector::DataChunk,
+        &mut pintaildb_common::vector::Vector,
+    ) -> pintaildb_common::Result<()>,
+) -> BoundExpr {
+    let arguments = inputs.iter().map(|input| input.return_type.clone()).collect();
+    let function = crate::function::ScalarFunction::new(name, arguments, return_type.clone(), run);
     BoundExpr::new(
         BoundExprKind::Function {
             function: Arc::new(function),
-            children: vec![input],
+            children: inputs,
             is_operator: false,
         },
         return_type,
     )
+}
+
+/// Of a zero of a FLOAT or DOUBLE, its row id twice, and one more for 0.0 than for -0.0; NULL for the other values.
+/// The least of these is the first zero of the rows, and its sign.
+fn zero_order(input: BoundExpr, row_id: BoundExpr) -> BoundExpr {
+    fn run(
+        args: &pintaildb_common::vector::DataChunk,
+        result: &mut pintaildb_common::vector::Vector,
+    ) -> pintaildb_common::Result<()> {
+        fn order<T: pintaildb_common::types::NativeType>(
+            args: &pintaildb_common::vector::DataChunk,
+            result: &mut pintaildb_common::vector::Vector,
+            sign: impl Fn(T) -> Option<bool>,
+        ) {
+            let count = args.len();
+            let values = args.column(0).to_unified(count);
+            let row_ids = args.column(1).to_unified(count);
+            let (data, ids) = (values.data::<T>(), row_ids.data::<i64>());
+            result.prepare_flat(count.max(1));
+            let mut nulls = Vec::new();
+            let out = result.data_mut::<i64>();
+            for row in 0..count {
+                let index = values.sel.get(row);
+                let negative = values.validity.is_valid(index).then(|| sign(data[index])).flatten();
+                match negative {
+                    Some(negative) => out[row] = ids[row_ids.sel.get(row)] * 2 + i64::from(!negative),
+                    None => nulls.push(row),
+                }
+            }
+            for row in nulls {
+                result.set_null(row, true);
+            }
+        }
+        if args.column(0).logical_type().id() == LogicalTypeId::Float {
+            order::<f32>(args, result, |x| (x == 0.0).then(|| x.is_sign_negative()));
+        } else {
+            order::<f64>(args, result, |x| (x == 0.0).then(|| x.is_sign_negative()));
+        }
+        Ok(())
+    }
+    internal_call_of("__zero_order", vec![input, row_id], LogicalType::BIGINT, run)
 }
 
 /// A plan in which a table index appears twice, as from a copy of a subquery, cannot have what is
