@@ -151,6 +151,47 @@ def test_fetchone_and_fetchmany(con):
     assert rel.fetchone() == (0,)
 
 
+def test_fetchmany_short_last_chunk_then_empty(con):
+    rel = con.sql("SELECT * FROM range(5) t(i)")
+    assert rel.fetchmany(2) == [(0,), (1,)]
+    assert rel.fetchmany(2) == [(2,), (3,)]
+    assert rel.fetchmany(2) == [(4,)]
+    # the rows ran out: `[]` once, then the query runs again
+    assert rel.fetchmany(2) == []
+    assert rel.fetchmany(2) == [(0,), (1,)]
+
+
+@pytest.mark.parametrize(("rows", "size"), [(5, 2), (6, 2), (0, 3), (7, 10)])
+def test_fetchmany_loop_ends(con, rows, size):
+    rel = con.sql(f"SELECT * FROM range({rows}) t(i)")
+    seen = []
+    for _ in range(rows + 2):
+        chunk = rel.fetchmany(size)
+        if not chunk:
+            break
+        seen.extend(chunk)
+    else:
+        pytest.fail("fetchmany never returned []")
+    assert seen == [(i,) for i in range(rows)]
+
+
+def test_fetchone_loop_ends(con):
+    rel = con.sql("SELECT * FROM range(3) t(i)")
+    seen = []
+    while (row := rel.fetchone()) is not None:
+        seen.append(row)
+        assert len(seen) <= 3
+    assert seen == [(0,), (1,), (2,)]
+    assert rel.fetchone() == (0,)
+
+
+def test_fetchmany_zero_keeps_position(con):
+    rel = con.sql("SELECT * FROM range(3) t(i)")
+    assert rel.fetchone() == (0,)
+    assert rel.fetchmany(0) == []
+    assert rel.fetchall() == [(1,), (2,)]
+
+
 def test_relation_leaves_connection_result(con):
     con.execute("SELECT 'connection'")
     con.sql("SELECT 'relation'").fetchall()
