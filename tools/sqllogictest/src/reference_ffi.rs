@@ -3,7 +3,7 @@
 //!
 //! The library linked by `libduckdb-sys` exports them with DuckDB's own names, which the rename
 //! of 2026-12-08 must not touch; this file, a module of `tools/sqllogictest/src/lib.rs`, is the
-//! only place that spells them. Following the table in `third_party/cpp-baseline/README.md`, `pintaildb` in a name below
+//! only place that spells them. `pintaildb` in a name below
 //! is `duckdb` in the library.
 
 pub use libduckdb_sys::{

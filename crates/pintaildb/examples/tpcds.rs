@@ -4,8 +4,8 @@
 //! cargo run --release -p pintaildb --example tpcds -- <dir with .tbl files> <extension/tpcds/dsdgen> <sf> [query numbers]
 //! ```
 //!
-//! The `.tbl` files come from `third_party/cpp-baseline/tpcds/build_dsdgen.sh`. pintail has no COPY yet, so they go in
-//! through INSERT. With `TPCDS_EXPLAIN` set it prints the plan of each query first.
+//! The `.tbl` files can be written by pintail itself: `CALL dsdgen(sf=N)`, then `COPY <table> TO '<dir>/<table>.tbl'
+//! (DELIMITER '|', HEADER false, QUOTE '', ESCAPE '', NULL '')` for each table. They go in through INSERT. With `TPCDS_EXPLAIN` set it prints the plan of each query first.
 
 use pintaildb::{Connection, Database, Result};
 use std::fs;

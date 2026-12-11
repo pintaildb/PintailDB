@@ -331,13 +331,12 @@ Most of the C++ baseline's pruning tests start with `ATTACH ... (ROW_GROUP_SIZE 
 until Phase 9; the others want statistics per function (`contains`, `substr`, `length`, ...).
 
 TPC-H gives all 22 answers right at SF 0.01, 0.1 and 1, with `examples/tpch.rs` against the C++ baseline's
-answer files. Data comes from `third_party/cpp-baseline/tpch/build_dbgen.sh`, which builds the C++ baseline's generators with text
-output. At SF 1 it is 6.5 times slower than the C++ baseline on one thread, by the geometric mean, and no
+answer files. Data comes from pintail's own `dbgen` (`pintaildb-tpch`), written out as `.tbl` files. At SF 1 it is 6.5 times slower than the C++ baseline on one thread, by the geometric mean, and no
 query is more than 15 times slower. Phase 8 brings parallelism.
 
 TPC-DS gives all 99 answers right at SF 0.01 and 1, with `examples/tpcds.rs` against the C++ baseline's
-answer files, within a relative tolerance of 1e-9. Data comes from `third_party/cpp-baseline/tpcds/build_dsdgen.sh`,
-which builds the C++ baseline's generator with text output. At SF 1 the 99 queries take 82 s, and loading
+answer files, within a relative tolerance of 1e-9. Data comes from pintail's own `dsdgen` (`pintaildb-tpcds`),
+written out as `.tbl` files. At SF 1 the 99 queries take 82 s, and loading
 takes 26 minutes through INSERT, as there is no COPY yet.
 
 Not ported yet: the box rendering of EXPLAIN, moving LEFT joins in the join order, and SEMI and ANTI joins that read several
@@ -955,8 +954,8 @@ the values to text. With `--features reference --engine=both` it also times the 
 the ratios, their geometric mean and the v1 gate.
 
 Neither engine here has the `tpch` or `tpcds` extension, so `CALL dbgen(sf=N)` and `CALL dsdgen(sf=N)`
-in a load are done by the runner: `third_party/cpp-baseline/tpch/build_dbgen.sh` and `third_party/cpp-baseline/tpcds/build_dsdgen.sh` build
-the generators of the checkout, whose `.tbl` files are copied into tables of the extensions' columns.
+in a load are done by the runner (`tools/benchmark/src/datagen.rs`): pintail's own generators write the tables
+to `.tbl` files, which are copied into tables of the extensions' columns in the engine being timed.
 
 ```
 cargo run --release -p benchmark -- 'benchmark/tpch/sf1/.*'
