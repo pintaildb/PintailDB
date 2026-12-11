@@ -84,6 +84,9 @@
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
+- `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
+  summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
+  from it 0.36 s, where it took 1.4 s.
 
 ## 0.1.1
 
