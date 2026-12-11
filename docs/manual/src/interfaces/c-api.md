@@ -40,7 +40,7 @@ cargo build --release -p pintaildb-capi
 ```
 
 This writes `target/release/libpintaildb_capi.dylib` (`.so` on Linux) and `target/release/libpintaildb_capi.a`. The
-source build does not write the header: take `include/pintaildb.h` from a release archive of the same version.
+header is `crates/pintaildb-capi/include/pintaildb.h` in the same checkout.
 
 ## Compiling and linking
 

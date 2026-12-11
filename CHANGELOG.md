@@ -11,6 +11,13 @@
   line tables, and the archives for Linux and macOS are `.tar.xz` files.
 - The static C library is in an archive of its own, whose name ends in `-static`.
 
+### C API
+
+- `pintaildb.h` is now generated from PintailDB's own C API code (with cbindgen), not from the C++ baseline's header,
+  and is in the repository at `crates/pintaildb-capi/include/pintaildb.h`, so a build from source has it too. The
+  functions, types and values are the same. The header has fewer comments than before, and no longer has the
+  `PINTAILDB_API_VERSION_*` and `PINTAILDB_C_API` macros or the loadable-extension structs.
+
 ### Python
 
 - The notebook starts from Python: `pintaildb.notebook("sales.db")` and `con.notebook()` serve it in the background,

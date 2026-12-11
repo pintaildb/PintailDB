@@ -25,6 +25,17 @@ jobs:
       # against the C API bindings alone, without compiling the C++ library.
       - run: cargo clippy --workspace --all-targets --features sqllogictest/reference-api,benchmark/reference-api -- -D warnings
 
+  capi-header:
+    # crates/pintaildb-capi/include/pintaildb.h must be what cbindgen writes from the crate (tools/make_capi_header.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # cbindgen expands the crate's macros with the nightly compiler
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly install cbindgen --version 0.29.4 --locked
+      - run: tools/make_capi_header.sh --check
+
   test:
     runs-on: ubuntu-latest
     steps:
