@@ -136,13 +136,48 @@ def test_pandas_huge_many_rows_and_partly_fetched(con):
     assert frame.iloc[:, 0].tolist() == list(range(3, 10000))
 
 
-def test_pandas_keeps_decimals(con):
+def test_pandas_decimals_are_doubles(con):
+    # as the C++ baseline gives them: a column of `decimal.Decimal` objects takes far longer to make than the query
     pytest.importorskip("pandas")
-    for frame in frames(con, "SELECT 1.50::DECIMAL(4,2) AS d, 7::DECIMAL(38,0) AS w, 7::HUGEINT AS h"):
-        assert frame["d"].tolist() == [decimal.Decimal("1.50")]
-        assert frame["w"].dtype == object
-        assert isinstance(frame["w"][0], decimal.Decimal)
-        assert frame["h"].dtype == "float64"
+    query = (
+        "SELECT * FROM (VALUES (1, 1.50::DECIMAL(4,2), -7::DECIMAL(38,0), 12345678.123::DECIMAL(18,3)), "
+        "(2, NULL, 10::DECIMAL(38,0), -0.001::DECIMAL(18,3))) t(i, d, w, m) ORDER BY i"
+    )
+    for frame in frames(con, query):
+        assert [str(dtype) for dtype in frame.dtypes[1:]] == ["float64"] * 3
+        assert frame["d"].isna().tolist() == [False, True]
+        assert frame["d"][0] == 1.5
+        assert frame["w"].tolist() == [-7.0, 10.0]
+        assert frame["m"].tolist() == [12345678.123, -0.001]
+    for frame in frames(con, f"{query} LIMIT 0"):
+        assert [str(dtype) for dtype in frame.dtypes[1:]] == ["float64"] * 3
+
+
+def test_pandas_dates_are_datetimes(con):
+    pd = pytest.importorskip("pandas")
+    query = (
+        "SELECT * FROM (VALUES (1, DATE '1969-12-31'), (2, NULL), (3, DATE '0001-01-01'), (4, DATE '9999-12-31')) "
+        "t(i, d) ORDER BY i"
+    )
+    for frame in frames(con, query):
+        assert str(frame["d"].dtype) == "datetime64[us]"
+        assert frame["d"].isna().tolist() == [False, True, False, False]
+        assert frame["d"][0] == pd.Timestamp("1969-12-31")
+        assert frame["d"][3] == pd.Timestamp("9999-12-31")
+
+
+def test_pandas_leaves_nested_decimals_and_dates(con):
+    pytest.importorskip("pandas")
+    for frame in frames(con, "SELECT [1.5::DECIMAL(4,1)] AS l, {'d': DATE '2020-01-02'} AS s"):
+        assert frame["l"][0].tolist() == [decimal.Decimal("1.5")]
+        assert frame["s"][0] == {"d": datetime.date(2020, 1, 2)}
+
+
+def test_decimals_and_dates_stay_exact_outside_pandas(con):
+    query = "SELECT 1.50::DECIMAL(4,2) AS d, DATE '2020-02-29' AS t"
+    for table in (con.execute(query).arrow(), con.sql(query).arrow()):
+        assert table.column("d").to_pylist() == [decimal.Decimal("1.50")]
+        assert table.column("t").to_pylist() == [datetime.date(2020, 2, 29)]
 
 
 def test_huge_stays_exact_outside_pandas(con):

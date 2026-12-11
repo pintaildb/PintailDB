@@ -52,6 +52,10 @@
 - `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
   goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
   the connection object.
+- `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, the types the C++
+  baseline gives pandas, where they gave a Python `decimal.Decimal` or `datetime.date` object for each value. Of a
+  Parquet file of 9.6 million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 2 s, where it took 7 to 9 s.
+  `arrow()`, `pl()` and nested values keep the exact decimals and the dates.
 
 ### Performance
 
