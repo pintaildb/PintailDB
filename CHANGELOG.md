@@ -58,6 +58,9 @@
 - Joins with small tables are faster, and so are grouping by their columns and sums with a condition on them. A scan
   skips the row groups that no key of the join can match. The 99 TPC-DS queries take about 15% fewer CPU cycles in
   total, and the one that gains most takes 40 ms on one thread, where it took 250 ms.
+- Window functions, `UNION ALL`, `ORDER BY ... LIMIT` of up to 65,536 rows and cross products run on all threads, where
+  one thread did their work. The rows come out in the same order as before. The 99 TPC-DS queries take about 28% less
+  time on 8 threads, 2.5 s where they took 3.4 s.
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
