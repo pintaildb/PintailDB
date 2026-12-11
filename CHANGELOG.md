@@ -50,6 +50,10 @@
   that the first query to need them doesn't read the table: of 7 million rows of 17 columns they take 0.2 s more to
   write and the first `COPY` of them to a Parquet file takes 0.65 s, where it took 1.2 s. A table with a GEOMETRY,
   VARIANT or collated VARCHAR column, or rows that went to disk, still has them found by the first query.
+- `CREATE TABLE AS` of a table in memory runs on all threads: each thread keeps the rows of the parts of the source
+  it reads, with their statistics, and they go into the table in the order of the source, laid out in full chunks on
+  all threads. From a Parquet file of 7 million rows of 17 columns it took 1.6 s and takes 0.5 s; from a table of
+  them, 1.1 s and 0.23 s. A table of a database file still writes its row groups in order on one thread.
 - `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the
   whole file when the others had passed on their rows before it.
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted

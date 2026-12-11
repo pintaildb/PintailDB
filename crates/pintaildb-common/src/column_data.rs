@@ -36,6 +36,20 @@ impl ColumnDataCollection {
         }
     }
 
+    /// A collection of `chunks`, each of them full but the last one, which finding a row relies on.
+    pub fn from_chunks(types: Vec<LogicalType>, chunks: Vec<DataChunk>) -> Self {
+        let count = chunks.iter().map(DataChunk::len).sum();
+        assert!(
+            chunks
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|chunk| chunk.len() == STANDARD_VECTOR_SIZE),
+            "a chunk before the last one isn't full"
+        );
+        Self { types, chunks, count }
+    }
+
     pub fn types(&self) -> &[LogicalType] {
         &self.types
     }

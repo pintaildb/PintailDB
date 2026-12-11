@@ -143,3 +143,35 @@ fn a_table_created_empty_takes_in_its_first_rows() {
     }
     check(&mut connection, "first rows");
 }
+
+/// `CREATE TABLE AS` from a table sinks on threads, morsel by morsel, and its rows are still in the order of the
+/// source, those of each side of a `UNION ALL` after the one before, with the statistics a query would find.
+#[test]
+fn rows_created_on_threads_keep_their_order() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    run(&mut connection, "SET threads = 8");
+    for (table, twin) in [("t", false), ("u", true)] {
+        let rows = select("SELECT i FROM range(1000000) r(i)", twin);
+        run(&mut connection, &format!("CREATE TABLE {table}_source AS {rows}"));
+        // (a filter leaves each morsel with a part of a chunk at its end)
+        run(
+            &mut connection,
+            &format!(
+                "CREATE TABLE {table} AS FROM {table}_source WHERE i % 5 <> 1 UNION ALL FROM {table}_source \
+                 WHERE i < 10 UNION ALL FROM {table}_source WHERE i = 999999"
+            ),
+        );
+    }
+    check(&mut connection, "created on threads");
+    let result = connection
+        .query(
+            "SELECT count(*) FILTER (WHERE i <> CASE WHEN rowid < 800000 THEN rowid // 4 * 5 + [0, 2, 3, 4][rowid % 4 + 1] \
+             WHEN rowid < 800010 THEN rowid - 800000 ELSE 999999 END), count(*) FROM t",
+        )
+        .unwrap();
+    let row: Vec<String> = (0..2)
+        .map(|column| result.collection.get_value(column, 0).unwrap().try_to_string().unwrap())
+        .collect();
+    assert_eq!(row, ["0", "800011"]);
+}

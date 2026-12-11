@@ -24,6 +24,7 @@ use crate::function::{BuiltinFunctions, constant_or_null};
 use crate::planner::column_binding_resolver::resolve_column_bindings;
 use crate::planner::expression::{BoundAggregate, BoundExpr, BoundExprKind, BoundOperator, ColumnBinding};
 use crate::planner::logical::{COLUMN_IDENTIFIER_ROW_ID, LogicalOperator, LogicalOperatorKind as K, PerfectHashGroup};
+use pintaildb_common::column_data::ColumnDataCollection;
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_parser::ast::{ComparisonOp, JoinType};
@@ -470,49 +471,101 @@ fn with_sign_of_first_zero(value: Value, negative: Option<bool>) -> Value {
 /// still in memory, and of columns whose statistics come from their values alone (not GEOMETRY, VARIANT or a collated
 /// VARCHAR). Otherwise nothing changes, and the statistics are found when a query needs them.
 pub fn note_appended_rows(table: &Arc<TableCatalogEntry>, first_new_row: usize) {
-    let typed = |ty: &LogicalType| match ty.id() {
+    if !keeps_appended_statistics(table) {
+        return;
+    }
+    let version = {
+        let cached = table.statistics.lock();
+        if !takes_appended(&cached, first_new_row) {
+            return;
+        }
+        cached.version
+    };
+    let new = {
+        let (storage, in_source) = table.rows_in_memory_from();
+        if first_new_row < in_source || in_source + storage.len() <= first_new_row {
+            return;
+        }
+        let threads = crate::execution::temporary::current().threads();
+        super::nested_statistics::appended_stats(&storage, first_new_row - in_source, &table.types(), threads)
+    };
+    if let Some(new) = new {
+        record_appended_statistics(table, first_new_row, new, Some(version));
+    }
+}
+
+/// Whether [`note_appended_rows`] can keep the statistics of `table`: of a table in memory whose columns have
+/// statistics from their values alone. The statistics of a table in a file are those the file keeps, with strings
+/// cut short as C++ cuts them.
+pub fn keeps_appended_statistics(table: &TableCatalogEntry) -> bool {
+    !table.written_to_file() && takes_typed_statistics(&table.types())
+}
+
+/// Whether the statistics of columns of `types` come from their values alone: not GEOMETRY, VARIANT or a collated
+/// VARCHAR.
+pub fn takes_typed_statistics(types: &[LogicalType]) -> bool {
+    types.iter().all(|ty| match ty.id() {
         LogicalTypeId::Geometry | LogicalTypeId::Variant => false,
         LogicalTypeId::Varchar => ty.collation().is_none(),
         _ => true,
-    };
-    // (the statistics of a table in a file are those the file keeps, with strings cut short as C++ cuts them)
-    if table.written_to_file() || !table.columns.iter().all(|column| typed(&column.ty)) {
+    })
+}
+
+/// The statistics of the columns of `rows`, as [`note_appended_rows`] gathers them, for
+/// [`record_appended_statistics`]: those of rows that follow each other merge with [`merge_appended_statistics`].
+/// `None` of no rows. On up to `threads` threads.
+pub fn appended_statistics(rows: &ColumnDataCollection, types: &[LogicalType], threads: usize) -> Option<Vec<Stats>> {
+    super::nested_statistics::appended_stats(rows, 0, types, threads)
+}
+
+/// The statistics of rows that follow those of `a`, after them; ties go to `a`.
+pub fn merge_appended_statistics(a: Vec<Stats>, b: Vec<Stats>) -> Vec<Stats> {
+    a.into_iter().zip(b).map(|(a, b)| union(a, b)).collect()
+}
+
+/// Whether what is known of a table takes in rows appended from `first_new_row` on.
+fn takes_appended(cached: &crate::catalog::TableStatistics, first_new_row: usize) -> bool {
+    !cached.unreported
+        && cached.updated.is_empty()
+        && match &cached.columns {
+            Some(_) => cached.covered == first_new_row,
+            None => first_new_row == 0,
+        }
+}
+
+/// `new`, the statistics of the rows appended to `table` from `first_new_row` on (to its end), taken into what is
+/// known of it, if it still is as it was (at `version`, if that is given) and those rows are in memory.
+pub fn record_appended_statistics(
+    table: &Arc<TableCatalogEntry>,
+    first_new_row: usize,
+    new: Vec<Stats>,
+    version: Option<u64>,
+) {
+    if !keeps_appended_statistics(table) {
         return;
     }
-    let (version, known) = {
-        let cached = table.statistics.lock();
-        if cached.unreported || !cached.updated.is_empty() {
-            return;
-        }
-        match &cached.columns {
-            Some(columns) if cached.covered == first_new_row => (cached.version, Some(columns.clone())),
-            None if first_new_row == 0 => (cached.version, None),
-            _ => return,
-        }
-    };
     let types = table.types();
-    let (new, rows) = {
-        let (storage, in_source) = table.rows_in_memory_from();
-        let rows = in_source + storage.len();
-        if first_new_row < in_source || rows <= first_new_row {
-            return;
-        }
-        let Some(new) = super::nested_statistics::appended_stats(&storage, first_new_row - in_source, &types) else {
-            return;
-        };
-        (new, rows)
-    };
     let new = new
         .into_iter()
         .zip(&types)
         .map(|(stats, ty)| as_table_column(stats, ty));
-    let columns: Vec<Stats> = match known {
+    let rows = table.row_count();
+    let gaps = table.row_ids(rows).has_gaps();
+    let keys = table.scan_keys();
+    let mut cached = table.statistics.lock();
+    if version.is_some_and(|version| version != cached.version)
+        || !takes_appended(&cached, first_new_row)
+        || rows <= first_new_row
+    {
+        return;
+    }
+    let columns: Vec<Stats> = match &cached.columns {
         Some(known) => known.iter().cloned().zip(new).map(|(a, b)| union(a, b)).collect(),
         None => {
             let mut columns: Vec<Stats> = new.collect();
             // (as `table_statistics` leaves them)
-            if table.row_ids(rows).has_gaps() {
-                for key in table.scan_keys() {
+            if gaps {
+                for key in &keys {
                     if let [column] = key.columns.as_slice() {
                         columns[*column].min = None;
                         columns[*column].max = None;
@@ -522,11 +575,8 @@ pub fn note_appended_rows(table: &Arc<TableCatalogEntry>, first_new_row: usize) 
             columns
         }
     };
-    let mut cached = table.statistics.lock();
-    if cached.version == version && !cached.unreported && cached.updated.is_empty() && table.row_count() == rows {
-        cached.columns = Some(Arc::new(columns));
-        cached.covered = rows;
-    }
+    cached.columns = Some(Arc::new(columns));
+    cached.covered = rows;
 }
 
 /// The statistics of a column's values as [`compute_ordered_statistics`] gives them: a string's bounds cut to
