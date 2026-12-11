@@ -143,7 +143,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 6. `COPY FROM DATABASE` (`sql/copy_database`: 11 of 12 pass)
   - [x] `(SCHEMA)`, `(DATA)` and `PRAGMA copy_database`, read in one database and appended in the other
   - [ ] `currval('db.schema.seq')` of a sequence in another database
-- [ ] 7. MultiFileReader: hive partitioning, `union_by_name`, filename column (`sql/multi_file`: 3 of 4 failing)
+- [x] 7. MultiFileReader: hive partitioning, `union_by_name`, filename column (`sql/multi_file`: all 4 pass)
+  - [x] the `schema` option for `read_csv` and `read_json`: each file mapped onto the schema by its own column names
+    (phase 519); files given as STRUCTs (or VARIANTs) taken as they are, not globbed, by every reader and `glob`,
+    with their known options checked as C++ reads them back; `footer_size` checked against the file's footer, and
+    `encryption_key` refused for a file that is not encrypted; `file_row_number` refused by CSV and JSON
 - [x] 8. GeoParquet (`geoparquet`: all 8 pass)
 
 ## Phase 9: Storage engine
@@ -335,7 +339,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
     The C++ baseline 1.4 and 2.0, their logs and temporary files (part 75). Writing them needs httpfs loaded, or
     autoloading on (httpfs is compiled in), or `force_mbedtls_unsafe`, as in C++'s `GetEncryptionUtil` (phase 375)
 - [x] 11. Files that C++ baseline v69 can read and write (`sql/storage_version`: all pass)
-- [ ] 12. `VACUUM` (`sql/vacuum`: 1 of 2 failing)
+- [x] 12. `VACUUM` (`sql/vacuum`: both pass)
+  - [x] `VACUUM t` and `ANALYZE t` count the distinct values of all rows of the columns, kept with the table's
+    statistics and merged with what is appended later (phase 519)
 - [ ] 13. Crash-recovery fuzzing: kill the process during writes, then reopen and verify
 
 ## Phase 7: Optimizer
@@ -700,6 +706,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] profile files in `html`, `compact`, `graphviz`, `mermaid` and `yaml` (only `json` is written), the SQL
     highlighting of the HTML page, and the bytes read and written of a query (`tree_renderer_branches`)
 - [ ] 29. Query progress bar (`sql/progress`: 1 of 1 failing)
+  - [ ] `test_verify_progress` needs `pintaildb_functions()` to list each overload as a row, as C++ does (1779
+    rows against C++'s 3342; aggregates are 138 against 1185)
 - [ ] 29a. The parser and errors (`sql/parser`: 9 failing, 87.0%; `sql/error`: 4 failing, 82.6%)
   - [x] `has_error` as the HAS_ERROR operator (a macro of its name shadows it, exported as `system.main.has_error`);
     TRY and HAS_ERROR refuse volatile arguments, aggregates and windows; ORDER BY `*` and `COLUMNS(..)`, of a set
@@ -858,8 +866,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] `sequence_wal_last_value_concurrent`: the WAL logs a sequence's shared state at commit, not the
     transaction's own snapshot (`PushSequenceUsage`), so an open transaction's `nextval` leaks into it
   - [ ] `test_extension_suggestion`: expects json not loaded; pintail links json in
-- [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 4 failing, 92.9%)
-- [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 2 failing, 14 of 17 pass, 1 skipped)
+- [ ] 37. Settings, generated in full from `settings.json` (`sql/settings`: 1 failing)
+  - [x] `SET GLOBAL` / `RESET GLOBAL` of `schema` and `search_path` refused, as they are settings of the session;
+    the test runner renames the product name in a user-agent pattern (phase 519)
+  - [ ] `reset_memory_limit`: `memory_limit` does not cover the rows of tables held in memory, only operators
+    (goes with P14, row groups in memory)
+- [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 1 failing, 14 of 17 pass, 2 skipped)
+  - [x] `secret_autoloading_errors` does not apply: it expects the S3 and Azure secret types to be missing
+  - [ ] `create_secret_persistence_no_client_context` needs `INSTALL x FROM '<url>'` (item 49d)
 - [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 86 of 101 pass)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
@@ -1023,7 +1037,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] results a chunk at a time (`Connection::stream` / `fetch`), from the materialized result
   - [ ] results streamed while the query runs (the executor materializes them); appending Arrow batches;
     `Relation` from Rust closures and its own query plans rather than SQL text
-- [ ] 44. Connection tests (`sql/connect`: 2 failing, 5 skipped)
+- [x] 44. Connection tests (`sql/connect`: 2 pass, 5 skipped)
+  - [x] `CONNECT` and `DISCONNECT` (phase 519): no database PintailDB attaches supports CONNECT, so each form gives
+    the error C++ gives for it; `CONNECT '<path>'` attaches the path and detaches it again. `CONNECT TO EXTERNAL
+    RESOURCE` is not ported. The 5 skipped files need a database type that supports CONNECT
 
 ## Phase 13: Performance (under way)
 
@@ -1157,9 +1174,15 @@ the same ABI as a loaded one.
     `--no-default-features` (no excel linked) and `PINTAILDB_EXTENSION_DIR` naming where `excel.pintaildb_extension` is
   - [ ] 49d. `LOAD x` from `~/.pintaildb/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
-  - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
-    PintailDB key
-  - [ ] mark the C++ baseline's `sql/extensions` tests (10 failing, and 30 under `test/extension`) as not applying: they test the C++ baseline's own extensions
+  - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and a PintailDB key in
+    `signing::BUILT_IN_KEYS` for its own extensions. Signatures themselves are done (phase 518): ed25519 in the
+    footer's signature slot, `pintaildb-pack keygen`/`sign`/`info`, and `trusted_extension_keys`
+  - [x] the C++ baseline's own extension tests marked as not applying (phase 516). 36 of the 40 failing files in
+    `test/extension` and `sql/extensions` load test extensions of the C++ build, test its extension repositories,
+    or expect json, parquet or core_functions to be missing; the runner skips them as "not applicable", from the
+    list in `tools/sqllogictest/src/not_applicable.rs`. The other 4 now pass: `LOAD` of a file that is not a
+    `.pintaildb_extension` is a Permission Error, `LOAD` of an unknown name suggests the closest known one, and
+    ATTACH for writing refuses an extension file's name, as COPY does
 - [x] 50. ICU: time zones and collations, built in (phases 181, 190, 197 and 389). All `sql/timezone` files pass
   (`test_icu_calendar_properties` with `--slow`). Phase 389 added what the remaining ICU tests reach:
   - `make_timestamptz` and `make_timestamp` errors as ICU raises them, `date_sub` of TIMESTAMPTZ with ICU's
@@ -1441,3 +1464,58 @@ casts removed, the file system API taking a `Context`, LogStorage renamed LogSin
 2. Items 41–43 are the largest pieces of work that have no code at all.
 3. Items 45–51 come after the test suite reaches ≥ 85%.
 4. Items 56–84 (upstream) before moving `rust-port-baseline`; 67, 68, 74, 75 and 78 also close gaps of earlier items.
+
+## Phase plan (2026-12-11)
+
+The order agreed on 2026-12-11 for closing the gap with the C++ baseline. P1–P22 are labels, not phase numbers:
+each phase takes the next free number (highest + 1) when it starts. Failing-file counts are from
+[`STATUS.md`](STATUS.md) of 2026-12-11. Sizes: S a day or less, M a few days, L a week or more.
+
+Stage 1, quick wins on the current baseline
+
+| # | Phase | Items | Failing files | Size |
+|---|---|---|---|---|
+| P1 | ✅ The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
+| P2 | ✅ Small directories: secrets, settings, vacuum, progress, `multi_file`, connect (phase 519) | 37, 38, 12, 29, 7, 44 | 12 failing: 8 pass, 1 skipped, 3 left in their items | M |
+| P3 | Parser and errors: error carets, `errors_as_json`, `preserve_identifier_case` | 29a | 13 | M |
+| P4 | Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON | 40, 40a, 28 | ~17 | M |
+
+Stage 2, the largest test directories
+
+| # | Phase | Items | Failing files | Size |
+|---|---|---|---|---|
+| P5 | COPY and CSV: sniffer and rejects-table differences, streamed compressed reads, `read_csv`'s `schema` | 1 (+ 67) | 30 | L |
+| P6 | Storage: ALP/ALPRD analyze, string statistics, per-column `USING COMPRESSION`, `MemoryTag` accounting | 9 | 30 | L |
+| P7 | SQL export and DDL rendering | 39 | 15 | M |
+| P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
+| P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |
+| P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |
+| P11 | Optimizer test shapes, indexes, table functions | 14–18, 30 | ~30 | M |
+
+Stage 3, the design gaps of [`CPP_COMPARISON.md`](CPP_COMPARISON.md)
+
+| # | Phase | Why | Size |
+|---|---|---|---|
+| P12 | Spilled holistic aggregates and window builds; window functions no longer quadratic | aggregate and window failures, memory-limit tests; item 74 | L |
+| P13 | An event-driven executor in place of pipelines run one after another | the streaming CTE exchange (15 `sql/cte` files), independent pipelines at once (the 2× goal); item 55 | L |
+| P14 | Row groups in memory, with UPDATE and DELETE in place | a small UPDATE of a large table costs far more than in C++ | L |
+| P15 | Versioned catalog sets and an undo buffer | transaction start cost grows with the catalog | L |
+| P16 | Typed kernels for string, date, list, regexp and JSON functions | no `Value` per row on hot paths; speed | L |
+| P17 | Results streamed while the query runs, in the Rust and C APIs | items 41 and 43 | M |
+
+Stage 4, C++ main, then the marker
+
+| # | Phase | Items | Size |
+|---|---|---|---|
+| P18 | Encodings as functions, compressed CSV and JSON through a block reader; the rest of item 68 (the encoder is in, phase 511) | 67, 68 | M |
+| P19 | GEOGRAPHY and DECIMAL wider than 38 digits (storage and serialization version v2.1.0) | 56, 57 | L |
+| P20 | SQL and parser: syntax error recovery, `DROP MACRO` with parameter types, `JOIN TRANSACTION`, empty column names, the new system functions | 58–66 | L |
+| P21 | The new optimizer passes and window fusion | 78–82 | L |
+| P22 | `rust-port-baseline` moved to C++ main, `Deflater::InHouse` the default, `known_passing.txt` and `STATUS.md` regenerated | 69–77, 83–84 as they come up | M |
+
+Alongside: the performance plan in `tpch-timing/PERFORMANCE_PLAN.md` (scans of one row group, hash join and group-by
+finish, CTE finish; P13 and P16 feed it), and items 52–53 (Miri and ThreadSanitizer in CI, a difftest harness).
+
+Why this order: stages 1 and 2 remove most of the 382 failing files on the baseline the port already has. Stage 3
+changes how data and plans are held, which is easier before about 1,300 test files change upstream. Stage 4 ends with
+the marker move, so it happens once, on code that is already close to the C++ baseline.

@@ -5,12 +5,13 @@ You open a `Database`, make a `Connection`, and run SQL on it.
 
 ## Adding the dependency
 
-The crates are not on crates.io yet. Add `pintaildb` from git:
+Add [`pintaildb`](https://crates.io/crates/pintaildb) from crates.io:
 
-```toml
-[dependencies]
-pintaildb = { git = "https://github.com/pintaildb/pintaildb" }
+```bash
+cargo add pintaildb
 ```
+
+This adds a line like `pintaildb = "0.1.2"` to your `Cargo.toml`, with the newest version.
 
 You need Rust 1.95 or later. The first build compiles the whole engine and takes several minutes.
 

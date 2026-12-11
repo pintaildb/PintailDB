@@ -147,6 +147,9 @@ pub struct DatabaseInstance {
     loaded_extensions: Mutex<Vec<pintaildb_ext_host::LoadedExtension>>,
     /// what the rows of its tables in memory take of `memory_limit` (IN_MEMORY_TABLE), as of the last statement
     table_memory: Mutex<Option<storage::buffer_pool::Offloadable>>,
+    /// `DBConfig::db_cache_entry`: what a cache of open databases gave it to hold, which goes only once the database
+    /// has gone, its checkpoint at the end included (the last field, so the last to drop)
+    cache_entry: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// What `ATTACH` can say of a file.
@@ -538,6 +541,11 @@ fn new_user_functions() -> (
 }
 
 /// Whether `LOAD`'s name is the path of an extension file rather than an extension's name.
+/// `ExtensionHelper::IsFullPath`: a `LOAD` argument with a dot or a path separator is a file, not a name.
+fn is_full_path(name: &str) -> bool {
+    name.contains(['.', '/', '\\'])
+}
+
 fn is_extension_path(name: &str) -> bool {
     name.contains('/') || name.contains('\\') || name.to_ascii_lowercase().ends_with(pintaildb_ext_host::FILE_SUFFIX)
 }
@@ -617,7 +625,14 @@ impl DatabaseInstance {
             replacement_scans: RwLock::new(new_replacement_scans(extension_scans)),
             loaded_extensions: Mutex::new(Vec::new()),
             table_memory: Mutex::new(None),
+            cache_entry: Mutex::new(None),
         }
+    }
+
+    /// Gives the database `entry` to hold until it has gone (`DBConfig::db_cache_entry`): a cache of open databases
+    /// keeps a weak reference to it, which tells a database that is shutting down from one that has shut down.
+    pub fn set_cache_entry(&self, entry: Arc<dyn std::any::Any + Send + Sync>) {
+        *self.cache_entry.lock() = Some(entry);
     }
 
     pub fn new() -> Arc<Self> {
@@ -3070,11 +3085,23 @@ impl ClientContext {
         if canonical.is_some() && loaded.iter().any(|extension| extension.path == canonical) {
             return Ok(());
         }
-        let allow_unsigned = self
-            .setting_text("allow_unsigned_extensions")
-            .eq_ignore_ascii_case("true");
+        let mut policy = pintaildb_ext_host::LoadPolicy {
+            allow_unsigned: self
+                .setting_text("allow_unsigned_extensions")
+                .eq_ignore_ascii_case("true"),
+            trusted_keys: Vec::new(),
+        };
+        if let Some(keys) = self.setting("trusted_extension_keys")
+            && let pintaildb_common::value::ValueData::List(keys) = keys.data()
+        {
+            for key in keys.iter().filter(|key| !key.is_null()) {
+                policy
+                    .trusted_keys
+                    .push(pintaildb_ext_host::signing::parse_public_key(&key.try_to_string()?)?);
+            }
+        }
         let registrar = self.home.extension_registrar();
-        let extension = pintaildb_ext_host::load(&path, &registrar, allow_unsigned)?;
+        let extension = pintaildb_ext_host::load(&path, &registrar, &policy)?;
         loaded.push(pintaildb_ext_host::LoadedExtension {
             path: canonical.or(extension.path),
             ..extension
@@ -4949,6 +4976,20 @@ impl ClientContext {
                 transaction_type,
                 modifier,
             } => return self.run_transaction_statement(*transaction_type, *modifier),
+            // `PhysicalDisconnect`, which needs no valid transaction: no database PintailDB attaches supports
+            // CONNECT, so there is never a connection to end
+            Statement::Disconnect => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "DISCONNECT: no active CONNECT (already on LOCAL)",
+                ));
+            }
+            Statement::Connect(info) if info.external_resource.is_none() => {
+                if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
+                    return Err(Error::new(ErrorKind::Transaction, INVALIDATED_TRANSACTION));
+                }
+                return self.connect(info).map(|()| Self::success());
+            }
             // EXECUTE comes back here with the statement it runs
             Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate(_) => {
                 return self.execute_statement(statement);
@@ -5168,6 +5209,62 @@ impl ClientContext {
     }
 
     /// The database of this name, among those this connection can reach.
+    /// `PhysicalConnect`: no database PintailDB attaches supports CONNECT (`RemoteCapability::CONNECT`), so each
+    /// form ends in the error C++ gives for it.
+    fn connect(&mut self, info: &pintaildb_parser::ast::ConnectInfo) -> Result<()> {
+        if info.target_is_local {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "CONNECT LOCAL is not yet implemented",
+            ));
+        }
+        if info.name.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "CONNECT with no target is not yet implemented",
+            ));
+        }
+        if info.name_is_string_literal {
+            // the connection string is attached under a hidden name, and detached again
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let name = format!(
+                "__connect_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let attach = pintaildb_parser::ast::AttachInfo {
+                on_conflict: pintaildb_parser::ast::OnCreateConflict::Error,
+                path: Box::new(pintaildb_parser::ast::Expr::constant(
+                    pintaildb_parser::ast::Literal::string(info.name.clone()),
+                )),
+                name: name.clone(),
+                parsed_options: info.parsed_options.clone(),
+                options: info.options.clone(),
+                external_resource: None,
+            };
+            self.attach(&attach)?;
+            self.detach(&name, true)?;
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "CONNECT '{}': the attached database does not support CONNECT",
+                    info.name
+                ),
+            ));
+        }
+        let Some(target) = self.find_database(&info.name) else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Database \"{}\" is not attached", info.name),
+            ));
+        };
+        // `ClientContext::ConnectToCatalog`
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Database {} does not support CONNECT", target.name),
+        ))
+    }
+
     fn find_database(&self, name: &str) -> Option<Arc<DatabaseInstance>> {
         if name.eq_ignore_ascii_case(&self.home.name) && !self.home.is_detached() {
             return Some(self.home.clone());
@@ -5779,6 +5876,10 @@ impl ClientContext {
         // the storage extension opens the file through the opener file system
         if !in_memory && let Some(access) = self.file_access() {
             access.check(&path, false)?;
+        }
+        // ... which refuses to open the file of an extension for writing
+        if !in_memory && !options.read_only {
+            pintaildb_core::execution::file_system::verify_not_extension(&path)?;
         }
         // `MetricStorageWaitingToAttachLatency`: one instance attaches at a time, so there is no wait.
         if !in_memory {
@@ -6745,6 +6846,23 @@ impl ClientContext {
                             ));
                         }
                     }
+                    // `PhysicalVacuum`: the distinct statistics of the columns, from all of their rows; none named
+                    // is all of them
+                    let chosen: Vec<usize> = if columns.is_empty() {
+                        (0..table.columns.len()).collect()
+                    } else {
+                        columns
+                            .iter()
+                            .filter_map(|name| table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)))
+                            .collect()
+                    };
+                    for column in chosen {
+                        if let Some(state) =
+                            pintaildb_core::optimizer::distinct_statistics::analyze_column(&table, column)?
+                        {
+                            table.set_analyzed(column, state);
+                        }
+                    }
                 }
                 return Ok(Self::success());
             }
@@ -6774,9 +6892,16 @@ impl ClientContext {
                 return Ok(Self::success());
             }
             // `SchemaSetting` / `SearchPathSetting`, and USE, which is SET schema
-            Statement::SetVariable { name, value, .. }
+            Statement::SetVariable { name, value, scope, .. }
                 if name.eq_ignore_ascii_case("schema") || name.eq_ignore_ascii_case("search_path") =>
             {
+                // `PhysicalSet::GetDataInternal`: both are settings of the session only
+                if *scope == pintaildb_parser::ast::SetScope::Global {
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!("option {} cannot be set globally", name.to_lowercase()),
+                    ));
+                }
                 // the value can read the session, as `current_setting('search_path')` does
                 let catalog = self.catalog();
                 let mut binder = Binder::with_options(&catalog, self.bind_options());
@@ -6785,9 +6910,16 @@ impl ClientContext {
                 self.set_search_path(name, &target)?;
                 return Ok(Self::success());
             }
-            Statement::ResetVariable { name, .. }
+            Statement::ResetVariable { name, scope }
                 if name.eq_ignore_ascii_case("schema") || name.eq_ignore_ascii_case("search_path") =>
             {
+                // `PhysicalReset::GetDataInternal`
+                if *scope == pintaildb_parser::ast::SetScope::Global {
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!("option \"{}\" cannot be reset globally", name.to_lowercase()),
+                    ));
+                }
                 // `CatalogSearchPath::Reset`
                 self.search_path.clear();
                 // the default database, or with it detached one that remains
@@ -7447,12 +7579,41 @@ impl ClientContext {
                 access.check(&pintaildb_core::execution::file_system::expand_path(&directory), true)?;
                 return Err(pintaildb_core::unported("INSTALL statements"));
             }
+            // a path that is not an extension file (`ExtensionHelper::TryInitialLoad`)
+            Statement::Load(info)
+                if info.load_type == pintaildb_parser::ast::LoadType::Load
+                    && is_full_path(&info.filename)
+                    && !info.filename.ends_with(pintaildb_ext_host::FILE_SUFFIX) =>
+            {
+                return Err(Error::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "PintailDB extensions are files ending with '{suffix}', loading different files is not \
+                         possible, error while loading from '{}', consider 'INSTALL <path>; LOAD <name>;'",
+                        pintaildb_core::execution::file_system::expand_path(&info.filename),
+                        suffix = pintaildb_ext_host::FILE_SUFFIX,
+                    ),
+                ));
+            }
             // an extension file: `LOAD 'path/to/name.pintaildb_extension'`
             Statement::Load(info)
                 if info.load_type == pintaildb_parser::ast::LoadType::Load && is_extension_path(&info.filename) =>
             {
                 self.load_extension_file(&info.filename)?;
                 return Ok(Self::success());
+            }
+            // a name that is neither built in nor installed: installing is not ported (item 49d), so none is
+            Statement::Load(info)
+                if info.load_type == pintaildb_parser::ast::LoadType::Load && !is_full_path(&info.filename) =>
+            {
+                let (mut message, exact) = pintaildb_core::planner::binder::extension_suggestions(&info.filename);
+                if exact {
+                    message.push_str(&format!("\nInstall it first using \"INSTALL {}\".", info.filename));
+                }
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("Extension \"{}\" not found.\n{message}", info.filename),
+                ));
             }
             Statement::CopyDatabase { from, to, schema_only } => {
                 return self.copy_database(from, to, *schema_only);

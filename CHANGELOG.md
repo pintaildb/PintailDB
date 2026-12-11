@@ -1,5 +1,68 @@
 # Changelog
 
+## Unreleased
+
+### Extensions
+
+- Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while
+  packing, `pintaildb-pack sign` signs a packed file and `pintaildb-pack info` shows who signed one. A file signed
+  by a key in the new setting `trusted_extension_keys` loads without `allow_unsigned_extensions`. A file changed
+  after it was signed is refused even with unsigned extensions allowed; one signed by a key that is not trusted
+  loads only as an unsigned one would. Signed files were refused before.
+
+### SQL
+
+- `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
+  through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
+  `Relation.explain()` of a relation made with `params=`.
+- `LOAD` of a file that is not a `.pintaildb_extension` file fails with a Permission Error that says so. It gave
+  "IO Error: Extension ... not found", or "LOAD statements is not yet ported" for a path without a folder.
+- `LOAD` of a name that is neither built in nor installed fails with "Extension "name" not found." and the known
+  extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
+- `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
+  `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
+- `ANALYZE t` and `VACUUM t` count the distinct values of all rows of the table's columns (or the columns named),
+  so `stats()` and the join order see a closer `approx_unique` than the sample taken as rows are inserted. They
+  checked their arguments and did nothing else.
+- `read_csv` and `read_json` with the `schema` option read files whose columns differ: each file is mapped onto the
+  schema by its own column names, and a column a file lacks gets the schema's default. `read_csv` failed with
+  "Schema mismatch between globbed files"; `read_json` did not take the option.
+- A file given as a STRUCT (or VARIANT) of its `filename` and options is read as it is, not as a glob pattern, by
+  `read_csv`, `read_json`, `read_parquet` and `glob`. The options C++ reads back (`footer_size`, `file_size`,
+  `validate_external_file_cache`, `force_full_download`, `last_modified`) must have a value of their type, and
+  `read_parquet` checks `footer_size` against the file and refuses an `encryption_key` for a file that is not
+  encrypted. `read_csv`, `read_json` and `glob` did not take STRUCTs.
+- `read_csv(..., file_row_number=true)` and `read_json(..., file_row_number=true)` fail with "The file_row_number
+  option is not supported by this reader", as only Parquet has the column. They said it was not yet ported.
+- `CONNECT` and `DISCONNECT` give the errors C++ gives when no database supports `CONNECT`, which none in PintailDB
+  does: `CONNECT name` says the database is not attached or does not support CONNECT, and `DISCONNECT` that there
+  is no active CONNECT. They said they were not yet ported.
+- `SET GLOBAL schema`, `SET GLOBAL search_path` and their `RESET GLOBAL` fail, as these are settings of the session.
+  They were taken as settings of the session.
+
+### Python
+
+- A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
+  ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
+  `arrow()` after the last rows give none, where they ran the query again.
+- Two `pintaildb.connect()` calls on the same file in one process are connections to one database, as cursors are, so
+  each sees the other's commits. They opened two separate databases on the file, and the one to close last undid the
+  other's commits. Connecting with another `read_only` than the open database has raises `ConnectionException`.
+  `Database::open_shared` in the Rust API does the same.
+- `close()` and the end of a `with` block close the database when that was its last connection: the write-ahead log
+  goes into the file, and the file can be opened again read-only. The database stayed open until Python collected
+  the connection object.
+- `df()` and `fetchdf()` give DECIMAL columns as `float64` and DATE columns as `datetime64[us]`, the types the C++
+  baseline gives pandas, where they gave a Python `decimal.Decimal` or `datetime.date` object for each value. Of a
+  Parquet file of 9.6 million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 2 s, where it took 7 to 9 s.
+  `arrow()`, `pl()` and nested values keep the exact decimals and the dates.
+
+### Performance
+
+- `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
+  summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
+  from it 0.36 s, where it took 1.4 s.
+
 ## 0.1.2
 
 ### Installing
@@ -84,9 +147,6 @@
 - Queries on several threads wait less when other programs keep the machine busy: the 22 TPC-H queries took about 30%
   less time next to 8 busy processes.
 - `median` of integers takes much less memory: 0.33 GB for 20 million rows, where it took 12.9 GB.
-- `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
-  summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
-  from it 0.36 s, where it took 1.4 s.
 
 ## 0.1.1
 

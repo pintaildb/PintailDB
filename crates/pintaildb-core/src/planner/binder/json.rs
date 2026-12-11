@@ -2,7 +2,7 @@
 //
 //! `read_json`, `read_ndjson`, `read_json_objects` and their `_auto` forms.
 
-use super::copy::{is_true, strings};
+use super::copy::is_true;
 use super::table_functions::{named_argument, parse_select};
 use super::{Binder, Binding, binder_error};
 use crate::execution::file_system::{self, Compression, read_file};
@@ -10,7 +10,7 @@ use crate::execution::json_scan::{Formats, JsonFormat, JsonScanData, read_record
 use crate::function::json::{Json, TABLE_IN_OUT_COLUMNS, json_type};
 use crate::planner::logical::{LogicalOperator, LogicalOperatorKind};
 use pintaildb_common::types::{LogicalType, LogicalTypeId};
-use pintaildb_common::value::ValueData;
+use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast::{FunctionExpr, TableRef};
 use std::sync::Arc;
@@ -31,6 +31,16 @@ impl Binder<'_> {
     /// `ReadJSONBind`.
     pub(super) fn bind_read_json(&mut self, call: &FunctionExpr, table_ref: &TableRef) -> Result<LogicalOperator> {
         let name = call.name.name.to_lowercase();
+        let arguments: Vec<_> = call.args.iter().map(named_argument).collect();
+        if let Some(schema) = arguments.iter().find(|a| a.name.eq_ignore_ascii_case("schema")) {
+            let schema = self.constant_argument(&schema.expr)?;
+            let mut rest = call.clone();
+            rest.args = arguments
+                .into_iter()
+                .filter(|a| !a.name.eq_ignore_ascii_case("schema"))
+                .collect();
+            return self.bind_read_json_with_schema(&name, &rest, &schema, table_ref);
+        }
         let single = name == "read_single_json_file";
         let objects = name.contains("objects");
         let mut format = if name.contains("ndjson") {
@@ -81,7 +91,7 @@ impl Binder<'_> {
                         value.logical_type()
                     )));
                 }
-                paths = Some(strings(&value)?);
+                paths = Some(super::copy::file_list(&value, &name)?);
                 continue;
             }
             let option = argument.name.to_lowercase();
@@ -236,6 +246,14 @@ impl Binder<'_> {
                 "filename" => {
                     filename = super::copy::filename_option(&value, &option)?;
                 }
+                // `MultiFileFunction::MultiFileBindInternal`: the column is the reader's row number virtual column
+                "file_row_number" => {
+                    if is_true(&value, &option)? {
+                        return Err(binder_error(
+                            "The file_row_number option is not supported by this reader",
+                        ));
+                    }
+                }
                 // `TableFunctionBinder::BindNamedParameters`: what C++ has is not ported yet, the rest is no option
                 _ if READ_JSON_OPTIONS.contains(&option.as_str()) => {
                     return Err(crate::unported(format!("the {name} option {option}")));
@@ -250,9 +268,9 @@ impl Binder<'_> {
         }
         let patterns = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
         let mut files = Vec::new();
-        for pattern in &patterns {
+        for (pattern, literal) in &patterns {
             self.check_file_access(pattern)?;
-            let found = if single {
+            let found = if single || *literal {
                 // the file itself, never a pattern
                 if std::path::Path::new(pattern).is_file() {
                     vec![pattern.clone()]
@@ -456,6 +474,51 @@ impl Binder<'_> {
 }
 
 impl Binder<'_> {
+    /// `read_json` with the `schema` option: each file is read on its own and mapped onto the schema by the names of
+    /// its own columns (`MultiFileColumnMapper`), and the files are read one after the other.
+    fn bind_read_json_with_schema(
+        &mut self,
+        name: &str,
+        call: &FunctionExpr,
+        schema: &Value,
+        table_ref: &TableRef,
+    ) -> Result<LogicalOperator> {
+        let union_by_name = call.args.iter().find(|a| a.name.eq_ignore_ascii_case("union_by_name"));
+        if let Some(argument) = union_by_name
+            && is_true(&self.constant_argument(&argument.expr)?, "union_by_name")?
+        {
+            return Err(binder_error("'schema' cannot be combined with union_by_name=true"));
+        }
+        let columns = self.schema_columns(schema)?;
+        // the scans of the files, under bindings of their own that the query does not see
+        let mut inner_ref = table_ref.clone();
+        inner_ref.column_name_alias.clear();
+        let all = self.bind_read_json(call, &inner_ref)?;
+        self.bind_context.bindings.pop();
+        let LogicalOperatorKind::JsonScan { scan, .. } = &all.kind else {
+            unreachable!("read_json binds a JsonScan")
+        };
+        let mut children = Vec::with_capacity(scan.files.len());
+        for file in &scan.files {
+            let mut one = call.clone();
+            for argument in one.args.iter_mut().filter(|a| a.name.is_empty()) {
+                argument.expr =
+                    pintaildb_parser::ast::Expr::constant(pintaildb_parser::ast::Literal::string(file.clone()));
+            }
+            let scan = self.bind_read_json(&one, &inner_ref)?;
+            let LogicalOperatorKind::JsonScan { scan: data, .. } = &scan.kind else {
+                unreachable!("read_json binds a JsonScan")
+            };
+            let read_names = data.names.clone();
+            children.push(self.project_onto_schema(name, scan, &read_names, &columns, table_ref)?);
+        }
+        Ok(if children.len() == 1 {
+            children.pop().expect("one")
+        } else {
+            self.union_schema_scans(children)
+        })
+    }
+
     /// `json_each` and `json_tree` (`JSONTableInOutBind`): the unnested rows of `__json_each` or `__json_tree`, so
     /// that their arguments can be columns of a LATERAL join, with the hidden columns `json`, `root` and `rowid`.
     pub(super) fn bind_json_table_in_out(

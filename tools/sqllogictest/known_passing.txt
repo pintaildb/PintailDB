@@ -4,6 +4,7 @@
 test/common/test_cast_hugeint.test
 test/common/test_cast_struct.test
 test/common/test_local_file_urls.test
+test/extension/load_error.test
 test/fuzzer/afl/alter_if_exists.test
 test/fuzzer/afl/analyze_empty_table.test
 test/fuzzer/afl/case_map_cast.test
@@ -1626,6 +1627,8 @@ test/sql/collate/test_unsupported_collations.test
 test/sql/conjunction/or_between.test
 test/sql/conjunction/or_comparison.test
 test/sql/conjunction/or_select_order.test
+test/sql/connect/connect_string_ephemeral.test
+test/sql/connect/connect_syntax.test
 test/sql/constraints/check/check_qualified_names.test
 test/sql/constraints/check/check_struct.test
 test/sql/constraints/check/test_check.test
@@ -2501,7 +2504,10 @@ test/sql/export/parquet/export_parquet_map.test
 test/sql/export/parquet/export_parquet_struct.test
 test/sql/export/parquet/export_parquet_union.test
 test/sql/export/parquet_export.test
+test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test
+test/sql/extensions/load_arbitrary_path.test
+test/sql/extensions/permissions_duckdb_extension.test
 test/sql/extensions/require_direct_load.test
 test/sql/filter/between_nested_exponential.test
 test/sql/filter/default_boolean_selection.test
@@ -3556,6 +3562,9 @@ test/sql/merge/merge_into_too_few_columns.test
 test/sql/merge/merge_into_update_star.test
 test/sql/merge/merge_multi_match_error.test
 test/sql/merge/merge_not_matched_by_source_join_order.test
+test/sql/multi_file/multi_file_file_row_number.test
+test/sql/multi_file/multi_file_open_options.test
+test/sql/multi_file/multi_file_schema.test
 test/sql/multi_file/multi_file_schema_filter_casts.test
 test/sql/optimizer/aggregate_group_domain_cardinality.test
 test/sql/optimizer/aggregate_stats_propagation.test
@@ -4195,10 +4204,12 @@ test/sql/settings/max_execution_time_nested_expansion.test
 test/sql/settings/max_memory_percentage.test
 test/sql/settings/max_streaming_buffer_size.test
 test/sql/settings/memory_limit_settings_unlimited.test
+test/sql/settings/operator_memory_limit.test
 test/sql/settings/pragma_assignment_deprecated.test
 test/sql/settings/reset/reset_threads.test
 test/sql/settings/set_null_settings.test
 test/sql/settings/set_schema_temp_main.test
+test/sql/settings/set_scoped_time_zone_schema.test
 test/sql/settings/setting_alias.test
 test/sql/settings/setting_collation.test
 test/sql/settings/setting_collection_roundtrip.test
@@ -4221,6 +4232,7 @@ test/sql/settings/test_lock_configuration.test
 test/sql/settings/test_nan_percentage_settings.test
 test/sql/settings/test_progress_bar_null.test
 test/sql/settings/test_progress_bar_time_negative.test
+test/sql/settings/user_agent.test
 test/sql/show_select/describe_case_alias.test
 test/sql/show_select/describe_rowid.test
 test/sql/show_select/describe_subquery.test
@@ -5848,6 +5860,7 @@ test/sql/upsert/upsert_set_expressions.test
 test/sql/upsert/upsert_shorthand.test
 test/sql/upsert/upsert_transaction.test
 test/sql/upsert/upsert_unique_null.test
+test/sql/vacuum/test_analyze.test
 test/sql/vacuum/vacuum_nested_types.test
 test/sql/variables/test_variable_assignment.test
 test/sql/variables/test_variable_syntax.test

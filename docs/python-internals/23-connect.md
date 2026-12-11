@@ -1,9 +1,9 @@
 # Connecting: `pintaildb.connect`
 
-`pintaildb.connect(database, read_only, config)` opens a database and returns one connection to it. Each call opens
-a **new** database instance, even for a file that is already open in the same process. Only `con.cursor()` gives a
-second connection to the same instance. `config` is not given to the database when it opens. It is applied
-afterwards as one `SET` per entry on the new connection.
+`pintaildb.connect(database, read_only, config)` opens a database and returns one connection to it. A file that this
+process has open already is not opened again: the new connection is to the same database instance, as a cursor's is
+(Phase 513). Each in-memory `connect()` is a new database. `config` is not given to the database when it opens. It is
+applied afterwards as one `SET` per entry on the new connection.
 
 ## Step 1: The Python wrapper
 
@@ -31,7 +31,7 @@ Without the GIL, `connect` does the following:
 | `database` | Opens |
 | --- | --- |
 | `":memory:"` or `""` | `Database::open_in_memory()`: a new, empty, private database |
-| anything else | `Database::open(path, read_only)`: the file, created if missing (unless `read_only`) |
+| anything else | `Database::open_shared(path, read_only)`: the database this process has open on the file, or else the file, created if missing (unless `read_only`) |
 
 ```python
 a = pintaildb.connect(); b = pintaildb.connect("")
@@ -83,8 +83,8 @@ Still without the GIL, `connect` then:
 Any engine error here becomes the matching Python exception. Then `PyConnection::new` wraps the connection. It adds
 the replacement scan, takes the connection's interrupt handle (see
 [22-interrupt-and-abort.md](22-interrupt-and-abort.md)), and sets `arraysize` to 1. It keeps an `Arc` (a
-reference-counted pointer) to the `Database`, so the database lives as long as any Python connection object made
-from it.
+reference-counted pointer) to the `Database` until it is closed, so the database lives as long as any open
+connection to it.
 
 ## Step 4: Apply `config`
 
@@ -113,7 +113,7 @@ Because it is a plain `SET`, the scope is that of each setting:
 
 | Setting kind | Example | Seen by `con.cursor()` | Seen by another `connect()` |
 | --- | --- | --- | --- |
-| global (database-wide) | `threads`, `memory_limit`, `preserve_insertion_order` | yes (`threads` 2) | no (`threads` 8) |
+| global (database-wide) | `threads`, `memory_limit`, `preserve_insertion_order` | yes (`threads` 2) | in memory: no (`threads` 8); the same file: yes |
 | session (per connection) | `TimeZone` | no (the machine's local zone) | no |
 
 Errors are those of `SET`:
@@ -127,12 +127,20 @@ Errors are those of `SET`:
 
 ## Step 5: More connections to the same database
 
-There is no cache of open databases (the C++ baseline's package has one, `DBInstanceCache`). So:
+The process keeps a cache of the databases it has open, by file
+([`instance_cache.rs`](../../crates/pintaildb/src/instance_cache.rs), the C++ baseline's `DBInstanceCache`):
 
 | Call | Database instance |
 | --- | --- |
 | `con.cursor()` | the same one: shares tables, global settings and the file; has its own transaction and result |
-| `pintaildb.connect(same_path)` again | a new one on the same file, with no lock between them |
+| `pintaildb.connect(same_path)` again, while it is open | the same one, like a cursor |
+| the same, with another `read_only` | none: `ConnectionException: Can't open a connection to same database file with a different configuration than existing connections` |
+| `pintaildb.connect(same_path)` after every connection to it closed | a new one, opened from the file |
+| `pintaildb.connect()` (in memory) | always a new one |
+
+The key is the file's absolute path with links resolved (in lower case on macOS and Windows), so `"db.pintail"`,
+`"./db.pintail"` and a `pathlib.Path` to it are the same file. If the database is shutting down (writing its
+checkpoint) when another `connect` asks for it, that `connect` waits until it has, and then opens the file anew.
 
 [`cursor` in lib.rs](../../crates/pintaildb-python/src/lib.rs) calls `self.database.connect()` and wraps the new
 connection. It runs neither `LOAD icu` nor `config`; the global settings and ICU belong to the database, so the
@@ -143,9 +151,12 @@ c = pintaildb.connect(); cur = c.cursor(); c.close()
 cur.execute("SELECT 5").fetchall()      # [(5,)]
 ```
 
-Two `connect` calls on one file give two databases that do not see each other's writes. One of them loses its
-writes (see Gotchas). Within one process, open the file once and use `cursor()` for each other thread or
-connection.
+Two `connect` calls on one file see each other's commits, as two cursors do. `config` given to the second applies
+global settings to the shared database; the C++ baseline's package refuses a `connect` whose configuration differs
+from the open database's, but here only `read_only` is compared.
+
+Before Phase 513 each `connect` opened a new instance on the file, with no lock between instances of one process.
+The two did not see each other's writes, and the one to checkpoint last undid the other's commits.
 
 ## Step 6: Closing
 
@@ -161,13 +172,15 @@ cursor -> ConnectionException Connection already closed
 sql -> ConnectionException Connection already closed
 ```
 
-`close()` does **not** close the database. The Python object still holds its `Arc<Database>`, so the database (and
-its WAL) stays until the object is garbage collected:
+`close()` also lets go of the database. When it was the last connection to it (no cursor or other `connect` of the
+file still open, and no notebook serving it), the database closes: it writes its checkpoint, the WAL goes into the
+file, and the file can be opened again with other options, though the Python object is still there:
 
 ```python
-con.close()           # after close(): [('c2.db', 12288), ('c2.db.wal', 802616)]
-del con; gc.collect() # after del con: [('c2.db', 536576)]
+con.close()           # after close(): [('c2.db', 536576)]
 ```
+
+Before Phase 513 the closed object kept the database open until it was garbage collected.
 
 A closed default connection is replaced the next time it is needed:
 `pintaildb.default_connection() is not d` gives `True` after `d.close()`.
@@ -193,36 +206,17 @@ except ValueError as e:
     print("ValueError propagates:", e)        # the INSERT is kept
 ```
 
-As with `close()`, the database stays open after the block while the name `con` still refers to the object.
+As with `close()`, the database closes at the end of the block when that was its last connection.
 
 ## Gotchas
 
-**Two `connect()` calls on one file lose writes.** Each call opens its own instance and nothing locks the file:
+**Fixed in Phase 513: two `connect()` calls on one file lost writes.** Each call opened its own instance, and
+nothing locked the file between instances of one process. With `a` and `b` both connected to `c3.db`, `a` inserted
+`2` and `b` inserted `3`; after reopening, the table held `[(1,), (3,)]`. Now both connections are to one database,
+and the table holds all three rows.
 
-```python
-a = pintaildb.connect("c3.db")
-a.execute("CREATE TABLE t (x INTEGER)"); a.execute("INSERT INTO t VALUES (1)")
-b = pintaildb.connect("c3.db")
-a.execute("INSERT INTO t VALUES (2)")
-b.execute("INSERT INTO t VALUES (3)")
-a.close(); b.close(); del a, b; gc.collect()
-pintaildb.connect("c3.db").execute("SELECT * FROM t ORDER BY x").fetchall()
-```
-
-```
-b opened while a is open; b sees: [(1,)]
-a inserted 2; b sees: [(1,)]
-b inserted 3; a sees: [(1,), (2,)]
-reopened: [(1,), (3,)]
-```
-
-The row `2` is gone. `connect(path, read_only=True)` and `connect(path)` on the same file at the same time also
-both succeed. This also happens with a `with` block: the closed connection keeps its database open until the
-object is collected, so a later `connect` to the same file opens a second instance.
-
-**`close()` and the end of a `with` block do not checkpoint.** The WAL stays until the connection object is
-garbage collected (Step 6). Call `pintaildb.checkpoint(connection=con)` (or `con.execute("CHECKPOINT")`) before
-closing if the file must be complete, or `del` the object.
+**Fixed in Phase 513: `close()` and the end of a `with` block did not checkpoint.** The WAL stayed until the
+connection object was garbage collected. Now the database closes with its last connection.
 
 **Settings that must be given at open cannot be passed in `config`.** `config` runs `SET` on a database that is
 already open, so `{"access_mode": "READ_ONLY"}` fails with "Cannot change access_mode setting while database is

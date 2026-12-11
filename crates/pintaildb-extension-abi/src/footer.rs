@@ -8,9 +8,24 @@
 //! | 8..72      | the extension's name, UTF-8, padded with NUL bytes              |
 //! | 72..136    | the extension's version                                         |
 //! | 136..200   | the platform it was built for ([`crate::platform`])             |
-//! | 200..456   | the signature; all zero for an unsigned extension               |
+//! | 200..456   | the signature ([below](#the-signature)); all zero if unsigned   |
 //! | 456..504   | reserved, zero                                                  |
 //! | 504..512   | [`FOOTER_MAGIC`]                                                |
+
+//!
+//! # The signature
+//!
+//! A signed extension's signature slot holds:
+//!
+//! | bytes  | what                                                                   |
+//! |--------|------------------------------------------------------------------------|
+//! | 0      | the scheme, [`SCHEME_ED25519`]                                         |
+//! | 1..33  | the signer's ed25519 public key                                        |
+//! | 33..97 | the ed25519 signature of the whole file, with the signature slot zero  |
+//! | 97..   | zero                                                                   |
+//!
+//! The signature covers the library and every field of the footer, so changing any byte of the file but the
+//! signature itself makes it fail to verify.
 
 /// The size of the footer.
 pub const FOOTER_SIZE: usize = 512;
@@ -22,6 +37,13 @@ pub const FOOTER_FORMAT: u32 = 1;
 pub const FIELD_SIZE: usize = 64;
 /// The size of the signature slot.
 pub const SIGNATURE_SIZE: usize = 256;
+
+/// The signature scheme of a signed extension: ed25519 (the first byte of the signature slot).
+pub const SCHEME_ED25519: u8 = 1;
+/// Where the signature slot starts, from the start of the footer.
+pub const SIGNATURE_OFFSET: usize = SIGNATURE;
+const ED25519_KEY: std::ops::Range<usize> = 1..33;
+const ED25519_SIGNATURE: std::ops::Range<usize> = 33..97;
 
 const NAME: usize = 8;
 const VERSION: usize = NAME + FIELD_SIZE;
@@ -55,6 +77,29 @@ impl Footer {
     /// Whether the signature slot is empty.
     pub fn is_unsigned(&self) -> bool {
         self.signature.iter().all(|&b| b == 0)
+    }
+
+    /// The signature scheme: 0 if unsigned, [`SCHEME_ED25519`], or another this crate does not know.
+    pub fn scheme(&self) -> u8 {
+        if self.is_unsigned() { 0 } else { self.signature[0] }
+    }
+
+    /// The public key and signature of an ed25519 signature; `None` if the slot holds none.
+    pub fn ed25519(&self) -> Option<([u8; 32], [u8; 64])> {
+        if self.scheme() != SCHEME_ED25519 {
+            return None;
+        }
+        let key = self.signature[ED25519_KEY].try_into().ok()?;
+        let signature = self.signature[ED25519_SIGNATURE].try_into().ok()?;
+        Some((key, signature))
+    }
+
+    /// Fills the signature slot with an ed25519 `key` and `signature`.
+    pub fn set_ed25519(&mut self, key: &[u8; 32], signature: &[u8; 64]) {
+        self.signature = vec![0; SIGNATURE_SIZE];
+        self.signature[0] = SCHEME_ED25519;
+        self.signature[ED25519_KEY].copy_from_slice(key);
+        self.signature[ED25519_SIGNATURE].copy_from_slice(signature);
     }
 
     /// The footer's bytes; an error if a field is too long.
@@ -124,5 +169,17 @@ mod tests {
         assert!(Footer::decode(b"library bytes").is_err());
         let long = Footer::new(&"x".repeat(65), "1");
         assert!(long.encode().is_err());
+    }
+
+    #[test]
+    fn ed25519_slot() {
+        let mut footer = Footer::new("demo", "0.1.0");
+        assert_eq!((footer.scheme(), footer.ed25519()), (0, None));
+        footer.set_ed25519(&[7; 32], &[9; 64]);
+        let read = Footer::decode(&footer.encode().unwrap()).unwrap();
+        assert_eq!(read.scheme(), SCHEME_ED25519);
+        assert_eq!(read.ed25519(), Some(([7; 32], [9; 64])));
+        footer.signature[0] = 2;
+        assert_eq!((footer.scheme(), footer.ed25519()), (2, None));
     }
 }

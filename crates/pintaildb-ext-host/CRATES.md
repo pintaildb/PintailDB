@@ -19,6 +19,15 @@ file to write, and the extension's name and version:
 pintaildb-pack target/release/libtextstats.so textstats.pintaildb_extension textstats 0.1.0
 ```
 
+To sign it, make a key pair once and pack with `--sign`. Users who add the printed public key to the setting
+`trusted_extension_keys` load the file without allowing unsigned extensions:
+
+```bash
+pintaildb-pack keygen textstats.key
+pintaildb-pack target/release/libtextstats.so textstats.pintaildb_extension textstats 0.1.0 --sign textstats.key
+pintaildb-pack info textstats.pintaildb_extension
+```
+
 To write the extension itself, use [`pintaildb-extension`](https://crates.io/crates/pintaildb-extension).
 
 ## Do I need the library?

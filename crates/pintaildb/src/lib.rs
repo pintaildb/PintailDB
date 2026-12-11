@@ -115,6 +115,7 @@ fn arrow_stream(mut on_item: impl FnMut(ArrowStreamItem) -> Result<()>) -> impl 
 }
 pub use arrow_export::{arrow_schema, arrow_schema_of, arrow_type, chunk_batch, record_batches};
 pub use arrow_import::{arrow_chunks, arrow_into_vector, arrow_logical_type};
+mod instance_cache;
 mod relation;
 pub use relation::{JoinKind, Relation};
 
@@ -148,6 +149,25 @@ impl Database {
             path: Some(path.as_ref().to_path_buf()),
             read_only,
         })
+    }
+
+    /// [`Database::open`], unless this process has the file open already: then that database, so that every
+    /// connection to the file sees the same tables and commits (`DBInstanceCache`, which the C++ baseline's Python
+    /// package opens files through). Asking for it with another `read_only` than it was opened with is an error.
+    pub fn open_shared(path: impl AsRef<Path>, read_only: bool) -> Result<Self> {
+        instance_cache::open_shared(path.as_ref(), read_only)
+    }
+
+    fn from_instance(instance: Arc<DatabaseInstance>, path: &Path, read_only: bool) -> Self {
+        Self {
+            instance,
+            path: Some(path.to_path_buf()),
+            read_only,
+        }
+    }
+
+    fn instance(&self) -> &Arc<DatabaseInstance> {
+        &self.instance
     }
 
     /// Opens the remote database file `path` (`s3://`, `https://`, ...) with `settings` (`s3_region`,

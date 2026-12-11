@@ -8,6 +8,10 @@ table. It is a shared library, written in Rust with PintailDB's extension SDK, t
 This page builds a small extension step by step, `textstats`, then covers each kind of thing an extension
 can add. You need Rust 1.95 or newer and a PintailDB shell to load the result in.
 
+To start from a complete project instead, use the [extension template](https://github.com/pintaildb/pintaildb-extension-template) on GitHub. It is `textstats`
+in a repository of its own, with a scalar function, a table function and an aggregate, a test, and
+workflows that test it on each push and release it for each platform. Click **Use this template** to copy it.
+
 PintailDB extensions use PintailDB's own binary interface. Extensions built for other databases do not load
 in PintailDB, and PintailDB extensions do not load elsewhere.
 
@@ -32,11 +36,13 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }
+pintaildb-extension = "0.1"
 ```
 
-The SDK is not published on crates.io yet, so it comes from the PintailDB repository. If you have a checkout
-of it, `pintaildb-extension = { path = "../pintaildb/crates/pintaildb-extension" }` works too.
+The SDK, [`pintaildb-extension`](https://crates.io/crates/pintaildb-extension), comes from crates.io, so your
+extension can live in a repository of its own. `cargo add pintaildb-extension` adds the same line. To build
+against PintailDB's newest unreleased code instead, use
+`pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }`.
 
 ## A first function
 
@@ -91,10 +97,10 @@ cargo build --release
 That gives `target/release/libtextstats.dylib` on macOS, `libtextstats.so` on Linux, or `textstats.dll` on
 Windows. PintailDB loads a library only once it has a short footer that names the extension, its version, the
 platform it was built for and the interface version. The tool `pintaildb-pack` adds the footer. Install it from
-the PintailDB repository once:
+crates.io once:
 
 ```bash
-cargo install --git https://github.com/pintaildb/pintaildb pintaildb-ext-host --bin pintaildb-pack
+cargo install pintaildb-ext-host --bin pintaildb-pack
 ```
 
 Then pack the library, with the same name and version as in `export_extension!`:
@@ -107,9 +113,9 @@ The result, `textstats.pintaildb_extension`, is the file to load and to share wi
 
 ## Load it
 
-Extension files are not signed yet, and PintailDB refuses unsigned extensions unless you allow them. Start
-the shell with `-unsigned`, or run `SET allow_unsigned_extensions = true` before loading. Then `LOAD` the
-file by its path:
+The file you just packed is not signed, and PintailDB refuses unsigned extensions unless you allow them.
+Start the shell with `-unsigned`, or run `SET allow_unsigned_extensions = true` before loading. Then `LOAD`
+the file by its path:
 
 ```bash
 pintaildb -unsigned
@@ -133,7 +139,8 @@ FROM (VALUES ('the quick brown fox'), (NULL), ('  spaced   out  ')) t(s);
 ```
 
 Only allow unsigned extensions that you built yourself or trust: an extension runs with the same rights as
-the program that loads it.
+the program that loads it. A signed extension loads without this setting, for users who trust its key: see
+[Sign it](#sign-it).
 
 Some things to know about loading:
 
@@ -144,6 +151,79 @@ Some things to know about loading:
   build, start a new shell.
 - From Python, Rust, C or the server, run the same two statements, `SET allow_unsigned_extensions = true`
   and `LOAD`, on a connection.
+
+## Share it
+
+An extension file is native code, so it loads only on the platform it was built for, and you share one file
+for each platform. Build each one on that platform, since `pintaildb-pack` writes the platform it runs on
+into the footer, and give the files names that say which is which. Users download the one for their system
+and `LOAD` it by its path.
+
+The [extension template](https://github.com/pintaildb/pintaildb-extension-template) does this with GitHub Actions: pushing a tag such as `v0.1.0` builds the
+extension for Linux, macOS and Windows and attaches the files to a release, as in
+[its first release](https://github.com/pintaildb/pintaildb-extension-template/releases/tag/v0.1.0).
+
+## Sign it
+
+A signature lets users load your extension without allowing unsigned extensions, and tells them that the file
+is the one you built: changing any byte of a signed file makes `LOAD` refuse it. Signatures are ed25519, made
+with a key pair that you keep.
+
+Make a key pair once. `pintaildb-pack keygen` writes the private key to a file and prints the public key:
+
+```bash
+pintaildb-pack keygen textstats.key
+```
+
+```text,no-check
+3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d
+```
+
+Keep the private key secret and out of your repository; in a release workflow, keep it in a secret of the CI
+service. A key made with `openssl genpkey -algorithm ed25519 -out textstats.key` works too, and
+`pintaildb-pack pubkey textstats.key` prints its public key.
+
+Sign while packing with `--sign`, or sign a file you packed already:
+
+```bash
+pintaildb-pack target/release/libtextstats.dylib textstats.pintaildb_extension textstats 0.1.0 --sign textstats.key
+pintaildb-pack sign textstats.pintaildb_extension textstats.key
+```
+
+`pintaildb-pack info` shows a file's name, version, platform and signature:
+
+```bash
+pintaildb-pack info textstats.pintaildb_extension
+```
+
+```text,no-check
+name:        textstats
+version:     0.1.0
+platform:    osx_arm64
+abi version: 1.0
+signature:   valid, by the key 3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d
+```
+
+Publish the public key where users find it, such as your README. A user who trusts it adds it to the setting
+`trusted_extension_keys`, and then loads the file with no `-unsigned`:
+
+```sql,no-run
+SET trusted_extension_keys = ['3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d'];
+LOAD 'textstats.pintaildb_extension';
+```
+
+How `LOAD` treats a file:
+
+| The file | Unsigned extensions not allowed (the default) | `allow_unsigned_extensions` on |
+|---|---|---|
+| signed by a key in `trusted_extension_keys` | loads | loads |
+| signed by another key | refused, with the key named | loads |
+| not signed | refused | loads |
+| signed, but changed after it was signed | refused | refused |
+
+A signature says who built a file, not that its code is safe: trust a key only as far as you trust its owner.
+PintailDB loads a signed file from a private copy of the bytes it checked, so the file cannot be swapped
+between the check and the load.
 
 ## Columns and types
 

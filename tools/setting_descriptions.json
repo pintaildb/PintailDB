@@ -10,7 +10,7 @@
  "allow_parser_override_extension": "How far an extension may replace the parser: 'DEFAULT', 'FALLBACK' or 'STRICT'. PintailDB has no parser-replacing extensions, so every value parses the same.",
  "allow_persistent_secrets": "Whether secrets can be created as persistent, so they are stored on disk and come back after a restart.",
  "allow_unredacted_secrets": "Whether secrets may be shown with their sensitive values in the clear instead of redacted.",
- "allow_unsigned_extensions": "Whether LOAD accepts an extension file whose signature is missing or does not verify.",
+ "allow_unsigned_extensions": "Whether LOAD accepts an extension file with no signature, or one signed by a key that is not in trusted_extension_keys. A signature that does not verify is refused either way.",
  "allowed_configs": "Names of settings that may still be changed after lock_configuration has been turned on.",
  "allowed_directories": "Directories (matched as path prefixes) that queries may still use when enable_external_access is off.",
  "allowed_paths": "Individual files that queries may still use when enable_external_access is off.",
