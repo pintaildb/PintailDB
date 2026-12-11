@@ -1052,11 +1052,12 @@ fn gather(source: &Vector, sel: &SelectionVector, count: usize) -> Flat {
     let mut flat = Flat::new(&LogicalType::SQLNULL, 0);
     flat.capacity = count;
     flat.validity = ValidityMask::new(count);
-    if !src.validity.all_valid() {
-        for i in 0..count {
-            if !src.validity.is_valid(row_sel.get(i)) {
-                flat.validity.set_invalid(i);
-            }
+    if !src.validity.all_valid() && count > 0 {
+        flat.validity
+            .set_range(0, count, |i| src.validity.is_valid(row_sel.get(i)));
+        // no mask where none of the rows is NULL, which the readers of vectors look at first
+        if flat.validity.count_valid(count) == count {
+            flat.validity.set_all_valid();
         }
     }
     let physical = ty.physical_type();

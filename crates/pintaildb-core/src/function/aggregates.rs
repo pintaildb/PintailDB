@@ -2876,9 +2876,8 @@ fn add_bignums(left: &Value, right: &Value) -> Result<Value> {
     Value::new(left.logical_type().clone(), ValueData::Bytes(sum))
 }
 
-/// The sort key both `min`/`max` and DISTINCT compare values by.
 /// Values of `ty` order as the integers they are stored as do, as their sort keys order.
-fn ordered_as_stored(ty: &LogicalType) -> bool {
+pub(crate) fn ordered_as_stored(ty: &LogicalType) -> bool {
     use LogicalTypeId::*;
     matches!(
         ty.id(),
@@ -2905,6 +2904,7 @@ fn ordered_as_stored(ty: &LogicalType) -> bool {
     )
 }
 
+/// The sort key both `min`/`max` and DISTINCT compare values by.
 pub fn value_keys(input: &Vector, count: usize) -> Result<Vec<Vec<u8>>> {
     let instants = timetz_instants(input, count)?;
     create_sort_keys(

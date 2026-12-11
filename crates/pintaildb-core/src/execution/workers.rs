@@ -14,7 +14,8 @@
 //! done.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use pintaildb_common::Result;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
@@ -162,6 +163,41 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(tasks: Vec<F>) -> Vec<T>
 pub(crate) fn scoped<T: Send>(count: usize, task: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let task = &task;
     run_all((0..count).map(|index| move || task(index)).collect())
+}
+
+/// Runs `task` for each of `parts` on up to `threads` threads, which take the parts one after another, and gives what it
+/// returned for each, or the error of the first part that failed. The tasks have the query's interrupt and memory.
+pub(crate) fn parts<T: Send>(threads: usize, parts: usize, task: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
+    if threads < 2 || parts < 2 {
+        return (0..parts).map(task).collect();
+    }
+    let interrupt = super::interrupt::state();
+    let memory = super::temporary::current();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let done = scoped(threads.min(parts), |_| {
+        let work = || {
+            let mut done = Vec::new();
+            while !failed.load(Ordering::Relaxed) {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part >= parts {
+                    break;
+                }
+                let result = task(part);
+                if result.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                done.push((part, result));
+            }
+            done
+        };
+        super::interrupt::with_state(interrupt.clone(), || {
+            super::temporary::with_memory(Arc::clone(&memory), work)
+        })
+    });
+    let mut done: Vec<(usize, Result<T>)> = done.into_iter().flatten().collect();
+    done.sort_unstable_by_key(|(part, _)| *part);
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 #[cfg(test)]
