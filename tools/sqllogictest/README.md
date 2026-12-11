@@ -109,6 +109,8 @@ Every source and test file.
 | `src/compare.rs` | `convert_result`, `sort_values`, `hash_values`, `values_equal`: renders, sorts and hashes results before comparing them |
 | `src/diff.rs` | `DiffEngine`, `DiffOptions`: runs every statement on two engines (for example with the optimizer off) and records where results differ |
 | `src/report.rs` | `totals`, `status_markdown`, `passing_list`, `regressions`: the summary, the per-directory status table and the known-passing check |
-| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's |
+| `src/baseline_names.rs` | `translate_sql`, `translate_result`: renames function and product names in a test's SQL, expected errors and expected results to PintailDB's, as `names.tsv` lists them |
+| `src/reference_ffi.rs` | the C++ baseline's C API names the `reference` engine calls in `libduckdb-sys`, under the `pintaildb_*` names `engine.rs` uses |
 | `tests/mock_engine.rs` | drives the runner end to end with a scripted engine |
 | `known_passing.txt` | the sorted list of test files that must pass in CI |
+| `names.tsv` | every name the rename of 2026-12-08 changed (the baseline's, PintailDB's, occurrences); `src/baseline_names.rs` and `tools/function_docs.py` read it |
