@@ -144,7 +144,7 @@ pub(super) static SETTINGS: &[SettingDefinition] = &[
         default_value: Some("false"),
         enum_name: None,
         enum_values: &[],
-        description: "Whether LOAD accepts an extension file whose signature is missing or does not verify.",
+        description: "Whether LOAD accepts an extension file with no signature, or one signed by a key that is not in trusted_extension_keys. A signature that does not verify is refused either way.",
         is_debug: false,
         is_deprecated: false,
     },

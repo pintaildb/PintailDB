@@ -67,9 +67,9 @@ const UNHONORED: &[&str] = &[
     "table_function_identifier_conversion",
 ];
 
-/// `config.AddExtensionOption` of the Parquet extension, which is compiled in.
-/// The descriptions are PintailDB's own.
-static EXTENSION_SETTINGS: [SettingDefinition; 8] = [
+/// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a
+/// setting of PintailDB's own. The descriptions are PintailDB's own.
+static EXTENSION_SETTINGS: [SettingDefinition; 9] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
@@ -118,6 +118,18 @@ static EXTENSION_SETTINGS: [SettingDefinition; 8] = [
         Some("true"),
         "Read and write geometry columns of Parquet files with GeoParquet metadata as `GEOMETRY`.",
     ),
+    SettingDefinition {
+        name: "trusted_extension_keys",
+        aliases: &[],
+        input_type: "VARCHAR[]",
+        scope: SettingScope::GlobalOnly,
+        default_value: None,
+        enum_name: None,
+        enum_values: &[],
+        description: "The public keys, each 64 hexadecimal digits, whose signed extension files LOAD accepts without allow_unsigned_extensions.",
+        is_debug: false,
+        is_deprecated: false,
+    },
 ];
 
 const fn extension_setting(
@@ -993,6 +1005,7 @@ fn default_value(setting: &SettingDefinition) -> Option<Value> {
         "allowed_configs"
         | "allowed_directories"
         | "allowed_paths"
+        | "trusted_extension_keys"
         | "extension_directories"
         | "active_grammar_extensions"
         | "default_grammar_extensions" => {
@@ -1507,6 +1520,24 @@ fn file_access_on_set(name: &str, value: Value, global: &SettingValues, session:
                 value.try_to_string()?
             };
             Ok(Value::varchar(disabled_file_systems(&text, global, session)?))
+        }
+        // each key 64 hexadecimal digits, kept in lower case and once
+        "trusted_extension_keys" => {
+            let mut keys = std::collections::BTreeSet::new();
+            for item in list_items(&value) {
+                let text = item.try_to_string()?;
+                let key = text.trim().to_ascii_lowercase();
+                if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "trusted_extension_keys: \"{text}\" is not an ed25519 public key, which is 64 hexadecimal digits"
+                        ),
+                    ));
+                }
+                keys.insert(key);
+            }
+            Ok(varchar_list(keys))
         }
         "allowed_directories" | "allowed_paths" => {
             check_external_access_enabled(name, global, session)?;

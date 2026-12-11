@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Extensions
+
+- Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while
+  packing, `pintaildb-pack sign` signs a packed file and `pintaildb-pack info` shows who signed one. A file signed
+  by a key in the new setting `trusted_extension_keys` loads without `allow_unsigned_extensions`. A file changed
+  after it was signed is refused even with unsigned extensions allowed; one signed by a key that is not trusted
+  loads only as an unsigned one would. Signed files were refused before.
+
 ### SQL
 
 - `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went

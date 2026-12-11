@@ -3085,11 +3085,23 @@ impl ClientContext {
         if canonical.is_some() && loaded.iter().any(|extension| extension.path == canonical) {
             return Ok(());
         }
-        let allow_unsigned = self
-            .setting_text("allow_unsigned_extensions")
-            .eq_ignore_ascii_case("true");
+        let mut policy = pintaildb_ext_host::LoadPolicy {
+            allow_unsigned: self
+                .setting_text("allow_unsigned_extensions")
+                .eq_ignore_ascii_case("true"),
+            trusted_keys: Vec::new(),
+        };
+        if let Some(keys) = self.setting("trusted_extension_keys")
+            && let pintaildb_common::value::ValueData::List(keys) = keys.data()
+        {
+            for key in keys.iter().filter(|key| !key.is_null()) {
+                policy
+                    .trusted_keys
+                    .push(pintaildb_ext_host::signing::parse_public_key(&key.try_to_string()?)?);
+            }
+        }
         let registrar = self.home.extension_registrar();
-        let extension = pintaildb_ext_host::load(&path, &registrar, allow_unsigned)?;
+        let extension = pintaildb_ext_host::load(&path, &registrar, &policy)?;
         loaded.push(pintaildb_ext_host::LoadedExtension {
             path: canonical.or(extension.path),
             ..extension

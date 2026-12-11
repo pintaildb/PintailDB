@@ -132,7 +132,7 @@ Installing and loading extensions.
 | `allow_extension_repositories` | VARCHAR | `undecided` | GLOBAL | Whether custom extension repositories may be trusted: 'allowed', 'forbidden' or 'undecided'. PintailDB does not install from repositories, so this has no effect. |
 | `allow_extensions_metadata_mismatch` | BOOLEAN | `false` | GLOBAL | Whether extensions whose metadata does not match this build may be loaded. Accepted for compatibility; has no effect. |
 | `allow_parser_override_extension` | VARCHAR | `DEFAULT` | GLOBAL | How far an extension may replace the parser: 'DEFAULT', 'FALLBACK' or 'STRICT'. PintailDB has no parser-replacing extensions, so every value parses the same. |
-| `allow_unsigned_extensions` | BOOLEAN | `false` | GLOBAL | Whether LOAD accepts an extension file whose signature is missing or does not verify. |
+| `allow_unsigned_extensions` | BOOLEAN | `false` | GLOBAL | Whether LOAD accepts an extension file with no signature, or one signed by a key that is not in trusted_extension_keys. A signature that does not verify is refused either way. |
 | `autoinstall_extension_repository` | VARCHAR | empty | GLOBAL | The repository to install autoloaded extensions from. Accepted for compatibility; has no effect. |
 | `autoinstall_known_extensions` | BOOLEAN | `true` | GLOBAL | Whether a query may install a known extension it needs. PintailDB installs no extensions, so this only changes the error given when such an extension is missing. |
 | `autoload_known_extensions` | BOOLEAN | `true` | GLOBAL | Whether a query that needs a known extension (such as httpfs) loads it automatically. |
@@ -140,6 +140,7 @@ Installing and loading extensions.
 | `default_grammar_extensions` | VARCHAR[] | `[]` | GLOBAL | The grammar extensions a session's parser uses when active_grammar_extensions is not set. PintailDB has no grammar extensions, so only an empty list is accepted. |
 | `extension_directories` | VARCHAR[] | `[]` | GLOBAL | The list of directories that hold installed extensions. Accepted for compatibility; has no effect. |
 | `extension_repository_directory` | VARCHAR | empty | GLOBAL | The directory holding trusted extension repositories. While unsigned extensions are not allowed it can only be set at startup. Accepted for compatibility; has no effect. |
+| `trusted_extension_keys` | VARCHAR[] | `[]` | GLOBAL | The public keys, each 64 hexadecimal digits, whose signed extension files LOAD accepts without allow_unsigned_extensions. |
 
 ## Security, secrets and access
 

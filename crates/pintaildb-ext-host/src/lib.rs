@@ -10,6 +10,7 @@
 //! function pointers, and turning the pointers that cross the ABI into safe types.
 
 mod files;
+pub mod signing;
 mod vector;
 mod wrap;
 
@@ -24,7 +25,7 @@ use pintaildb_core::function::udf::{
 use pintaildb_core::planner::binder::{Replacement, ReplacementScan};
 use pintaildb_extension::host::{ErrorSlot, report};
 use pintaildb_extension::types::texts;
-use pintaildb_extension_abi::footer::{FOOTER_SIZE, Footer};
+use pintaildb_extension_abi::footer::Footer;
 use pintaildb_extension_abi::{
     ABI_VERSION, ExtensionInfo, ExtensionInitFn, HostApi, PtAggregateFunction, PtCopyFunction, PtError, PtReplacement,
     PtReplacementScan, PtScalarFunction, PtSetting, PtStr, PtTableFunction, PtVector, replacement_result, scalar_flags,
@@ -95,20 +96,38 @@ fn io_error(message: String) -> Error {
 // The file
 // ----------------------------------------------------------------------------------------------------------------
 
-/// Reads and checks the footer of the file at `path`: that it is an extension, for this ABI and platform, and
-/// signed unless `allow_unsigned`. No code of the file runs.
-pub fn check_file(path: &Path, allow_unsigned: bool) -> Result<Footer> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Which extension files `LOAD` accepts.
+#[derive(Debug, Clone, Default)]
+pub struct LoadPolicy {
+    /// `allow_unsigned_extensions`: files with no signature, or one by a key that is not trusted
+    pub allow_unsigned: bool,
+    /// `trusted_extension_keys`, which are trusted with [`signing::BUILT_IN_KEYS`]
+    pub trusted_keys: Vec<signing::PublicKey>,
+}
+
+impl LoadPolicy {
+    fn trusts(&self, key: &signing::PublicKey) -> bool {
+        signing::BUILT_IN_KEYS.contains(key) || self.trusted_keys.contains(key)
+    }
+}
+
+/// An extension file that [`check_file`] accepted.
+pub struct CheckedFile {
+    pub footer: Footer,
+    /// the key that signed it, if it is signed with a valid signature
+    pub signed_by: Option<signing::PublicKey>,
+    /// the file's bytes, which were checked
+    bytes: Vec<u8>,
+}
+
+/// Reads and checks the file at `path`: that it is an extension for this ABI and platform, that a signature it has
+/// verifies, and that `policy` accepts it (a trusted key, or unsigned extensions allowed). No code of the file runs.
+pub fn check_file(path: &Path, policy: &LoadPolicy) -> Result<CheckedFile> {
     let shown = path.display();
-    let mut file = std::fs::File::open(path).map_err(|e| io_error(format!("Extension \"{shown}\" not found: {e}")))?;
-    let size = file
-        .metadata()
-        .map_err(|e| io_error(format!("Extension \"{shown}\" could not be read: {e}")))?
-        .len();
-    let mut bytes = vec![0u8; FOOTER_SIZE.min(size as usize)];
-    file.seek(SeekFrom::End(-(bytes.len() as i64)))
-        .and_then(|_| file.read_exact(&mut bytes))
-        .map_err(|e| io_error(format!("Extension \"{shown}\" could not be read: {e}")))?;
+    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => io_error(format!("Extension \"{shown}\" not found: {e}")),
+        _ => io_error(format!("Extension \"{shown}\" could not be read: {e}")),
+    })?;
     let footer =
         Footer::decode(&bytes).map_err(|why| io_error(format!("Extension \"{shown}\" could not be loaded: {why}")))?;
     let (major, minor) = split_abi_version(footer.abi_version);
@@ -127,33 +146,87 @@ pub fn check_file(path: &Path, allow_unsigned: bool) -> Result<Footer> {
             footer.platform
         )));
     }
-    if footer.is_unsigned() && !allow_unsigned {
-        return Err(Error::new(
-            ErrorKind::Io,
-            format!(
-                "Extension \"{shown}\" could not be loaded because its signature is either missing or invalid and \
-                 unsigned extensions are disabled by configuration (allow_unsigned_extensions)"
-            ),
-        ));
-    }
-    if !footer.is_unsigned() {
-        return Err(io_error(format!(
-            "Extension \"{shown}\" could not be loaded: it is signed, and this PintailDB does not check signatures yet"
-        )));
-    }
-    Ok(footer)
+    // a signature that does not verify is refused whatever the policy: the file was changed after it was signed
+    let signature =
+        signing::verify(&bytes).map_err(|why| io_error(format!("Extension \"{shown}\" could not be loaded: {why}")))?;
+    let signed_by = match signature {
+        signing::Signature::Valid(key) if policy.trusts(&key) => Some(key),
+        signing::Signature::Valid(key) if !policy.allow_unsigned => {
+            return Err(io_error(format!(
+                "Extension \"{shown}\" could not be loaded: it is signed with the key {}, which is not trusted. \
+                 Add the key to trusted_extension_keys if you trust its owner, or allow unsigned extensions \
+                 (allow_unsigned_extensions)",
+                signing::key_to_text(&key)
+            )));
+        }
+        // a key that is not trusted is no better than no signature
+        signing::Signature::Valid(_) => None,
+        signing::Signature::Unsigned if !policy.allow_unsigned => {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "Extension \"{shown}\" could not be loaded because its signature is either missing or invalid \
+                     and unsigned extensions are disabled by configuration (allow_unsigned_extensions)"
+                ),
+            ));
+        }
+        signing::Signature::Unsigned => None,
+    };
+    Ok(CheckedFile {
+        footer,
+        signed_by,
+        bytes,
+    })
 }
 
 /// Writes `output`: the shared library at `library` with the footer of the extension `name` at `version` for this
-/// platform and ABI appended.
-pub fn pack(library: &Path, output: &Path, name: &str, version: &str) -> Result<()> {
+/// platform and ABI appended, signed with `key` if one is given.
+pub fn pack(library: &Path, output: &Path, name: &str, version: &str, key: Option<&signing::SigningKey>) -> Result<()> {
     let footer = Footer::new(name, version)
         .encode()
         .map_err(|why| Error::new(ErrorKind::InvalidInput, why))?;
     let mut bytes =
         std::fs::read(library).map_err(|e| io_error(format!("could not read \"{}\": {e}", library.display())))?;
     bytes.extend_from_slice(&footer);
+    if let Some(key) = key {
+        signing::sign(&mut bytes, key)?;
+    }
     std::fs::write(output, bytes).map_err(|e| io_error(format!("could not write \"{}\": {e}", output.display())))
+}
+
+/// A copy of the checked bytes of a signed extension in a directory only this user can use, which is what gets
+/// loaded: the file at the path `LOAD` named may change after it was checked.
+fn private_copy(checked: &CheckedFile) -> Result<(PathBuf, PathBuf)> {
+    let base = std::env::temp_dir();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0..100u32 {
+        let dir = base.join(format!("pintaildb-ext-{}-{stamp}-{attempt}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        // `create` fails if the directory exists, so no one else can have made it or put files in it
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_error(format!("could not make a directory for the extension: {e}"))),
+        }
+        let file = dir.join(format!(
+            "{}{}{}",
+            std::env::consts::DLL_PREFIX,
+            checked.footer.name,
+            std::env::consts::DLL_SUFFIX
+        ));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .and_then(|mut out| std::io::Write::write_all(&mut out, &checked.bytes))
+            .map_err(|e| io_error(format!("could not write a copy of the extension: {e}")))?;
+        return Ok((dir, file));
+    }
+    Err(io_error("could not make a directory for the extension".to_string()))
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -166,9 +239,11 @@ fn libraries() -> &'static Mutex<HashMap<PathBuf, ExtensionInitFn>> {
     LIBRARIES.get_or_init(Default::default)
 }
 
-/// Loads the extension in the file at `path` into the database of `registrar`, after [`check_file`].
-pub fn load(path: &Path, registrar: &Registrar, allow_unsigned: bool) -> Result<LoadedExtension> {
-    let footer = check_file(path, allow_unsigned)?;
+/// Loads the extension in the file at `path` into the database of `registrar`, after [`check_file`]. A signed file
+/// is loaded from a private copy of the bytes that were checked.
+pub fn load(path: &Path, registrar: &Registrar, policy: &LoadPolicy) -> Result<LoadedExtension> {
+    let checked = check_file(path, policy)?;
+    let footer = &checked.footer;
     let shown = path.display().to_string();
     let canonical = path
         .canonicalize()
@@ -178,10 +253,23 @@ pub fn load(path: &Path, registrar: &Registrar, allow_unsigned: bool) -> Result<
         match libraries.get(&canonical) {
             Some(entry) => *entry,
             None => {
+                let copy = match checked.signed_by {
+                    Some(_) => Some(private_copy(&checked)?),
+                    None => None,
+                };
+                let open = copy.as_ref().map_or(canonical.as_path(), |(_, file)| file.as_path());
                 // SAFETY: opening the library runs its initializers: the footer said it is a PintailDB extension for
-                // this platform and ABI, and loading it is what `LOAD` (with unsigned extensions allowed) asks for.
-                let library = unsafe { libloading::Library::new(&canonical) }
-                    .map_err(|e| io_error(format!("Extension \"{shown}\" could not be loaded: {e}")))?;
+                // this platform and ABI, signed by a trusted key or loaded with unsigned extensions allowed, which is
+                // what `LOAD` asks for. A signed one is opened from the copy of the bytes whose signature verified.
+                let opened = unsafe { libloading::Library::new(open) };
+                // the copy is not needed once it is open, except on Windows, which keeps a loaded library's file
+                #[cfg(unix)]
+                if let Some((dir, file)) = &copy {
+                    let _ = std::fs::remove_file(file);
+                    let _ = std::fs::remove_dir(dir);
+                }
+                let library =
+                    opened.map_err(|e| io_error(format!("Extension \"{shown}\" could not be loaded: {e}")))?;
                 // SAFETY: the entry point an extension exports has this signature (the ABI).
                 let entry: ExtensionInitFn = unsafe {
                     *library

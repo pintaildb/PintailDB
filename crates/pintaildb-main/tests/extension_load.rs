@@ -256,3 +256,97 @@ fn refused_files() {
     closed.query("SET enable_external_access = false").unwrap();
     refuse(&mut closed, &path, "disabled through configuration");
 }
+
+/// The demo, signed with `key`.
+fn signed_demo(dir: &Path, file: &str, key: &pintaildb_ext_host::signing::SigningKey) -> PathBuf {
+    let path = demo_file(dir);
+    let mut bytes = std::fs::read(&path).unwrap();
+    pintaildb_ext_host::signing::sign(&mut bytes, key).unwrap();
+    let signed = dir.join(file);
+    std::fs::write(&signed, bytes).unwrap();
+    signed
+}
+
+fn new_key() -> pintaildb_ext_host::signing::SigningKey {
+    pintaildb_ext_host::signing::SigningKey::from_pem(&pintaildb_ext_host::signing::generate_key().unwrap()).unwrap()
+}
+
+#[test]
+fn signed_extensions() {
+    use pintaildb_ext_host::signing::key_to_text;
+    let dir = scratch("signed");
+    let key = new_key();
+    let hex = key_to_text(&key.public_key());
+
+    // signed by a key that is not trusted: refused, with the key named
+    let signed = signed_demo(&dir, "signed.pintaildb_extension", &key);
+    let mut strict = connect(false);
+    let refused = load(&mut strict, &signed).unwrap_err().to_string();
+    assert!(
+        refused.contains(&hex) && refused.contains("trusted_extension_keys"),
+        "{refused}"
+    );
+
+    // trusted: it loads without allow_unsigned_extensions, from a copy of what was checked
+    strict
+        .query(&format!("SET trusted_extension_keys = ['{}']", hex.to_uppercase()))
+        .unwrap();
+    assert_eq!(
+        text(&mut strict, "SELECT current_setting('trusted_extension_keys')::VARCHAR"),
+        format!("[{hex}]")
+    );
+    load(&mut strict, &signed).unwrap();
+    assert_eq!(text(&mut strict, "SELECT demo_add(40, 2)"), "42");
+    // an unsigned file still needs allow_unsigned_extensions
+    let unsigned = demo_file(&scratch("signed-unsigned"));
+    assert!(
+        load(&mut connect_trusting(&hex), &unsigned)
+            .unwrap_err()
+            .to_string()
+            .contains("allow_unsigned_extensions")
+    );
+
+    // a file changed after it was signed is refused, even with unsigned extensions allowed and its key trusted
+    let mut bytes = std::fs::read(&signed).unwrap();
+    bytes[100] ^= 1;
+    let changed = dir.join("changed.pintaildb_extension");
+    std::fs::write(&changed, bytes).unwrap();
+    let mut lax = connect_trusting(&hex);
+    lax.query("SET allow_unsigned_extensions = true").unwrap();
+    let refused = load(&mut lax, &changed).unwrap_err().to_string();
+    assert!(refused.contains("changed after it was signed"), "{refused}");
+
+    // signed by another key, with unsigned extensions allowed: it loads, as an unsigned one would
+    let other = signed_demo(&scratch("signed-other"), "other.pintaildb_extension", &new_key());
+    let mut allowing = connect(true);
+    load(&mut allowing, &other).unwrap();
+    assert_eq!(text(&mut allowing, "SELECT demo_add(1, 2)"), "3");
+
+    // what the setting takes
+    let mut context = connect(false);
+    let bad = error(&mut context, "SET trusted_extension_keys = ['abc']");
+    assert!(bad.contains("not an ed25519 public key"), "{bad}");
+    context
+        .query(&format!("SET trusted_extension_keys = ['{hex}', '{hex}']"))
+        .unwrap();
+    assert_eq!(
+        text(&mut context, "SELECT len(current_setting('trusted_extension_keys'))"),
+        "1"
+    );
+    context.query("RESET trusted_extension_keys").unwrap();
+    assert_eq!(
+        text(
+            &mut context,
+            "SELECT current_setting('trusted_extension_keys')::VARCHAR"
+        ),
+        "[]"
+    );
+}
+
+fn connect_trusting(hex: &str) -> ClientContext {
+    let mut context = connect(false);
+    context
+        .query(&format!("SET trusted_extension_keys = ['{hex}']"))
+        .unwrap();
+    context
+}
