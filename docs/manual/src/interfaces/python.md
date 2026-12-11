@@ -213,6 +213,11 @@ The steps are `filter`, `project`/`select`, `aggregate`, `order`/`sort`, `limit`
 `inner`, `left`, `right`, `outer`, `semi` or `anti`; the condition is SQL, or a list of column names for `USING`),
 `cross`, `union`, `except_`, `intersect` and `set_alias`. `rel.column_name` is a relation of that one column.
 
+`fetchone` and `fetchmany(n)` read a relation's rows a few at a time, and `fetchall`, `df()` or `arrow()` take the
+rest. The first read runs the whole query and keeps its rows (a relation doesn't stream as `execute` does), so add
+`limit(n)` when you want only the first rows. When the rows run out, `fetchmany` gives `[]` and `fetchone` gives
+`None` once, which ends a `while rows := rel.fetchmany(1000):` loop; the read after that runs the query again.
+
 ### Save and write relations
 
 Save a relation with `rel.create("table")`, `rel.insert_into("table")` or `rel.create_view("name")`. Write it to a

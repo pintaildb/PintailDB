@@ -311,8 +311,9 @@ impl PyRelation {
         Ok((schema, batches))
     }
 
-    /// Up to `limit` rows, from the pending result (run if there is none); an exhausted result is dropped, so the
-    /// next fetch runs the query again.
+    /// Up to `limit` rows, from the pending result (run if there is none). A fetch that finds no row left drops the
+    /// result, so the one after it runs the query again: the last rows come back, then `[]` (or `None`) once, which
+    /// ends a `while rows := rel.fetchmany(n)` loop.
     fn fetch(&self, py: Python<'_>, limit: usize) -> PyResult<Vec<Py<PyAny>>> {
         let mut pending = lock(&self.result);
         if pending.is_none() {
@@ -323,7 +324,9 @@ impl PyRelation {
         }
         let result = pending.as_mut().expect("a result was just set");
         let rows = result.fetch(&PyTypes::new(py)?, limit)?;
-        if rows.len() < limit {
+        // not on a short fetch, or the next one would run the query again instead of giving `[]`; not on
+        // `fetchmany(0)`, which asks for no row and leaves the result where it was
+        if rows.is_empty() && limit > 0 {
             *pending = None;
         }
         Ok(rows)
