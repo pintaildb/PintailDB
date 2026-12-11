@@ -638,6 +638,9 @@ pub struct TableStatistics {
     pub distinct: Option<Arc<TableDistinctCounts>>,
     /// Per column that a filter asked about, a zone per row group, as far as rows stayed the same.
     pub zones: std::collections::HashMap<usize, Arc<Vec<ColumnZone>>>,
+    /// Per column that VACUUM or ANALYZE counted, its `DistinctStatistics` of all rows, and how many rows there
+    /// were. Rows appended since are added to it, as C++ samples them into the table's statistics.
+    pub analyzed: std::collections::HashMap<usize, (crate::optimizer::distinct_statistics::DistinctState, usize)>,
     /// Per column, or field of a STRUCT column by its path, a zone per vector (`ColumnSegment` statistics), as
     /// far as rows stayed the same.
     pub vector_zones: std::collections::HashMap<(usize, String), Arc<Vec<ColumnZone>>>,
@@ -1105,18 +1108,53 @@ impl TableCatalogEntry {
     /// of the row groups written ahead, merged with those of the rows in memory. `None` if those of a part are not
     /// known (a file that does not have them), and then they come from the rows.
     pub fn distinct_states(&self) -> Option<Vec<Option<crate::optimizer::distinct_statistics::DistinctState>>> {
-        use crate::optimizer::distinct_statistics::rows_distinct;
+        use crate::optimizer::distinct_statistics::{DistinctState, rows_distinct};
+        let analyzed = self.statistics.lock().analyzed.clone();
         if let Some(source) = self.source() {
-            return source.distinct_states();
+            let mut states = source.distinct_states()?;
+            // what ANALYZE counted stands while the rows it counted are all there are
+            let rows = self.row_count();
+            for (column, (state, counted)) in analyzed {
+                if counted == rows {
+                    states[column] = Some(state);
+                }
+            }
+            return Some(states);
         }
         let storage = self.storage.read();
         Some(
             self.columns
                 .iter()
                 .enumerate()
-                .map(|(column, definition)| rows_distinct(&storage, column, &definition.ty))
+                .map(|(column, definition)| match analyzed.get(&column) {
+                    // what ANALYZE counted, and a sample of each chunk appended since
+                    Some((state, counted)) => {
+                        let mut state = state.clone();
+                        let mut start = 0;
+                        for chunk in storage.chunks() {
+                            if start >= *counted {
+                                let mut appended = DistinctState::default();
+                                if !appended.update(&definition.ty, chunk.column(column), chunk.len()) {
+                                    return None;
+                                }
+                                state.merge(&appended);
+                            }
+                            start += chunk.len();
+                        }
+                        Some(state)
+                    }
+                    None => rows_distinct(&storage, column, &definition.ty),
+                })
                 .collect(),
         )
+    }
+
+    /// `DataTable::SetDistinct`: VACUUM or ANALYZE counted all rows of `column`.
+    pub fn set_analyzed(&self, column: usize, state: crate::optimizer::distinct_statistics::DistinctState) {
+        let rows = self.row_count();
+        let mut statistics = self.statistics.lock();
+        statistics.analyzed.insert(column, (state, rows));
+        statistics.distinct = None;
     }
 
     /// How many of its rows are in memory.

@@ -4976,6 +4976,20 @@ impl ClientContext {
                 transaction_type,
                 modifier,
             } => return self.run_transaction_statement(*transaction_type, *modifier),
+            // `PhysicalDisconnect`, which needs no valid transaction: no database PintailDB attaches supports
+            // CONNECT, so there is never a connection to end
+            Statement::Disconnect => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "DISCONNECT: no active CONNECT (already on LOCAL)",
+                ));
+            }
+            Statement::Connect(info) if info.external_resource.is_none() => {
+                if self.transaction.as_ref().is_some_and(|t| t.invalidated) {
+                    return Err(Error::new(ErrorKind::Transaction, INVALIDATED_TRANSACTION));
+                }
+                return self.connect(info).map(|()| Self::success());
+            }
             // EXECUTE comes back here with the statement it runs
             Statement::Prepare { .. } | Statement::Execute { .. } | Statement::Deallocate(_) => {
                 return self.execute_statement(statement);
@@ -5195,6 +5209,62 @@ impl ClientContext {
     }
 
     /// The database of this name, among those this connection can reach.
+    /// `PhysicalConnect`: no database PintailDB attaches supports CONNECT (`RemoteCapability::CONNECT`), so each
+    /// form ends in the error C++ gives for it.
+    fn connect(&mut self, info: &pintaildb_parser::ast::ConnectInfo) -> Result<()> {
+        if info.target_is_local {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "CONNECT LOCAL is not yet implemented",
+            ));
+        }
+        if info.name.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NotImplemented,
+                "CONNECT with no target is not yet implemented",
+            ));
+        }
+        if info.name_is_string_literal {
+            // the connection string is attached under a hidden name, and detached again
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let name = format!(
+                "__connect_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let attach = pintaildb_parser::ast::AttachInfo {
+                on_conflict: pintaildb_parser::ast::OnCreateConflict::Error,
+                path: Box::new(pintaildb_parser::ast::Expr::constant(
+                    pintaildb_parser::ast::Literal::string(info.name.clone()),
+                )),
+                name: name.clone(),
+                parsed_options: info.parsed_options.clone(),
+                options: info.options.clone(),
+                external_resource: None,
+            };
+            self.attach(&attach)?;
+            self.detach(&name, true)?;
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "CONNECT '{}': the attached database does not support CONNECT",
+                    info.name
+                ),
+            ));
+        }
+        let Some(target) = self.find_database(&info.name) else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("Database \"{}\" is not attached", info.name),
+            ));
+        };
+        // `ClientContext::ConnectToCatalog`
+        Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("Database {} does not support CONNECT", target.name),
+        ))
+    }
+
     fn find_database(&self, name: &str) -> Option<Arc<DatabaseInstance>> {
         if name.eq_ignore_ascii_case(&self.home.name) && !self.home.is_detached() {
             return Some(self.home.clone());
@@ -6776,6 +6846,23 @@ impl ClientContext {
                             ));
                         }
                     }
+                    // `PhysicalVacuum`: the distinct statistics of the columns, from all of their rows; none named
+                    // is all of them
+                    let chosen: Vec<usize> = if columns.is_empty() {
+                        (0..table.columns.len()).collect()
+                    } else {
+                        columns
+                            .iter()
+                            .filter_map(|name| table.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name)))
+                            .collect()
+                    };
+                    for column in chosen {
+                        if let Some(state) =
+                            pintaildb_core::optimizer::distinct_statistics::analyze_column(&table, column)?
+                        {
+                            table.set_analyzed(column, state);
+                        }
+                    }
                 }
                 return Ok(Self::success());
             }
@@ -6805,9 +6892,16 @@ impl ClientContext {
                 return Ok(Self::success());
             }
             // `SchemaSetting` / `SearchPathSetting`, and USE, which is SET schema
-            Statement::SetVariable { name, value, .. }
+            Statement::SetVariable { name, value, scope, .. }
                 if name.eq_ignore_ascii_case("schema") || name.eq_ignore_ascii_case("search_path") =>
             {
+                // `PhysicalSet::GetDataInternal`: both are settings of the session only
+                if *scope == pintaildb_parser::ast::SetScope::Global {
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!("option {} cannot be set globally", name.to_lowercase()),
+                    ));
+                }
                 // the value can read the session, as `current_setting('search_path')` does
                 let catalog = self.catalog();
                 let mut binder = Binder::with_options(&catalog, self.bind_options());
@@ -6816,9 +6910,16 @@ impl ClientContext {
                 self.set_search_path(name, &target)?;
                 return Ok(Self::success());
             }
-            Statement::ResetVariable { name, .. }
+            Statement::ResetVariable { name, scope }
                 if name.eq_ignore_ascii_case("schema") || name.eq_ignore_ascii_case("search_path") =>
             {
+                // `PhysicalReset::GetDataInternal`
+                if *scope == pintaildb_parser::ast::SetScope::Global {
+                    return Err(Error::new(
+                        ErrorKind::Catalog,
+                        format!("option \"{}\" cannot be reset globally", name.to_lowercase()),
+                    ));
+                }
                 // `CatalogSearchPath::Reset`
                 self.search_path.clear();
                 // the default database, or with it detached one that remains

@@ -412,19 +412,17 @@ impl Binder<'_> {
                 if value.is_null() {
                     return Err(Error::new(ErrorKind::Parser, "glob cannot take NULL list as parameter"));
                 }
-                // a list of patterns: the files of each, in turn
-                let patterns = match value.data() {
-                    ValueData::List(items) => items.iter().map(Value::try_to_string).collect::<Result<Vec<_>>>()?,
-                    _ => vec![value.try_to_string()?],
-                };
+                // a list of patterns: the files of each, in turn; a file given as a STRUCT is taken as it is
+                let patterns = super::copy::file_list(&value, "glob")?;
                 let mut files = Vec::new();
-                for pattern in &patterns {
+                for (pattern, literal) in &patterns {
                     self.check_file_access(pattern)?;
-                    files.extend(
+                    let found = if *literal {
+                        vec![pattern.clone()]
+                    } else {
                         crate::execution::file_system::try_glob(pattern)?
-                            .iter()
-                            .map(|file| format!("'{}'", file.replace('\'', "''"))),
-                    );
+                    };
+                    files.extend(found.iter().map(|file| format!("'{}'", file.replace('\'', "''"))));
                 }
                 format!("SELECT unnest([{}]::VARCHAR[]) AS file", files.join(", "))
             }

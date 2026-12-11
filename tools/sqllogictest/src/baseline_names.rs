@@ -12,7 +12,7 @@
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
 //!   engine all the same: the `<name>:` prefix of a path, which ATTACH reads as the type of the
 //!   database (`DBPathAndType::ExtractExtensionPrefix`); at the start of a string literal it is
-//!   replaced. So is a literal that is the product name alone and the value of a name that ends in
+//!   replaced, as is `^<name>/` there, a pattern of the user agent (`<name>/<version>`). So is a literal that is the product name alone and the value of a name that ends in
 //!   `type` (`TYPE '<name>'`, `db_type = '<name>'`, `'attached_db_type': '<name>'`): it is the
 //!   storage type of a database. And in the expected result of a query that reads the user name
 //!   (`user`, `current_user`, `session_user`, or a column such as `viewowner`), a value that is the
@@ -126,12 +126,15 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
                 None => continue,
             },
         };
+        // `^<name>/` at the start of a literal is a pattern of the user agent, not a path
+        let user_agent = words == Words::Literal && start == 1 && bytes[0] == b'^' && bytes.get(i) == Some(&b'/');
         let value = match words {
             Words::All => false,
             Words::Compound => true,
-            Words::Literal => !(start == 0 && bytes.get(i) == Some(&b':')),
+            // `<name>:` opens a path with a database type
+            Words::Literal => !(user_agent || (start == 0 && bytes.get(i) == Some(&b':'))),
         };
-        if (value && to.eq_ignore_ascii_case("pintaildb")) || in_path(bytes, start, i) {
+        if (value && to.eq_ignore_ascii_case("pintaildb")) || (in_path(bytes, start, i) && !user_agent) {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -262,6 +265,16 @@ mod tests {
             )
         );
         assert!(matches!(translate_sql("SELECT 'it''s'"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_user_agent_pattern_is_renamed() {
+        let product = baseline("pintaildb");
+        let sql = format!("SELECT regexp_matches(user_agent, '^{product}/.*'), '{product}/x'");
+        assert_eq!(
+            translate_sql(&sql),
+            format!("SELECT regexp_matches(user_agent, '^pintaildb/.*'), '{product}/x'")
+        );
     }
 
     #[test]

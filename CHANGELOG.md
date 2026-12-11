@@ -21,6 +21,24 @@
   extensions closest to it (`LOAD motherduk` suggests motherduck). It gave "LOAD statements is not yet ported".
 - `ATTACH` of a database file for writing refuses names reserved for extension files (`name.pintaildb_extension`,
   `name.pintaildb_extension.info`), as `COPY ... TO` does. The check ignores case in both.
+- `ANALYZE t` and `VACUUM t` count the distinct values of all rows of the table's columns (or the columns named),
+  so `stats()` and the join order see a closer `approx_unique` than the sample taken as rows are inserted. They
+  checked their arguments and did nothing else.
+- `read_csv` and `read_json` with the `schema` option read files whose columns differ: each file is mapped onto the
+  schema by its own column names, and a column a file lacks gets the schema's default. `read_csv` failed with
+  "Schema mismatch between globbed files"; `read_json` did not take the option.
+- A file given as a STRUCT (or VARIANT) of its `filename` and options is read as it is, not as a glob pattern, by
+  `read_csv`, `read_json`, `read_parquet` and `glob`. The options C++ reads back (`footer_size`, `file_size`,
+  `validate_external_file_cache`, `force_full_download`, `last_modified`) must have a value of their type, and
+  `read_parquet` checks `footer_size` against the file and refuses an `encryption_key` for a file that is not
+  encrypted. `read_csv`, `read_json` and `glob` did not take STRUCTs.
+- `read_csv(..., file_row_number=true)` and `read_json(..., file_row_number=true)` fail with "The file_row_number
+  option is not supported by this reader", as only Parquet has the column. They said it was not yet ported.
+- `CONNECT` and `DISCONNECT` give the errors C++ gives when no database supports `CONNECT`, which none in PintailDB
+  does: `CONNECT name` says the database is not attached or does not support CONNECT, and `DISCONNECT` that there
+  is no active CONNECT. They said they were not yet ported.
+- `SET GLOBAL schema`, `SET GLOBAL search_path` and their `RESET GLOBAL` fail, as these are settings of the session.
+  They were taken as settings of the session.
 
 ### Python
 

@@ -155,6 +155,125 @@ pub(super) fn strings(value: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// The options a file given as a STRUCT is opened with, by name.
+pub(super) type FileOptions = Vec<(String, Value)>;
+
+/// `OpenFileInfo::FromValue`: a file of a multi-file reader, its path or a STRUCT of its `filename` and the
+/// options it is opened with, which are given when it is one. A NULL option is one that was not given.
+pub(super) fn file_entry(item: &Value, function: &str) -> Result<(String, Option<FileOptions>)> {
+    let parser_error = |message: String| Error::new(ErrorKind::Parser, message);
+    if item.is_null() {
+        return Err(parser_error(format!(
+            "{function} reader cannot take NULL input as parameter"
+        )));
+    }
+    // a VARIANT lets each file have its own options: it is unpacked to its value
+    if item.logical_type().id() == LogicalTypeId::Variant
+        && let ValueData::Bytes(bytes) = item.data()
+    {
+        return file_entry(
+            &variant_file(&pintaildb_common::variant::VariantNode::decode(bytes)?),
+            function,
+        );
+    }
+    match item.data() {
+        ValueData::Struct(children) => {
+            let fields = item.logical_type().struct_children();
+            let mut path = None;
+            let mut options = Vec::new();
+            for ((name, _), child) in fields.iter().zip(children) {
+                if name == "filename" {
+                    if child.is_null() || child.logical_type().id() != LogicalTypeId::Varchar {
+                        return Err(parser_error(format!(
+                            "{function} reader requires the \"filename\" field of a file struct to be a non-NULL \
+                             VARCHAR"
+                        )));
+                    }
+                    path = Some(text(child)?);
+                } else if !child.is_null() {
+                    options.push(file_option(name, child)?);
+                }
+            }
+            let path = path.ok_or_else(|| {
+                parser_error(format!(
+                    "{function} reader requires a file struct to have a \"filename\" field holding the path of the \
+                     file"
+                ))
+            })?;
+            Ok((path, Some(options)))
+        }
+        _ if item.logical_type().id() == LogicalTypeId::Varchar => Ok((text(item)?, None)),
+        _ => Err(parser_error(format!(
+            "{function} reader can only take a list of strings, structs or variants as a parameter"
+        ))),
+    }
+}
+
+/// An option of a file given as a STRUCT. Those the readers know are matched without case, and must be of the type
+/// they are read back as (`ExtendedOpenFileInfo::TryGetOption`); the rest are kept for extensions.
+fn file_option(name: &str, value: &Value) -> Result<(String, Value)> {
+    let lower = name.to_lowercase();
+    let ty = match lower.as_str() {
+        "footer_size" | "file_size" => LogicalType::UBIGINT,
+        "validate_external_file_cache" | "force_full_download" => LogicalType::BOOLEAN,
+        "last_modified" => LogicalType::TIMESTAMP,
+        "etag" | "encryption_key" | "type" | "has_deletes" => return Ok((lower, value.clone())),
+        _ => return Ok((name.to_string(), value.clone())),
+    };
+    match crate::execution::parquet::try_cast_value(value, &ty) {
+        Some(cast) if !cast.is_null() => Ok((lower, cast)),
+        _ => Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "Invalid value for file option \"{lower}\" - expected a {}, but \"{}\" was provided",
+                ty.id().name(),
+                value.try_to_string()?
+            ),
+        )),
+    }
+}
+
+/// `VariantValue::GetValue` of a file given as a VARIANT: an object is a STRUCT, a value is itself.
+fn variant_file(node: &pintaildb_common::variant::VariantNode) -> Value {
+    use pintaildb_common::variant::VariantNode;
+    match node {
+        VariantNode::Null => Value::sql_null(),
+        VariantNode::Scalar(value) => value.clone(),
+        VariantNode::Object(fields) => Value::struct_value(
+            fields
+                .iter()
+                .map(|(name, child)| (name.clone(), variant_file(child)))
+                .collect(),
+        ),
+        // no file is a list
+        VariantNode::Array(_) => Value::sql_null(),
+    }
+}
+
+/// `MultiFileReader::ParseFileList`: the files of a multi-file reader, and whether each is taken as it is
+/// (given as a STRUCT, with the options to open it with) rather than as a pattern.
+pub(super) fn file_list(value: &Value, function: &str) -> Result<Vec<(String, bool)>> {
+    let entry = |item: &Value| file_entry(item, function).map(|(path, options)| (path, options.is_some()));
+    match value.data() {
+        ValueData::List(items) => items.iter().map(entry).collect(),
+        _ => Ok(vec![entry(value)?]),
+    }
+}
+
+/// The files of `pattern`, or the file itself when it is taken as it is (`GlobMultiFileList::ExpandNextPath`).
+pub(super) fn expand_file(pattern: &str, literal: bool, extension: &str) -> Result<Vec<String>> {
+    if !literal {
+        return file_system::try_glob_or_directory(pattern, extension);
+    }
+    if pintaildb_common::file_system::is_remote(pattern) || std::path::Path::new(pattern).is_file() {
+        return Ok(vec![pattern.to_string()]);
+    }
+    Err(Error::new(
+        ErrorKind::Io,
+        format!("Cannot open file \"{pattern}\": No such file or directory"),
+    ))
+}
+
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters` and `MultiFileReader::AddParameters`),
 /// and the `force_match` of `sniff_csv`: an option outside them is not one of the function's.
 fn is_csv_named_parameter(function: &str, option: &str) -> bool {
@@ -465,7 +584,7 @@ impl Binder<'_> {
                 if value.is_null() {
                     return Err(binder_error(format!("\"{name}\" cannot take NULL list as parameter")));
                 }
-                paths = Some(strings(&value)?);
+                paths = Some(file_list(&value, name)?);
                 continue;
             }
             let option = argument.name.to_lowercase();
@@ -813,6 +932,14 @@ impl Binder<'_> {
                     }
                     result.rejects_limit = limit as usize;
                 }
+                // `MultiFileFunction::MultiFileBindInternal`: the column is the reader's row number virtual column
+                "file_row_number" if is_csv_named_parameter(name, &option) => {
+                    if is_true(&value, &option)? {
+                        return Err(binder_error(
+                            "The file_row_number option is not supported by this reader",
+                        ));
+                    }
+                }
                 _ if !is_csv_named_parameter(name, &option) => {
                     return Err(binder_error(format!(
                         "Invalid named parameter \"{option}\" for function {name}"
@@ -898,9 +1025,9 @@ impl Binder<'_> {
             ));
         }
         let patterns = paths.ok_or_else(|| binder_error(format!("{name} requires a file name")))?;
-        for pattern in &patterns {
+        for (pattern, literal) in &patterns {
             self.check_file_access(pattern)?;
-            let found = file_system::try_glob_or_directory(pattern, "csv")?;
+            let found = expand_file(pattern, *literal, "csv")?;
             if found.is_empty() && !result.allow_empty {
                 return Err(Error::new(
                     ErrorKind::Io,
@@ -1096,6 +1223,21 @@ impl Binder<'_> {
             arguments.call = None;
         }
         match arguments.schema.take() {
+            // each file is mapped onto the schema by the names of its own columns: one scan of each
+            Some(schema) if arguments.files.len() > 1 && !arguments.union_by_name => {
+                let files = std::mem::take(&mut arguments.files);
+                let mut children = Vec::with_capacity(files.len());
+                for file in files {
+                    let mut arguments = self.csv_arguments(&name, call)?;
+                    if self.copy_from {
+                        arguments.call = None;
+                    }
+                    arguments.schema = None;
+                    arguments.files = vec![file];
+                    children.push(self.bind_csv_with_schema(&name, arguments, &schema, table_ref)?);
+                }
+                Ok(self.union_schema_scans(children))
+            }
             Some(schema) if !arguments.files.is_empty() => {
                 self.bind_csv_with_schema(&name, arguments, &schema, table_ref)
             }
@@ -1114,11 +1256,27 @@ impl Binder<'_> {
         schema: &Value,
         table_ref: &TableRef,
     ) -> Result<LogicalOperator> {
-        use crate::execution::parquet_schema::{SchemaKey, SchemaParser};
-        use crate::planner::expression::BoundExpr;
         if arguments.union_by_name {
             return Err(binder_error("'schema' cannot be combined with union_by_name=true"));
         }
+        let columns = self.schema_columns(schema)?;
+        // the scan of the files, under a binding of its own that the query does not see
+        let mut inner_ref = table_ref.clone();
+        inner_ref.column_name_alias.clear();
+        let scan = self.bind_csv_arguments(name, arguments, &inner_ref)?;
+        let LogicalOperatorKind::CsvScan { scan: data, .. } = &scan.kind else {
+            unreachable!("read_csv binds a CsvScan")
+        };
+        let read_names = data.names.clone();
+        self.project_onto_schema(name, scan, &read_names, &columns, table_ref)
+    }
+
+    /// The columns of the `schema` option of a multi-file reader (`MultiFileReader::ParseOption`).
+    pub(super) fn schema_columns(
+        &mut self,
+        schema: &Value,
+    ) -> Result<Vec<crate::execution::parquet_schema::SchemaColumn>> {
+        use crate::execution::parquet_schema::SchemaParser;
         let try_cast = |value: &Value, ty: &LogicalType| crate::execution::parquet::try_cast_value(value, ty);
         let columns = {
             let mut parse_type = |name: &str| self.csv_type(name);
@@ -1131,15 +1289,25 @@ impl Binder<'_> {
         if columns.is_empty() {
             return Err(binder_error("'schema' cannot be empty"));
         }
-        // the scan of the files, under a binding of its own that the query does not see
-        let mut inner_ref = table_ref.clone();
-        inner_ref.column_name_alias.clear();
-        let scan = self.bind_csv_arguments(name, arguments, &inner_ref)?;
+        Ok(columns)
+    }
+
+    /// The rows of `scan`, whose binding was the last one added, as `columns` of the `schema` option name them
+    /// (`MultiFileColumnMapper`): a column of the file by its name in the file, cast to the schema's type, or the
+    /// schema's default where the file lacks it. The columns after `read_names` (the file name and the hive
+    /// partitions) follow.
+    pub(super) fn project_onto_schema(
+        &mut self,
+        name: &str,
+        scan: LogicalOperator,
+        read_names: &[String],
+        columns: &[crate::execution::parquet_schema::SchemaColumn],
+        table_ref: &TableRef,
+    ) -> Result<LogicalOperator> {
+        use crate::execution::parquet_schema::SchemaKey;
+        use crate::planner::expression::BoundExpr;
         let binding = self.bind_context.bindings.pop().expect("the scan just bound");
-        let LogicalOperatorKind::CsvScan { scan: data, .. } = &scan.kind else {
-            unreachable!("read_csv binds a CsvScan")
-        };
-        let read_columns = data.names.len();
+        let read_columns = read_names.len();
         let column = |at: usize| {
             BoundExpr::column_ref(
                 crate::planner::expression::ColumnBinding::new(binding.table_index, at),
@@ -1150,9 +1318,9 @@ impl Binder<'_> {
         let mut names = Vec::with_capacity(binding.names.len());
         let mut types = Vec::with_capacity(binding.names.len());
         let mut expressions = Vec::with_capacity(binding.names.len());
-        for schema_column in &columns {
+        for schema_column in columns {
             let read = match &schema_column.key {
-                SchemaKey::Name(key) => data.names.iter().position(|n| n.eq_ignore_ascii_case(key)),
+                SchemaKey::Name(key) => read_names.iter().position(|n| n.eq_ignore_ascii_case(key)),
                 SchemaKey::FieldId(_) => None,
             };
             expressions.push(match read {
@@ -1193,6 +1361,20 @@ impl Binder<'_> {
             },
             vec![scan],
         ))
+    }
+
+    /// The scans of each file under the `schema` option, one after the other, as one relation of the binding of
+    /// the last; the binding of each was the last one added when it was pushed.
+    pub(super) fn union_schema_scans(&mut self, children: Vec<LogicalOperator>) -> LogicalOperator {
+        let mut binding = self.bind_context.bindings.pop().expect("a scan of each file");
+        for _ in 1..children.len() {
+            self.bind_context.bindings.pop();
+        }
+        let table_index = self.generate_table_index();
+        binding.table_index = table_index;
+        let types = binding.types.clone();
+        self.bind_context.add_binding(binding);
+        LogicalOperator::new(LogicalOperatorKind::Union { table_index, types }, children)
     }
 
     fn bind_csv_arguments(
