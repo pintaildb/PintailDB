@@ -1340,8 +1340,95 @@ the same ABI as a loaded one.
 - [ ] 52. Miri and ThreadSanitizer jobs in CI
 - [ ] 53. A difftest harness run on every change
 
+## Upstream since the baseline (C++ main `b7012bb2ec9`, 2026-12-11)
+
+What the C++ baseline gained after `d4eea3f208d`: 901 merged PRs (5,497 commits), 889 new and 1,286 changed test
+files, 13 new settings. Sorted from the PR titles, not from a read of the code, so each item starts with reading its
+PRs (numbers below). Port a module's diff with `git diff rust-port-baseline..main -- src/<module>` in `../cpp-baseline`,
+and move the marker only after catching up ([`UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md)). Moving it changes the test corpus:
+`known_passing.txt` and `STATUS.md` follow.
+
+Types and storage
+- [ ] 56. GEOGRAPHY type (PR 28092), with storage and serialization version v2.1.0: plans and VARIANT values written
+  from v2.1.0 differ, GEOGRAPHY in VARIANT refused below it (29468), GeoParquet versions
+- [ ] 57. DECIMAL wider than 38 digits, stored as BIGNUM blobs (26955): `max_decimal_width`, `decimal_division` within
+  the limit (29345), `avg` (29346), quantiles (29343), binned histograms (29344), statistics in the row group reorderer
+- [ ] 58. Empty column names (30015, 30083), and STRUCTs with empty member names told apart from TUPLEs (29662)
+- [ ] 59. VARIANT: `variant_structure` (28894), `variant_value` (28797), VARIANT as an index key (30032), casts to
+  `VARIANT[]` / `VARIANT[N]` (29725), TIMESTAMPTZ_NS in unshredded Parquet VARIANT (28804)
+- [ ] 60. `sum` of INTERVAL (29168) and of UHUGEINT (29178)
+
+SQL and the parser
+- [ ] 61. Syntax error recovery: the grammar files under `grammar/recovery/` (12 files) and repairs suggested only
+  where unambiguous (29658); leading comments kept (28597); a match-only parse (29240); `pintaildb_grammar_changes()`
+  (29235); grammar extension transforms that read the query text (28377)
+- [ ] 62. `DROP MACRO` / `DROP FUNCTION` with a parameter type list (27890); non-constant `LIMIT` and `OFFSET` up to the
+  BIGINT maximum (29913); joins only inside parenthesized table references (28648)
+- [ ] 63. Implicit lateral subqueries deprecated: setting `implicit_lateral_subqueries`, default warn (29671)
+- [ ] 64. `JOIN TRANSACTION` and `share_transaction()`: a connection joins another's transaction (29429); connections
+  that inherit a client context's transaction (29485)
+- [ ] 65. System functions: `pintaildb_replacement_scans()` (30069), `pintaildb_file_systems()` (29774),
+  `pintaildb_index_types()` (29773, 29976), `pintaildb_log_types()` (29639), `pintaildb_log_sink_types()` (29640),
+  `pintaildb_storage_extensions()` (29775), `SHOW EXTERNAL RESOURCE TYPES` (28522); identity filters pushed into the
+  catalog functions
+- [ ] 66. Collations as scalar functions in a `collations` schema of the system catalog (28767); combinable collations
+  pushed into `prefix` / `suffix` / `ends_with` (29531)
+
+Functions and I/O
+- [ ] 67. Encodings: every encoding in `encode` / `decode` (29117), CSV encodings as scalar functions (28997),
+  compressed CSV (29930) and JSON (30088) read through a block reader with codecs as scalar functions. Related to the
+  streamed compressed CSV of item 1
+- [ ] 68. The C++ baseline's own DEFLATE/gzip in place of miniz (29654), and CRC32C / CRC-64 / CRC-32 in common
+  (30047). Likely settles the gzip size difference of item 1
+- [ ] 69. `json_normalize` returns JSON and keeps duplicate key order (29808, 29803); `json_serialize_plan` is
+  consistent within a query (29831)
+- [ ] 70. Time zones and intervals: date time zone (28667), mixed-sign INTERVAL parts in PostgreSQL order (29635),
+  TIMESTAMPTZ_NS compared with TIMESTAMPTZ without a cast (28672)
+- [ ] 71. Parquet: page pruning by filters through functions (29188), bloom filters for value-preserving casts (28550),
+  bloom filters in encrypted files (29533), geometry bounds without column statistics (29722), a bloom filter budget per
+  row group (28643), min/max with NaN (29220), DELTA_BINARY_PACKED of INT32 wrapped to 32 bits (30106)
+- [ ] 72. HTTP: `PATCH` (29872), a 2 GiB download limit (29147), throttled retries (`http_retry_quota_throttled`,
+  `http_retry_throttled_wait_ms`, 28561); `CREATE SECRET` and `ATTACH ... EXTERNAL RESOURCE` refused without
+  `enable_external_access` (28637, 28635)
+- [ ] 73. `read_blob` / `read_text` parallel across files (29871); reader globs through the `glob` table function (29234)
+
+Memory and spilling
+- [ ] 74. Spilled aggregate states: `quantile`, `median`, `mad` (29217), the Top-N heap (29335), aggregates after an
+  early Combine (30038); `histogram`, `mode`, `entropy`, `approx_top_k` (28905) and `reservoir_quantile` (29123)
+  counted against the memory limit. The gap "holistic aggregates hold all rows" of `CPP_COMPARISON.md`
+- [ ] 75. `max_execution_time` respected in blocking waits (28817); item 21 notes pintail has none
+
+Indexes, transactions, EXPLAIN
+- [ ] 76. Indexes built online, the index list changed only between commits (29216); CREATE TABLE, triggers and DROP
+  TABLE alongside checkpoints when no index is involved (29277, 27678); index key types recorded (29388)
+- [ ] 77. EXPLAIN shows whether an UPDATE runs in place or as DELETE + INSERT (29338); EXPLAIN ANALYZE shows the plan
+  when no operator is profiled (29945)
+
+Optimizer (changes plans and many EXPLAIN-shape tests)
+- [ ] 78. Join order: linearized DP for approximate ordering (29355), extended to non-inner joins and hyperedges (29366),
+  MARK join ordering (29357). May settle the LEFT join reordering of item 16
+- [ ] 79. Join elimination of unread outer joins, `MarkJoinSimplifier` (28732), `DuplicateEliminatedDomainOptimizer`
+  (28579), INNER joins that only predicates read turned into SEMI joins (28880), unique inner joins by exact membership
+- [ ] 80. Aggregates: partial aggregate pushdown below joins (28573), `SUM(x ± C)` as `SUM(x)` and `COUNT(x)` (28889),
+  single-branch CASE aggregates as filtered aggregates (28799), DISTINCT planned as an aggregate in the binder (28456),
+  EXCEPT ALL / INTERSECT ALL as one aggregate over a UNION ALL (28873), DISTINCT over distinct input removed (28792)
+- [ ] 81. Filters: `date_part` / `EXTRACT` filters as ranges (29079), filters pushed into materialized CTE producers
+  (30143, 29601) and recursive CTE seeds (30144, 30073), adaptive scan conjunction order (29337), equality-invertible
+  casts removed from comparisons (28576, 28611), compatible function pruning (29805)
+- [ ] 82. Windows: partitioned and streaming window fusion (29264, 28784), unpartitioned window pruning (29107),
+  volatile window keys (29672), window self-join reading an aggregated input once (29128)
+
+CLI and tools
+- [ ] 83. CLI commands with `!` (28586); `.shell` command lines passed through as written (28584)
+- [ ] 84. `dsdgen` `children` and `step`: one part of the TPC-DS data per call (29619)
+
+Not ported: the C API v2 and stable C++ API work (about 40 PRs; item 41 covers the C API), extension repositories
+(`CREATE EXTENSION REPOSITORY`; PintailDB has its own, item 49e), and internal refactors (relational API and default
+casts removed, the file system API taking a `Context`, LogStorage renamed LogSink) except where tests read the new names.
+
 ## Suggested order
 
 1. Items 1–3, 9–10 and 14–18 cover the most failing files: about 110 between them (2026-12-11).
 2. Items 41–43 are the largest pieces of work that have no code at all.
 3. Items 45–51 come after the test suite reaches ≥ 85%.
+4. Items 56–84 (upstream) before moving `rust-port-baseline`; 67, 68, 74, 75 and 78 also close gaps of earlier items.
