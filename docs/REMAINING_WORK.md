@@ -1026,10 +1026,10 @@ Each item gives the number of failing files in `test/` that it should fix, where
   `.benchmark` files (templates, includes, arguments, caches, `result`/`result_query`/`assert`); the
   Criterion benches `pintaildb-common/benches/executor.rs` (vector kernels) and `pintaildb/benches/kernels.rs`
   (scan, filter, aggregates, join, sort, top-N, window, casts on a million rows)
-- [ ] 46. Nightly runs against C++ baseline: `.github/workflows/benchmarks.yml` times TPC-H SF1, TPC-DS SF1 and
-  micro benchmarks on both engines (`--engine=both`, the `reference` feature); `CALL dbgen` / `CALL dsdgen`
+- [ ] 46. Runs against C++ baseline: `.github/workflows/benchmarks.yml` (started by hand since 2026-12-11, to save
+  Actions minutes) times TPC-H SF1, TPC-DS SF1 and micro benchmarks on both engines (`--engine=both`, the `reference` feature); `CALL dbgen` / `CALL dsdgen`
   are carried out with the generators of the checkout (`third_party/cpp-baseline/tpch`, `third_party/cpp-baseline/tpcds`)
-  - [ ] ClickBench (its data is downloaded) and storing the nightly numbers over time
+  - [ ] ClickBench (its data is downloaded) and storing the numbers of each run over time
 - [ ] 47. Faster kernels: monomorphized code, SIMD, a perfect hash aggregate, the salt/pointer hash table design
   - [x] threads for tables in their file (a row group per morsel) and for both inputs of delim joins
   - [x] reading the file: one-load bit unpacking, contiguous vector copies, shared strings in scan buffers,
