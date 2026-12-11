@@ -35,6 +35,7 @@ mod late_materialization;
 mod materialized_aggregate_reuse;
 pub mod monotone_preimage;
 mod multi_stage_aggregate;
+mod nested_statistics;
 pub mod or_range_merge;
 mod outer_join_simplification;
 mod partial_aggregate_pushdown;

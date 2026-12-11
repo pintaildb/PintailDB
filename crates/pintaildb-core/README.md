@@ -287,6 +287,7 @@ Every source file, by module.
 | `optimizer/materialized_aggregate_reuse.rs` | Reads a grouped aggregate from a materialized CTE that already joins the same tables on the key. |
 | `optimizer/monotone_preimage.rs` | `monotone_preimage`: `f(col) OP c` for monotone `f` as a range on `col`. |
 | `optimizer/multi_stage_aggregate.rs` | `rewrite_distinct_aggregates`, `lower_mandatory_rewrites`: splits aggregates that need several stages (DISTINCT, frequency aggregates) into joined branches. |
+| `optimizer/nested_statistics.rs` | `column_stats`: the statistics of LIST, ARRAY, MAP and STRUCT columns of a table and of what is in them, from typed vectors. |
 | `optimizer/or_range_merge.rs` | `or_range_merge`: merges overlapping or adjacent ranges joined by OR. |
 | `optimizer/outer_join_simplification.rs` | `simplify`: outer joins whose NULL rows are filtered become inner joins; `IS NULL` anti patterns become ANTI joins. |
 | `optimizer/partial_aggregate_pushdown.rs` | `push_down`: pre-aggregates one or both sides of a join below it. |

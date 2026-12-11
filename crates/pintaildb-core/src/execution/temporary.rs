@@ -512,6 +512,21 @@ pub fn with_memory<T>(memory: Arc<QueryMemory>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Runs `f` with `threads` threads for what it does on this thread's [`current`]: the planning of a query, which comes
+/// before the query has memory of its own.
+pub fn with_threads<T>(threads: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Arc<QueryMemory>, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set_threads(self.1);
+        }
+    }
+    let memory = current();
+    let _restore = Restore(Arc::clone(&memory), memory.threads());
+    memory.set_threads(threads);
+    f()
+}
+
 /// Chunks written one after another to a temporary file, and read back in that order.
 #[derive(Debug)]
 pub struct SpillFile {
