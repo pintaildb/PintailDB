@@ -539,6 +539,8 @@ fn create_physical(mut op: LogicalOperator) -> Box<dyn PhysicalOperator> {
                     types_of_columns,
                 )),
                 written: Mutex::default(),
+                ordered: Mutex::default(),
+                parallel_rows: Default::default(),
             })
         }
         LogicalOperatorKind::EmptyResult { .. } => Box::new(PhysicalEmptyResult { types }),

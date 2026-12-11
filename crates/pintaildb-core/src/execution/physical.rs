@@ -18,8 +18,8 @@ use super::temporary::OperatorMemory;
 use super::upsert::upsert;
 use super::zone_map::groups_to_scan;
 use crate::catalog::{
-    ColumnDefinition, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry, TableCatalogEntry,
-    TableConstraint, TableCursor, TableSource,
+    ColumnDefinition, ColumnStatistics, ColumnVectors, GeneratedColumn, OnCreateConflict, RowIds, SchemaCatalogEntry,
+    TableCatalogEntry, TableConstraint, TableCursor, TableSource,
 };
 use crate::execution::external_sort::{LocalRows, MORSEL_ROWS, SortRows, SortedScan};
 use crate::execution::group_table::GroupTable;
@@ -7002,9 +7002,115 @@ pub struct PhysicalCreateTableAs {
             usize,
         )>,
     >,
+    /// The rows threads sank, in the order of the source, where it runs on threads.
+    pub ordered: Mutex<OrderedParts>,
+    /// The rows in `ordered`.
+    pub parallel_rows: std::sync::atomic::AtomicUsize,
+}
+
+/// The rows of [`PhysicalCreateTableAs`] that threads sank, by morsel of the source, with the statistics of each
+/// that the thread found (where the columns' are of their values alone), in the order they go in the table.
+#[derive(Debug, Default)]
+pub struct OrderedParts {
+    /// each morsel of the pipelines that finished, and the rows sunk without threads before them, in order
+    parts: Vec<(ColumnDataCollection, Option<Vec<ColumnStatistics>>)>,
+    /// the morsels finished so far of the pipeline that runs
+    pending: BTreeMap<usize, (ColumnDataCollection, Option<Vec<ColumnStatistics>>)>,
+    /// threads of that pipeline that haven't combined their states yet
+    active: usize,
+}
+
+/// A thread's rows of the morsel it is on.
+type CreateTableLocal = Option<(usize, ColumnDataCollection)>;
+
+/// The rows of `parts`, one after another, in full chunks, on up to `threads` threads: a chunk of a part that is where
+/// the rows will have one is taken as it is, and the others are copied into place.
+fn concat_in_order(types: &[LogicalType], parts: Vec<ColumnDataCollection>, threads: usize) -> ColumnDataCollection {
+    // each chunk of the parts, with the position of its first row among all of them
+    let mut chunks: Vec<(usize, &DataChunk)> = Vec::new();
+    let mut total = 0;
+    for chunk in parts.iter().flat_map(ColumnDataCollection::chunks) {
+        if !chunk.is_empty() {
+            chunks.push((total, chunk));
+            total += chunk.len();
+        }
+    }
+    let count = total.div_ceil(STANDARD_VECTOR_SIZE);
+    let build = |target: usize| -> DataChunk {
+        let start = target * STANDARD_VECTOR_SIZE;
+        let end = total.min(start + STANDARD_VECTOR_SIZE);
+        // the chunk the first row is in
+        let mut source = chunks.partition_point(|(first, _)| *first <= start) - 1;
+        if let Some((first, chunk)) = chunks.get(source)
+            && *first == start
+            && chunk.len() == end - start
+        {
+            return (*chunk).clone();
+        }
+        let mut built = DataChunk::new(types);
+        let mut at = start;
+        while at < end {
+            let (first, chunk) = chunks[source];
+            let from = at - first;
+            let n = (chunk.len() - from).min(end - at);
+            for (column, vector) in built.columns_mut().iter_mut().zip(chunk.columns()) {
+                column.copy_range_from(vector, from, n, at - start, StringCopy::Deep);
+            }
+            at += n;
+            source += 1;
+        }
+        built.set_len(end - start);
+        built
+    };
+    let threads = threads.clamp(1, count.max(1));
+    let built: Vec<DataChunk> = if threads == 1 {
+        (0..count).map(build).collect()
+    } else {
+        super::workers::scoped(threads, |thread| {
+            (count * thread / threads..count * (thread + 1) / threads)
+                .map(build)
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    ColumnDataCollection::from_chunks(types.to_vec(), built)
 }
 
 impl PhysicalCreateTableAs {
+    /// `chunk` with the types of the columns: an untyped NULL column becomes one of NULLs of its column's type.
+    fn typed_chunk(&self, chunk: &DataChunk) -> DataChunk {
+        let mut columns = chunk.columns().to_vec();
+        for (vector, column) in columns.iter_mut().zip(&self.columns) {
+            if vector.logical_type() != &column.ty {
+                // an untyped NULL column
+                *vector = Vector::constant_null(column.ty.clone());
+            }
+        }
+        DataChunk::from_columns(columns, chunk.len())
+    }
+
+    /// Whether the statistics of the columns come from their values alone, so that a thread can find those of
+    /// the rows it sank.
+    fn typed_statistics(&self) -> bool {
+        let types: Vec<LogicalType> = self.columns.iter().map(|column| column.ty.clone()).collect();
+        crate::optimizer::statistics::takes_typed_statistics(&types)
+    }
+
+    /// The rows of a morsel a thread finished, with their statistics, into `pending`.
+    fn finish_morsel(&self, batch: usize, rows: ColumnDataCollection) {
+        if rows.is_empty() {
+            return;
+        }
+        let stats = if self.typed_statistics() {
+            crate::optimizer::statistics::appended_statistics(&rows, rows.types(), 1)
+        } else {
+            None
+        };
+        self.ordered.lock().pending.insert(batch, (rows, stats));
+    }
+
     /// `WriteNewRowGroup`: once `data` has `WRITE_BUFFER_ROW_GROUP_COUNT` full row groups and more, they go to blocks.
     fn write_full_row_groups(&self, data: &mut ColumnDataCollection) -> Result<()> {
         let Some(writer) = self.schema.ahead_writer() else {
@@ -7054,17 +7160,68 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         true
     }
     fn sink(&self, chunk: &DataChunk) -> Result<()> {
-        let mut columns = chunk.columns().to_vec();
-        for (vector, column) in columns.iter_mut().zip(&self.columns) {
-            if vector.logical_type() != &column.ty {
-                // an untyped NULL column
-                *vector = Vector::constant_null(column.ty.clone());
+        let mut data = self.data.lock();
+        data.append(&self.typed_chunk(chunk));
+        self.write_full_row_groups(&mut data)?;
+        let parallel = self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
+        check_buffered_rows(data.types(), data.len() + parallel)
+    }
+    /// Threads sink the rows of a table in memory, each morsel of the source into rows of its own; a table of a
+    /// database file writes its row groups as they fill, in order, on one thread.
+    fn parallel_sink(&self) -> bool {
+        self.schema.ahead_writer().is_none()
+    }
+    fn local_sink_state(&self) -> LocalSinkState {
+        let mut ordered = self.ordered.lock();
+        if ordered.active == 0 {
+            // a pipeline starts: the rows sunk without threads so far go before its own
+            let mut data = self.data.lock();
+            if !data.is_empty() {
+                let types = data.types().to_vec();
+                let rows = std::mem::replace(&mut *data, ColumnDataCollection::new(types));
+                self.parallel_rows
+                    .fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                ordered.parts.push((rows, None));
             }
         }
-        let mut data = self.data.lock();
-        data.append(&DataChunk::from_columns(columns, chunk.len()));
-        self.write_full_row_groups(&mut data)?;
-        check_buffered(&data)
+        ordered.active += 1;
+        Box::new(CreateTableLocal::None)
+    }
+    fn sink_local(&self, local: &mut LocalSinkState, batch: usize, chunk: &DataChunk) -> Result<()> {
+        let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
+        if local.as_ref().is_some_and(|(current, _)| *current != batch)
+            && let Some((current, rows)) = local.take()
+        {
+            self.finish_morsel(current, rows);
+        }
+        let (_, rows) = local.get_or_insert_with(|| {
+            let types = self.columns.iter().map(|column| column.ty.clone()).collect();
+            (batch, ColumnDataCollection::new(types))
+        });
+        rows.append(&self.typed_chunk(chunk));
+        let total = self
+            .parallel_rows
+            .fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed)
+            + chunk.len();
+        check_buffered_rows(rows.types(), total + self.data.lock().len())
+    }
+    fn batch_done_local(&self, local: &mut LocalSinkState, _batch: usize) -> Result<()> {
+        let local: &mut CreateTableLocal = local.downcast_mut().expect("create table local state");
+        if let Some((batch, rows)) = local.take() {
+            self.finish_morsel(batch, rows);
+        }
+        Ok(())
+    }
+    fn combine_local(&self, mut local: LocalSinkState) -> Result<()> {
+        self.batch_done_local(&mut local, 0)?;
+        let mut ordered = self.ordered.lock();
+        ordered.active -= 1;
+        if ordered.active == 0 {
+            // every morsel of the pipeline is claimed and sunk: they go in the order of the source
+            let pending = std::mem::take(&mut ordered.pending);
+            ordered.parts.extend(pending.into_values());
+        }
+        Ok(())
     }
     fn finalize(&self) -> Result<()> {
         let table = self.schema.create_table(
@@ -7089,13 +7246,47 @@ impl PhysicalOperator for PhysicalCreateTableAs {
                 table.set_appended(Arc::new(source));
                 *table.append_blocks.lock() = std::mem::take(&mut *scratch.append_blocks.lock());
             }
+            let parts = std::mem::take(&mut self.ordered.lock().parts);
             let data = self.data.lock();
-            let mut storage = table.append_storage()?;
-            for chunk in data.chunks() {
-                storage.append(chunk);
+            if parts.is_empty() {
+                let mut storage = table.append_storage()?;
+                for chunk in data.chunks() {
+                    storage.append(chunk);
+                }
+                drop(storage);
+                crate::optimizer::statistics::note_appended_rows(&table, 0);
+                return Ok(());
             }
+            let stats = if self.typed_statistics() {
+                let threads = temporary::current().threads();
+                let types = table.types();
+                let found = |rows: &ColumnDataCollection, stats: &Option<Vec<ColumnStatistics>>| match stats {
+                    Some(stats) => Some(stats.clone()),
+                    None => crate::optimizer::statistics::appended_statistics(rows, &types, threads),
+                };
+                parts
+                    .iter()
+                    .map(|(rows, stats)| found(rows, stats))
+                    .chain(std::iter::once(found(&data, &None)))
+                    .flatten()
+                    .reduce(crate::optimizer::statistics::merge_appended_statistics)
+            } else {
+                None
+            };
+            // the rows threads sank, morsel by morsel, then those sunk without threads after them: the chunks of a
+            // morsel move into the table as they are, where the rows before them end on a full chunk
+            let rows = concat_in_order(
+                &table.types(),
+                parts.into_iter().map(|(rows, _)| rows).collect(),
+                temporary::current().threads(),
+            );
+            let mut storage = table.append_storage()?;
+            storage.combine(rows);
+            storage.append_collection(&data);
             drop(storage);
-            crate::optimizer::statistics::note_appended_rows(&table, 0);
+            if let Some(stats) = stats {
+                crate::optimizer::statistics::record_appended_statistics(&table, 0, stats, None);
+            }
         }
         Ok(())
     }
@@ -7112,7 +7303,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
         }
         *done = true;
         let mut chunk = DataChunk::new(&self.types);
-        let flushed = self.written.lock().as_ref().map_or(0, |(_, _, rows)| *rows);
+        let flushed = self.written.lock().as_ref().map_or(0, |(_, _, rows)| *rows)
+            + self.parallel_rows.load(std::sync::atomic::Ordering::Relaxed);
         chunk.append_row(&[Value::bigint((self.data.lock().len() + flushed) as i64)])?;
         Ok(Some(chunk))
     }

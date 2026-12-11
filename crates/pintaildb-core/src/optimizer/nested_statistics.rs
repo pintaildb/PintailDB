@@ -39,7 +39,12 @@ pub(super) fn column_stats(rows: &ColumnDataCollection, column: usize, ty: &Logi
 
 /// The statistics of each column (of `types`) of the rows of `rows` from row `first` on, ties going to the first, as a
 /// table's columns have them: a string's bounds whole, and the total of its lengths. `None` of no rows.
-pub(super) fn appended_stats(rows: &ColumnDataCollection, first: usize, types: &[LogicalType]) -> Option<Vec<Stats>> {
+pub(super) fn appended_stats(
+    rows: &ColumnDataCollection,
+    first: usize,
+    types: &[LogicalType],
+    threads: usize,
+) -> Option<Vec<Stats>> {
     // each chunk with rows past `first`, and the first of those
     let mut pieces = Vec::new();
     let mut start = 0;
@@ -50,7 +55,7 @@ pub(super) fn appended_stats(rows: &ColumnDataCollection, first: usize, types: &
         }
         start += len;
     }
-    let threads = temporary::current().threads().min(pieces.len() / LEAST_CHUNKS).max(1);
+    let threads = threads.min(pieces.len() / LEAST_CHUNKS).max(1);
     let part = |thread: usize| {
         pieces[pieces.len() * thread / threads..pieces.len() * (thread + 1) / threads]
             .iter()
