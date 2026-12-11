@@ -30,7 +30,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-pintaildb-extension = { git = "https://github.com/pintaildb/pintaildb" }
+pintaildb-extension = "0.1"
 ```
 
 You also need a file to read. This command writes a small log, `access.ltsv`, with three requests:
