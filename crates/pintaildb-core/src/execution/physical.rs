@@ -6947,6 +6947,8 @@ impl PhysicalOperator for PhysicalInsert {
             let (count, rows) = upsert(&self.table, action, &self.pending.lock(), self.returning)?;
             *self.inserted.lock() = count;
             *self.output.lock() = rows;
+        } else if let Some(first_new_row) = *self.first_new_row.lock() {
+            crate::optimizer::statistics::note_appended_rows(&self.table, first_new_row);
         }
         Ok(())
     }
@@ -7092,6 +7094,8 @@ impl PhysicalOperator for PhysicalCreateTableAs {
             for chunk in data.chunks() {
                 storage.append(chunk);
             }
+            drop(storage);
+            crate::optimizer::statistics::note_appended_rows(&table, 0);
         }
         Ok(())
     }

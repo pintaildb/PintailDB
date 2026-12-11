@@ -463,6 +463,94 @@ fn with_sign_of_first_zero(value: Value, negative: Option<bool>) -> Value {
     }
 }
 
+/// Rows were appended to `table` from position `first_new_row` on: what is known of its columns takes them in, from
+/// their typed values, as C++ keeps its statistics as rows are written, so that the first query to need them
+/// doesn't read the table. Only where that is what [`table_statistics`] would find: of a table in memory (not in a
+/// database file) that was empty, or whose statistics covered the rows before these and no others, with the new rows
+/// still in memory, and of columns whose statistics come from their values alone (not GEOMETRY, VARIANT or a collated
+/// VARCHAR). Otherwise nothing changes, and the statistics are found when a query needs them.
+pub fn note_appended_rows(table: &Arc<TableCatalogEntry>, first_new_row: usize) {
+    let typed = |ty: &LogicalType| match ty.id() {
+        LogicalTypeId::Geometry | LogicalTypeId::Variant => false,
+        LogicalTypeId::Varchar => ty.collation().is_none(),
+        _ => true,
+    };
+    // (the statistics of a table in a file are those the file keeps, with strings cut short as C++ cuts them)
+    if table.written_to_file() || !table.columns.iter().all(|column| typed(&column.ty)) {
+        return;
+    }
+    let (version, known) = {
+        let cached = table.statistics.lock();
+        if cached.unreported || !cached.updated.is_empty() {
+            return;
+        }
+        match &cached.columns {
+            Some(columns) if cached.covered == first_new_row => (cached.version, Some(columns.clone())),
+            None if first_new_row == 0 => (cached.version, None),
+            _ => return,
+        }
+    };
+    let types = table.types();
+    let (new, rows) = {
+        let (storage, in_source) = table.rows_in_memory_from();
+        let rows = in_source + storage.len();
+        if first_new_row < in_source || rows <= first_new_row {
+            return;
+        }
+        let Some(new) = super::nested_statistics::appended_stats(&storage, first_new_row - in_source, &types) else {
+            return;
+        };
+        (new, rows)
+    };
+    let new = new
+        .into_iter()
+        .zip(&types)
+        .map(|(stats, ty)| as_table_column(stats, ty));
+    let columns: Vec<Stats> = match known {
+        Some(known) => known.iter().cloned().zip(new).map(|(a, b)| union(a, b)).collect(),
+        None => {
+            let mut columns: Vec<Stats> = new.collect();
+            // (as `table_statistics` leaves them)
+            if table.row_ids(rows).has_gaps() {
+                for key in table.scan_keys() {
+                    if let [column] = key.columns.as_slice() {
+                        columns[*column].min = None;
+                        columns[*column].max = None;
+                    }
+                }
+            }
+            columns
+        }
+    };
+    let mut cached = table.statistics.lock();
+    if cached.version == version && !cached.unreported && cached.updated.is_empty() && table.row_count() == rows {
+        cached.columns = Some(Arc::new(columns));
+        cached.covered = rows;
+    }
+}
+
+/// The statistics of a column's values as [`compute_ordered_statistics`] gives them: a string's bounds cut to
+/// `PREFIX_SIZE`, and those of strings that are all NULL without bounds or lengths.
+fn as_table_column(mut stats: Stats, ty: &LogicalType) -> Stats {
+    if matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) {
+        let cut = |bytes: Vec<u8>| bytes[..bytes.len().min(crate::catalog::StringStatistics::PREFIX_SIZE)].to_vec();
+        stats.strings = Some(match stats.strings.take() {
+            Some(mut strings) => {
+                strings.bounds = strings.bounds.map(|(min, max)| (cut(min), cut(max)));
+                strings
+            }
+            None => crate::catalog::StringStatistics {
+                bounds: None,
+                has_unicode: false,
+                min_length: Some(u64::from(u32::MAX)),
+                max_length: Some(0),
+                total_length: Some(0),
+            },
+        });
+    }
+    stats
+}
+
 /// Makes sure what is known of the columns of `table` is there, for rows written from here on to
 /// add to.
 pub fn warm_statistics(table: &Arc<TableCatalogEntry>) {
