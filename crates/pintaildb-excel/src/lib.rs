@@ -1,5 +1,5 @@
 //! `read_xlsx` and COPY TO/FROM xlsx for PintailDB: a port of the C++ baseline's excel extension
-//! ([duckdb/duckdb-excel](third_party/cpp-baseline/LINKS.md) @ 253b166, `src/excel/xlsx/read_xlsx.cpp` and
+//! (its repository @ 253b166, `src/excel/xlsx/read_xlsx.cpp` and
 //! `copy_xlsx.cpp`, with `xlsx_appender.hpp` for MODE 'append' and 'replace'), and the `text`/`excel_text` number-format
 //! functions (`excel_extension.cpp`, with the formatter in `numformat`).
 //!

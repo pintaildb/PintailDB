@@ -1,5 +1,5 @@
 //! The generator at scale factors 0 and 0.01: row counts, chunk shapes and some rows, as C++'s
-//! dsdgen makes them (see `oracle.rs` for the full comparison).
+//! dsdgen makes them.
 
 mod common;
 

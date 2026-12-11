@@ -1,5 +1,5 @@
 //! `read_avro` and COPY TO avro for PintailDB: a port of the C++ baseline's avro extension
-//! ([its repository](third_party/cpp-baseline/LINKS.md) @ 4d95356: `src/avro_reader.cpp`, `avro_type.cpp`,
+//! (its repository @ 4d95356: `src/avro_reader.cpp`, `avro_type.cpp`,
 //! `avro_multi_file_info.cpp`, `avro_copy.cpp`, `field_ids.cpp`, `avro_metadata.cpp`).
 //!
 //! The extension reads and writes the container format with avro-c; this crate does both itself: [`container`]

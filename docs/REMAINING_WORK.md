@@ -635,7 +635,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
     scans and zone maps of them); the auxiliary `e(b) op e(c)` filters of window pushdown
   - [x] uncorrelated EXISTS as a cross product with `count_star() = 1` of its `LIMIT 1`
 - [ ] 19. TPC-H 22/22 and TPC-DS 99/99 correct
-  - [x] with `third_party/cpp-baseline/tpch` and `third_party/cpp-baseline/tpcds` building dbgen and dsdgen from the C++ checkout, the examples get
+  - [x] with dbgen and dsdgen built from the C++ checkout, the examples get
     TPC-H 22/22 at SF 0.01 and 0.1, TPC-DS 99/99 at SF 0.01
   - [x] `dbgen` / `dsdgen` in pintail: the crates `pintaildb-tpch` and `pintaildb-tpcds` port the generators (their
     output matches C++'s byte for byte: TPC-H at SF 0.01 and 0.1, TPC-DS at SF 0.01), with `CALL dbgen` /
@@ -892,9 +892,9 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `pintaildb_value_*`, data chunks and vectors, logical types, prepared statements and binding, extracted statements,
     appender, `pintaildb_value`, date/time helpers, pending results, error data); `unsafe` only at the FFI boundary
     (`src/ffi.rs`), struct layouts checked against `pintaildb.h` (`tests/layout.rs`)
-  - [x] `third_party/cpp-baseline/capi_tests/run.sh` builds the C++ baseline's Catch2 C API tests against `libpintaildb_capi` (missing functions are
+  - [x] a runner (no longer in the repository since phase 505) built the C++ baseline's Catch2 C API tests against `libpintaildb_capi` (missing functions are
     weak stubs that fail only the cases calling them): 101 of 115 test cases of the 11 core files pass; 6 cases that
-    read C++ internals are excluded (`third_party/cpp-baseline/capi_tests/excluded.txt`)
+    read C++ internals were excluded
   - [x] parameter types before binding: while preparing, a parameter is a `BoundExprKind::Parameter` that the first
     implicit cast types (`AddCastToType`), a root left UNKNOWN is ParameterNotResolved; `pintaildb_param_type` reads them
   - [ ] the engine gaps the prepared
@@ -1028,7 +1028,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
   (scan, filter, aggregates, join, sort, top-N, window, casts on a million rows)
 - [ ] 46. Runs against C++ baseline: `.github/workflows/benchmarks.yml` (started by hand since 2026-12-11, to save
   Actions minutes) times TPC-H SF1, TPC-DS SF1 and micro benchmarks on both engines (`--engine=both`, the `reference` feature); `CALL dbgen` / `CALL dsdgen`
-  are carried out with the generators of the checkout (`third_party/cpp-baseline/tpch`, `third_party/cpp-baseline/tpcds`)
+  are carried out with pintail's own generators (`tools/benchmark/src/datagen.rs`)
   - [ ] ClickBench (its data is downloaded) and storing the numbers of each run over time
 - [ ] 47. Faster kernels: monomorphized code, SIMD, a perfect hash aggregate, the salt/pointer hash table design
   - [x] threads for tables in their file (a row group per morsel) and for both inputs of delim joins
@@ -1270,7 +1270,7 @@ the same ABI as a loaded one.
 
 - [x] 51d. iceberg (phase 422): `pintaildb-iceberg`, compiled in behind the default `iceberg` feature of
   `pintaildb-main` (which turns on `avro`). Reads Iceberg tables from files and object storage, from the extension's source
-  at 4c0c087 (`third_party/cpp-baseline/LINKS.md`): `iceberg_scan`, `iceberg_metadata`, `iceberg_snapshots`, `iceberg_history`,
+  at 4c0c087: `iceberg_scan`, `iceberg_metadata`, `iceberg_snapshots`, `iceberg_history`,
   `iceberg_refs`, `iceberg_partition_specs`, `iceberg_manifests` and `iceberg_files`, with `version`,
   `version_name_format`, `metadata_compression_codec`, `allow_moved_paths`, `snapshot_from_id` and
   `snapshot_from_timestamp`, version-hint and guessed versions (`unsafe_enable_version_guessing`), format

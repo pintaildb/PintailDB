@@ -294,8 +294,8 @@ Each phase is its own branch, with the next free phase number.
 
 - `pytest` suite in `crates/pintaildb-python/tests`, run in CI against the built wheel on each platform.
 - The C++ baseline's own Python tests (`tests/fast` of its Python package, kept in a repository of their own), run
-  unchanged against `pintaildb` as a parity check and tracked like the SQL corpus: `third_party/cpp-baseline/python_tests`
-  (phase 360). Its README has the counts and the failures by cause. The first run (2026-12-08) passed 1,961 of
+  unchanged against `pintaildb` as a parity check, by a runner of phase 360 that is no longer in the repository
+  (phase 505). The first run (2026-12-08) passed 1,961 of
   7,266 tests; after phases 369 (a relation named in its own connection's query) and 383 (ICU loaded, so `TimeZone`;
   `to_arrow_table` / `to_arrow_reader`), 4,009 of 8,179; after phase 394 (the module-level default connection), 4,112
   of 8,329; after phase 400 (file writers on relations), 4,336 of 8,325; after phase 415 (`sql(params=...)`), 4,424. The

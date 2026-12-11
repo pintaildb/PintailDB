@@ -5,7 +5,7 @@
 //! the 22 queries and the answers the C++ baseline embeds.
 //!
 //! The generator writes exactly the rows the C++ baseline's `CALL dbgen(sf = ...)` writes (checked byte for
-//! byte against the C++ dbgen at SF 0.01 and 0.1, see `tests/oracle.rs`). This crate only
+//! byte against the C++ dbgen at SF 0.01 and 0.1). This crate only
 //! generates data; creating the tables and appending the chunks is up to the caller.
 //!
 //! The TPC code is owned by the Transaction Processing Performance Council and used under the TPC
