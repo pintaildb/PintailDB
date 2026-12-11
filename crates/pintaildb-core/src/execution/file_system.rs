@@ -733,3 +733,20 @@ impl FileAccess {
         ))
     }
 }
+
+/// `OpenerFileSystem::VerifyCanAccessExtension`: what ends with `.pintaildb_extension`, or has a
+/// `.pintaildb_extension.` part, is written only by INSTALL. The file name is matched without case, as
+/// the C++ baseline does: macOS and Windows file systems ignore case by default.
+pub fn verify_not_extension(path: &str) -> pintaildb_common::Result<()> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+    if name.ends_with(".pintaildb_extension") || name.contains(".pintaildb_extension.") {
+        return Err(pintaildb_common::Error::new(
+            pintaildb_common::ErrorKind::Permission,
+            format!(
+                "File '{path}' cannot be opened for writing since files ending with '.pintaildb_extension' are \
+                 reserved for PintailDB extensions, and these can only be installed through the INSTALL command"
+            ),
+        ));
+    }
+    Ok(())
+}

@@ -8,6 +8,7 @@ pub mod baseline_names;
 pub mod compare;
 pub mod diff;
 pub mod engine;
+pub mod not_applicable;
 pub mod parser;
 #[cfg(feature = "reference-api")]
 mod reference_ffi;

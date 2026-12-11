@@ -5,7 +5,8 @@
 //!
 //! What stays as it is:
 //! - a word inside a path (a run of name characters, `.`, `-` and `/` that has a `/` in it): it
-//!   names a file of the checkout or one the test writes itself;
+//!   names a file of the checkout or one the test writes itself. Not the suffix of an extension file
+//!   (`.<name>_extension`), which is the engine's;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
 //!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
@@ -102,6 +103,15 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
             i += 1;
         }
         let word = &text[start..i];
+        // the suffix of an extension file is the engine's, wherever the file is and however it is written
+        let suffix_at = start > 0 && bytes[start - 1] == b'.';
+        if suffix_at && names.get(word.to_ascii_lowercase().as_str()) == Some(&"pintaildb_extension") {
+            out.push_str(&text[copied..start]);
+            out.push_str("pintaildb_extension");
+            copied = i;
+            changed = true;
+            continue;
+        }
         // a name written in capitals, as EXPLAIN prints a function, is the map's name in capitals
         let to = match names.get(word) {
             Some(to) => Cow::Borrowed(*to),
@@ -252,6 +262,21 @@ mod tests {
             )
         );
         assert!(matches!(translate_sql("SELECT 'it''s'"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_extension_file_suffix_is_renamed_in_paths() {
+        let suffix = baseline("pintaildb_extension");
+        let sql = format!("COPY t TO '__TEST_DIR__/name.{suffix}.info'; COPY t TO '__TEST_DIR__/{suffix}.csv'");
+        assert_eq!(
+            translate_sql(&sql),
+            format!("COPY t TO '__TEST_DIR__/name.pintaildb_extension.info'; COPY t TO '__TEST_DIR__/{suffix}.csv'")
+        );
+        let upper = suffix.to_uppercase();
+        assert_eq!(
+            translate_sql(&format!("COPY t TO 'x.{upper}'")),
+            "COPY t TO 'x.pintaildb_extension'"
+        );
     }
 
     #[test]

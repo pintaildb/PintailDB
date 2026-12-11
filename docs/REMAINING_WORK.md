@@ -1159,7 +1159,12 @@ the same ABI as a loaded one.
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
   - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
     PintailDB key
-  - [ ] mark the C++ baseline's `sql/extensions` tests (10 failing, and 30 under `test/extension`) as not applying: they test the C++ baseline's own extensions
+  - [x] the C++ baseline's own extension tests marked as not applying (phase 516). 36 of the 40 failing files in
+    `test/extension` and `sql/extensions` load test extensions of the C++ build, test its extension repositories,
+    or expect json, parquet or core_functions to be missing; the runner skips them as "not applicable", from the
+    list in `tools/sqllogictest/src/not_applicable.rs`. The other 4 now pass: `LOAD` of a file that is not a
+    `.pintaildb_extension` is a Permission Error, `LOAD` of an unknown name suggests the closest known one, and
+    ATTACH for writing refuses an extension file's name, as COPY does
 - [x] 50. ICU: time zones and collations, built in (phases 181, 190, 197 and 389). All `sql/timezone` files pass
   (`test_icu_calendar_properties` with `--slow`). Phase 389 added what the remaining ICU tests reach:
   - `make_timestamptz` and `make_timestamp` errors as ICU raises them, `date_sub` of TIMESTAMPTZ with ICU's
@@ -1452,7 +1457,7 @@ Stage 1, quick wins on the current baseline
 
 | # | Phase | Items | Failing files | Size |
 |---|---|---|---|---|
-| P1 | The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying | 49 | 40 out of the count | S |
+| P1 | ✅ The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
 | P2 | Small directories: secrets, settings, vacuum, progress, `multi_file`, connect | 37, 38, 12, 29, 7, 44 | ~16 | M |
 | P3 | Parser and errors: error carets, `errors_as_json`, `preserve_identifier_case` | 29a | 13 | M |
 | P4 | Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON | 40, 40a, 28 | ~17 | M |

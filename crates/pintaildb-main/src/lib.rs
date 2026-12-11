@@ -541,6 +541,11 @@ fn new_user_functions() -> (
 }
 
 /// Whether `LOAD`'s name is the path of an extension file rather than an extension's name.
+/// `ExtensionHelper::IsFullPath`: a `LOAD` argument with a dot or a path separator is a file, not a name.
+fn is_full_path(name: &str) -> bool {
+    name.contains(['.', '/', '\\'])
+}
+
 fn is_extension_path(name: &str) -> bool {
     name.contains('/') || name.contains('\\') || name.to_ascii_lowercase().ends_with(pintaildb_ext_host::FILE_SUFFIX)
 }
@@ -5790,6 +5795,10 @@ impl ClientContext {
         if !in_memory && let Some(access) = self.file_access() {
             access.check(&path, false)?;
         }
+        // ... which refuses to open the file of an extension for writing
+        if !in_memory && !options.read_only {
+            pintaildb_core::execution::file_system::verify_not_extension(&path)?;
+        }
         // `MetricStorageWaitingToAttachLatency`: one instance attaches at a time, so there is no wait.
         if !in_memory {
             pintaildb_core::execution::profiler::add_timing(
@@ -7457,12 +7466,41 @@ impl ClientContext {
                 access.check(&pintaildb_core::execution::file_system::expand_path(&directory), true)?;
                 return Err(pintaildb_core::unported("INSTALL statements"));
             }
+            // a path that is not an extension file (`ExtensionHelper::TryInitialLoad`)
+            Statement::Load(info)
+                if info.load_type == pintaildb_parser::ast::LoadType::Load
+                    && is_full_path(&info.filename)
+                    && !info.filename.ends_with(pintaildb_ext_host::FILE_SUFFIX) =>
+            {
+                return Err(Error::new(
+                    ErrorKind::Permission,
+                    format!(
+                        "PintailDB extensions are files ending with '{suffix}', loading different files is not \
+                         possible, error while loading from '{}', consider 'INSTALL <path>; LOAD <name>;'",
+                        pintaildb_core::execution::file_system::expand_path(&info.filename),
+                        suffix = pintaildb_ext_host::FILE_SUFFIX,
+                    ),
+                ));
+            }
             // an extension file: `LOAD 'path/to/name.pintaildb_extension'`
             Statement::Load(info)
                 if info.load_type == pintaildb_parser::ast::LoadType::Load && is_extension_path(&info.filename) =>
             {
                 self.load_extension_file(&info.filename)?;
                 return Ok(Self::success());
+            }
+            // a name that is neither built in nor installed: installing is not ported (item 49d), so none is
+            Statement::Load(info)
+                if info.load_type == pintaildb_parser::ast::LoadType::Load && !is_full_path(&info.filename) =>
+            {
+                let (mut message, exact) = pintaildb_core::planner::binder::extension_suggestions(&info.filename);
+                if exact {
+                    message.push_str(&format!("\nInstall it first using \"INSTALL {}\".", info.filename));
+                }
+                return Err(Error::new(
+                    ErrorKind::Io,
+                    format!("Extension \"{}\" not found.\n{message}", info.filename),
+                ));
             }
             Statement::CopyDatabase { from, to, schema_only } => {
                 return self.copy_database(from, to, *schema_only);
