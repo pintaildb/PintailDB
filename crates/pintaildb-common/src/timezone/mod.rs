@@ -308,6 +308,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // Not under Miri: the zones are unpacked with zstd, a C library, which Miri can't call.
+    #[cfg_attr(miri, ignore)]
     fn zones_by_name() {
         assert_eq!(find_zone("America/New_York").unwrap().name, "America/New_York");
         assert_eq!(find_zone("america/new_york").unwrap().name, "America/New_York");
@@ -338,6 +340,8 @@ mod tests {
     }
 
     #[test]
+    // Not under Miri: the zones are unpacked with zstd, a C library, which Miri can't call.
+    #[cfg_attr(miri, ignore)]
     fn the_zone_reaches_what_runs_inside() {
         assert!(current().is_none());
         let zone = find_zone("Asia/Tokyo").unwrap();
@@ -346,6 +350,8 @@ mod tests {
     }
 
     #[test]
+    // Not under Miri: the zones are unpacked with zstd, a C library, which Miri can't call.
+    #[cfg_attr(miri, ignore)]
     fn local_times_of_new_york() {
         let zone = find_zone("America/New_York").unwrap();
         let second = MICROS_PER_SEC;
