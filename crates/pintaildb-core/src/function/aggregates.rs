@@ -9,12 +9,14 @@
 use super::cast::{int_to_double, uhuge_to_double};
 use super::holistic::{Holistic, finish};
 use super::holistic_states::{Dev, is_deviation};
+use pintaildb_common::comparison::DuckOrd;
 use pintaildb_common::serializer::{BinaryDeserializer, BinarySerializer, SerializationOptions};
 use pintaildb_common::sort_key::{OrderModifiers, SortKeys, create_sort_keys};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, bignum};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, StringT, bignum};
 use pintaildb_common::value::{Value, ValueData};
 use pintaildb_common::vector::{SelectionVector, UnifiedFormat, Vector, VectorType};
 use pintaildb_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use std::cmp::Ordering::{Greater, Less};
 use std::fmt;
 use std::sync::Arc;
 
@@ -3226,15 +3228,44 @@ impl AggregateFunction {
             }
         };
         let u = input.to_unified(count);
-        // the row of the chunk that is the best of its group so far; of equal ones the first, as with keys
-        let mut best: Vec<Option<usize>> = vec![None; states.len()];
+        let strings = u.data::<StringT>();
+        // the first bytes of a string, which order the strings where they differ (the padding of a short one
+        // is zeros, which no byte orders before), and of an inlined string all of them, and its length for those
+        // that only differ in trailing zeros
+        let order_of = |row: usize| {
+            let header = &strings[u.sel.get(row)];
+            let prefix = u32::from_be_bytes(header.prefix());
+            let inlined = header
+                .inlined_words()
+                .map(|(head, tail)| (head.swap_bytes(), tail.swap_bytes(), header.len()));
+            (prefix, inlined)
+        };
+        let wins = |order: std::cmp::Ordering| order == if least { Less } else { Greater };
+        // the row of the chunk that is the best of its group so far, its order and its bytes; of equal ones the
+        // first, as with keys
+        type Order = (u32, Option<(u64, u32, usize)>);
+        let mut best: Vec<Option<(usize, Order, &[u8])>> = vec![None; states.len()];
         for &(row, group) in rows {
-            if u.is_valid(row) && best[group].is_none_or(|current| better(u.str_at(row), u.str_at(current))) {
-                best[group] = Some(row);
+            if !u.is_valid(row) {
+                continue;
+            }
+            let order = order_of(row);
+            let take = match best[group] {
+                None => true,
+                Some((_, have, bytes)) => match (order.1, have.1) {
+                    (Some(words), Some(have_words)) => wins(words.cmp(&have_words)),
+                    _ => match order.0.cmp(&have.0) {
+                        std::cmp::Ordering::Equal => better(u.str_at(row), bytes),
+                        other => wins(other),
+                    },
+                },
+            };
+            if take {
+                best[group] = Some((row, order, u.str_at(row)));
             }
         }
-        for (group, row) in best.into_iter().enumerate() {
-            let Some(row) = row else {
+        for (group, best) in best.into_iter().enumerate() {
+            let Some((row, _, _)) = best else {
                 continue;
             };
             let AggregateState::Extreme(current) = &mut states[group] else {
@@ -3262,7 +3293,7 @@ impl AggregateFunction {
 
     /// `update_extreme_strings` of values that order as they are stored: the best of each group in the chunk is
     /// found by comparing the values, and only it gets a key, to compare with what the group has.
-    fn update_extreme_native<T: NativeType + PartialOrd + Copy>(
+    fn update_extreme_native<T: NativeType + DuckOrd>(
         &self,
         input: &Vector,
         count: usize,
@@ -3280,7 +3311,8 @@ impl AggregateFunction {
                 continue;
             }
             let value = data[index];
-            let take = best[group].is_none_or(|(_, have)| if least { value < have } else { value > have });
+            // `DuckOrd` orders as the keys do: a NaN is the greatest, and -0.0 is 0.0
+            let take = best[group].is_none_or(|(_, have)| value.duck_cmp(&have) == if least { Less } else { Greater });
             if take {
                 best[group] = Some((row, value));
             }
@@ -3558,6 +3590,23 @@ impl AggregateFunction {
                     PhysicalType::UInt64 => self.update_extreme_native::<u64>(input, count, rows, states)?,
                     PhysicalType::UInt128 => self.update_extreme_native::<u128>(input, count, rows, states)?,
                     other => unreachable!("{other:?} is not ordered as stored"),
+                }
+            }
+            // and floating point numbers and booleans, by the order of their keys
+            Min | Max
+                if keys.is_none()
+                    && matches!(
+                        input.logical_type().id(),
+                        LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Boolean
+                    )
+                    && states.len() <= LOCAL_SUM_GROUPS
+                    && rows.len() >= states.len() =>
+            {
+                match input.logical_type().physical_type() {
+                    PhysicalType::Float => self.update_extreme_native::<f32>(input, count, rows, states)?,
+                    PhysicalType::Double => self.update_extreme_native::<f64>(input, count, rows, states)?,
+                    PhysicalType::Bool => self.update_extreme_native::<bool>(input, count, rows, states)?,
+                    other => unreachable!("{other:?} is not a float or a boolean"),
                 }
             }
             Min | Max => {
@@ -3907,6 +3956,18 @@ mod tests {
             "A",
             "\u{1}",
             "ab\u{0}",
+            // of the same first four bytes, inlined or not, and differing only in trailing zeros
+            "abcd",
+            "abcd\u{0}",
+            "abce",
+            "abcdefghijkl",
+            "abcdefghijk",
+            "abcdefghijkl\u{0}",
+            "abcdefghijkm",
+            "ORD-00010",
+            "ORD-0001",
+            "ORD-00010000000000",
+            "ORD-0001000000000\u{0}",
         ];
         for kind in [AggregateKind::Min, AggregateKind::Max] {
             let function = AggregateFunction {
@@ -3950,6 +4011,84 @@ mod tests {
                         format!("{by_keys:?}"),
                         "{kind:?}, {groups} groups"
                     );
+                }
+            }
+        }
+    }
+
+    /// So do those of floating point numbers and booleans, compared by their values: a NaN is the greatest,
+    /// -0.0 is 0.0, and of equal ones the first is kept.
+    #[test]
+    fn native_extremes_by_values_are_those_by_keys() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let doubles = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::NAN,
+            -f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            f64::MIN,
+        ];
+        let types = [LogicalType::DOUBLE, LogicalType::FLOAT, LogicalType::BOOLEAN];
+        for ty in types {
+            let value = |pick: u64| match ty.id() {
+                LogicalTypeId::Double => Value::double(doubles[pick as usize % doubles.len()]),
+                LogicalTypeId::Float => Value::float(doubles[pick as usize % doubles.len()] as f32),
+                _ => Value::boolean(pick.is_multiple_of(2)),
+            };
+            for kind in [AggregateKind::Min, AggregateKind::Max] {
+                let function = AggregateFunction {
+                    name: "extreme".to_string(),
+                    arguments: vec![ty.clone()],
+                    return_type: ty.clone(),
+                    kind,
+                    export: None,
+                    user: None,
+                    proven_no_overflow: false,
+                };
+                for groups in [1usize, 3] {
+                    let mut by_values: Vec<AggregateState> = (0..groups).map(|_| kind.initial_state()).collect();
+                    let mut by_keys = by_values.clone();
+                    for _ in 0..40 {
+                        let count = 1 + (random() % 64) as usize;
+                        let mut input = Vector::new(ty.clone(), count);
+                        for row in 0..count {
+                            let pick = random();
+                            if pick % 7 == 0 {
+                                input.set_null(row, true);
+                            } else {
+                                input.set_value(row, &value(pick / 7)).expect("a value of the type");
+                            }
+                        }
+                        let mut rows: Vec<(usize, usize)> = Vec::new();
+                        for row in 0..count {
+                            if random() % 4 != 0 {
+                                rows.push((row, (random() % groups as u64) as usize));
+                            }
+                        }
+                        let keys = value_key_buffer(&input, count).expect("keys");
+                        function
+                            .update_keyed(Some(&input), count, &rows, &mut by_values, None)
+                            .expect("by values");
+                        function
+                            .update_keyed(Some(&input), count, &rows, &mut by_keys, Some(&keys))
+                            .expect("by keys");
+                        assert_eq!(
+                            format!("{by_values:?}"),
+                            format!("{by_keys:?}"),
+                            "{ty:?} {kind:?}, {groups} groups"
+                        );
+                    }
                 }
             }
         }

@@ -32,6 +32,10 @@
 - The first query that needs statistics of a new table with LIST, ARRAY, MAP or STRUCT columns gathers them from typed
   columns on all threads, where it took each value by itself: 7 million rows of a struct and a list took over 20 s of
   CPU and take about 1 s. The statistics are the same.
+- So does the first query that needs the least and greatest values of the other columns: on 7 million rows of 17
+  columns it took 9 s on one thread and takes 0.7 s. A bound that is a zero still has the sign of the first zero of
+  the column. `min` and `max` of FLOAT, DOUBLE and BOOLEAN compare the values themselves, and those of strings look at
+  the bytes stored with a string before they read it.
 - `COPY ... TO` a Parquet file of a table in memory always encodes on all threads: one thread could be left with the
   whole file when the others had passed on their rows before it.
 - `ORDER BY` takes its rows from all threads and needs less memory to sort them: 7 million rows of 17 columns are sorted
