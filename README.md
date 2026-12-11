@@ -141,7 +141,8 @@ assert_eq!(result.value(0, 0), pintaildb::Value::integer(42));
 
 ### C
 
-Build `cargo build --release -p pintaildb-capi`, include `pintaildb.h` and link `-lpintaildb_capi`:
+Build `cargo build --release -p pintaildb-capi`, include `pintaildb.h` (in `crates/pintaildb-capi/include/`) and link
+`-lpintaildb_capi`:
 
 ```c
 pintaildb_database db;
