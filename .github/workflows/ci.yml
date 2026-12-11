@@ -21,7 +21,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # reference-api type-checks the reference engine (built with the C++ baseline by benchmarks.yml)
+      # against the C API bindings alone, without compiling the C++ library.
+      - run: cargo clippy --workspace --all-targets --features sqllogictest/reference-api,benchmark/reference-api -- -D warnings
 
   test:
     runs-on: ubuntu-latest

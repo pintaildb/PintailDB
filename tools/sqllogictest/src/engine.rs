@@ -212,15 +212,15 @@ fn column_type(ty: &pintaildb::LogicalType) -> ColumnType {
     }
 }
 
-#[cfg(feature = "reference")]
+#[cfg(feature = "reference-api")]
 pub use reference::ReferenceEngine;
 
-#[cfg(feature = "reference")]
+#[cfg(feature = "reference-api")]
 mod reference {
     //! The C++ baseline engine, linked through its C API.
 
     use super::{ColumnType, Connection, Database, Engine, QueryOutput};
-    use libduckdb_sys as ffi;
+    use crate::reference_ffi as ffi;
     use std::ffi::{CStr, CString};
     use std::path::Path;
     use std::ptr;

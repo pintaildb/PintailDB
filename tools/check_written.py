@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Has the real PintailDB read a file that pintail wrote, and answer as pintail does.
+"""Has the C++ baseline read a file that pintail wrote, and answer as pintail does.
 
 Needs the reference engine: cargo build --release -p sqllogictest --features reference
 
