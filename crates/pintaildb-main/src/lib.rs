@@ -7562,7 +7562,10 @@ impl ClientContext {
         let bound = binder.bind(statement)?;
         let planned = profiling.map(|_| std::time::Instant::now());
         let mut optimizers = Vec::new();
-        let mut plan = pintaildb_core::optimizer::optimize_timed(bound.plan, self.optimizer_options(), &mut optimizers);
+        let options = self.optimizer_options();
+        let mut plan = pintaildb_core::execution::temporary::with_threads(self.thread_count(), || {
+            pintaildb_core::optimizer::optimize_timed(bound.plan, options, &mut optimizers)
+        });
         pintaildb_core::optimizer::join_order::take_error()?;
         let optimized = profiling.map(|_| std::time::Instant::now());
         // EXPLAIN ANALYZE renders this plan once it ran: the optimized plan, its estimates, and what the

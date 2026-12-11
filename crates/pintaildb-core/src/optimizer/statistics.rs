@@ -15,6 +15,7 @@
 
 use super::conjunction_of;
 use super::filter_pushdown::empty_result;
+use super::nested_statistics::column_stats;
 use super::rewriter::{fold_boolean, rewrite_expression, split_conjuncts};
 use crate::catalog::{ColumnStatistics, TableCatalogEntry, TableDistinctCounts};
 use crate::execution::run_plan;
@@ -145,10 +146,7 @@ fn add_nested_statistics(
     let result = run_plan(plan).ok()?;
     for (index, &column) in columns.iter().enumerate() {
         let ty = &table.columns[column].ty;
-        let merged = (0..result.len())
-            .map(|row| value_stats(&result.get_value(index, row), ty))
-            .reduce(union);
-        if let Some(merged) = merged {
+        if let Some(merged) = column_stats(&result, index, ty) {
             let distinct = statistics[column].distinct;
             statistics[column] = Stats { distinct, ..merged };
         }
@@ -935,33 +933,34 @@ fn constant_list_lengths(mut stats: Stats) -> Stats {
     stats
 }
 
-/// `BaseStatistics::FromConstant`: the statistics of one value, its children's too.
-fn value_stats(value: &Value, ty: &LogicalType) -> Stats {
-    use pintaildb_common::value::ValueData;
-    // no value at all: what is merged into nothing changes nothing
-    let empty = |ty: &LogicalType| Stats {
+/// The statistics of no value at all: what is merged into nothing changes nothing.
+pub(super) fn empty_stats(ty: &LogicalType) -> Stats {
+    Stats {
         can_be_null: false,
         can_be_valid: false,
         children: empty_children(ty),
         lists: list_type(ty).then(crate::catalog::ListLengths::empty),
         ..unknown()
-    };
-    fn empty_children(ty: &LogicalType) -> Vec<Stats> {
-        let none = |child: &LogicalType| Stats {
-            can_be_null: false,
-            can_be_valid: false,
-            children: empty_children(child),
-            lists: list_type(child).then(crate::catalog::ListLengths::empty),
-            ..unknown()
-        };
-        match ty.id() {
-            LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map => {
-                ty.child_type().map(none).into_iter().collect()
-            }
-            LogicalTypeId::Struct => ty.struct_children().iter().map(|(_, child)| none(child)).collect(),
-            _ => Vec::new(),
-        }
     }
+}
+
+fn empty_children(ty: &LogicalType) -> Vec<Stats> {
+    match ty.id() {
+        LogicalTypeId::List | LogicalTypeId::Array | LogicalTypeId::Map => {
+            ty.child_type().map(empty_stats).into_iter().collect()
+        }
+        LogicalTypeId::Struct => ty
+            .struct_children()
+            .iter()
+            .map(|(_, child)| empty_stats(child))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `BaseStatistics::FromConstant`: the statistics of one value, its children's too.
+pub(super) fn value_stats(value: &Value, ty: &LogicalType) -> Stats {
+    use pintaildb_common::value::ValueData;
     if value.is_null() {
         return Stats {
             can_be_null: true,
@@ -978,7 +977,7 @@ fn value_stats(value: &Value, ty: &LogicalType) -> Stats {
                 .iter()
                 .map(|item| value_stats(item, &child))
                 .reduce(union)
-                .unwrap_or_else(|| empty(&child));
+                .unwrap_or_else(|| empty_stats(&child));
             Stats {
                 can_be_null: false,
                 can_be_valid: true,
