@@ -12,7 +12,8 @@ use pyo3::types::PyDict;
 use pyo3_arrow::PyTable;
 use pyo3_arrow::input::AnyRecordBatch;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::relation::PyRelation;
 use crate::{ARROW_BATCH_ROWS, error, lock};
@@ -117,8 +118,8 @@ pub fn reader(schema: SchemaRef, batches: Vec<RecordBatch>) -> Box<dyn RecordBat
 /// What a connection's replacement scan looks names up in: the objects `register` named, and the Python frame that
 /// called `execute`, for the statement it runs.
 pub struct ScanState {
-    /// the database of the connection, which a relation read by name must be of
-    database: Arc<Database>,
+    /// the database of the connection, which a relation read by name must be of (weak: closing the connection lets it go)
+    database: Weak<Database>,
     /// what `register` named, by lowercase name
     pub registered: Mutex<HashMap<String, Py<PyAny>>>,
     /// the objects a relation read when it was made, by lowercase name, while it runs
@@ -134,7 +135,7 @@ pub struct ScanState {
 pub type Rows = (Vec<String>, Vec<LogicalType>, Arc<Vec<DataChunk>>);
 
 impl ScanState {
-    pub fn new(database: Arc<Database>) -> Self {
+    pub fn new(database: Weak<Database>) -> Self {
         Self {
             database,
             registered: Mutex::default(),
@@ -192,8 +193,16 @@ impl ScanState {
                     .to_string(),
             ));
         }
-        if !connection.database.same_database(&self.database) {
-            let subject = match connection.database.path() {
+        let theirs = lock(&connection.database).clone();
+        let same = match (&theirs, self.database.upgrade()) {
+            (Some(theirs), Some(ours)) => theirs.same_database(&ours),
+            _ => false,
+        };
+        if !same {
+            let subject = match theirs
+                .as_ref()
+                .and_then(|database| database.path().map(Path::to_path_buf))
+            {
                 Some(path) => format!("the database \"{}\"", path.display()),
                 None => "an in-memory database".to_string(),
             };

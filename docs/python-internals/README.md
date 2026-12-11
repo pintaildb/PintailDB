@@ -45,13 +45,14 @@ later" means it was researched and written for this folder directly, by running 
 
 Writing these up turned up the problems below. Each is described, with a reproduction, in the `## Gotchas` section
 of its file. Two were fixed while writing: Phase 509 (a `fetchmany` loop never ended) and Phase 510 (`EXPLAIN`
-through a prepared statement failed). None of the others is fixed yet.
+through a prepared statement failed). Phase 513 fixed two more, marked **Fixed** below. The others are not
+fixed yet.
 
 **Data loss or wrong results**
 
 | Problem | File |
 |---|---|
-| Two `connect()` calls on the same file open two database instances with no lock; one's writes are lost | [23](23-connect.md) |
+| **Fixed (Phase 513):** two `connect()` calls on the same file opened two database instances with no lock; one's writes were lost | [23](23-connect.md) |
 | A failed `write_csv`/`write_parquet` destroys the file it was replacing, even with `use_tmp_file=True` | [18](18-saving-and-writing.md) |
 | `con.append(table, df)` with pandas 3 appends a non-default index as an extra column (`__index_level_0__`) | [19](19-append.md) |
 | `COMMIT` after an interrupt inside a transaction succeeds silently and writes nothing | [22](22-interrupt-and-abort.md) |
@@ -75,7 +76,7 @@ through a prepared statement failed). None of the others is fixed yet.
 | `create("s.t")`/`insert_into("s.t")` quote the dotted name as one identifier | [18](18-saving-and-writing.md) |
 | `write_*(append=True)` on a single Parquet file replaces it; `overwrite=False` treats the name as a glob | [18](18-saving-and-writing.md) |
 | Python UDFs see TIMESTAMPTZ arguments in UTC, not the session time zone | [21](21-type-conversion.md) |
-| `close()`/`with` don't checkpoint; the `.wal` file stays until the object is collected | [23](23-connect.md) |
+| **Fixed (Phase 513):** `close()`/`with` didn't checkpoint; the `.wal` file stayed until the object was collected | [23](23-connect.md) |
 | No `con.checkpoint()`; `set_alias` names can't be used in `filter`; `for row in con` is ~40× slower than `fetchall()` | [24](24-small-pieces.md) |
 | `show(max_rows=1)` prints "more than 1 rows" | [07](07-limit-and-show.md) |
 

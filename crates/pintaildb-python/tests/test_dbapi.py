@@ -154,6 +154,72 @@ def test_file_database(tmp_path):
             con.execute("INSERT INTO t VALUES ('x')")
 
 
+def test_two_connects_share_the_database(tmp_path):
+    # two connect() calls on one file are one database, as cursors are: each sees the other's commits, and neither
+    # undoes them when it closes
+    path = str(tmp_path / "shared.db")
+    a = pintaildb.connect(path)
+    a.execute("CREATE TABLE t (x INT); INSERT INTO t VALUES (1)")
+    b = pintaildb.connect(tmp_path / "." / "shared.db")
+    a.execute("INSERT INTO t VALUES (2)")
+    b.execute("INSERT INTO t VALUES (3)")
+    assert a.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,), (3,)]
+    assert b.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,), (3,)]
+    a.close()
+    assert b.execute("SELECT count(*) FROM t").fetchone() == (3,)
+    b.close()
+    with pintaildb.connect(path) as c:
+        assert c.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,), (3,)]
+
+
+def test_two_connects_one_transaction_each(tmp_path):
+    path = str(tmp_path / "tx.db")
+    with pintaildb.connect(path) as a, pintaildb.connect(path) as b:
+        a.execute("CREATE TABLE t (x INT)")
+        a.begin()
+        a.execute("INSERT INTO t VALUES (1)")
+        assert b.execute("SELECT count(*) FROM t").fetchone() == (0,)
+        a.commit()
+        assert b.execute("SELECT count(*) FROM t").fetchone() == (1,)
+
+
+def test_connect_other_read_only_while_open(tmp_path):
+    path = str(tmp_path / "ro.db")
+    con = pintaildb.connect(path)
+    con.execute("CREATE TABLE t AS SELECT 1 AS x")
+    with pytest.raises(pintaildb.ConnectionException, match="different configuration"):
+        pintaildb.connect(path, read_only=True)
+    # closing lets the database go, though the object is still there: then the file opens read-only
+    con.close()
+    with pintaildb.connect(path, read_only=True) as ro:
+        assert ro.execute("FROM t").fetchall() == [(1,)]
+        # read-only connections share it too
+        with pintaildb.connect(path, read_only=True) as ro2:
+            assert ro2.execute("FROM t").fetchall() == [(1,)]
+    assert con is not None
+
+
+def test_closed_connection_cursor_and_relation(tmp_path):
+    path = str(tmp_path / "closed.db")
+    con = pintaildb.connect(path)
+    rel = con.sql("SELECT 1 AS x")
+    con.close()
+    with pytest.raises(pintaildb.ConnectionException):
+        con.cursor()
+    with pintaildb.connect(path) as other:
+        with pytest.raises(pintaildb.InvalidInputException, match="closed"):
+            other.execute("SELECT * FROM rel")
+
+
+def test_relation_of_a_shared_database(tmp_path):
+    # a relation from one connect() can be named on another of the same file: it is the same database
+    path = str(tmp_path / "rel.db")
+    with pintaildb.connect(path) as a, pintaildb.connect(path) as b:
+        a.execute("CREATE TABLE t AS SELECT * FROM range(3) r(x)")
+        rel = a.table("t")
+        assert b.execute("SELECT sum(x) FROM rel").fetchone() == (3,)
+
+
 def test_config(con):
     with pintaildb.connect(config={"threads": 2, "default_order": "desc"}) as c:
         assert c.description is None

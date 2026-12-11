@@ -218,7 +218,9 @@ pub(crate) const ARROW_BATCH_ROWS: usize = 1_000_000;
 /// `fetchone` / `fetchmany` / `fetchall` give the rows of the last one.
 #[pyclass(frozen, module = "pintaildb", name = "Connection")]
 pub struct PyConnection {
-    database: Arc<Database>,
+    /// `None` once closed: the database closes (writing its checkpoint) when its last connection does, not when
+    /// Python gets round to the connection object, so the file can be opened again with other options
+    database: Mutex<Option<Arc<Database>>>,
     /// `None` once closed; shared with the thread of a streaming query, which holds it while the query runs
     connection: Arc<Mutex<Option<pintaildb::Connection>>>,
     closed: std::sync::atomic::AtomicBool,
@@ -285,14 +287,22 @@ impl Parameters {
 }
 
 impl PyConnection {
+    /// The connection's database, or the error of a closed connection.
+    fn database(&self, py: Python<'_>) -> PyResult<Arc<Database>> {
+        match &*lock(&self.database) {
+            Some(database) if !self.closed.load(Ordering::Relaxed) => Ok(database.clone()),
+            _ => Err(error::closed(py)),
+        }
+    }
+
     fn new(database: Arc<Database>, mut connection: pintaildb::Connection) -> Self {
-        let scans = Arc::new(ScanState::new(database.clone()));
+        let scans = Arc::new(ScanState::new(Arc::downgrade(&database)));
         let scan = scans.clone();
         connection.add_replacement(move |name| scan.scan(name));
         let interrupt = connection.interrupt_handle();
         Self {
             interrupt,
-            database,
+            database: Mutex::new(Some(database)),
             connection: Arc::new(Mutex::new(Some(connection))),
             closed: Default::default(),
             result: Mutex::new(None),
@@ -760,11 +770,9 @@ impl PyConnection {
 
     /// A new connection to the same database, with its own transaction and result.
     fn cursor(&self, py: Python<'_>) -> PyResult<PyConnection> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(error::closed(py));
-        }
-        let connection = self.database.connect().map_err(|e| error::engine(py, &e, None))?;
-        Ok(PyConnection::new(self.database.clone(), connection))
+        let database = self.database(py)?;
+        let connection = database.connect().map_err(|e| error::engine(py, &e, None))?;
+        Ok(PyConnection::new(database, connection))
     }
 
     /// Serves the notebook web app on this connection's database, in the background, and opens it in the browser
@@ -781,10 +789,7 @@ impl PyConnection {
         port: u16,
         open_browser: bool,
     ) -> PyResult<Py<notebook::PyNotebook>> {
-        if self.closed.load(Ordering::Relaxed) {
-            return Err(error::closed(py));
-        }
-        let database = self.database.clone();
+        let database = self.database(py)?;
         let server = py.detach(|| Server::on(database, notebook, dir.as_deref(), port));
         notebook::started(py, server, open_browser)
     }
@@ -821,9 +826,14 @@ impl PyConnection {
         self.closed.store(true, Ordering::Relaxed);
         self.stop_stream(py);
         let connection = lock(&self.connection).take();
+        let database = lock(&self.database).take();
         *lock(&self.result) = None;
         lock(&self.scans.registered).clear();
-        py.detach(|| drop(connection));
+        // the connection first: the database's checkpoint, when this was its last connection, comes after
+        py.detach(|| {
+            drop(connection);
+            drop(database);
+        });
     }
 
     /// The rows not fetched yet as a `pyarrow.RecordBatchReader` of batches of `rows_per_batch` rows.
@@ -1310,7 +1320,8 @@ fn connect(
         let database = if database.is_empty() || database == ":memory:" {
             Database::open_in_memory()?
         } else {
-            Database::open(database, read_only)?
+            // the database this process has open on the file, if any: two of them would each undo the other's commits
+            Database::open_shared(database, read_only)?
         };
         let mut connection = database.connect()?;
         // the table function the replacement scan reads Python objects with, for every connection of the database
