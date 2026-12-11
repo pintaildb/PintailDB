@@ -1,5 +1,5 @@
-//! Writes the TPC-H tables of a scale factor as pipe-delimited `.tbl` files, like the C++ dbgen
-//! that `third_party/cpp-baseline/tpch/build_dbgen.sh` builds:
+//! Writes the TPC-H tables of a scale factor as pipe-delimited `.tbl` files, like the C++ baseline's
+//! dbgen:
 //!
 //!     cargo run --release -p pintaildb-tpch --example dbgen_tbl -- <sf> <directory>
 //!

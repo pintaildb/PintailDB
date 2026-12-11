@@ -1,6 +1,6 @@
 //! The INET type of IPv4 and IPv6 addresses with their prefix length, its functions, and `html_escape` /
 //! `html_unescape`, for PintailDB: a port of the C++ baseline's inet extension
-//! ([pintaildb-inet](../../third_party/cpp-baseline/LINKS.md) @ fe7f60b, `src/inet_extension.cpp`, with the
+//! (its repository @ fe7f60b, `src/inet_extension.cpp`, with the
 //! patches the C++ baseline applies to it).
 //!
 //! It is compiled in, as excel is: `pintaildb-main` registers it on every new database with the `inet` feature, and

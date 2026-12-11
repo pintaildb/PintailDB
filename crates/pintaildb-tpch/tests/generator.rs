@@ -1,5 +1,4 @@
-//! Fast checks of the generator, the schema and the queries (the byte-for-byte comparison with the
-//! C++ dbgen is `tests/oracle.rs`).
+//! Fast checks of the generator, the schema and the queries.
 
 mod common;
 

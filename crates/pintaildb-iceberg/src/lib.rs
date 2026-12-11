@@ -1,5 +1,5 @@
 //! `iceberg_scan` and the Iceberg metadata functions for PintailDB: a port of the C++ baseline's iceberg extension
-//! ([its repository](third_party/cpp-baseline/LINKS.md) @ 4c0c087), for tables read from files and object storage.
+//! (its repository @ 4c0c087), for tables read from files and object storage.
 //!
 //! [`metadata`] finds and reads a table's `metadata.json`, [`manifest`] its manifest list and manifests (Avro, read
 //! with [`pintaildb_avro::AvroReader`]), [`scan`] turns a snapshot into a query over `read_parquet` with its deletes,

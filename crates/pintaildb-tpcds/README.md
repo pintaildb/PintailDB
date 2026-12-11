@@ -5,7 +5,7 @@ the 99 queries and their expected answers at scale factors 0.01 and 1. The crate
 depends only on `pintaildb-common`: it gives the schema as data (`tpcds_schema`) and the rows as `DataChunk`s
 (`dsdgen`). `pintaildb-main` uses it for `CALL dsdgen(sf = ...)` and `PRAGMA tpcds(n)`, and `pintaildb-core` for
 `SELECT * FROM dsdgen(...)`, `tpcds_queries()` and `tpcds_answers()`. The generated tables match the output of the
-reference dsdgen byte for byte, which `tests/oracle.rs` checks at SF 0.01.
+reference dsdgen byte for byte at SF 0.01.
 
 ## How rows are generated
 
@@ -56,7 +56,7 @@ covered by the TPC legal notice in `LICENSE-TPC`, and `Cargo.toml` packages that
 |---|---|
 | a change to a table's columns | the table's builder `src/dsdgen_c/w_<table>.rs` and its entry in `src/dsdgen_schema.rs` (generated) |
 | answers for another scale factor | `data/answers/sf*/`, included in `src/queries.rs`, listed in `TPCDS_ANSWERS_SCALE_FACTORS` |
-| a check of generated data | `tests/generate.rs` for fast checks, `tests/oracle.rs` for a full comparison |
+| a check of generated data | `tests/generate.rs` |
 
 ## Files
 
@@ -100,5 +100,4 @@ Every file of the crate, with what it holds.
 | `data/answers/sf*/*.csv` | the expected results of the 99 queries at SF 0.01 and 1, pipe-separated with a header line |
 | `tests/common/mod.rs` | `render_chunk`, `render_all`: render generated chunks as pipe-separated text |
 | `tests/generate.rs` | row counts and known rows at SF 0.01, SF 0 and invalid scale factors, chunk shapes and table order, the schema with and without keys |
-| `tests/oracle.rs` | compares every generated table byte for byte with a reference dsdgen build at SF 0.01 (ignored by default) |
 | `LICENSE-TPC` | the TPC legal notice and disclaimer that cover the TPC-DS generator, distributions, queries and answers in this crate |

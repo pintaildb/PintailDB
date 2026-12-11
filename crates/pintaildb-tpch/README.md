@@ -5,7 +5,7 @@ answers at scale factors 0.01, 0.1 and 1. The crate has no SQL side of its own a
 `pintaildb-common`: it describes the 8 tables (`TpchTable`, `tpch_schema`) and yields their rows as `DataChunk`s
 (`DBGenGenerator`). `pintaildb-main` uses it for `CALL dbgen(sf = ...)` and `PRAGMA tpch(n)`, and `pintaildb-core` for
 `SELECT * FROM dbgen(...)`, `tpch_queries()` and `tpch_answers()`. The generated tables match the output of the
-reference dbgen byte for byte, which `tests/oracle.rs` checks at SF 0.01 and 0.1.
+reference dbgen byte for byte at SF 0.01 and 0.1.
 
 ## How rows are generated
 
@@ -28,8 +28,8 @@ any scale factor. Creating the tables and appending the chunks is the caller's j
 
 **Generation is deterministic.** Each column, or small group of columns, draws from its own seeded random stream
 (the seed numbers in `dss.rs`, the streams in `rnd.rs` and `rng64.rs`), so a scale factor always gives the same
-rows. That is what lets `tests/oracle.rs` compare every table with the reference
-dbgen's `.tbl` files byte for byte, and `tests/generator.rs` check known rows at SF 0.01.
+rows. That is what lets every table be compared with the reference dbgen's `.tbl` files byte for byte, and
+`tests/generator.rs` check known rows at SF 0.01.
 
 **Steps can start anywhere.** `speed_seed.rs` advances each stream by the number of draws the rows before a step
 would have made, without making them. So `CALL dbgen(sf = ..., children = n, step = k)` produces just part `k` of
@@ -56,7 +56,7 @@ workspace licence.
 |---|---|
 | a change to a table's columns | `TpchTable` and its column kinds in `src/dbgen.rs`, and the row generator that fills them |
 | answers for another scale factor | `data/answers/sf*/`, included in `src/constants.rs`, listed in `TPCH_ANSWER_SCALE_FACTORS` |
-| a check of generated data | `tests/generator.rs` for fast checks, `tests/oracle.rs` for a full comparison |
+| a check of generated data | `tests/generator.rs` |
 
 ## Files
 
@@ -84,5 +84,4 @@ Every file of the crate, with what it holds.
 | `tests/common/mod.rs` | helpers shared by the integration tests |
 | `tests/common/tbl.rs` | `write_chunk`: renders chunks as pipe-delimited `.tbl` text |
 | `tests/generator.rs` | row counts and known rows at SF 0.01, chunk shapes, progress, steps, argument errors, schema validation, queries and answers |
-| `tests/oracle.rs` | compares every generated table byte for byte with a reference dbgen build at SF 0.01 and 0.1 (ignored by default) |
 | `LICENSE` | the TPC end user license agreement (version 2.2) that covers the TPC-H generator code, queries and answers in this crate |

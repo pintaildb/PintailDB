@@ -73,18 +73,20 @@ Arrow going out to C is built with arrow-rs a whole vector at a time and handed 
 whose release callbacks free it; Arrow coming in is read through the structs of `arrow_c/raw.rs` into checked
 views, then copied a column at a time.
 
-**The header is generated, and the structs are checked against it.** `pintaildb.h` is written by
-`third_party/cpp-baseline/make_header.py`; it is not kept in the repository. `types.rs` declares every struct with
-`#[repr(C)]` in the header's layout, and `tests/layout.rs` compiles the header with a C compiler and compares the
-size and field offsets of each struct; where it cannot build the header it says so and passes.
+**The header is generated from this crate, and the structs are checked against it.** `include/pintaildb.h` is
+written by cbindgen (`cbindgen.toml`) from the crate's `extern "C"` functions and `#[repr(C)]` types, and kept in the
+repository: after changing the C API, run `tools/make_capi_header.sh` and commit the header; CI fails while it is out
+of date. cbindgen reads the crate with its macros expanded (some functions and the handles are made by macros), which
+needs a nightly toolchain. `tests/layout.rs` compiles the header with a C compiler and compares the size and field
+offsets of each struct with Rust's; without a C compiler it says so and passes.
 
 ## Where to add things
 
 | To add | Start in |
 |---|---|
-| a function of the header | the file of its area, as `#[unsafe(no_mangle)] pub unsafe extern "C" fn`, pointers read through `ffi.rs`, engine calls inside `ffi::guard` |
+| a function of the header | the file of its area, as `#[unsafe(no_mangle)] pub unsafe extern "C" fn`, pointers read through `ffi.rs`, engine calls inside `ffi::guard`; then `tools/make_capi_header.sh` |
 | a handle type | its opaque struct in `types.rs` and a `Handle` impl naming its Rust object |
-| a struct or enum of the header | `types.rs`, and the struct's sizes and offsets in `tests/layout.rs` |
+| a struct or enum of the header | `types.rs`, and the struct's sizes and offsets in `tests/layout.rs`; a type no function uses goes in `export.include` of `cbindgen.toml` |
 | a kind of user-defined function | a handle and an adapter implementing the `pintaildb::udf` trait, as in `scalar_function.rs` |
 | an Arrow type | `arrow_c/export.rs` and `arrow_c/import.rs` |
 
@@ -96,6 +98,8 @@ Every source file, by area.
 
 | File | What it does |
 |---|---|
+| `include/pintaildb.h` | The C header, written by cbindgen from the crate (`tools/make_capi_header.sh`); the release archives ship it. |
+| `cbindgen.toml` | What cbindgen puts in the header: the include guard, the comment at the top, types no function uses, the older `varint` names. |
 | `src/lib.rs` | The crate root: declares the modules, one per area of the header. |
 | `src/types.rs` | The types of `pintaildb.h` laid out as the header lays them out: `pintaildb_string_t`, `pintaildb_date`, `pintaildb_timestamp`, the enums, opaque handles and callback types. |
 | `src/ffi.rs` | The FFI boundary: helpers that turn pointers C passes in into references and handles (`into_handle`, `borrowed_handle`), and write results through C pointers (`strdup`, `malloc_copy`). |

@@ -21,10 +21,6 @@ env:
   FACETVIZ_REF: 795df13723fa2ab3f85363611dbf1ea99009b254
   # the notebook's web app must be in the binary: build.rs fails without it rather than serve the fallback page
   PINTAILDB_NOTEBOOK_REQUIRE_WEB: "1"
-  # The C++ baseline commit whose C API header the C library implements (as in ci.yml).
-  CPP_BASELINE: d4eea3f208d42ca4ee522aca23f5ea76f902b0ca
-  # make_header.py reads and writes UTF-8 on Windows too
-  PYTHONUTF8: "1"
 
 permissions:
   contents: write
@@ -54,20 +50,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the C++ baseline C API header
-        uses: actions/checkout@v4
-        with:
-          repository: jmishra01/duckdb
-          ref: ${{ env.CPP_BASELINE }}
-          path: cpp-baseline
-          sparse-checkout: src/include/duckdb.h
-          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Build FacetViz next to the checkout
         run: |
           git clone --quiet https://github.com/facetviz/facetviz.git "$GITHUB_WORKSPACE/../../facetviz"
@@ -111,7 +96,7 @@ jobs:
           esac
           for dir in "$name" "$static"; do
             mkdir -p "$dir/include" "$dir/licenses"
-            python third_party/cpp-baseline/make_header.py cpp-baseline "$dir/include/pintaildb.h"
+            cp crates/pintaildb-capi/include/pintaildb.h "$dir/include/"
             cp README.md CHANGELOG.md LICENSE "$dir/"
             cp crates/pintaildb-tpch/LICENSE "$dir/licenses/TPC-H-EULA"
             cp crates/pintaildb-tpcds/LICENSE-TPC "$dir/licenses/TPC-DS-EULA"

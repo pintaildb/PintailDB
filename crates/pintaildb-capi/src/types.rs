@@ -375,6 +375,9 @@ pub struct pintaildb_bignum {
     pub is_negative: bool,
 }
 
+/// The older name of `pintaildb_bignum`.
+pub type pintaildb_varint = pintaildb_bignum;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct pintaildb_result {
