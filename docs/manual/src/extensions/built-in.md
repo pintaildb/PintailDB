@@ -48,9 +48,10 @@ your own from a file, give the file's path:
 LOAD 'extensions/textstats.pintaildb_extension';
 ```
 
-A name with a `/` or `\`, or one that ends in `.pintaildb_extension`, is read as a path. Extension files are
-not signed yet, so loading one needs the setting `allow_unsigned_extensions`, or the shell's `-unsigned` flag.
-See [Writing an extension](writing.md#load-it) for the details.
+A name with a `/` or `\`, or one that ends in `.pintaildb_extension`, is read as a path. An unsigned extension
+file needs the setting `allow_unsigned_extensions`, or the shell's `-unsigned` flag; a signed one loads when its key
+is in `trusted_extension_keys`. See [Writing an extension](writing.md#load-it) and [Sign it](writing.md#sign-it) for
+the details.
 
 ## Full-text search
 

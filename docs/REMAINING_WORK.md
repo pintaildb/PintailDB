@@ -1157,8 +1157,9 @@ the same ABI as a loaded one.
     `--no-default-features` (no excel linked) and `PINTAILDB_EXTENSION_DIR` naming where `excel.pintaildb_extension` is
   - [ ] 49d. `LOAD x` from `~/.pintaildb/extensions/<abi>/<platform>/`, `INSTALL x FROM 'path'`, `FORCE INSTALL`, the
     `pintaildb_extensions()` columns for loaded extensions, autoloading when a function is unknown
-  - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and ed25519 signatures with a
-    PintailDB key
+  - [ ] 49e. an extension repository for `INSTALL x` and `UPDATE EXTENSIONS`, and a PintailDB key in
+    `signing::BUILT_IN_KEYS` for its own extensions. Signatures themselves are done (phase 518): ed25519 in the
+    footer's signature slot, `pintaildb-pack keygen`/`sign`/`info`, and `trusted_extension_keys`
   - [x] the C++ baseline's own extension tests marked as not applying (phase 516). 36 of the 40 failing files in
     `test/extension` and `sql/extensions` load test extensions of the C++ build, test its extension repositories,
     or expect json, parquet or core_functions to be missing; the runner skips them as "not applicable", from the

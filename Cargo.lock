@@ -2231,6 +2231,7 @@ dependencies = [
  "pintaildb-extension",
  "pintaildb-extension-abi",
  "pintaildb-parser",
+ "ring",
 ]
 
 [[package]]

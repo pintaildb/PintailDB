@@ -113,9 +113,9 @@ The result, `textstats.pintaildb_extension`, is the file to load and to share wi
 
 ## Load it
 
-Extension files are not signed yet, and PintailDB refuses unsigned extensions unless you allow them. Start
-the shell with `-unsigned`, or run `SET allow_unsigned_extensions = true` before loading. Then `LOAD` the
-file by its path:
+The file you just packed is not signed, and PintailDB refuses unsigned extensions unless you allow them.
+Start the shell with `-unsigned`, or run `SET allow_unsigned_extensions = true` before loading. Then `LOAD`
+the file by its path:
 
 ```bash
 pintaildb -unsigned
@@ -139,7 +139,8 @@ FROM (VALUES ('the quick brown fox'), (NULL), ('  spaced   out  ')) t(s);
 ```
 
 Only allow unsigned extensions that you built yourself or trust: an extension runs with the same rights as
-the program that loads it.
+the program that loads it. A signed extension loads without this setting, for users who trust its key: see
+[Sign it](#sign-it).
 
 Some things to know about loading:
 
@@ -161,6 +162,68 @@ and `LOAD` it by its path.
 The [extension template](https://github.com/pintaildb/pintaildb-extension-template) does this with GitHub Actions: pushing a tag such as `v0.1.0` builds the
 extension for Linux, macOS and Windows and attaches the files to a release, as in
 [its first release](https://github.com/pintaildb/pintaildb-extension-template/releases/tag/v0.1.0).
+
+## Sign it
+
+A signature lets users load your extension without allowing unsigned extensions, and tells them that the file
+is the one you built: changing any byte of a signed file makes `LOAD` refuse it. Signatures are ed25519, made
+with a key pair that you keep.
+
+Make a key pair once. `pintaildb-pack keygen` writes the private key to a file and prints the public key:
+
+```bash
+pintaildb-pack keygen textstats.key
+```
+
+```text,no-check
+3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d
+```
+
+Keep the private key secret and out of your repository; in a release workflow, keep it in a secret of the CI
+service. A key made with `openssl genpkey -algorithm ed25519 -out textstats.key` works too, and
+`pintaildb-pack pubkey textstats.key` prints its public key.
+
+Sign while packing with `--sign`, or sign a file you packed already:
+
+```bash
+pintaildb-pack target/release/libtextstats.dylib textstats.pintaildb_extension textstats 0.1.0 --sign textstats.key
+pintaildb-pack sign textstats.pintaildb_extension textstats.key
+```
+
+`pintaildb-pack info` shows a file's name, version, platform and signature:
+
+```bash
+pintaildb-pack info textstats.pintaildb_extension
+```
+
+```text,no-check
+name:        textstats
+version:     0.1.0
+platform:    osx_arm64
+abi version: 1.0
+signature:   valid, by the key 3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d
+```
+
+Publish the public key where users find it, such as your README. A user who trusts it adds it to the setting
+`trusted_extension_keys`, and then loads the file with no `-unsigned`:
+
+```sql,no-run
+SET trusted_extension_keys = ['3f9c1a0e5b7d24c8e6a1f0b9d3c2e4a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d'];
+LOAD 'textstats.pintaildb_extension';
+```
+
+How `LOAD` treats a file:
+
+| The file | Unsigned extensions not allowed (the default) | `allow_unsigned_extensions` on |
+|---|---|---|
+| signed by a key in `trusted_extension_keys` | loads | loads |
+| signed by another key | refused, with the key named | loads |
+| not signed | refused | loads |
+| signed, but changed after it was signed | refused | refused |
+
+A signature says who built a file, not that its code is safe: trust a key only as far as you trust its owner.
+PintailDB loads a signed file from a private copy of the bytes it checked, so the file cannot be swapped
+between the check and the load.
 
 ## Columns and types
 
