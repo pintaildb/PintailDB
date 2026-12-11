@@ -12,6 +12,7 @@ mod fmt_float;
 pub mod geojson;
 pub mod geometry;
 pub mod geometry_crs;
+pub mod gzip;
 pub mod hash;
 pub mod interrupt;
 pub mod json;

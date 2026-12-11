@@ -2142,6 +2142,7 @@ dependencies = [
  "criterion",
  "hashbrown",
  "libc",
+ "miniz_oxide",
  "parking_lot 0.13.0",
  "proptest",
  "rayon",

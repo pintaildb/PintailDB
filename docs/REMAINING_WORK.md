@@ -37,7 +37,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] hive partitions as C++ finds them: keys as a set and sorted, values unescaped, `hive_types`,
     `hive_types_autocast`, a partition that is also a column of a Parquet file overrides it
   - [ ] `RETURN_STATS` of VARIANT columns, and with `SHREDDING`
-  - [ ] gzip output: miniz writes a stored block for tiny inputs, so a 3-byte file is 26 bytes in C++ and 23 here
+  - [x] gzip output: miniz writes a stored block for tiny inputs, so a 3-byte file is 26 bytes (`stored_if_expanded`
+    in `execution/gzip_writer.rs`). C++ main writes 23 with its own encoder: item 68
   - [ ] streamed reads of compressed CSV (`compressed_read_size`); `read_csv`'s `schema` option
   - [x] schema discovery over up to `files_to_sniff` files (`MergeSchemas`), empty files and one-row files in a glob,
     the column mapper's error with hive partitions or `filename`, `dtypes` with `union_by_name`, `filename=1`,
@@ -1379,7 +1380,15 @@ Functions and I/O
   compressed CSV (29930) and JSON (30088) read through a block reader with codecs as scalar functions. Related to the
   streamed compressed CSV of item 1
 - [ ] 68. The C++ baseline's own DEFLATE/gzip in place of miniz (29654), and CRC32C / CRC-64 / CRC-32 in common
-  (30047). Likely settles the gzip size difference of item 1
+  (30047)
+  - [x] the encoder (phase 511): `pintaildb_common::gzip::DeflateCompressor`, byte for byte the C++ one, one-shot
+    and streamed, levels 1–9 (tests against the output of C++ main's `deflate.cpp`). `GzipWriter` and
+    `gzip_writer::compress` take a `Deflater`; C++ main's `copy_blob.test` and `gzip_roundtrip.test` pass with
+    `Deflater::InHouse`
+  - [ ] make `Deflater::InHouse` the `DEFAULT_DEFLATER` when `rust-port-baseline` moves past `b1464baa23c`; until
+    then miniz stays, as the baseline's `copy_blob.test` expects its 26 bytes
+  - [ ] the decoder (`inflate.cpp`): reading stays on flate2, which gives the same bytes; only for speed
+  - [ ] the CRC functions of `crc.cpp` (CRC32C, CRC-64/NVMe); gzip's CRC-32 is flate2's
 - [ ] 69. `json_normalize` returns JSON and keeps duplicate key order (29808, 29803); `json_serialize_plan` is
   consistent within a query (29831)
 - [ ] 70. Time zones and intervals: date time zone (28667), mixed-sign INTERVAL parts in PostgreSQL order (29635),
