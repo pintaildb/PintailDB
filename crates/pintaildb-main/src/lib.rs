@@ -3825,7 +3825,9 @@ impl ClientContext {
     pub fn query_statement(&mut self, statement: Statement) -> Result<MaterializedQueryResult> {
         let text = statement.to_string();
         let _temp = SessionTemp::enter(&self.temp);
-        self.parse_span = None;
+        // nothing is parsed: the parser's span is empty, so its timing metrics are 0 with bounds, as for text
+        let now = std::time::Instant::now();
+        self.parse_span = Some((now, now));
         self.run_statements(vec![(statement, text.clone())], &text)
             .map_err(|error| self.process_error(&error, &text))
     }
