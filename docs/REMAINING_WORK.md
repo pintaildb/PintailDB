@@ -52,7 +52,24 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `glob` of a list of patterns, `\` as a separator, a file whose name has glob characters in it
   - [x] the agreement of `columns` with `types`, unnamed after named arguments, subqueries, aggregates and windows
     in table function arguments; rejects-table lines made valid UTF-8 as `Utf8Proc::MakeValid` does
-  - [ ] the other CSV sniffer, rejects-table and error-message differences (about 40 files under `sql/copy/csv` fail)
+  - [x] `table_function_identifier_conversion` (warning, error or silent), COPY column lists exempt; `{uuidv7}` in
+    `filename_pattern`; typed COPY options refused without a value; the `query_tree` profile written to
+    `profiling_output` (phase 525)
+  - [ ] the other CSV sniffer, rejects-table and error-message differences (`sql/copy/csv`, 2026-12-12):
+    - `test_comment_midline`: the sniffer picks no quote for `mid_line_quote.csv` where C++ picks `"`; candidate
+      ranking (`AnalyzeDialectCandidate`, `AreCommentsAcceptable`) matches C++ line for line, the difference is
+      still to find
+    - errors that come from C++'s parallel buffer boundaries, which this reader does not have (it reads each file in
+      order): `test_validator`, `test_parallel_nullpadding`, `test_parallel_error_messages`, `afl/test_fuzz_4329`
+      (a line over `buffer_size`), `code_cov/csv_exact_buffer_size` (a line exactly at the end of a buffer)
+  - [ ] Parquet: encryption (`PRAGMA add_parquet_key`, `encryption_config`, `debug_use_openssl`: 6 files);
+    bloom filters of INTERVAL columns and coalesced reads; DECIMAL wider than 76 digits read as DOUBLE
+    (`bigdecimal`); deep VARIANT values written without recursing; `row_group_size_bytes` of wide rows; the
+    estimate from file sizes with a given `schema`; the batch exchange of COPY in EXPLAIN; min/max from the footer
+    statistics instead of a scan (`parquet_stats`); `test_aws_files`; the adaptive filter carried across files
+  - [ ] COPY: `PER_THREAD_OUTPUT` writes one file (C++ one per thread); `USE_TMP_FILE false` leaves the old file
+    when the query fails (C++ truncates it first); `RETURN_STATS` row groups of `ROW_GROUP_SIZE 1` over separate
+    chunks
 - [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 8 failing, 94.6%)
   - [x] `json_normalize`, `json_deep_merge`, `json_merge_patch_diff`
   - [x] `json_each` / `json_tree`, with columns as arguments (LATERAL) and the hidden `json`, `root`, `rowid`

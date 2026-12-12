@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### COPY and table functions
+
+- `table_function_identifier_conversion` works: a bare name given to a table function (`glob(file.csv)`) is still
+  read as its text but logs a deprecation warning (an error under `warnings_as_errors`); `ENABLE_IMPLICIT_STRING`
+  takes it silently and `DISABLE_IMPLICIT_STRING` refuses it. The column lists of COPY (`PARTITION_BY p`,
+  `FORCE_QUOTE`, ...) take bare names with no warning. Setting it to anything but the default was refused before.
+- `filename_pattern` with `{uuidv7}` names files with a version 7 UUID (it gave a version 4 one), and COPY options
+  that need a value (`FILENAME_PATTERN`, `FILE_EXTENSION`, `ROW_GROUP_SIZE`, `ROW_GROUPS_PER_FILE`) are refused
+  without one.
+- With `enable_profiling` in the `query_tree` format and a `profiling_output` file, the text profile (its total
+  time and operator tree) is written to the file; nothing was written before.
+
 ### Logging and profiling
 
 - `SET warnings_as_errors = true` is refused while logging is off, as there is no logger to turn warnings into

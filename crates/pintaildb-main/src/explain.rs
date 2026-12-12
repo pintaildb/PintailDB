@@ -1436,6 +1436,33 @@ pub(super) fn summary_box(time: std::time::Duration) -> String {
     )
 }
 
+/// The text tree of the operator `root` of a profile and the ones below it (`RenderQueryTree`).
+pub(super) fn render_operator_profile(root: pintaildb_core::execution::profiler::ProfileNode, upper: bool) -> String {
+    // the rows each operator gave are its metrics line, not details
+    fn plain(node: &ExplainNode) -> ExplainNode {
+        ExplainNode {
+            name: node.name.clone(),
+            info: node
+                .info
+                .iter()
+                .filter(|(key, _)| ![CARDINALITY, TIMING, ESTIMATED_CARDINALITY].contains(&key.as_str()))
+                .cloned()
+                .collect(),
+            estimate: None,
+            rows: node
+                .info
+                .iter()
+                .find(|(key, _)| key == CARDINALITY)
+                .and_then(|(_, rows)| rows.parse().ok()),
+            children: node.children.iter().map(plain).collect(),
+        }
+    }
+    let tree = profile_tree(Some(root));
+    tree.children
+        .first()
+        .map_or_else(String::new, |node| render(&plain(node), "text", upper))
+}
+
 /// `RenderTree::CreateNode(ProfilingNode)` over the profile of an EXPLAIN ANALYZE run, under its `QUERY` root.
 pub(super) fn profile_tree(root: Option<pintaildb_core::execution::profiler::ProfileNode>) -> ExplainNode {
     fn node(profile: &pintaildb_core::execution::profiler::ProfileNode) -> ExplainNode {

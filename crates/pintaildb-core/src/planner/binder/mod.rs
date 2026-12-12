@@ -1162,6 +1162,8 @@ pub struct Binder<'a> {
     copy_geojson: Option<bool>,
     /// Binding what a table function was given: `TableFunctionBinder` reads a name as its text.
     table_function_argument: bool,
+    /// `IdentifierConversionPolicy::ALLOW`: a name in a COPY option that lists columns is its text, with no warning
+    identifier_conversion_allowed: bool,
     /// binding the body of a macro or view being created: what binding would run (the external resource
     /// functions) only gives its columns
     pub(super) defining: bool,
@@ -1326,6 +1328,7 @@ impl<'a> Binder<'a> {
             copy_from: false,
             copy_geojson: None,
             table_function_argument: false,
+            identifier_conversion_allowed: false,
             defining: false,
             unnamed_subquery_index: 1,
             aggregates: None,

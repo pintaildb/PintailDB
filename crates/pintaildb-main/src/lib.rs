@@ -8016,24 +8016,36 @@ impl ClientContext {
         self.log_metrics(&profile, &tracked, total);
         let format = format.to_ascii_lowercase();
         let tree_format = matches!(format.as_str(), "html" | "graphviz" | "mermaid" | "yaml" | "compact");
-        if !(format == "json" || tree_format) || output.is_empty() {
+        let text_format = matches!(format.as_str(), "query_tree" | "query_tree_optimizer");
+        if !(format == "json" || tree_format || text_format) || output.is_empty() {
             return Ok(());
         }
         // the profile is written through the opener file system
         if let Some(access) = self.file_access() {
             access.check(&output, false)?;
         }
-        let text = if tree_format {
+        let upper = self
+            .setting_text("profiling_renderer_settings")
+            .to_lowercase()
+            .replace(['\'', ' '], "")
+            .contains("operator_casing=upper");
+        let text = if text_format {
+            // `QueryProfiler::QueryTreeToString`: the summary box, then the operators below the result collector
+            let operators = tree_root.map(|root| match root.op_type.as_str() {
+                "RESULT_COLLECTOR" => root.children,
+                _ => vec![root],
+            });
+            let mut text = explain::summary_box(total);
+            for operator in operators.into_iter().flatten() {
+                text.push_str(&explain::render_operator_profile(operator, upper));
+            }
+            text
+        } else if tree_format {
             // `QueryProfiler::RenderProfilingNodeTree` in the format of `enable_profiling`
             let bytes = |name: &str| match profile.metrics.get(name) {
                 Some(pintaildb_core::execution::profiler::Metric::UBigInt(value)) => *value,
                 _ => 0,
             };
-            let upper = self
-                .setting_text("profiling_renderer_settings")
-                .to_lowercase()
-                .replace(['\'', ' '], "")
-                .contains("operator_casing=upper");
             explain::render_profile(
                 &explain::profile_tree(tree_root),
                 &format,

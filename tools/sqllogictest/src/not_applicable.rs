@@ -49,6 +49,8 @@ const BUILT_IN_EXTENSIONS: &[&str] = &[
     "test/extension/autoloading_copy_function_target.test",
     "test/extension/autoloading_parquet_variant_type.test",
     "test/extension/wrong_function_type.test",
+    // zstd, which comes with parquet, reads a `.zst` CSV the test expects to be refused
+    "test/sql/copy/csv/zstd_crash.test",
     // tpch's dbgen, built in, runs where the test expects it to be missing
     "test/sql/error/extension_function_error.test",
     // the S3 and Azure secret types, which come with httpfs, aws and azure
@@ -78,7 +80,7 @@ mod tests {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?} is not sorted");
         }
         let all: Vec<_> = [CPP_TEST_EXTENSIONS, CPP_EXTENSION_REPOSITORIES, BUILT_IN_EXTENSIONS].concat();
-        assert_eq!(all.len(), 38);
+        assert_eq!(all.len(), 39);
         assert!(all.iter().all(|p| reason(p).is_some()));
         assert_eq!(reason("test/sql/extensions/checked_load.test"), None);
     }

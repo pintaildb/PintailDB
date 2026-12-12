@@ -2101,9 +2101,17 @@ impl Binder<'_> {
                     name.to_lowercase()
                 )));
             }
+            if expression.is_none() && !info.is_from {
+                check_valueless_option(name)?;
+            }
             let value = match expression {
                 Some(expression) if expression.is_empty_star() => Value::varchar("*"),
-                Some(expression) => self.argument_value(expression, false)?,
+                Some(expression) => {
+                    let allowed = std::mem::replace(&mut self.identifier_conversion_allowed, lists_columns(name));
+                    let value = self.argument_value(expression, false);
+                    self.identifier_conversion_allowed = allowed;
+                    value?
+                }
                 None => Value::boolean(true),
             };
             // `BindCopyOption`; SHREDDING says itself what it takes
@@ -2124,9 +2132,17 @@ impl Binder<'_> {
                     name.to_lowercase()
                 )));
             }
+            if literals.is_empty() && !info.is_from {
+                check_valueless_option(name)?;
+            }
             let value = match literals.as_slice() {
                 [] => Value::boolean(true),
-                [literal] => self.constant_argument(&Expr::constant(literal.clone()))?,
+                [literal] => {
+                    let allowed = std::mem::replace(&mut self.identifier_conversion_allowed, lists_columns(name));
+                    let value = self.constant_argument(&Expr::constant(literal.clone()));
+                    self.identifier_conversion_allowed = allowed;
+                    value?
+                }
                 _ => return Err(crate::unported(format!("the COPY option {name} with several values"))),
             };
             // JSON's COPY says itself which of its options cannot be NULL (`ThrowJSONCopyNullException`)
@@ -3579,6 +3595,27 @@ pub(super) fn hive_columns_with(
     let mut hive = hive_partition_columns(files, options)?;
     hive.retain(|(key, _)| !names.iter().any(|n| n.eq_ignore_ascii_case(key)));
     Ok(hive)
+}
+
+/// Whether the COPY option `name` lists columns, whose names it takes as they are (`IdentifierConversionPolicy::ALLOW`).
+fn lists_columns(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "partition_by" | "partitioned_by" | "force_quote" | "force_not_null" | "force_null"
+    )
+}
+
+/// `BindCopyOption`: of the generic options of writing, only a BOOLEAN one can be given without a value.
+fn check_valueless_option(name: &str) -> Result<()> {
+    let required = match name.to_lowercase().as_str() {
+        "filename_pattern" | "file_extension" => "VARCHAR",
+        "row_group_size" | "row_groups_per_file" => "UBIGINT",
+        _ => return Ok(()),
+    };
+    Err(Error::new(
+        ErrorKind::InvalidInput,
+        format!("Copy option \"{name}\" requires an argument of type {required}"),
+    ))
 }
 
 pub(super) fn string_literal(text: &str) -> String {
