@@ -247,6 +247,36 @@ impl Vector {
         }
     }
 
+    /// A flat vector of `count` rows of `ty`, none NULL, row `i` being `value(i)`: written into new memory without
+    /// zeroing it first, for a vector whose rows are all about to be written (a column read from a file). `ty` is
+    /// stored as `T`, and is not a type of strings or of nested values.
+    pub fn from_fn<T: NativeType>(ty: LogicalType, count: usize, value: impl FnMut(usize) -> T) -> Self {
+        assert_eq!(
+            T::PHYSICAL,
+            ty.physical_type(),
+            "type mismatch: {ty} is stored as {}",
+            ty.physical_type()
+        );
+        assert!(
+            !matches!(
+                ty.physical_type(),
+                PhysicalType::Varchar | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array
+            ),
+            "{ty} has values of its own beyond its rows"
+        );
+        Self {
+            repr: Repr::Flat(Flat {
+                data: Arc::new(DataBuffer::from_fn::<T>(count, value)),
+                validity: ValidityMask::new(count),
+                aux: Aux::None,
+                capacity: count,
+            }),
+            ty,
+            shredded: false,
+            auxiliary: None,
+        }
+    }
+
     /// A constant vector holding `value` (`Vector(Value)`).
     pub fn constant(value: &Value) -> Self {
         let mut v = Self::new(value.logical_type().clone(), 1);

@@ -6232,7 +6232,7 @@ impl PhysicalAggregate {
                     let groups = state.states[i].len();
                     let clustered = clustered
                         .get_or_insert_with(|| match &found.narrow {
-                            Some(ids) => ClusteredRows::new(ids, groups),
+                            Some(ids) => ClusteredRows::of_bytes(ids, groups),
                             None => ClusteredRows::new(found.ids(), groups),
                         })
                         .as_ref()
