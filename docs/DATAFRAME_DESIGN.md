@@ -1,6 +1,7 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: draft. Phase 1 (§10) is built on `phase-535-statement-api`; the rest is not started.
+Status, 2026-12-12: phases 1 and 2 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
+`phase-536-frame-core` (`crates/pintaildb/src/frame/`). §13 lists where phase 2 differs from this draft.
 
 ## 1. Goal
 
@@ -239,7 +240,7 @@ variants (`query_statement_arrow`, `query_statement_arrow_stream`), and re-expor
 | `to_arrow(&mut conn, batch_rows)` / `stream_arrow(...)` | Arrow record batches, whole or streamed |
 | `schema(&mut conn)` | `prepare_parsed` only: names and types, nothing runs |
 | `explain(&mut conn, analyze)` | `Statement::Explain` around the frame |
-| `to_sql()` | the AST printed with `Display`; no connection needed |
+| `to_sql(&mut conn)` | the AST printed with `Display` (a connection, as `with_columns` and `join` need their input's columns, §13) |
 | `write_parquet / write_csv / write_json(path, options)` | `COPY (query) TO path` |
 | `create_table(name)` / `create_view(name)` / `insert_into(name)` | `CREATE TABLE AS`, `CREATE VIEW`, `INSERT INTO ... SELECT` |
 
@@ -325,3 +326,29 @@ except the new API.
    doubles the surface. Draft: not now.
 5. **Frames that hold a connection in Rust** for convenience (`frame.on(&mut conn).collect()`)
    instead of passing one per call. Draft: pass per call; revisit after phase 2.
+
+## 13. As built in phase 2
+
+Where phase 2 differs from the sections above:
+
+- **`Expr` is the parser's expression and a name** (`node: ast::Expr`, `name: Option<String>`), not a tree of its
+  own (§6.1): each method builds the AST node at once, so lowering an expression is a copy. A `Sql` variant isn't
+  needed either: `sql_expr(text)` parses into the same type.
+- **Lowering needs a connection.** `with_columns` must know whether a name is a column of its input (replace in
+  place) or new (append), and `join` must know both sides' columns to leave out right keys and add suffixes. So
+  `to_statement`, `to_sql`, `schema` and the output methods take `&mut Connection`, and those steps bind their
+  input (`prepare_parsed`) while lowering. Other steps need no binding.
+- **Names follow Polars** (§6.3, open question 2): `col("a").sum()` is `a`, `col("a") + col("b")` is `a`, a
+  constant is `literal`, `len()` is `len`.
+- **Join keys are column names** (`join(other, left_on, right_on, how)`), not expressions; expressions as keys come
+  with the qualified columns of phase 5. Output columns are listed explicitly (`_f0.id`, `_f1.name AS name_right`),
+  which settles open question 1 for joins: left columns, then the right ones but its keys.
+- **`!` replaces `not()`**: an inherent `not` would shadow `std::ops::Not`, which clippy refuses.
+- **Merging (§6.2)**: a step over a query that is `SELECT *` of a table, table function or subquery with at most a
+  WHERE changes that query (select list, WHERE, GROUP BY) instead of selecting from it. A sort is added to its
+  input unless the input has modifiers or the keys are expressions over an input that isn't such a `SELECT *` (an
+  expression of output columns isn't valid in ORDER BY). A `HAVING`/`QUALIFY` merge isn't done: a filter after an
+  aggregate selects from it, and the optimizer gives the same plan.
+- **Not yet:** `write_parquet` / `create_table` and the other writers of §7.2, `cache()`, window expressions,
+  selectors beyond `all()` / `exclude()` (phase 5), and error mapping to steps (phase 6).
+
