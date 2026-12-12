@@ -377,6 +377,18 @@ impl Expr {
     pub fn cast(self, ty: LogicalType) -> Self {
         self.unary(|e| ast::Expr::cast(e, ast::CastType::Resolved(ty)))
     }
+    /// `CAST(self AS type_name)`, with the type written as SQL (`"DECIMAL(10, 2)"`, `"INTEGER[]"`, a user type).
+    pub fn cast_to(self, type_name: &str) -> Result<Self> {
+        let parsed = pintaildb_parser::parse_expression(&format!("CAST(NULL AS {type_name})"))?;
+        let ExprKind::Cast { target, .. } = parsed.kind else {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidInput,
+                format!("\"{type_name}\" is not a type"),
+            ));
+        };
+        Ok(self.unary(|e| ast::Expr::cast(e, target)))
+    }
+
     /// `TRY_CAST(self AS ty)`: NULL where a value doesn't convert.
     pub fn try_cast(self, ty: LogicalType) -> Self {
         self.unary(|e| {

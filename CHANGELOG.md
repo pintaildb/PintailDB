@@ -131,6 +131,13 @@
 
 ### Python
 
+- Frames: `con.frame(...)` (a table, a Relation or a pandas / Polars / pyarrow frame), `con.scan_parquet`,
+  `scan_csv` and `scan_json` start a query written as a method chain over typed expressions, as in Polars:
+  `filter(col("price") > 3)`, `select`, `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`,
+  `group_by(...).agg(...)`, `sort`, `head` / `slice`, `unique`, `join` (inner, left, right, full, semi, anti, cross)
+  and `concat`. `collect()` / `to_arrow()`, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()`
+  and `write_csv()` run it; `sql()` and `explain()` show it. `col`, `lit`, `when` and `concat` are in `pintaildb`;
+  `pintaildb.frames` has the rest (`len`, `all`, `exclude`, `call`, `sql_expr`).
 - A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
   ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
   `arrow()` after the last rows give none, where they ran the query again.

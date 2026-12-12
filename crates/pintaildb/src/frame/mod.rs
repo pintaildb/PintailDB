@@ -580,6 +580,10 @@ impl Lowering<'_> {
                 let mut select = over(self.query(input)?);
                 select.select_list = keys.iter().chain(aggregates).map(Expr::select_item).collect();
                 select.groups.group_expressions = keys.iter().map(Expr::to_ast).collect();
+                // one grouping set of every key, as the parser gives `GROUP BY a, b`
+                if !keys.is_empty() {
+                    select.groups.grouping_sets = vec![(0..keys.len()).collect()];
+                }
                 select.into()
             }
             Node::Sort(input, by) => {
