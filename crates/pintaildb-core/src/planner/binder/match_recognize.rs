@@ -1343,6 +1343,7 @@ impl Binder<'_> {
         };
         let names = super::statements::alias_column_names(&alias, &output_names, &table_ref.column_name_alias)?;
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -1527,6 +1528,7 @@ impl Binder<'_> {
         }
         let mut residual_binder = self.child_binder();
         residual_binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: context.alias.to_string(),
             schema: None,
             catalog: None,
@@ -1538,6 +1540,7 @@ impl Binder<'_> {
             generated: Vec::new(),
         });
         residual_binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: SLOTS.to_string(),
             schema: None,
             catalog: None,

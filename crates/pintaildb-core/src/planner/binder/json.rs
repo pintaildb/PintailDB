@@ -429,6 +429,7 @@ impl Binder<'_> {
         let table_index = self.generate_table_index();
         let (virtual_columns, bound_virtual) = crate::execution::multi_file::bind_virtual_columns(&output_names);
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -555,6 +556,7 @@ impl Binder<'_> {
         ];
         binding.row_id = Some(visible + 2);
         binding.names.truncate(visible);
+        binding.names_changed();
         binding.types.truncate(visible);
         Ok(plan)
     }

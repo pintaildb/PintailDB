@@ -263,6 +263,7 @@ impl Binder<'_> {
         let table_index = bound.plan.column_bindings()[0].table_index;
         // `filename` and `rowid` are virtual columns (`GetVirtualColumns`), which `*` leaves out
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,

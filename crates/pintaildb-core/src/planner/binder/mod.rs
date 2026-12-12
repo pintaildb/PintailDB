@@ -130,7 +130,19 @@ pub struct Binding {
     pub generated: Vec<Option<ast::Expr>>,
     /// columns a scan offers that `*` leaves out (`GetVirtualColumns`), as name, type and position
     pub virtual_columns: Vec<(String, LogicalType, usize)>,
+    /// `names` by name, made the first time a wide binding looks one up; code that changes a name in place, keeping
+    /// their number, calls [`Binding::names_changed`]
+    pub name_index: NameIndex,
 }
+
+/// The positions of a binding's column names, ignoring case: the first of each name, for the number of names it
+/// was made for. A copy keeps it, as it copies the names.
+#[derive(Debug, Clone, Default)]
+pub struct NameIndex(std::sync::OnceLock<(usize, std::collections::HashMap<String, usize>)>);
+
+/// Bindings with fewer columns look a name up by going through them: an index pays only for many lookups in many
+/// columns (a `*` over thousands of them looked each one up).
+const INDEXED_COLUMNS: usize = 32;
 
 impl Binding {
     /// The schema path of the binding's `BindingAlias`: empty for an alias.
@@ -186,7 +198,28 @@ impl Binding {
         if let Some(position) = name.strip_prefix(generated::POSITIONAL_COLUMN) {
             return position.parse().ok();
         }
-        self.names.iter().position(|n| n.eq_ignore_ascii_case(name))
+        if self.names.len() < INDEXED_COLUMNS {
+            return self.names.iter().position(|n| n.eq_ignore_ascii_case(name));
+        }
+        let (count, index) = self.name_index.0.get_or_init(|| (self.names.len(), self.index_names()));
+        if *count != self.names.len() {
+            // the names changed after it was made: go through them, as without one
+            return self.names.iter().position(|n| n.eq_ignore_ascii_case(name));
+        }
+        index.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    fn index_names(&self) -> std::collections::HashMap<String, usize> {
+        let mut index = std::collections::HashMap::with_capacity(self.names.len());
+        for (at, name) in self.names.iter().enumerate() {
+            index.entry(name.to_ascii_lowercase()).or_insert(at);
+        }
+        index
+    }
+
+    /// Drops the index of the names, which code that renames a column in place calls.
+    pub fn names_changed(&mut self) {
+        self.name_index = NameIndex::default();
     }
 
     /// `Binding::HasMatchingBinding`: a column, or a column alias such as the original name of a
@@ -1150,8 +1183,8 @@ pub struct Binder<'a> {
     /// the earlier ones in the select list (`ColumnAliasBinder`, `SelectBinder`).
     alias_fallback: Vec<(String, pintaildb_parser::ast::Expr)>,
     /// While a select list entry binds: the aliases of the entries from it on, which it can't
-    /// refer to yet (`SelectBinder::TryResolveAliasReference`).
-    later_select_aliases: Option<Vec<String>>,
+    /// refer to yet (`SelectBinder::TryResolveAliasReference`): those of the whole list from the position given.
+    later_select_aliases: Option<(std::sync::Arc<[String]>, usize)>,
     /// The select list aliases of the queries around this subquery, innermost last, with their
     /// columns qualified, and whether they come from a select list (`ExpressionBinder::BindInEnclosingScope`).
     outer_aliases: Vec<(String, pintaildb_parser::ast::Expr, bool)>,

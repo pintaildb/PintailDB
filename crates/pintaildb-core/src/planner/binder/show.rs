@@ -467,6 +467,7 @@ impl Binder<'_> {
         let names = Self::alias_columns(table_ref, &alias, names)?;
         let table_index = self.generate_table_index();
         self.bind_context.add_binding(super::Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,

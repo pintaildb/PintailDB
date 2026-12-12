@@ -197,6 +197,7 @@ impl Binder<'_> {
         binder.aggregate_error = "aggregate functions are not allowed in check constraints";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: table.to_string(),
             schema: None,
             catalog: None,

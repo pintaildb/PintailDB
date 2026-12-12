@@ -281,6 +281,7 @@ impl Binder<'_> {
         let table_index = binder.generate_table_index();
         if table.generated.is_empty() {
             binder.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias: table.name.clone(),
                 schema: None,
                 catalog: None,

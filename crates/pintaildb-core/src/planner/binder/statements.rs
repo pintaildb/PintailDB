@@ -685,6 +685,7 @@ impl Binder<'_> {
         binder.correlated = Arc::default();
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: name.to_string(),
             schema: None,
             catalog: None,
@@ -1695,24 +1696,26 @@ impl Binder<'_> {
         // a select list entry may refer to the aliases of the entries before it
         let mut expressions = Vec::with_capacity(select_list.len());
         let mut group_by_all = Vec::new();
+        // the aliases before an entry are a prefix of `alias_map`, which is in select list order: they grow by those of
+        // the entry before it, where copying them all for each entry took longer than the query for thousands of
+        // columns. Binding an expression leaves them as it found them.
+        let all_aliases: Arc<[String]> = state.alias_map.iter().map(|(alias, _)| alias.clone()).collect();
+        self.alias_fallback.clear();
         for (i, expr) in select_list.iter().enumerate() {
-            self.alias_fallback = state
-                .alias_map
-                .iter()
-                .filter(|(_, j)| *j < i)
-                .map(|(alias, j)| (alias.clone(), state.original_expressions[*j].clone()))
-                .collect();
-            self.later_select_aliases = Some(
-                state
-                    .alias_map
-                    .iter()
-                    .filter(|(_, j)| *j >= i)
-                    .map(|(alias, _)| alias.clone())
-                    .collect(),
-            );
+            let before = state.alias_map.partition_point(|(_, j)| *j < i);
+            if self.alias_fallback.len() > before {
+                self.alias_fallback.clear();
+            }
+            for (alias, j) in &state.alias_map[self.alias_fallback.len()..before] {
+                self.alias_fallback
+                    .push((alias.clone(), state.original_expressions[*j].clone()));
+            }
+            self.later_select_aliases = Some((all_aliases.clone(), before));
             let bound = self.bind_expression(expr);
-            self.alias_fallback.clear();
             self.later_select_aliases = None;
+            if bound.is_err() {
+                self.alias_fallback.clear();
+            }
             // `ExpressionBinder::Bind` keeps the alias of what it binds
             let mut bound = bound?;
             if !expr.alias.is_empty() {
@@ -1724,10 +1727,12 @@ impl Binder<'_> {
                 // GROUP BY ALL: an entry with columns becomes a group
                 if !aggregates.bound_columns.is_empty() {
                     if aggregates.bound_aggregate {
+                        self.alias_fallback.clear();
                         return Err(binder_error("Cannot mix aggregates with non-aggregated columns!"));
                     }
                     // a window over aggregates is fine, a window over a group is not
                     if matches!(expr.kind, ExprKind::Window(_)) {
+                        self.alias_fallback.clear();
                         return Err(binder_error("Cannot group on a window clause"));
                     }
                     group_by_all.push(i);
@@ -1736,6 +1741,7 @@ impl Binder<'_> {
                 aggregates.bound_aggregate = false;
             }
         }
+        self.alias_fallback.clear();
         {
             let default_collation = self.default_collation();
             let aggregates = self.aggregates.as_mut().expect("set above");
@@ -2872,6 +2878,7 @@ impl Binder<'_> {
             return;
         }
         let original = std::mem::replace(&mut binding.names[0], table_ref.alias.clone());
+        binding.names_changed();
         if !original.eq_ignore_ascii_case(&table_ref.alias) {
             binding.virtual_columns.push((original, binding.types[0].clone(), 0));
         }
@@ -2926,6 +2933,7 @@ impl Binder<'_> {
                 ("root".to_string(), binding.types[visible + 1].clone(), visible + 1),
             ];
             binding.names.truncate(visible);
+            binding.names_changed();
             binding.types.truncate(visible);
         }
         Ok(plan)
@@ -3146,6 +3154,7 @@ impl Binder<'_> {
                     let names = Self::alias_columns(table_ref, &alias, working.names)?;
                     let table_index = self.generate_table_index();
                     self.bind_context.add_binding(Binding {
+                        name_index: Default::default(),
                         alias,
                         schema: None,
                         catalog: None,
@@ -3430,6 +3439,7 @@ impl Binder<'_> {
                 let names = Self::alias_columns(table_ref, &alias, names)?;
                 let table_index = self.generate_table_index();
                 self.bind_context.add_binding(Binding {
+                    name_index: Default::default(),
                     alias,
                     schema: None,
                     catalog: None,
@@ -3655,6 +3665,7 @@ impl Binder<'_> {
         let names = alias_column_names(&alias, &bound.names, column_aliases)?;
         let table_index = bound.plan.column_bindings()[0].table_index;
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -3987,6 +3998,7 @@ impl Binder<'_> {
         }
         let table_index = self.generate_table_index();
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -4122,6 +4134,7 @@ impl Binder<'_> {
             self.bind_context.add_binding(binding);
         } else {
             self.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias,
                 // `schema.table.column` reads it too
                 schema: Some(table.schema.clone()),
@@ -4177,6 +4190,7 @@ impl Binder<'_> {
             let mut types = vec![LogicalType::SQLNULL; columns];
             types.push(LogicalType::VARCHAR);
             self.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias: "\u{1}merge".to_string(),
                 schema: None,
                 catalog: None,

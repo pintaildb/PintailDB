@@ -511,6 +511,7 @@ impl Binder<'_> {
             _ => (table_index, output_types, bound_virtual),
         };
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,

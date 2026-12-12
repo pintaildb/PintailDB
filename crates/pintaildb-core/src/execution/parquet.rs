@@ -1663,8 +1663,9 @@ fn row_groups_to_scan(
     if reads(filter, &numbers) {
         return None;
     }
+    let top = TopLeaves::of(metadata);
     let leaves: Vec<Option<usize>> = (0..scan.names.len())
-        .map(|column| statistics_leaf(scan, metadata, column, path))
+        .map(|column| statistics_leaf(scan, metadata, &top, column, path))
         .collect();
     let element_leaves: Vec<Option<(usize, LogicalType)>> = (0..scan.names.len())
         .map(|column| element_leaf(scan, metadata, column, path))
@@ -2979,8 +2980,9 @@ fn top_n_rules_out(
         return false;
     };
     let row_group = metadata.row_group(group);
+    let top = TopLeaves::of(&metadata);
     let zone = |at: usize| -> Option<crate::catalog::ColumnZone> {
-        let leaf = statistics_leaf(scan, &metadata, at, path)?;
+        let leaf = statistics_leaf(scan, &metadata, &top, at, path)?;
         group_zone(
             &metadata,
             row_group,
@@ -5141,8 +5143,9 @@ pub fn partition_statistics(scan: &ParquetScanData) -> Option<Vec<PartitionStati
 /// [`partition_statistics`] of the row groups of one file.
 fn file_partition_statistics(scan: &ParquetScanData, file: &str) -> Option<Vec<PartitionStatistics>> {
     let (metadata, _) = read_metadata(file).ok()?;
+    let top = TopLeaves::of(&metadata);
     let leaves: Vec<Option<usize>> = (0..scan.names.len())
-        .map(|column| statistics_leaf(scan, &metadata, column, file))
+        .map(|column| statistics_leaf(scan, &metadata, &top, column, file))
         .collect();
     let groups = metadata
         .row_groups()
@@ -5287,12 +5290,13 @@ fn file_scan_statistics(scan: &ParquetScanData) -> Vec<Option<crate::catalog::Co
             continue;
         }
         let mut file_stats = Vec::with_capacity(scan.names.len());
+        let top = TopLeaves::of(&metadata);
         for column in 0..scan.names.len() {
             if scan.types[column].id() == LogicalTypeId::Variant {
                 file_stats.push(variant_stats::variant_statistics(&metadata, &scan.names[column], None));
                 continue;
             }
-            let Some(leaf) = statistics_leaf(scan, &metadata, column, path) else {
+            let Some(leaf) = statistics_leaf(scan, &metadata, &top, column, path) else {
                 file_stats.push(None);
                 continue;
             };
@@ -5558,6 +5562,27 @@ fn row_group_strings(zone: &crate::catalog::ColumnZone, varchar: bool) -> crate:
     }
 }
 
+/// The leaves of a file that are top-level columns, by name, ignoring case: the first of a name. Found once per file
+/// rather than per column, which a file of thousands of columns pays for in every query.
+pub(super) struct TopLeaves(HashMap<String, usize>);
+
+impl TopLeaves {
+    pub(super) fn of(metadata: &ParquetMetaData) -> Self {
+        let descriptor = metadata.file_metadata().schema_descr();
+        let mut leaves = HashMap::with_capacity(descriptor.num_columns());
+        for i in 0..descriptor.num_columns() {
+            if let [name] = descriptor.column(i).path().parts() {
+                leaves.entry(name.to_ascii_lowercase()).or_insert(i);
+            }
+        }
+        Self(leaves)
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        self.0.get(&name.to_ascii_lowercase()).copied()
+    }
+}
+
 /// The leaf of the file that the scan's column `column` reads and whose statistics are its own: a top-level column
 /// that is a leaf, not overridden by a hive partition, and not repaired as it is read.
 /// With a `schema`, the column is the file's column of the name its key gives (`MatchesPhysicalColumn`): not
@@ -5583,7 +5608,13 @@ pub fn bound_column_matches(scan: &ParquetScanData, path: &str, column: usize) -
         && stored_type(scan, path, name).is_some_and(|stored| &stored == ty && stored.collation() == ty.collation())
 }
 
-fn statistics_leaf(scan: &ParquetScanData, metadata: &ParquetMetaData, column: usize, path: &str) -> Option<usize> {
+fn statistics_leaf(
+    scan: &ParquetScanData,
+    metadata: &ParquetMetaData,
+    leaves: &TopLeaves,
+    column: usize,
+    path: &str,
+) -> Option<usize> {
     if !bound_column_matches(scan, path, column) {
         return None;
     }
@@ -5608,10 +5639,7 @@ fn statistics_leaf(scan: &ParquetScanData, metadata: &ParquetMetaData, column: u
         return None;
     }
     let descriptor = metadata.file_metadata().schema_descr();
-    let leaf = (0..descriptor.num_columns()).find(|&i| {
-        let path = descriptor.column(i).path().parts().to_vec();
-        path.len() == 1 && path[0].eq_ignore_ascii_case(name)
-    })?;
+    let leaf = leaves.get(name)?;
     // repaired strings no longer lie within the bounds of the stored bytes (`StringColumnType::VARCHAR`; JSON, which
     // the file marks as such, is validated but not repaired)
     let json = ty.alias() == Some("JSON")
