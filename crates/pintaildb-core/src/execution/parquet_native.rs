@@ -1,0 +1,1164 @@
+//! PintailDB's own decoder of Parquet pages (`docs/PARQUET_DECODER.md`): the pages of a column chunk, as the crate's
+//! page reader gives them decompressed, decoded straight into vectors, as C++'s `ColumnReader`s do, rather than into
+//! Arrow arrays the scan then copies. It reads flat columns of numbers, booleans, dates, decimals and strings, of the
+//! PLAIN and dictionary encodings; a file with another column to read is read by the Arrow reader.
+
+use super::prefetch::PrefetchFile;
+use bytes::Bytes;
+use parquet::basic::{Encoding, Type as Physical};
+use parquet::column::page::{Page, PageReader};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::serialized_reader::SerializedPageReader;
+use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::vector::{DictionaryHashes, SelectionVector, Vector};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+type Result<T> = std::result::Result<T, ParquetError>;
+
+/// A page that is not what its header says. The scan reports it as C++ does a page it cannot make sense of: the
+/// file "is likely corrupted".
+fn corrupt(what: &str) -> ParquetError {
+    ParquetError::General(format!("corrupt page: {what}"))
+}
+
+/// A page whose levels or values run past its end, which the scan reports as C++'s `ByteBuffer` does ("Out of
+/// buffer"), as it does the crate's error of the same.
+fn out_of_buffer(what: &str) -> ParquetError {
+    ParquetError::General(format!("not enough data to read levels or values: {what}"))
+}
+
+/// How the values of a column are stored and what they are read as: the physical type of the file and that of the
+/// vector, which the value is converted to with `as` (`ParquetDecimalUtils::ReadDecimalValue` keeps a decimal with
+/// more digits than its precision as it is, in the vector's type, and so does an INT32 read as a narrower integer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Int32(PhysicalType),
+    Int64(PhysicalType),
+    Float,
+    Double,
+    Boolean,
+    String,
+}
+
+/// A column the native reader reads: its leaf, the type of its vectors and how its values are stored.
+#[derive(Debug, Clone)]
+pub(super) struct NativeColumn {
+    leaf: usize,
+    ty: LogicalType,
+    kind: Kind,
+    nullable: bool,
+}
+
+/// The encodings a column chunk may use for the native reader to read it (levels of the old BIT_PACKED encoding are
+/// left to the Arrow reader).
+fn supported_encoding(encoding: Encoding) -> bool {
+    matches!(
+        encoding,
+        Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY | Encoding::RLE
+    )
+}
+
+/// The columns `roots` of the file (in the order a batch has them) as the native reader reads them, each read as
+/// `types[i]`; `None` where one is not a column it reads, or a chunk of one in `groups` has an encoding it does not.
+pub(super) fn native_columns(
+    metadata: &ParquetMetaData,
+    roots: &[usize],
+    types: &[LogicalType],
+    groups: &[usize],
+) -> Option<Vec<NativeColumn>> {
+    let descriptor = metadata.file_metadata().schema_descr();
+    let mut columns = Vec::with_capacity(roots.len());
+    for (&root, ty) in roots.iter().zip(types) {
+        let mut leaves = (0..descriptor.num_columns()).filter(|&leaf| descriptor.get_column_root_idx(leaf) == root);
+        let leaf = leaves.next()?;
+        if leaves.next().is_some() {
+            return None;
+        }
+        let column = descriptor.column(leaf);
+        if column.path().parts().len() != 1 || column.max_rep_level() != 0 || column.max_def_level() > 1 {
+            return None;
+        }
+        let physical = ty.physical_type();
+        let integer = |id: LogicalTypeId| {
+            matches!(
+                id,
+                LogicalTypeId::TinyInt
+                    | LogicalTypeId::SmallInt
+                    | LogicalTypeId::Integer
+                    | LogicalTypeId::BigInt
+                    | LogicalTypeId::UTinyInt
+                    | LogicalTypeId::USmallInt
+                    | LogicalTypeId::UInteger
+                    | LogicalTypeId::UBigInt
+                    | LogicalTypeId::Decimal
+            )
+        };
+        let kind = match (column.physical_type(), ty.id()) {
+            (Physical::INT32, id) if integer(id) || id == LogicalTypeId::Date => Kind::Int32(physical),
+            (Physical::INT64, id) if integer(id) && id != LogicalTypeId::Date => Kind::Int64(physical),
+            (Physical::FLOAT, LogicalTypeId::Float) => Kind::Float,
+            (Physical::DOUBLE, LogicalTypeId::Double) => Kind::Double,
+            (Physical::BOOLEAN, LogicalTypeId::Boolean) => Kind::Boolean,
+            (Physical::BYTE_ARRAY, LogicalTypeId::Varchar) => Kind::String,
+            _ => return None,
+        };
+        // the vector's type is one the values convert to as they are
+        let fits = match kind {
+            Kind::Int32(p) | Kind::Int64(p) => matches!(
+                p,
+                PhysicalType::Int8
+                    | PhysicalType::Int16
+                    | PhysicalType::Int32
+                    | PhysicalType::Int64
+                    | PhysicalType::Int128
+                    | PhysicalType::UInt8
+                    | PhysicalType::UInt16
+                    | PhysicalType::UInt32
+                    | PhysicalType::UInt64
+            ),
+            _ => true,
+        };
+        if !fits {
+            return None;
+        }
+        for &group in groups {
+            let chunk = metadata.row_group(group).column(leaf);
+            if !chunk.encodings().all(supported_encoding) {
+                return None;
+            }
+        }
+        columns.push(NativeColumn {
+            leaf,
+            ty: ty.clone(),
+            kind,
+            nullable: column.max_def_level() == 1,
+        });
+    }
+    Some(columns)
+}
+
+/// Unpacks the 8 values of `W` bits each of `src[..W]` into `out[..8]`. With `W` known, the loop unrolls into shifts
+/// of words read at fixed places.
+fn unpack8<const W: usize>(src: &[u8], out: &mut [u32]) {
+    let mut bytes = [0u8; 40];
+    bytes[..W].copy_from_slice(&src[..W]);
+    let mask = if W == 32 { u64::from(u32::MAX) } else { (1u64 << W) - 1 };
+    for (i, slot) in out[..8].iter_mut().enumerate() {
+        let bit = i * W;
+        let word = u64::from_le_bytes(bytes[bit / 8..bit / 8 + 8].try_into().expect("eight bytes"));
+        *slot = ((word >> (bit % 8)) & mask) as u32;
+    }
+}
+
+/// Unpacks groups of 8 values of `W` bits from `src` into `out`, as many as `out` has room for whole.
+fn unpack_groups<const W: usize>(src: &[u8], out: &mut [u32]) {
+    if W == 0 {
+        out.fill(0);
+        return;
+    }
+    for (group, out) in src.chunks_exact(W).zip(out.chunks_exact_mut(8)) {
+        unpack8::<W>(group, out);
+    }
+}
+
+/// Unpacks groups of 8 indices of `W` bits from `src` and writes the entries of `dictionary` they select to `out`,
+/// as many as `out` has room for whole; `false` if an index is past the dictionary.
+fn gather_groups<const W: usize, T: Copy>(src: &[u8], dictionary: &[T], out: &mut [T]) -> bool {
+    if W == 0 {
+        return match dictionary.first() {
+            Some(&first) => {
+                out.fill(first);
+                true
+            }
+            None => out.is_empty(),
+        };
+    }
+    let mut indices = [0u32; 8];
+    let mut inside = true;
+    for (group, out) in src.chunks_exact(W).zip(out.chunks_exact_mut(8)) {
+        unpack8::<W>(group, &mut indices);
+        for (slot, &index) in out.iter_mut().zip(&indices) {
+            match dictionary.get(index as usize) {
+                Some(&value) => *slot = value,
+                None => inside = false,
+            }
+        }
+    }
+    inside
+}
+
+/// [`gather_groups`] of the bit width `width`.
+fn group_gatherer<T: Copy>(width: u32) -> fn(&[u8], &[T], &mut [T]) -> bool {
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match width {
+                $($w => gather_groups::<$w, T>,)*
+                _ => gather_groups::<32, T>,
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+}
+
+/// [`unpack_groups`] of the bit width `width`.
+fn unpacker(width: u32) -> fn(&[u8], &mut [u32]) {
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match width {
+                $($w => unpack_groups::<$w>,)*
+                _ => unpack_groups::<32>,
+            }
+        };
+    }
+    widths!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)
+}
+
+/// The RLE / bit-packed hybrid encoding of levels and dictionary indices, read from `data[pos..end]`.
+struct Hybrid {
+    data: Bytes,
+    pos: usize,
+    end: usize,
+    width: u32,
+    unpack: fn(&[u8], &mut [u32]),
+    /// the rest of a run of one value
+    repeated: usize,
+    value: u32,
+    /// the values of a bit-packed run not unpacked yet; its next group of 8 is at `pos`
+    packed: usize,
+    /// a group unpacked of which `buffered..` is not read yet
+    buffer: [u32; 8],
+    buffered: usize,
+}
+
+impl Hybrid {
+    fn new(data: Bytes, pos: usize, end: usize, width: u32) -> Result<Self> {
+        if width > 32 {
+            // reported as C++'s `BitpackingPrimitives` reports it, as the crate's error of the same is
+            return Err(ParquetError::General(format!(
+                "Invalid or corrupted RLE bit width {width}, the most is 32"
+            )));
+        }
+        if end > data.len() || pos > end {
+            return Err(out_of_buffer("a run past the page"));
+        }
+        Ok(Self {
+            data,
+            pos,
+            end,
+            width,
+            unpack: unpacker(width),
+            repeated: 0,
+            value: 0,
+            packed: 0,
+            buffer: [0; 8],
+            buffered: 8,
+        })
+    }
+
+    fn varint(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.data[..self.end]
+                .get(self.pos)
+                .ok_or_else(|| out_of_buffer("a run header past the page"))?;
+            self.pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(corrupt("a run header too long"))
+    }
+
+    /// Starts the next run.
+    fn next_run(&mut self) -> Result<()> {
+        let header = self.varint()?;
+        if header & 1 == 1 {
+            let groups = (header >> 1) as usize;
+            // the last run may be cut short at the end of the page, its values past the count unused
+            let available = (self.end - self.pos).div_ceil(self.width.max(1) as usize);
+            self.packed = groups.min(available) * 8;
+        } else {
+            self.repeated = (header >> 1) as usize;
+            let bytes = self.width.div_ceil(8) as usize;
+            let raw = self.data[..self.end]
+                .get(self.pos..self.pos + bytes)
+                .ok_or_else(|| out_of_buffer("a run value past the page"))?;
+            let mut value = [0u8; 4];
+            value[..bytes].copy_from_slice(raw);
+            self.value = u32::from_le_bytes(value);
+            self.pos += bytes;
+        }
+        if self.repeated == 0 && self.packed == 0 {
+            return Err(corrupt("an empty run"));
+        }
+        Ok(())
+    }
+
+    /// Unpacks the next group of the bit-packed run into `out[..8]`.
+    fn unpack_group(&mut self, out: &mut [u32]) {
+        let width = self.width as usize;
+        let data = &self.data[..self.end];
+        match data.get(self.pos..self.pos + width) {
+            Some(group) => (self.unpack)(group, out),
+            None => {
+                // the group cut short at the end of the page
+                let mut group = [0u8; 32];
+                let rest = &data[self.pos.min(data.len())..];
+                group[..rest.len()].copy_from_slice(rest);
+                (self.unpack)(&group, out);
+            }
+        }
+        self.pos = (self.pos + width).min(self.end);
+        self.packed -= 8;
+    }
+
+    /// The entries of `dictionary` the next `out.len()` indices select, written to `out`.
+    fn gather<T: Copy>(&mut self, dictionary: &[T], out: &mut [T]) -> Result<()> {
+        let past = || corrupt("a dictionary index past the dictionary");
+        let entry = |index: u32| dictionary.get(index as usize).copied().ok_or_else(past);
+        let gather_groups = group_gatherer::<T>(self.width);
+        let mut at = 0;
+        while at < out.len() {
+            if self.buffered < 8 {
+                let take = (8 - self.buffered).min(out.len() - at);
+                for (slot, &index) in out[at..at + take].iter_mut().zip(&self.buffer[self.buffered..]) {
+                    *slot = entry(index)?;
+                }
+                self.buffered += take;
+                at += take;
+                continue;
+            }
+            if self.repeated == 0 && self.packed == 0 {
+                if self.width == 0 {
+                    out[at..].fill(entry(0)?);
+                    return Ok(());
+                }
+                self.next_run()?;
+            }
+            if self.repeated > 0 {
+                let take = self.repeated.min(out.len() - at);
+                out[at..at + take].fill(entry(self.value)?);
+                self.repeated -= take;
+                at += take;
+                continue;
+            }
+            let width = self.width as usize;
+            let whole = (self.packed / 8)
+                .min((out.len() - at) / 8)
+                .min((self.end - self.pos) / width);
+            if whole > 0 {
+                let src = &self.data[self.pos..self.pos + whole * width];
+                if !gather_groups(src, dictionary, &mut out[at..at + whole * 8]) {
+                    return Err(past());
+                }
+                self.pos += whole * width;
+                self.packed -= whole * 8;
+                at += whole * 8;
+            }
+            if self.packed > 0 && at < out.len() {
+                let mut buffer = [0u32; 8];
+                self.unpack_group(&mut buffer);
+                self.buffer = buffer;
+                self.buffered = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the next `count` values are all `value`, as one run of it holds them; they are then read.
+    fn skip_run_of(&mut self, value: u32, count: usize) -> Result<bool> {
+        if self.buffered == 8 && self.repeated == 0 && self.packed == 0 && self.width > 0 {
+            self.next_run()?;
+        }
+        if self.buffered == 8 && self.repeated >= count && self.value == value {
+            self.repeated -= count;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The next `out.len()` values.
+    fn read(&mut self, out: &mut [u32]) -> Result<()> {
+        let mut at = 0;
+        while at < out.len() {
+            if self.buffered < 8 {
+                let take = (8 - self.buffered).min(out.len() - at);
+                out[at..at + take].copy_from_slice(&self.buffer[self.buffered..self.buffered + take]);
+                self.buffered += take;
+                at += take;
+                continue;
+            }
+            if self.repeated == 0 && self.packed == 0 {
+                if self.width == 0 {
+                    // every value is 0, of a dictionary of one entry
+                    out[at..].fill(0);
+                    return Ok(());
+                }
+                self.next_run()?;
+            }
+            if self.repeated > 0 {
+                let take = self.repeated.min(out.len() - at);
+                out[at..at + take].fill(self.value);
+                self.repeated -= take;
+                at += take;
+                continue;
+            }
+            // whole groups straight into `out`, then a group into the buffer for what is left
+            let width = self.width as usize;
+            let whole = (self.packed / 8)
+                .min((out.len() - at) / 8)
+                .min((self.end - self.pos) / width.max(1));
+            if whole > 0 {
+                (self.unpack)(
+                    &self.data[self.pos..self.pos + whole * width],
+                    &mut out[at..at + whole * 8],
+                );
+                self.pos += whole * width;
+                self.packed -= whole * 8;
+                at += whole * 8;
+            }
+            while self.packed > 0 && out.len() - at >= 8 {
+                self.unpack_group(&mut out[at..at + 8]);
+                at += 8;
+            }
+            if self.packed > 0 && at < out.len() {
+                let mut buffer = [0u32; 8];
+                self.unpack_group(&mut buffer);
+                self.buffer = buffer;
+                self.buffered = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How the values of the page being read are decoded.
+enum Values {
+    /// at `pos`, one after the other
+    Plain { pos: usize },
+    /// indices into the column chunk's dictionary
+    Dictionary(Hybrid),
+    /// booleans of the RLE encoding
+    Booleans(Hybrid),
+}
+
+/// The page of a column being read: its bytes, the definition levels of its rows (with NULLs), and its values.
+struct PageCursor {
+    buf: Bytes,
+    end: usize,
+    /// the rows of the page not read yet
+    rows: usize,
+    levels: Option<Hybrid>,
+    values: Values,
+    /// of PLAIN booleans: the bit of the next value
+    bit: usize,
+}
+
+/// A column chunk's dictionary.
+enum Dictionary {
+    /// the values as the column's vectors have them, flat, and how many there are
+    Values(Vector, usize),
+    /// the strings as a vector with a NULL after them, which a dictionary vector of a batch selects from
+    Strings {
+        child: Vector,
+        hashes: Arc<DictionaryHashes>,
+    },
+}
+
+impl Dictionary {
+    fn len(&self) -> usize {
+        match self {
+            Dictionary::Values(_, entries) => *entries,
+            Dictionary::Strings { child, .. } => child.capacity() - 1,
+        }
+    }
+}
+
+/// The values of one batch of a string column, as they come: dictionary indices while every page is dictionary
+/// encoded, with the null entry for a NULL; otherwise each row's bytes.
+enum StringRows {
+    Indices(Vec<u32>),
+    Bytes(Vec<Option<(Bytes, usize, usize)>>),
+}
+
+/// Reads one column chunk a batch at a time.
+struct ColumnReader {
+    pages: SerializedPageReader<PrefetchFile>,
+    column: NativeColumn,
+    dictionary: Option<Dictionary>,
+    page: Option<PageCursor>,
+    /// scratch: dictionary indices and definition levels of a batch
+    indices: Vec<u32>,
+    levels: Vec<u32>,
+}
+
+/// The PLAIN values `pos..` of `buf` of a fixed width, `count` of them.
+fn plain<const N: usize>(buf: &[u8], pos: usize, count: usize) -> Result<&[[u8; N]]> {
+    let bytes = buf
+        .get(pos..pos + count * N)
+        .ok_or_else(|| out_of_buffer("values past the page"))?;
+    let (chunks, _) = bytes.as_chunks::<N>();
+    Ok(chunks)
+}
+
+impl ColumnReader {
+    fn new(input: &PrefetchFile, metadata: &ParquetMetaData, group: usize, column: &NativeColumn) -> Result<Self> {
+        let chunk = metadata.row_group(group).column(column.leaf);
+        let rows = metadata.row_group(group).num_rows().max(0) as usize;
+        let pages = SerializedPageReader::new(Arc::new(input.clone()), chunk, rows, None)?;
+        Ok(Self {
+            pages,
+            column: column.clone(),
+            dictionary: None,
+            page: None,
+            indices: Vec::new(),
+            levels: Vec::new(),
+        })
+    }
+
+    /// Reads the dictionary page `buf` of `count` values.
+    fn read_dictionary(&mut self, buf: &Bytes, count: usize) -> Result<()> {
+        let ty = &self.column.ty;
+        let dictionary = match self.column.kind {
+            Kind::String => {
+                let mut ends = Vec::with_capacity(count);
+                let mut bytes = Vec::with_capacity(buf.len());
+                let mut pos = 0;
+                for _ in 0..count {
+                    let (string, next) = plain_string(buf, pos)?;
+                    check_utf8(string)?;
+                    bytes.extend_from_slice(string);
+                    ends.push(bytes.len());
+                    pos = next;
+                }
+                let mut child = Vector::new(ty.clone(), count + 1);
+                if count > 0 {
+                    child.set_strs_shared(Box::new(bytes), &ends);
+                }
+                child.validity_mut().set_invalid(count);
+                Dictionary::Strings {
+                    child,
+                    hashes: DictionaryHashes::new(count + 1),
+                }
+            }
+            kind => {
+                let mut values = Vector::new(ty.clone(), count.max(1));
+                write_plain(kind, buf, 0, &mut values, 0, count, &mut 0)?;
+                Dictionary::Values(values, count)
+            }
+        };
+        self.dictionary = Some(dictionary);
+        Ok(())
+    }
+
+    /// Moves to the next data page, reading a dictionary page before it. `false` at the end of the chunk.
+    fn next_page(&mut self) -> Result<bool> {
+        loop {
+            let Some(page) = self.pages.get_next_page()? else {
+                return Ok(false);
+            };
+            let (buf, rows, encoding, levels_at, levels_end, values_at) = match page {
+                Page::DictionaryPage { buf, num_values, .. } => {
+                    self.read_dictionary(&buf, num_values as usize)?;
+                    continue;
+                }
+                Page::DataPage {
+                    buf,
+                    num_values,
+                    encoding,
+                    def_level_encoding,
+                    ..
+                } => {
+                    if !self.column.nullable {
+                        (buf, num_values as usize, encoding, 0, 0, 0)
+                    } else {
+                        if def_level_encoding != Encoding::RLE {
+                            return Err(ParquetError::NYI(format!("definition levels of {def_level_encoding}")));
+                        }
+                        let length = buf
+                            .get(..4)
+                            .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
+                            .ok_or_else(|| out_of_buffer("levels past the page"))?;
+                        (buf, num_values as usize, encoding, 4, 4 + length, 4 + length)
+                    }
+                }
+                Page::DataPageV2 {
+                    buf,
+                    num_rows,
+                    encoding,
+                    def_levels_byte_len,
+                    rep_levels_byte_len,
+                    ..
+                } => {
+                    let at = rep_levels_byte_len as usize;
+                    let end = at + def_levels_byte_len as usize;
+                    (buf, num_rows as usize, encoding, at, end, end)
+                }
+            };
+            if values_at > buf.len() || levels_end > buf.len() {
+                return Err(out_of_buffer("levels past the page"));
+            }
+            let levels = match self.column.nullable && levels_end > levels_at {
+                true => Some(Hybrid::new(buf.clone(), levels_at, levels_end, 1)?),
+                false => None,
+            };
+            let end = buf.len();
+            let values = match encoding {
+                Encoding::PLAIN => Values::Plain { pos: values_at },
+                Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
+                    if self.dictionary.is_none() {
+                        return Err(corrupt("a dictionary-encoded page without a dictionary"));
+                    }
+                    let width = *buf.get(values_at).ok_or_else(|| corrupt("no bit width"))?;
+                    Values::Dictionary(Hybrid::new(buf.clone(), values_at + 1, end, u32::from(width))?)
+                }
+                Encoding::RLE if self.column.kind == Kind::Boolean => {
+                    // booleans: the length of the runs, then the runs of width 1
+                    Values::Booleans(Hybrid::new(buf.clone(), values_at + 4, end, 1)?)
+                }
+                other => return Err(ParquetError::NYI(format!("values of encoding {other}"))),
+            };
+            self.page = Some(PageCursor {
+                buf,
+                end,
+                rows,
+                levels,
+                values,
+                bit: 0,
+            });
+            return Ok(true);
+        }
+    }
+
+    /// The next `count` rows of the column, as a vector of its type.
+    fn read(&mut self, count: usize) -> Result<Vector> {
+        let mut vector = Vector::new(self.column.ty.clone(), count);
+        let mut strings = match self.column.kind {
+            Kind::String => Some(StringRows::Indices(Vec::with_capacity(count))),
+            _ => None,
+        };
+        let mut done = 0;
+        while done < count {
+            if self.page.as_ref().is_none_or(|page| page.rows == 0) && !self.next_page()? {
+                return Err(corrupt("fewer rows in the column chunk than in its row group"));
+            }
+            let page = self.page.as_mut().expect("a page with rows");
+            let take = page.rows.min(count - done);
+            // the rows of these that are not NULL, in order
+            self.levels.clear();
+            let all_set = match &mut page.levels {
+                Some(levels) => levels.skip_run_of(1, take)?,
+                None => true,
+            };
+            let valid = match &mut page.levels {
+                _ if all_set => take,
+                Some(levels) => {
+                    self.levels.resize(take, 0);
+                    levels.read(&mut self.levels)?;
+                    let validity = vector.validity_mut();
+                    let mut valid = 0;
+                    for (row, &level) in self.levels.iter().enumerate() {
+                        if level == 0 {
+                            validity.set_invalid(done + row);
+                        } else {
+                            valid += 1;
+                        }
+                    }
+                    valid
+                }
+                None => take,
+            };
+            let all_valid = valid == take;
+            // where the values of the rows that are not NULL go: in order, then spread over the rows
+            let kind = self.column.kind;
+            match (&mut page.values, kind) {
+                (Values::Plain { pos }, Kind::String) => {
+                    let rows = strings.get_or_insert_with(|| StringRows::Bytes(Vec::new()));
+                    let rows = to_bytes(rows, self.dictionary.as_ref(), done);
+                    let mut level = self.levels.iter();
+                    for _ in 0..take {
+                        if !all_valid && level.next().is_some_and(|&l| l == 0) {
+                            rows.push(None);
+                            continue;
+                        }
+                        let (string, next) = plain_string(&page.buf[..page.end], *pos)?;
+                        check_utf8(string)?;
+                        let start = *pos + 4;
+                        rows.push(Some((page.buf.clone(), start, start + string.len())));
+                        *pos = next;
+                    }
+                }
+                (Values::Plain { pos }, kind) => {
+                    if all_valid {
+                        write_plain(
+                            kind,
+                            &page.buf[..page.end],
+                            *pos,
+                            &mut vector,
+                            done,
+                            take,
+                            &mut page.bit,
+                        )?;
+                    } else {
+                        let mut scratch = Vector::new(self.column.ty.clone(), valid.max(1));
+                        write_plain(kind, &page.buf[..page.end], *pos, &mut scratch, 0, valid, &mut page.bit)?;
+                        spread(&scratch, &mut vector, done, &self.levels);
+                    }
+                    if kind != Kind::Boolean {
+                        *pos += valid * width(kind);
+                    }
+                }
+                (Values::Booleans(runs), _) => {
+                    self.indices.resize(valid, 0);
+                    runs.read(&mut self.indices)?;
+                    let mut scratch = Vector::new(self.column.ty.clone(), valid.max(1));
+                    for (out, &bit) in scratch.data_mut::<bool>().iter_mut().zip(&self.indices) {
+                        *out = bit != 0;
+                    }
+                    place(&scratch, &mut vector, done, take, all_valid, &self.levels);
+                }
+                (Values::Dictionary(runs), _)
+                    if all_valid && matches!(self.dictionary, Some(Dictionary::Values(..))) =>
+                {
+                    // numbers of a dictionary, gathered as the indices are unpacked
+                    let Some(Dictionary::Values(values, entries)) = &self.dictionary else {
+                        unreachable!("matched above")
+                    };
+                    let entries = *entries;
+                    macro_rules! gather_as {
+                        ($t:ty) => {
+                            runs.gather(
+                                &values.data::<$t>()[..entries],
+                                &mut vector.data_mut::<$t>()[done..done + take],
+                            )?
+                        };
+                    }
+                    match values.logical_type().physical_type() {
+                        PhysicalType::Bool => gather_as!(bool),
+                        PhysicalType::Int8 => gather_as!(i8),
+                        PhysicalType::Int16 => gather_as!(i16),
+                        PhysicalType::Int32 => gather_as!(i32),
+                        PhysicalType::Int64 => gather_as!(i64),
+                        PhysicalType::Int128 => gather_as!(i128),
+                        PhysicalType::UInt8 => gather_as!(u8),
+                        PhysicalType::UInt16 => gather_as!(u16),
+                        PhysicalType::UInt32 => gather_as!(u32),
+                        PhysicalType::UInt64 => gather_as!(u64),
+                        PhysicalType::Float => gather_as!(f32),
+                        PhysicalType::Double => gather_as!(f64),
+                        other => unreachable!("no column of {other:?} is read natively"),
+                    }
+                }
+                (Values::Dictionary(runs), _) => {
+                    self.indices.resize(valid, 0);
+                    runs.read(&mut self.indices)?;
+                    let dictionary = self.dictionary.as_ref().expect("checked as the page began");
+                    let entries = dictionary.len();
+                    if self.indices.iter().any(|&index| index as usize >= entries) {
+                        return Err(corrupt("a dictionary index past the dictionary"));
+                    }
+                    match (dictionary, strings.as_mut()) {
+                        (Dictionary::Strings { .. }, Some(StringRows::Indices(out))) => {
+                            let null = entries as u32;
+                            if all_valid {
+                                out.extend_from_slice(&self.indices);
+                            } else {
+                                let mut next = self.indices.iter();
+                                out.extend(self.levels.iter().map(|&level| match level {
+                                    0 => null,
+                                    _ => *next.next().expect("a value per valid row"),
+                                }));
+                            }
+                        }
+                        (Dictionary::Strings { child, .. }, Some(rows)) => {
+                            let rows = to_bytes(rows, Some(dictionary), done);
+                            let mut next = self.indices.iter();
+                            for row in 0..take {
+                                if !all_valid && self.levels[row] == 0 {
+                                    rows.push(None);
+                                    continue;
+                                }
+                                let index = *next.next().expect("a value per valid row") as usize;
+                                rows.push(Some(dictionary_string(child, index)));
+                            }
+                        }
+                        (Dictionary::Values(values, _), _) => {
+                            gather(values, &self.indices, &mut vector, done, take, all_valid, &self.levels);
+                        }
+                        (Dictionary::Strings { .. }, None) => unreachable!("strings are read as strings"),
+                    }
+                }
+            }
+            page.rows -= take;
+            done += take;
+        }
+        match strings {
+            Some(StringRows::Indices(indices)) => {
+                let Some(Dictionary::Strings { child, hashes }) = &self.dictionary else {
+                    // a chunk of no rows, or every row NULL in plain pages
+                    return Ok(vector);
+                };
+                let mut dictionary = child.clone();
+                dictionary.slice(&SelectionVector::from_vec(indices), count);
+                dictionary.set_dictionary_hashes(Arc::clone(hashes));
+                Ok(dictionary)
+            }
+            Some(StringRows::Bytes(rows)) => {
+                let mut flat = Vector::new(self.column.ty.clone(), count);
+                flat.set_strs(rows.iter().map(|row| match row {
+                    Some((buf, from, to)) => &buf[*from..*to],
+                    None => &[][..],
+                }));
+                let validity = flat.validity_mut();
+                for (row, value) in rows.iter().enumerate() {
+                    if value.is_none() {
+                        validity.set_invalid(row);
+                    }
+                }
+                Ok(flat)
+            }
+            None => Ok(vector),
+        }
+    }
+}
+
+/// The bytes of dictionary entry `index` of `child`, as a row of a batch of bytes.
+fn dictionary_string(child: &Vector, index: usize) -> (Bytes, usize, usize) {
+    let string = child.str_at(index).unwrap_or_default();
+    (Bytes::copy_from_slice(string), 0, string.len())
+}
+
+/// The rows of a batch of strings as bytes, the `done` rows before turned from dictionary indices where they were.
+fn to_bytes<'a>(
+    rows: &'a mut StringRows,
+    dictionary: Option<&Dictionary>,
+    done: usize,
+) -> &'a mut Vec<Option<(Bytes, usize, usize)>> {
+    if let StringRows::Indices(indices) = rows {
+        let bytes = match dictionary {
+            Some(Dictionary::Strings { child, .. }) => indices[..done]
+                .iter()
+                .map(|&index| (index as usize) < child.capacity() - 1)
+                .zip(&indices[..done])
+                .map(|(valid, &index)| valid.then(|| dictionary_string(child, index as usize)))
+                .collect(),
+            _ => vec![None; done],
+        };
+        *rows = StringRows::Bytes(bytes);
+    }
+    match rows {
+        StringRows::Bytes(bytes) => bytes,
+        StringRows::Indices(_) => unreachable!("made bytes above"),
+    }
+}
+
+/// The string at `pos` of PLAIN BYTE_ARRAY values, and where the next starts.
+fn plain_string(buf: &[u8], pos: usize) -> Result<(&[u8], usize)> {
+    let length = buf
+        .get(pos..pos + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) as usize)
+        .ok_or_else(|| out_of_buffer("a string past the page"))?;
+    let string = buf
+        .get(pos + 4..pos + 4 + length)
+        .ok_or_else(|| out_of_buffer("a string past the page"))?;
+    Ok((string, pos + 4 + length))
+}
+
+/// The crate's error for a string that is not UTF-8, which the scan reports as C++ does.
+fn check_utf8(string: &[u8]) -> Result<()> {
+    if string.is_ascii() || std::str::from_utf8(string).is_ok() {
+        Ok(())
+    } else {
+        Err(ParquetError::General("encountered non UTF-8 data".into()))
+    }
+}
+
+/// The bytes a PLAIN value of `kind` takes.
+fn width(kind: Kind) -> usize {
+    match kind {
+        Kind::Int32(_) | Kind::Float => 4,
+        Kind::Int64(_) | Kind::Double => 8,
+        Kind::Boolean | Kind::String => 0,
+    }
+}
+
+/// Writes `count` PLAIN values of `kind` from `buf[pos..]` to rows `at..` of `out`. Booleans are bits, from `*bit`.
+fn write_plain(
+    kind: Kind,
+    buf: &[u8],
+    pos: usize,
+    out: &mut Vector,
+    at: usize,
+    count: usize,
+    bit: &mut usize,
+) -> Result<()> {
+    macro_rules! convert {
+        ($n:literal, $from:ty, $physical:expr) => {{
+            let values = plain::<$n>(buf, pos, count)?;
+            match $physical {
+                PhysicalType::Int8 => convert!(@write values, $from, i8),
+                PhysicalType::Int16 => convert!(@write values, $from, i16),
+                PhysicalType::Int32 => convert!(@write values, $from, i32),
+                PhysicalType::Int64 => convert!(@write values, $from, i64),
+                PhysicalType::Int128 => convert!(@write values, $from, i128),
+                PhysicalType::UInt8 => convert!(@write values, $from, u8),
+                PhysicalType::UInt16 => convert!(@write values, $from, u16),
+                PhysicalType::UInt32 => convert!(@write values, $from, u32),
+                PhysicalType::UInt64 => convert!(@write values, $from, u64),
+                other => return Err(ParquetError::NYI(format!("integers read as {other:?}"))),
+            }
+        }};
+        (@write $values:expr, $from:ty, $to:ty) => {{
+            for (slot, value) in out.data_mut::<$to>()[at..at + count].iter_mut().zip($values) {
+                *slot = <$from>::from_le_bytes(*value) as $to;
+            }
+        }};
+    }
+    match kind {
+        Kind::Int32(physical) => convert!(4, i32, physical),
+        Kind::Int64(physical) => convert!(8, i64, physical),
+        Kind::Float => {
+            for (slot, value) in out.data_mut::<f32>()[at..at + count]
+                .iter_mut()
+                .zip(plain::<4>(buf, pos, count)?)
+            {
+                *slot = f32::from_le_bytes(*value);
+            }
+        }
+        Kind::Double => {
+            for (slot, value) in out.data_mut::<f64>()[at..at + count]
+                .iter_mut()
+                .zip(plain::<8>(buf, pos, count)?)
+            {
+                *slot = f64::from_le_bytes(*value);
+            }
+        }
+        Kind::Boolean => {
+            let bits = buf.get(pos..).unwrap_or_default();
+            if (*bit + count).div_ceil(8) > bits.len() {
+                return Err(out_of_buffer("booleans past the page"));
+            }
+            for slot in &mut out.data_mut::<bool>()[at..at + count] {
+                *slot = bits[*bit / 8] >> (*bit % 8) & 1 == 1;
+                *bit += 1;
+            }
+        }
+        Kind::String => unreachable!("strings are read as strings"),
+    }
+    Ok(())
+}
+
+/// Copies the values of `values`, those of the rows that are not NULL in order, to the rows `at..` of `out` whose
+/// level is not 0.
+fn spread(values: &Vector, out: &mut Vector, at: usize, levels: &[u32]) {
+    macro_rules! spread_as {
+        ($t:ty) => {{
+            let from = values.data::<$t>();
+            let to = &mut out.data_mut::<$t>()[at..at + levels.len()];
+            let mut next = 0;
+            for (slot, &level) in to.iter_mut().zip(levels) {
+                if level != 0 {
+                    *slot = from[next];
+                    next += 1;
+                }
+            }
+        }};
+    }
+    match values.logical_type().physical_type() {
+        PhysicalType::Bool => spread_as!(bool),
+        PhysicalType::Int8 => spread_as!(i8),
+        PhysicalType::Int16 => spread_as!(i16),
+        PhysicalType::Int32 => spread_as!(i32),
+        PhysicalType::Int64 => spread_as!(i64),
+        PhysicalType::Int128 => spread_as!(i128),
+        PhysicalType::UInt8 => spread_as!(u8),
+        PhysicalType::UInt16 => spread_as!(u16),
+        PhysicalType::UInt32 => spread_as!(u32),
+        PhysicalType::UInt64 => spread_as!(u64),
+        PhysicalType::Float => spread_as!(f32),
+        PhysicalType::Double => spread_as!(f64),
+        other => unreachable!("no column of {other:?} is read natively"),
+    }
+}
+
+/// [`spread`], or the values as they are where every row has one.
+fn place(values: &Vector, out: &mut Vector, at: usize, count: usize, all_valid: bool, levels: &[u32]) {
+    if all_valid {
+        let ones = vec![1u32; count];
+        spread(values, out, at, &ones);
+    } else {
+        spread(values, out, at, levels);
+    }
+}
+
+/// The dictionary entries `indices` (those of the rows that are not NULL) at rows `at..at + count` of `out`.
+fn gather(
+    dictionary: &Vector,
+    indices: &[u32],
+    out: &mut Vector,
+    at: usize,
+    count: usize,
+    all_valid: bool,
+    levels: &[u32],
+) {
+    macro_rules! gather_as {
+        ($t:ty) => {{
+            let from = dictionary.data::<$t>();
+            let to = &mut out.data_mut::<$t>()[at..at + count];
+            if all_valid {
+                for (slot, &index) in to.iter_mut().zip(indices) {
+                    *slot = from[index as usize];
+                }
+            } else {
+                let mut next = indices.iter();
+                for (slot, &level) in to.iter_mut().zip(levels) {
+                    if level != 0 {
+                        *slot = from[*next.next().expect("a value per valid row") as usize];
+                    }
+                }
+            }
+        }};
+    }
+    match dictionary.logical_type().physical_type() {
+        PhysicalType::Bool => gather_as!(bool),
+        PhysicalType::Int8 => gather_as!(i8),
+        PhysicalType::Int16 => gather_as!(i16),
+        PhysicalType::Int32 => gather_as!(i32),
+        PhysicalType::Int64 => gather_as!(i64),
+        PhysicalType::Int128 => gather_as!(i128),
+        PhysicalType::UInt8 => gather_as!(u8),
+        PhysicalType::UInt16 => gather_as!(u16),
+        PhysicalType::UInt32 => gather_as!(u32),
+        PhysicalType::UInt64 => gather_as!(u64),
+        PhysicalType::Float => gather_as!(f32),
+        PhysicalType::Double => gather_as!(f64),
+        other => unreachable!("no column of {other:?} is read natively"),
+    }
+}
+
+/// The rows of a batch the native reader read: the vector of each column read, in the order of the read roots.
+#[derive(Debug)]
+pub(super) struct NativeBatch {
+    pub rows: usize,
+    pub columns: Vec<Vector>,
+}
+
+/// Reads the row groups `groups` of a file, `STANDARD_VECTOR_SIZE` rows at a time.
+pub(super) struct NativeReader {
+    input: PrefetchFile,
+    metadata: Arc<ParquetMetaData>,
+    columns: Vec<NativeColumn>,
+    groups: VecDeque<usize>,
+    readers: Vec<ColumnReader>,
+    /// the rows of the row group being read not read yet
+    rows: usize,
+    batch_size: usize,
+}
+
+impl std::fmt::Debug for NativeReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NativeReader({} columns, {} row groups left)",
+            self.columns.len(),
+            self.groups.len()
+        )
+    }
+}
+
+impl NativeReader {
+    pub(super) fn new(
+        input: PrefetchFile,
+        metadata: Arc<ParquetMetaData>,
+        columns: Vec<NativeColumn>,
+        groups: Vec<usize>,
+        batch_size: usize,
+    ) -> Self {
+        Self {
+            input,
+            metadata,
+            columns,
+            groups: groups.into(),
+            readers: Vec::new(),
+            rows: 0,
+            batch_size,
+        }
+    }
+
+    fn next_batch(&mut self) -> Result<Option<NativeBatch>> {
+        while self.rows == 0 {
+            let Some(group) = self.groups.pop_front() else {
+                return Ok(None);
+            };
+            self.rows = self.metadata.row_group(group).num_rows().max(0) as usize;
+            self.readers = self
+                .columns
+                .iter()
+                .map(|column| ColumnReader::new(&self.input, &self.metadata, group, column))
+                .collect::<Result<_>>()?;
+        }
+        let rows = self.rows.min(self.batch_size);
+        let columns = self
+            .readers
+            .iter_mut()
+            .map(|reader| reader.read(rows))
+            .collect::<Result<_>>()?;
+        self.rows -= rows;
+        Ok(Some(NativeBatch { rows, columns }))
+    }
+}
+
+impl Iterator for NativeReader {
+    type Item = std::result::Result<NativeBatch, arrow::error::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_batch()
+            .map_err(|e| arrow::error::ArrowError::ParquetError(e.to_string()))
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs of one value and bit-packed runs, of several widths, read back in pieces of any size.
+    #[test]
+    fn hybrid_runs_read_back() {
+        for width in [1u32, 2, 3, 5, 8, 13, 17, 32] {
+            let mask = if width == 32 { u32::MAX } else { (1 << width) - 1 };
+            let values: Vec<u32> = (0..24u32).map(|i| i.wrapping_mul(2_654_435_761) & mask).collect();
+            // a run of 5 of the value 1, then three bit-packed groups of 8
+            let mut data = vec![5 << 1];
+            data.extend_from_slice(&1u32.to_le_bytes()[..width.div_ceil(8) as usize]);
+            data.push((3 << 1) | 1);
+            let mut bits = 0u128;
+            let mut held = 0;
+            for &value in &values {
+                bits |= u128::from(value) << held;
+                held += width;
+                while held >= 8 {
+                    data.push(bits as u8);
+                    bits >>= 8;
+                    held -= 8;
+                }
+            }
+            let len = data.len();
+            for piece in [1, 3, 7, 29] {
+                let mut runs = Hybrid::new(Bytes::from(data.clone()), 0, len, width).unwrap();
+                let mut out = Vec::new();
+                while out.len() < 29 {
+                    let mut buf = vec![0u32; piece.min(29 - out.len())];
+                    runs.read(&mut buf).unwrap();
+                    out.extend(buf);
+                }
+                let mut expected = vec![1u32; 5];
+                expected.extend(&values);
+                assert_eq!(out, expected, "width {width}, pieces of {piece}");
+            }
+        }
+    }
+}
