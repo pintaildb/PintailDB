@@ -1,6 +1,7 @@
 //! [`Expr`]: an expression of a [`Frame`](super::Frame), built in code (`col("price") * col("qty")`) rather than
 //! written as SQL text.
 
+use super::selectors::Selector;
 use crate::ast::{self, ComparisonOp, ExprKind, FunctionExpr, Literal, OperatorType};
 use crate::{LogicalType, LogicalTypeId, Result, Value};
 
@@ -15,6 +16,9 @@ pub struct Expr {
     pub(super) node: ast::Expr,
     /// The output name it gets where none is given: the column it starts from, or `literal`.
     pub(super) name: Option<String>,
+    /// The columns it stands for, when it is built from a selector (`selectors::numeric()`): the frame repeats it
+    /// for each of them, in place of [`SELECTOR`].
+    pub(super) selector: Option<Selector>,
 }
 
 /// A column of the input, by its exact name (a `.` in it is part of the name).
@@ -22,6 +26,7 @@ pub fn col(name: &str) -> Expr {
     Expr {
         node: ast::Expr::column(vec![name.to_string()]),
         name: Some(name.to_string()),
+        selector: None,
     }
 }
 
@@ -36,7 +41,13 @@ pub fn lit(value: impl Into<Literalish>) -> Expr {
     Expr {
         node,
         name: Some("literal".into()),
+        selector: None,
     }
+}
+
+/// An integer constant written as a plain number (`2`, not `CAST('2' AS BIGINT)`).
+pub(super) fn int(n: i64) -> Expr {
+    lit(Literalish(Constant::Int(n)))
 }
 
 /// Every column of the input (`*`).
@@ -44,6 +55,7 @@ pub fn all() -> Expr {
     Expr {
         node: ast::Expr::star(),
         name: None,
+        selector: None,
     }
 }
 
@@ -62,6 +74,7 @@ pub fn exclude<'a>(names: impl IntoIterator<Item = &'a str>) -> Expr {
     Expr {
         node: ExprKind::Star(star).into(),
         name: None,
+        selector: None,
     }
 }
 
@@ -70,6 +83,7 @@ pub fn len() -> Expr {
     Expr {
         node: FunctionExpr::new("count_star", Vec::new()).into(),
         name: Some("len".into()),
+        selector: None,
     }
 }
 
@@ -81,6 +95,7 @@ pub fn call(name: &str, args: impl IntoIterator<Item = Expr>) -> Expr {
     Expr {
         node: FunctionExpr::new(name, args.into_iter().map(|a| a.node).collect()).into(),
         name: first,
+        selector: None,
     }
 }
 
@@ -148,6 +163,7 @@ impl Then {
             }
             .into(),
             name,
+            selector: None,
         }
     }
 }
@@ -231,7 +247,11 @@ impl Expr {
         } else {
             Some(node.alias.clone())
         };
-        Self { node, name }
+        Self {
+            node,
+            name,
+            selector: None,
+        }
     }
 
     /// The parser's expression, without the name it would get.
@@ -249,6 +269,7 @@ impl Expr {
         Self {
             node: self.node.with_alias(name),
             name: Some(name.to_string()),
+            selector: self.selector,
         }
     }
 
@@ -270,6 +291,7 @@ impl Expr {
         Self {
             node: f(strip(self.node)),
             name: self.name,
+            selector: self.selector,
         }
     }
 
@@ -277,6 +299,7 @@ impl Expr {
         Self {
             node: f(strip(self.node), strip(other.node)),
             name: self.name.or(other.name),
+            selector: self.selector.or(other.selector),
         }
     }
 
@@ -484,6 +507,299 @@ impl Expr {
             nulls_last: false,
         }
     }
+}
+
+/// The row's number in its partition, from 1 (`row_number()`). Give it a window with [`Expr::over`] or
+/// [`Expr::over_ordered`]; without one it numbers every row.
+pub fn row_number() -> Expr {
+    Expr {
+        node: window_of("row_number", Vec::new()),
+        name: Some("row_number".into()),
+        selector: None,
+    }
+}
+
+/// A window function call with the frame the parser gives `OVER (...)` without a frame clause.
+fn window_of(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
+    let window = ast::WindowExpr {
+        name: ast::QualifiedName::new(name),
+        args: args.into_iter().map(ast::FunctionArgument::positional).collect(),
+        start: ast::WindowBoundary::UnboundedPreceding,
+        end: ast::WindowBoundary::CurrentRowRange,
+        ..ast::WindowExpr::default()
+    };
+    ExprKind::Window(Box::new(window)).into()
+}
+
+/// Makes a function call a window, in place: an aggregate (`sum(x)`) becomes `sum(x) OVER ()`; a window stays as it
+/// is. False when `node` is neither.
+fn as_window(node: &mut ast::Expr) -> bool {
+    match &node.kind {
+        ExprKind::Window(_) => return true,
+        ExprKind::Function(f) if !f.is_operator => {}
+        _ => return false,
+    }
+    let ExprKind::Function(f) = std::mem::replace(&mut node.kind, ExprKind::Default) else {
+        return false;
+    };
+    let mut name = f.name.name.to_lowercase();
+    if name == "first" || name == "last" {
+        name += "_value";
+    }
+    let window = ast::WindowExpr {
+        name: ast::QualifiedName {
+            qualification: f.name.qualification,
+            name,
+        },
+        args: f.args,
+        filter: f.filter,
+        arg_orders: f.order_by,
+        distinct: f.distinct,
+        start: ast::WindowBoundary::UnboundedPreceding,
+        end: ast::WindowBoundary::CurrentRowRange,
+        ..ast::WindowExpr::default()
+    };
+    node.kind = ExprKind::Window(Box::new(window));
+    true
+}
+
+/// Calls `f` on each expression directly inside `node`.
+pub(super) fn for_each_child_mut(node: &mut ast::Expr, f: &mut dyn FnMut(&mut ast::Expr)) {
+    match &mut node.kind {
+        ExprKind::Function(func) => {
+            func.args.iter_mut().for_each(|a| f(&mut a.expr));
+            if let Some(filter) = &mut func.filter {
+                f(filter);
+            }
+            func.order_by.iter_mut().for_each(|o| f(&mut o.expr));
+        }
+        ExprKind::Window(w) => {
+            w.args.iter_mut().for_each(|a| f(&mut a.expr));
+            w.partitions.iter_mut().for_each(&mut *f);
+            w.orders.iter_mut().for_each(|o| f(&mut o.expr));
+            if let Some(filter) = &mut w.filter {
+                f(filter);
+            }
+        }
+        ExprKind::Comparison { left, right, .. } => {
+            f(left);
+            f(right);
+        }
+        ExprKind::Conjunction { children, .. }
+        | ExprKind::Operator { children, .. }
+        | ExprKind::Concatenation(children) => children.iter_mut().for_each(f),
+        ExprKind::Between { input, lower, upper } => {
+            f(input);
+            f(lower);
+            f(upper);
+        }
+        ExprKind::Case { checks, else_expr } => {
+            for (check, value) in checks {
+                f(check);
+                f(value);
+            }
+            f(else_expr);
+        }
+        ExprKind::Cast { child, .. } | ExprKind::Collate { child, .. } => f(child),
+        ExprKind::Lambda { expr, .. } => f(expr),
+        _ => {}
+    }
+}
+
+/// Makes the window functions and aggregates at the top of `node`, or under its operators, windows, and calls `set`
+/// on each.
+fn set_windows(node: &mut ast::Expr, set: &mut dyn FnMut(&mut ast::WindowExpr)) {
+    if as_window(node) {
+        if let ExprKind::Window(w) = &mut node.kind {
+            set(w);
+        }
+    } else {
+        for_each_child_mut(node, &mut |child| set_windows(child, set));
+    }
+}
+
+impl Expr {
+    /// Computes the aggregate or window function per partition, keeping every row (`OVER (PARTITION BY ...)`):
+    /// `col("price").sum().over(["region"])` is each row's region total. Aggregates under operators get the window
+    /// too (`(col("x") - col("x").mean()).over(["g"])`).
+    pub fn over<E: Into<Expr>>(self, partition_by: impl IntoIterator<Item = E>) -> Self {
+        self.over_ordered(partition_by, Vec::<SortExpr>::new())
+    }
+
+    /// [`Expr::over`], with the rows of each partition in this order (`OVER (PARTITION BY ... ORDER BY ...)`): the
+    /// order ranks, [`Expr::shift`] and the cumulative functions follow.
+    pub fn over_ordered<E: Into<Expr>, S: Into<SortExpr>>(
+        mut self,
+        partition_by: impl IntoIterator<Item = E>,
+        order_by: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let partitions: Vec<ast::Expr> = partition_by.into_iter().map(|e| strip(e.into().node)).collect();
+        let orders: Vec<ast::OrderByNode> = order_by.into_iter().map(|s| s.into().to_ast()).collect();
+        let alias = std::mem::take(&mut self.node.alias);
+        set_windows(&mut self.node, &mut |w| {
+            w.partitions = partitions.clone();
+            if !orders.is_empty() {
+                w.orders = orders.clone();
+            }
+        });
+        self.node.alias = alias;
+        self
+    }
+
+    fn ranking(self, name: &str, descending: bool) -> Self {
+        self.unary(|e| {
+            let mut node = window_of(name, Vec::new());
+            if let ExprKind::Window(w) = &mut node.kind {
+                w.orders = vec![ast::OrderByNode {
+                    order: if descending {
+                        ast::OrderType::Descending
+                    } else {
+                        ast::OrderType::Ascending
+                    },
+                    nulls: ast::NullOrder::NullsLast,
+                    expr: e,
+                }];
+            }
+            node
+        })
+    }
+    /// The rank of the value, 1 for the smallest (`rank() OVER (ORDER BY self)`): equal values share a rank, and
+    /// the next rank skips (1, 1, 3). `.over([...])` ranks within partitions.
+    pub fn rank(self, descending: bool) -> Self {
+        self.ranking("rank", descending)
+    }
+    /// The rank of the value without gaps (1, 1, 2) (`dense_rank() OVER (ORDER BY self)`).
+    pub fn dense_rank(self, descending: bool) -> Self {
+        self.ranking("dense_rank", descending)
+    }
+
+    /// The value `n` rows before (`lag`), or `-n` rows after when `n` is negative (`lead`); NULL past the edge. Give
+    /// it an order with [`Expr::over_ordered`].
+    pub fn shift(self, n: i64) -> Self {
+        let (name, by) = if n >= 0 { ("lag", n) } else { ("lead", -n) };
+        self.unary(|e| window_of(name, vec![e, ast::Expr::constant(Literal::integer(by))]))
+    }
+    /// `self - self.shift(n)`.
+    pub fn diff(self, n: i64) -> Self {
+        let shifted = self.clone().shift(n);
+        self - shifted
+    }
+
+    fn cumulative(self, name: &str) -> Self {
+        self.unary(|e| {
+            let mut node = window_of(name, vec![e]);
+            if let ExprKind::Window(w) = &mut node.kind {
+                w.end = ast::WindowBoundary::CurrentRowRows;
+            }
+            node
+        })
+    }
+    /// The sum of the values up to this row (`sum(self) OVER (ROWS UNBOUNDED PRECEDING)`).
+    pub fn cum_sum(self) -> Self {
+        self.cumulative("sum")
+    }
+    /// The number of values up to this row that aren't NULL.
+    pub fn cum_count(self) -> Self {
+        self.cumulative("count")
+    }
+    /// The smallest value up to this row.
+    pub fn cum_min(self) -> Self {
+        self.cumulative("min")
+    }
+    /// The largest value up to this row.
+    pub fn cum_max(self) -> Self {
+        self.cumulative("max")
+    }
+
+    /// The last value up to this row that isn't NULL (`last_value(self IGNORE NULLS) OVER (...)`).
+    pub fn forward_fill(self) -> Self {
+        self.unary(|e| {
+            let mut node = window_of("last_value", vec![e]);
+            if let ExprKind::Window(w) = &mut node.kind {
+                w.end = ast::WindowBoundary::CurrentRowRows;
+                w.ignore_nulls = true;
+                w.has_ignore_nulls = true;
+            }
+            node
+        })
+    }
+    /// The next value from this row on that isn't NULL (`first_value(self IGNORE NULLS) OVER (...)`).
+    pub fn backward_fill(self) -> Self {
+        self.unary(|e| {
+            let mut node = window_of("first_value", vec![e]);
+            if let ExprKind::Window(w) = &mut node.kind {
+                w.start = ast::WindowBoundary::CurrentRowRows;
+                w.end = ast::WindowBoundary::UnboundedFollowing;
+                w.ignore_nulls = true;
+                w.has_ignore_nulls = true;
+            }
+            node
+        })
+    }
+
+    /// String functions: `col("name").str().to_uppercase()`.
+    pub fn str(self) -> super::namespaces::StrExpr {
+        super::namespaces::StrExpr(self)
+    }
+    /// Date and time functions: `col("at").dt().year()`.
+    pub fn dt(self) -> super::namespaces::DtExpr {
+        super::namespaces::DtExpr(self)
+    }
+    /// List functions: `col("tags").list().len()`.
+    pub fn list(self) -> super::namespaces::ListExpr {
+        super::namespaces::ListExpr(self)
+    }
+
+    /// `name(self, args...)`, keeping self's name.
+    pub(super) fn apply(self, name: &str, args: Vec<Expr>) -> Self {
+        let args: Vec<ast::Expr> = args.into_iter().map(|a| strip(a.node)).collect();
+        self.unary(|e| {
+            let mut all = vec![e];
+            all.extend(args);
+            FunctionExpr::new(name, all).into()
+        })
+    }
+
+    /// The selector this expression is built from, if any.
+    pub(super) fn selector(&self) -> Option<&Selector> {
+        self.selector.as_ref()
+    }
+
+    /// The expression for one column a selector picked: the selector's place holds that column, and the result
+    /// is named after it (unless aliased).
+    pub(super) fn for_column(&self, column: &str) -> Self {
+        let mut node = self.node.clone();
+        substitute(&mut node, column);
+        let name = if node.alias.is_empty() {
+            Some(column.to_string())
+        } else {
+            Some(node.alias.clone())
+        };
+        Self {
+            node,
+            name,
+            selector: None,
+        }
+    }
+
+    pub(super) fn from_selector(selector: Selector) -> Self {
+        Self {
+            node: ast::Expr::column(vec![super::selectors::PLACEHOLDER.to_string()]),
+            name: None,
+            selector: Some(selector),
+        }
+    }
+}
+
+fn substitute(node: &mut ast::Expr, column: &str) {
+    if let ExprKind::ColumnRef(names) = &mut node.kind
+        && names.len() == 1
+        && names[0] == super::selectors::PLACEHOLDER
+    {
+        names[0] = column.to_string();
+        return;
+    }
+    for_each_child_mut(node, &mut |child| substitute(child, column));
 }
 
 /// An expression inside another loses its alias: only the outermost one names the result.

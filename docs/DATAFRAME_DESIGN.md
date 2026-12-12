@@ -1,8 +1,8 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: phases 1, 2 and 4 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
-`phase-536-frame-core` (`crates/pintaildb/src/frame/`), phase 4 on `phase-539-python-frames`. Phase 3 is dropped
-(§14). §13 and §14 list where the build differs from this draft.
+Status, 2026-12-12: phases 1, 2, 4 and 5 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
+`phase-536-frame-core` (`crates/pintaildb/src/frame/`), phase 4 on `phase-539-python-frames`, phase 5 on
+`phase-540-frame-operations`. Phase 3 is dropped (§14). §13–§15 list where the build differs from this draft.
 
 ## 1. Goal
 
@@ -380,4 +380,27 @@ text, and frames are the typed API next to it.
 - `col`, `lit`, `when` and `concat` are also in `pintaildb`; `len` and `all` only in `pintaildb.frames`, so that
   `from pintaildb import *` doesn't hide Python's built-ins.
 - A `Relation` with `params=` values can't become a frame (`NotSupportedError`): a frame carries no values.
+
+## 15. Phase 5 as built
+
+- **Windows** are methods that make the expression's aggregate or window function a `WindowExpr`: `over` /
+  `over_ordered` (Python: `over(*partition_by, order_by=, descending=)`) set the partitions and order of every
+  aggregate at the top of the expression or under its operators, so `(col("x") - col("x").mean()).over("g")`
+  works. `rank`, `dense_rank`, `shift`, `diff`, the `cum_*` functions and the fills build windows themselves; the
+  cumulative ones and the fills use a `ROWS` frame. Python's `rank(method=)` takes `min`, `dense` and `ordinal`
+  (Polars' default, `average`, has no SQL function and is refused).
+- **Namespaces** (`str`, `dt`, `list`) are thin: each method is one engine function, named after the column.
+- **Selectors are resolved while lowering.** An expression built on a selector holds a placeholder column; the
+  step (`select`, `with_columns`, `agg`) binds its input, picks the columns by name and type, and repeats the
+  expression once per column with the placeholder replaced. `COLUMNS(...)` was not used because it can't pick by
+  type. A selector in `filter`, `sort` or `group_by` is an error.
+- **`pivot` reads the distinct values of `on` while lowering** and builds `agg(v) FILTER (WHERE on = value) AS
+  "value"` per value, grouped by the index. The SQL `PIVOT` without `IN` becomes several statements (it makes an
+  enum type first), which a frame, one SELECT, can't hold. Polars' pivot is eager too.
+- `unpivot`, `tail` (`LIMIT n OFFSET greatest(count - n, 0)`) are built as SQL text and parsed; the rest are AST.
+- `cache()` runs the query into a temporary table (`_pintaildb_frame_cache_N`) and gives a frame of it: Polars'
+  `collect().lazy()`, not the shared-CTE design of §5, which would only help a frame used twice in one query.
+- Writers (`create_table`, `write_parquet`, `write_csv`) are in Rust; Python's go through `Relation`.
+- **Not yet:** `union` / `intersect` / `except_`, `maintain_order` for `group_by`, expression join keys, `explode`
+  of several columns of unequal lengths as Polars errors on them (the engine pads with NULLs), and phase 6.
 

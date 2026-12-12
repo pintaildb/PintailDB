@@ -23,8 +23,12 @@
 //! The design is in `docs/DATAFRAME_DESIGN.md`.
 
 mod expr;
+mod namespaces;
+pub mod selectors;
 
-pub use expr::{Expr, Literalish, SortExpr, Then, When, all, call, col, exclude, len, lit, sql_expr, when};
+pub use expr::{Expr, Literalish, SortExpr, Then, When, all, call, col, exclude, len, lit, row_number, sql_expr, when};
+pub use namespaces::{DtExpr, ListExpr, StrExpr};
+pub use selectors::Selector;
 
 use crate::ast::{
     self, ExprKind, QueryNode, QueryNodeKind, SelectNode, SelectStatement, Statement, TableRef, TableRefKind,
@@ -71,6 +75,24 @@ pub enum ConcatHow {
     Diagonal,
 }
 
+/// Which right row [`Frame::join_asof`] matches a left row with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsofStrategy {
+    /// The last right row whose key is at most the left key.
+    Backward,
+    /// The first right row whose key is at least the left key.
+    Forward,
+}
+
+/// How many rows [`Frame::sample`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SampleSize {
+    /// This many rows, or all when there are fewer.
+    Rows(u64),
+    /// About this share of the rows, 0 to 1.
+    Fraction(f64),
+}
+
 /// A query built a step at a time. Cheap to clone; it holds no connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -112,6 +134,42 @@ enum Node {
         suffix: String,
     },
     Concat(Vec<Frame>, ConcatHow),
+    AsofJoin {
+        left: Frame,
+        right: Frame,
+        left_on: String,
+        right_on: String,
+        by_left: Vec<String>,
+        by_right: Vec<String>,
+        strategy: AsofStrategy,
+        suffix: String,
+    },
+    Pivot {
+        input: Frame,
+        on: String,
+        index: Vec<String>,
+        values: Vec<String>,
+        aggregate: String,
+    },
+    Unpivot {
+        input: Frame,
+        on: Vec<String>,
+        index: Vec<String>,
+        variable: String,
+        value: String,
+    },
+    Explode(Frame, Vec<String>),
+    FillNull(Frame, Expr, Option<Vec<String>>),
+    DropNulls(Frame, Option<Vec<String>>),
+    WithRowIndex(Frame, String, u64),
+    Tail(Frame, u64),
+    Sample {
+        input: Frame,
+        /// The size as SQL writes it, and whether it is a percentage.
+        size: String,
+        percent: bool,
+        seed: Option<u64>,
+    },
 }
 
 /// A `group_by` waiting for its aggregates.
@@ -339,6 +397,144 @@ impl Frame {
         Self::new(Node::Concat(frames.into_iter().collect(), how))
     }
 
+    /// For each left row, the right row whose `right_on` is nearest `left_on` on the side `strategy` says, among
+    /// the right rows whose `by_right` equal the left row's `by_left` (`ASOF LEFT JOIN`). Left rows without one get
+    /// NULLs. Columns come as [`Frame::join`] gives them: the right keys are left out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn join_asof(
+        &self,
+        other: &Frame,
+        left_on: &str,
+        right_on: &str,
+        by_left: &[&str],
+        by_right: &[&str],
+        strategy: AsofStrategy,
+        suffix: &str,
+    ) -> Self {
+        self.wrap(Node::AsofJoin {
+            left: self.clone(),
+            right: other.clone(),
+            left_on: left_on.to_string(),
+            right_on: right_on.to_string(),
+            by_left: by_left.iter().map(|n| n.to_string()).collect(),
+            by_right: by_right.iter().map(|n| n.to_string()).collect(),
+            strategy,
+            suffix: suffix.to_string(),
+        })
+    }
+
+    /// One row per distinct `index`, one column per distinct value of `on`, holding `aggregate` (`"sum"`,
+    /// `"first"`, ...) of `values` (`PIVOT`). With no `index`, every other column is the index. With more than one
+    /// value column, the columns are named `{on value}_{value column}`.
+    pub fn pivot(&self, on: &str, index: &[&str], values: &[&str], aggregate: &str) -> Self {
+        self.wrap(Node::Pivot {
+            input: self.clone(),
+            on: on.to_string(),
+            index: index.iter().map(|n| n.to_string()).collect(),
+            values: values.iter().map(|n| n.to_string()).collect(),
+            aggregate: aggregate.to_string(),
+        })
+    }
+
+    /// From wide to long: one row per row and column of `on`, with the column's name in `variable` and its value
+    /// in `value`, next to the `index` columns (`UNPIVOT`). With no `on`, every column but the index.
+    pub fn unpivot(&self, on: &[&str], index: &[&str], variable: &str, value: &str) -> Self {
+        self.wrap(Node::Unpivot {
+            input: self.clone(),
+            on: on.iter().map(|n| n.to_string()).collect(),
+            index: index.iter().map(|n| n.to_string()).collect(),
+            variable: variable.to_string(),
+            value: value.to_string(),
+        })
+    }
+
+    /// One row per element of these list columns, the other columns repeated (`unnest`). Lists of one row are
+    /// read side by side; the shorter ones give NULLs.
+    pub fn explode<'a>(&self, columns: impl IntoIterator<Item = &'a str>) -> Self {
+        self.wrap(Node::Explode(
+            self.clone(),
+            columns.into_iter().map(str::to_string).collect(),
+        ))
+    }
+
+    /// NULLs replaced by `value` (`coalesce`): in `subset`, or else in every column whose type the value's type
+    /// fits (a number fills the numeric columns, a text the text columns).
+    pub fn fill_null(&self, value: Expr, subset: Option<&[&str]>) -> Self {
+        let subset = subset.map(|names| names.iter().map(|n| n.to_string()).collect());
+        self.wrap(Node::FillNull(self.clone(), value, subset))
+    }
+
+    /// The rows with no NULL in `subset`, or in any column.
+    pub fn drop_nulls(&self, subset: Option<&[&str]>) -> Self {
+        let subset = subset.map(|names| names.iter().map(|n| n.to_string()).collect());
+        self.wrap(Node::DropNulls(self.clone(), subset))
+    }
+
+    /// A first column `name` numbering the rows from `offset`.
+    pub fn with_row_index(&self, name: &str, offset: u64) -> Self {
+        self.wrap(Node::WithRowIndex(self.clone(), name.to_string(), offset))
+    }
+
+    /// The last `n` rows, in order.
+    pub fn tail(&self, n: u64) -> Self {
+        self.wrap(Node::Tail(self.clone(), n))
+    }
+
+    /// A random sample of the rows (`USING SAMPLE`): a number of rows (reservoir sampling) or about a share of them
+    /// (each row kept with that chance). A `seed` gives the same sample each run, on one thread.
+    pub fn sample(&self, size: SampleSize, seed: Option<u64>) -> Self {
+        let (size, percent) = match size {
+            SampleSize::Rows(n) => (n.to_string(), false),
+            SampleSize::Fraction(f) => (format!("{}", f * 100.0), true),
+        };
+        self.wrap(Node::Sample {
+            input: self.clone(),
+            size,
+            percent,
+            seed,
+        })
+    }
+
+    /// Runs the query once into a temporary table of `conn`, and gives a frame of that table: later frames built
+    /// on it read the rows from memory instead of running the query again. The table lasts as long as the
+    /// connection's session.
+    pub fn cache(&self, conn: &mut Connection) -> Result<Frame> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            "_pintaildb_frame_cache_{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sql = self.to_sql(conn)?;
+        conn.query(&format!(
+            "CREATE TEMPORARY TABLE {} AS {sql}",
+            ast::sql_quoted_identifier(&name)
+        ))?;
+        Ok(Frame::table_in(&["temp"], &name))
+    }
+
+    /// Runs the query into a new table `name` of `conn` (`CREATE TABLE ... AS`).
+    pub fn create_table(&self, conn: &mut Connection, name: &str) -> Result<()> {
+        let sql = self.to_sql(conn)?;
+        conn.query(&format!("CREATE TABLE {} AS {sql}", ast::sql_quoted_identifier(name)))?;
+        Ok(())
+    }
+
+    /// Writes the rows to a Parquet file (`COPY ... TO ... (FORMAT parquet)`).
+    pub fn write_parquet(&self, conn: &mut Connection, path: &str) -> Result<()> {
+        self.copy_to(conn, path, "parquet")
+    }
+
+    /// Writes the rows to a CSV file with a header line.
+    pub fn write_csv(&self, conn: &mut Connection, path: &str) -> Result<()> {
+        self.copy_to(conn, path, "csv")
+    }
+
+    fn copy_to(&self, conn: &mut Connection, path: &str, format: &str) -> Result<()> {
+        let sql = self.to_sql(conn)?;
+        conn.query(&format!("COPY ({sql}) TO {} (FORMAT {format})", ast::sql_string(path)))?;
+        Ok(())
+    }
+
     /// The statement this frame stands for. Steps that need the columns of their input (`with_columns`, `join`)
     /// bind it on `conn` to find them.
     pub fn to_statement(&self, conn: &mut Connection) -> Result<SelectStatement> {
@@ -472,6 +668,38 @@ fn has_name(names: &[String], name: &str) -> bool {
     names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
+/// An expression from a selector stands only where its columns can be listed.
+fn no_selector(expr: &Expr, step: &str) -> Result<()> {
+    match expr.selector() {
+        None => Ok(()),
+        Some(_) => Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("{step}: a selector stands only in select, with_columns and agg"),
+        )),
+    }
+}
+
+fn sql_of(query: QueryNode) -> String {
+    SelectStatement { node: query }.to_string()
+}
+
+fn quoted_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| ast::sql_quoted_identifier(n))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The query of a SELECT written as SQL.
+fn parse_query(sql: &str) -> Result<QueryNode> {
+    let mut statements = pintaildb_parser::parse_ast(sql)?;
+    match (statements.pop(), statements.is_empty()) {
+        (Some(Statement::Select(select)), true) => Ok(select.node),
+        _ => Err(Error::new(ErrorKind::Internal, format!("not one SELECT: {sql}"))),
+    }
+}
+
 fn star_columns(names: &[String]) -> Vec<ast::QualifiedColumnName> {
     names
         .iter()
@@ -515,21 +743,25 @@ impl Lowering<'_> {
         Ok(match &*frame.node {
             Node::Query(query) => query.clone(),
             Node::Filter(input, predicate) => {
+                no_selector(predicate, "filter")?;
                 let mut select = over(self.query(input)?);
                 select.where_clause = Some(and(select.where_clause.take(), predicate.to_ast()));
                 select.into()
             }
             Node::Select(input, exprs) => {
-                let mut select = over(self.query(input)?);
+                let query = self.query(input)?;
+                let exprs = self.expand(&query, exprs)?;
+                let mut select = over(query);
                 select.select_list = exprs.iter().map(Expr::select_item).collect();
                 select.into()
             }
             Node::WithColumns(input, exprs) => {
                 let query = self.query(input)?;
                 let names = self.names(&query)?;
+                let exprs = self.expand(&query, exprs)?;
                 let mut star = ast::StarExpr::default();
                 let mut added = Vec::new();
-                for expr in exprs {
+                for expr in &exprs {
                     let Some(name) = expr.output_name() else {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
@@ -577,8 +809,11 @@ impl Lowering<'_> {
                 keys,
                 aggregates,
             } => {
-                let mut select = over(self.query(input)?);
-                select.select_list = keys.iter().chain(aggregates).map(Expr::select_item).collect();
+                keys.iter().try_for_each(|k| no_selector(k, "group_by"))?;
+                let query = self.query(input)?;
+                let aggregates = self.expand(&query, aggregates)?;
+                let mut select = over(query);
+                select.select_list = keys.iter().chain(&aggregates).map(Expr::select_item).collect();
                 select.groups.group_expressions = keys.iter().map(Expr::to_ast).collect();
                 // one grouping set of every key, as the parser gives `GROUP BY a, b`
                 if !keys.is_empty() {
@@ -587,6 +822,7 @@ impl Lowering<'_> {
                 select.into()
             }
             Node::Sort(input, by) => {
+                by.iter().try_for_each(|k| no_selector(&k.expr, "sort"))?;
                 let query = self.query(input)?;
                 // ORDER BY binds a bare name to an output column; an expression of output columns needs them as the
                 // columns of a FROM, so it sorts a SELECT over the query
@@ -660,7 +896,303 @@ impl Lowering<'_> {
                 })
                 .into()
             }
+            Node::AsofJoin {
+                left,
+                right,
+                left_on,
+                right_on,
+                by_left,
+                by_right,
+                strategy,
+                suffix,
+            } => self.join_asof(left, right, left_on, right_on, by_left, by_right, *strategy, suffix)?,
+            Node::Pivot {
+                input,
+                on,
+                index,
+                values,
+                aggregate,
+            } => {
+                if values.is_empty() {
+                    return Err(Error::new(ErrorKind::InvalidInput, "pivot needs a values column"));
+                }
+                if aggregate.is_empty() || !aggregate.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("pivot: \"{aggregate}\" is not the name of an aggregate function"),
+                    ));
+                }
+                let query = self.query(input)?;
+                let names = self.names(&query)?;
+                for name in index.iter().chain([on]).chain(values) {
+                    if !has_name(&names, name) {
+                        return Err(Error::new(ErrorKind::Binder, format!("pivot: no column \"{name}\"")));
+                    }
+                }
+                let index: Vec<String> = if index.is_empty() {
+                    names
+                        .iter()
+                        .filter(|n| !n.eq_ignore_ascii_case(on) && !has_name(values, n))
+                        .cloned()
+                        .collect()
+                } else {
+                    index.clone()
+                };
+                // the columns are the distinct values of `on`, read now (as Polars' pivot reads them)
+                let distinct: QueryNode = parse_query(&format!(
+                    "SELECT DISTINCT {on} FROM ({}) ORDER BY {on} NULLS LAST",
+                    sql_of(query.clone()),
+                    on = ast::sql_quoted_identifier(on)
+                ))?;
+                let found = self
+                    .conn
+                    .query_statement(Statement::Select(SelectStatement { node: distinct }))?;
+                let mut select_list: Vec<ast::Expr> =
+                    index.iter().map(|n| ast::Expr::column(vec![n.clone()])).collect();
+                for row in 0..found.row_count() {
+                    let value = found.value(0, row);
+                    let (label, matches) = if value.is_null() {
+                        let test = ast::Expr::operator(ast::OperatorType::IsNull, vec![col(on).to_ast()]);
+                        ("NULL".to_string(), test)
+                    } else {
+                        let label = value.try_to_string()?;
+                        (label, col(on).eq(lit(value)).to_ast())
+                    };
+                    for column in values {
+                        let mut call = ast::FunctionExpr::new(aggregate, vec![ast::Expr::column(vec![column.clone()])]);
+                        call.filter = Some(Box::new(matches.clone()));
+                        let name = if values.len() > 1 {
+                            format!("{label}_{column}")
+                        } else {
+                            label.clone()
+                        };
+                        select_list.push(ast::Expr::from(call).with_alias(name));
+                    }
+                }
+                let mut select = over(query);
+                select.select_list = select_list;
+                if !index.is_empty() {
+                    select.groups.group_expressions =
+                        index.iter().map(|n| ast::Expr::column(vec![n.clone()])).collect();
+                    select.groups.grouping_sets = vec![(0..index.len()).collect()];
+                }
+                select.into()
+            }
+            Node::Unpivot {
+                input,
+                on,
+                index,
+                variable,
+                value,
+            } => {
+                let query = sql_of(self.query(input)?);
+                let (inner, columns) = if on.is_empty() {
+                    let columns = if index.is_empty() {
+                        "COLUMNS(*)".to_string()
+                    } else {
+                        format!("COLUMNS(* EXCLUDE ({}))", quoted_list(index))
+                    };
+                    (query, columns)
+                } else {
+                    let kept: Vec<String> = index.iter().chain(on).cloned().collect();
+                    (format!("SELECT {} FROM ({query})", quoted_list(&kept)), quoted_list(on))
+                };
+                parse_query(&format!(
+                    "SELECT * FROM (UNPIVOT ({inner}) ON {columns} INTO NAME {} VALUE {})",
+                    ast::sql_quoted_identifier(variable),
+                    ast::sql_quoted_identifier(value)
+                ))?
+            }
+            Node::Explode(input, columns) => {
+                let mut select = over(self.query(input)?);
+                let star = ast::StarExpr {
+                    replace_list: columns
+                        .iter()
+                        .map(|c| {
+                            let unnest = ast::FunctionExpr::new("unnest", vec![ast::Expr::column(vec![c.clone()])]);
+                            (c.clone(), unnest.into())
+                        })
+                        .collect(),
+                    ..ast::StarExpr::default()
+                };
+                select.select_list = vec![ExprKind::Star(star).into()];
+                select.into()
+            }
+            Node::FillNull(input, value, subset) => {
+                no_selector(value, "fill_null")?;
+                let query = self.query(input)?;
+                let schema = schema_of(self.conn, SelectStatement { node: query.clone() })?;
+                let value_type = match subset {
+                    Some(_) => None,
+                    None => {
+                        let probe: QueryNode = SelectNode {
+                            select_list: vec![value.to_ast()],
+                            ..SelectNode::default()
+                        }
+                        .into();
+                        schema_of(self.conn, SelectStatement { node: probe })?
+                            .pop()
+                            .map(|(_, ty)| ty)
+                    }
+                };
+                let mut star = ast::StarExpr::default();
+                for (name, ty) in &schema {
+                    let fill = match (subset, &value_type) {
+                        (Some(subset), _) => has_name(subset, name),
+                        (None, Some(v)) => ty.id() == v.id() || (ty.is_numeric() && v.is_numeric()),
+                        (None, None) => false,
+                    };
+                    if fill {
+                        let filled = ast::Expr::operator(
+                            ast::OperatorType::Coalesce,
+                            vec![
+                                ast::Expr::column(vec![name.clone()]),
+                                ast::Expr::cast(value.to_ast(), ast::CastType::Resolved(ty.clone())),
+                            ],
+                        );
+                        star.replace_list.push((name.clone(), filled));
+                    }
+                }
+                let mut select = over(query);
+                select.select_list = vec![ExprKind::Star(star).into()];
+                select.into()
+            }
+            Node::DropNulls(input, subset) => {
+                let query = self.query(input)?;
+                let names = match subset {
+                    Some(names) => names.clone(),
+                    None => self.names(&query)?,
+                };
+                let mut select = over(query);
+                for name in names {
+                    let test = ast::Expr::operator(ast::OperatorType::IsNotNull, vec![ast::Expr::column(vec![name])]);
+                    select.where_clause = Some(and(select.where_clause.take(), test));
+                }
+                select.into()
+            }
+            Node::WithRowIndex(input, name, offset) => {
+                let mut select = over(self.query(input)?);
+                let index = (row_number() + lit(i64::try_from(*offset).unwrap_or(i64::MAX) - 1)).alias(name);
+                select.select_list = vec![index.select_item(), ast::Expr::star()];
+                select.into()
+            }
+            Node::Tail(input, n) => {
+                let query = sql_of(self.query(input)?);
+                parse_query(&format!(
+                    "SELECT * FROM ({query}) LIMIT {n} OFFSET greatest((SELECT count(*) FROM ({query})) - {n}, 0)"
+                ))?
+            }
+            Node::Sample {
+                input,
+                size,
+                percent,
+                seed,
+            } => {
+                let query = self.query(input)?;
+                let plain =
+                    is_open(&query) && matches!(&query.kind, QueryNodeKind::Select(s) if s.where_clause.is_none());
+                let mut select = if plain {
+                    over(query)
+                } else {
+                    SelectNode {
+                        select_list: vec![ast::Expr::star()],
+                        from_table: TableRef::subquery(SelectStatement { node: query }),
+                        ..SelectNode::default()
+                    }
+                };
+                select.sample = Some(ast::SampleOptions {
+                    sample_size: size.clone(),
+                    is_percentage: *percent,
+                    method: if *percent {
+                        ast::SampleMethod::Bernoulli
+                    } else {
+                        ast::SampleMethod::Reservoir
+                    },
+                    seed: *seed,
+                    repeatable: false,
+                });
+                select.into()
+            }
         })
+    }
+
+    /// The expressions with each one built from a selector repeated for each column of `query` it picks.
+    fn expand(&mut self, query: &QueryNode, exprs: &[Expr]) -> Result<Vec<Expr>> {
+        if exprs.iter().all(|e| e.selector().is_none()) {
+            return Ok(exprs.to_vec());
+        }
+        let schema = schema_of(self.conn, SelectStatement { node: query.clone() })?;
+        let mut out = Vec::new();
+        for expr in exprs {
+            match expr.selector() {
+                None => out.push(expr.clone()),
+                Some(selector) => {
+                    for name in selector.resolve(&schema)? {
+                        out.push(expr.for_column(&name));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn join_asof(
+        &mut self,
+        left: &Frame,
+        right: &Frame,
+        left_on: &str,
+        right_on: &str,
+        by_left: &[String],
+        by_right: &[String],
+        strategy: AsofStrategy,
+        suffix: &str,
+    ) -> Result<QueryNode> {
+        if by_left.len() != by_right.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "join_asof needs as many left by-columns as right ones: got {} and {}",
+                    by_left.len(),
+                    by_right.len()
+                ),
+            ));
+        }
+        let ((left_ref, left_names, la), (right_ref, right_names, ra)) = self.sides(left, right)?;
+        let op = match strategy {
+            AsofStrategy::Backward => ast::ComparisonOp::GreaterThanOrEqual,
+            AsofStrategy::Forward => ast::ComparisonOp::LessThanOrEqual,
+        };
+        let nearest = ast::Expr::comparison(op, column(&la, left_on), column(&ra, right_on));
+        let condition = by_left
+            .iter()
+            .zip(by_right)
+            .map(|(l, r)| ast::Expr::comparison(ast::ComparisonOp::Equal, column(&la, l), column(&ra, r)))
+            .chain([nearest])
+            .reduce(|a, b| *and(Some(Box::new(a)), b))
+            .expect("the nearest condition");
+        let mut select_list: Vec<ast::Expr> = left_names.iter().map(|name| column(&la, name)).collect();
+        let skip: Vec<String> = by_right.iter().cloned().chain([right_on.to_string()]).collect();
+        select_list.extend(Self::right_columns(&ra, &right_names, &skip, &left_names, suffix));
+        let join = ast::JoinRef {
+            left: Box::new(left_ref),
+            right: Box::new(right_ref),
+            condition: Some(Box::new(condition)),
+            using_columns: Vec::new(),
+            join_type: ast::JoinType::Left,
+            ref_type: ast::JoinRefType::Asof,
+            is_implicit: false,
+            nearest_count: 0,
+            nearest_descending: false,
+            nearest_approx: false,
+            ranking_expression: None,
+        };
+        Ok(SelectNode {
+            select_list,
+            from_table: TableRefKind::Join(join).into(),
+            ..SelectNode::default()
+        }
+        .into())
     }
 
     /// The two sides of a join, with their names and aliases.

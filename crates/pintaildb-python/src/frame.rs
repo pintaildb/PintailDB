@@ -7,7 +7,7 @@ use crate::params::to_value;
 use crate::pytypes::PyTypes;
 use crate::relation::{self, PyRelation};
 use crate::{PyConnection, sql_literal};
-use pintaildb::frame::{self, ConcatHow, Expr, Frame, JoinHow, SortExpr};
+use pintaildb::frame::{self, AsofStrategy, ConcatHow, Expr, Frame, JoinHow, SampleSize, Selector, SortExpr};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use std::collections::HashMap;
@@ -23,6 +23,9 @@ fn operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     if let Ok(expr) = value.cast::<PyExpr>() {
         return Ok(expr.get().0.clone());
     }
+    if let Ok(selector) = value.cast::<PySelector>() {
+        return Ok(selector.get().0.clone().expr());
+    }
     Ok(frame::lit(to_value(&PyTypes::new(value.py())?, value)?))
 }
 
@@ -34,8 +37,11 @@ fn column_or_expr(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     if let Ok(expr) = value.cast::<PyExpr>() {
         return Ok(expr.get().0.clone());
     }
+    if let Ok(selector) = value.cast::<PySelector>() {
+        return Ok(selector.get().0.clone().expr());
+    }
     Err(pyo3::exceptions::PyTypeError::new_err(format!(
-        "expected a column name or an Expr, got {}",
+        "expected a column name, an Expr or a selector, got {}",
         value.get_type().name()?
     )))
 }
@@ -220,6 +226,107 @@ impl PyExpr {
     fn implode(&self) -> Self {
         Self(self.0.clone().implode())
     }
+
+    /// The aggregate or window function per partition, keeping every row (`OVER (PARTITION BY ...)`); `order_by`
+    /// orders the rows of each partition for ranks, `shift` and the cumulative functions.
+    #[pyo3(signature = (*partition_by, order_by = None, descending = None))]
+    fn over(
+        &self,
+        partition_by: &Bound<'_, PyTuple>,
+        order_by: Option<&Bound<'_, PyAny>>,
+        descending: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let partitions: Vec<Expr> = flattened(partition_by)?
+            .iter()
+            .map(column_or_expr)
+            .collect::<PyResult<_>>()?;
+        let keys = match order_by {
+            None => Vec::new(),
+            Some(order_by) => {
+                let py = order_by.py();
+                let tuple = if order_by.cast::<PyList>().is_ok() || order_by.cast::<PyTuple>().is_ok() {
+                    PyTuple::new(py, order_by.try_iter()?.collect::<PyResult<Vec<_>>>()?)?
+                } else {
+                    PyTuple::new(py, [order_by])?
+                };
+                sort_keys(&tuple, descending, false)?
+            }
+        };
+        Ok(Self(self.0.clone().over_ordered(partitions, keys)))
+    }
+    /// The rank of the value, 1 for the smallest: `method="min"` (1, 1, 3), `"dense"` (1, 1, 2) or `"ordinal"`
+    /// (1, 2, 3).
+    #[pyo3(signature = (method = "min", descending = false))]
+    fn rank(&self, method: &str, descending: bool) -> PyResult<Self> {
+        let expr = self.0.clone();
+        Ok(Self(match method {
+            "min" => expr.rank(descending),
+            "dense" => expr.dense_rank(descending),
+            "ordinal" => {
+                let name = expr.output_name().map(str::to_string);
+                let key = if descending { expr.desc() } else { expr.asc() }.nulls_last();
+                let numbered = frame::row_number().over_ordered(Vec::<Expr>::new(), [key]);
+                match name {
+                    Some(name) => numbered.alias(&name),
+                    None => numbered,
+                }
+            }
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "rank method \"{other}\": use min, dense or ordinal"
+                )));
+            }
+        }))
+    }
+    /// The value `n` rows before (after, when `n` is negative); give the order with `over(order_by=...)`.
+    #[pyo3(signature = (n = 1))]
+    fn shift(&self, n: i64) -> Self {
+        Self(self.0.clone().shift(n))
+    }
+    /// The value minus the value `n` rows before.
+    #[pyo3(signature = (n = 1))]
+    fn diff(&self, n: i64) -> Self {
+        Self(self.0.clone().diff(n))
+    }
+    /// The sum up to this row.
+    fn cum_sum(&self) -> Self {
+        Self(self.0.clone().cum_sum())
+    }
+    /// The number of values up to this row that aren't null.
+    fn cum_count(&self) -> Self {
+        Self(self.0.clone().cum_count())
+    }
+    /// The smallest value up to this row.
+    fn cum_min(&self) -> Self {
+        Self(self.0.clone().cum_min())
+    }
+    /// The largest value up to this row.
+    fn cum_max(&self) -> Self {
+        Self(self.0.clone().cum_max())
+    }
+    /// The last value up to this row that isn't null.
+    fn forward_fill(&self) -> Self {
+        Self(self.0.clone().forward_fill())
+    }
+    /// The next value from this row on that isn't null.
+    fn backward_fill(&self) -> Self {
+        Self(self.0.clone().backward_fill())
+    }
+    /// String functions.
+    #[getter]
+    fn str(&self) -> PyStrNamespace {
+        PyStrNamespace(self.0.clone())
+    }
+    /// Date and time functions.
+    #[getter]
+    fn dt(&self) -> PyDtNamespace {
+        PyDtNamespace(self.0.clone())
+    }
+    /// List functions.
+    #[getter]
+    fn list(&self) -> PyListNamespace {
+        PyListNamespace(self.0.clone())
+    }
 }
 
 /// A column by name.
@@ -335,6 +442,319 @@ impl PyThen {
 
 /// A query built a step at a time (`pintaildb.Frame`). Building one reads nothing; asking for its rows turns it
 /// into SQL on its connection and runs it.
+/// String functions of an expression (`Expr.str`).
+#[pyclass(frozen, module = "pintaildb", name = "ExprStrNameSpace")]
+pub struct PyStrNamespace(Expr);
+
+#[pymethods]
+impl PyStrNamespace {
+    fn len_chars(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().len_chars())
+    }
+    fn len_bytes(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().len_bytes())
+    }
+    fn to_uppercase(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().to_uppercase())
+    }
+    fn to_lowercase(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().to_lowercase())
+    }
+    fn strip_chars(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().strip_chars())
+    }
+    fn strip_chars_start(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().strip_chars_start())
+    }
+    fn strip_chars_end(&self) -> PyExpr {
+        PyExpr(self.0.clone().str().strip_chars_end())
+    }
+    fn starts_with(&self, prefix: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().starts_with(prefix))
+    }
+    fn ends_with(&self, suffix: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().ends_with(suffix))
+    }
+    /// Whether the regular expression `pattern` matches somewhere; `literal=True` looks for the text as it is.
+    #[pyo3(signature = (pattern, *, literal = false))]
+    fn contains(&self, pattern: &str, literal: bool) -> PyExpr {
+        let s = self.0.clone().str();
+        PyExpr(if literal {
+            s.contains_literal(pattern)
+        } else {
+            s.contains(pattern)
+        })
+    }
+    /// The first match of the regular expression `pattern` replaced by `value`.
+    fn replace(&self, pattern: &str, value: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().replace(pattern, value))
+    }
+    /// Every match of `pattern` replaced by `value`; `literal=True` takes `pattern` as it is.
+    #[pyo3(signature = (pattern, value, *, literal = false))]
+    fn replace_all(&self, pattern: &str, value: &str, literal: bool) -> PyExpr {
+        if literal {
+            let name = self.0.output_name().map(str::to_string);
+            let out = frame::call("replace", [self.0.clone(), frame::lit(pattern), frame::lit(value)]);
+            return PyExpr(match name {
+                Some(name) => out.alias(&name),
+                None => out,
+            });
+        }
+        PyExpr(self.0.clone().str().replace_all(pattern, value))
+    }
+    /// The group `group_index` of the first match of `pattern` (0 for the whole match).
+    #[pyo3(signature = (pattern, group_index = 1))]
+    fn extract(&self, pattern: &str, group_index: i32) -> PyExpr {
+        PyExpr(self.0.clone().str().extract(pattern, group_index))
+    }
+    /// `length` characters from character `offset` (from 0).
+    #[pyo3(signature = (offset, length = None))]
+    fn slice(&self, offset: i64, length: Option<i64>) -> PyExpr {
+        PyExpr(self.0.clone().str().slice(offset, length))
+    }
+    #[pyo3(signature = (n = 5))]
+    fn head(&self, n: i64) -> PyExpr {
+        PyExpr(self.0.clone().str().head(n))
+    }
+    #[pyo3(signature = (n = 5))]
+    fn tail(&self, n: i64) -> PyExpr {
+        PyExpr(self.0.clone().str().tail(n))
+    }
+    /// The pieces between the separators, as a list.
+    fn split(&self, by: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().split(by))
+    }
+    #[pyo3(signature = (length, fill_char = " "))]
+    fn pad_start(&self, length: i64, fill_char: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().pad_start(length, fill_char))
+    }
+    #[pyo3(signature = (length, fill_char = " "))]
+    fn pad_end(&self, length: i64, fill_char: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().pad_end(length, fill_char))
+    }
+    /// The text as a timestamp in `format` (`%Y-%m-%d %H:%M:%S`).
+    fn to_datetime(&self, format: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().to_datetime(format))
+    }
+    /// The text as a date in `format` (`%Y-%m-%d`).
+    fn to_date(&self, format: &str) -> PyExpr {
+        PyExpr(self.0.clone().str().to_date(format))
+    }
+}
+
+/// Date and time functions of an expression (`Expr.dt`).
+#[pyclass(frozen, module = "pintaildb", name = "ExprDateTimeNameSpace")]
+pub struct PyDtNamespace(Expr);
+
+#[pymethods]
+impl PyDtNamespace {
+    fn year(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().year())
+    }
+    fn quarter(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().quarter())
+    }
+    fn month(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().month())
+    }
+    fn week(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().week())
+    }
+    fn day(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().day())
+    }
+    /// 1 (Monday) to 7 (Sunday).
+    fn weekday(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().weekday())
+    }
+    fn ordinal_day(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().ordinal_day())
+    }
+    fn hour(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().hour())
+    }
+    fn minute(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().minute())
+    }
+    fn second(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().second())
+    }
+    /// The seconds since 1970-01-01.
+    fn epoch(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().epoch())
+    }
+    fn date(&self) -> PyExpr {
+        PyExpr(self.0.clone().dt().date())
+    }
+    /// Cut down to the start of its `every`: `"year"`, `"month"`, `"day"`, `"hour"`, ...
+    fn truncate(&self, every: &str) -> PyExpr {
+        PyExpr(self.0.clone().dt().truncate(every))
+    }
+    fn strftime(&self, format: &str) -> PyExpr {
+        PyExpr(self.0.clone().dt().strftime(format))
+    }
+    fn to_string(&self, format: &str) -> PyExpr {
+        PyExpr(self.0.clone().dt().strftime(format))
+    }
+}
+
+/// List functions of an expression (`Expr.list`).
+#[pyclass(frozen, module = "pintaildb", name = "ExprListNameSpace")]
+pub struct PyListNamespace(Expr);
+
+#[pymethods]
+impl PyListNamespace {
+    fn len(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().len())
+    }
+    /// The element at `index`, from 0; from the end when negative.
+    fn get(&self, index: i64) -> PyExpr {
+        PyExpr(self.0.clone().list().get(index))
+    }
+    fn first(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().first())
+    }
+    fn last(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().last())
+    }
+    fn contains(&self, item: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        Ok(PyExpr(self.0.clone().list().contains(operand(item)?)))
+    }
+    fn sum(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().sum())
+    }
+    fn mean(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().mean())
+    }
+    fn min(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().min())
+    }
+    fn max(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().max())
+    }
+    fn sort(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().sort())
+    }
+    fn unique(&self) -> PyExpr {
+        PyExpr(self.0.clone().list().unique())
+    }
+    #[pyo3(signature = (separator))]
+    fn join(&self, separator: &str) -> PyExpr {
+        PyExpr(self.0.clone().list().join(separator))
+    }
+}
+
+/// A set of columns picked by name or type when the frame runs (`pintaildb.selectors`).
+#[pyclass(frozen, module = "pintaildb", name = "Selector")]
+#[derive(Clone)]
+pub struct PySelector(pub Selector);
+
+impl PySelector {
+    fn expr(&self) -> PyExpr {
+        PyExpr(self.0.clone().expr())
+    }
+}
+
+#[pymethods]
+impl PySelector {
+    /// The columns in either; with an expression, `|` is OR.
+    fn __or__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = other.cast::<PySelector>() {
+            return Ok(Bound::new(py, PySelector(self.0.clone() | other.get().0.clone()))?
+                .into_any()
+                .unbind());
+        }
+        Ok(Bound::new(py, self.expr().__or__(other)?)?.into_any().unbind())
+    }
+    /// The columns in both; with an expression, `&` is AND.
+    fn __and__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = other.cast::<PySelector>() {
+            return Ok(Bound::new(py, PySelector(self.0.clone() & other.get().0.clone()))?
+                .into_any()
+                .unbind());
+        }
+        Ok(Bound::new(py, self.expr().__and__(other)?)?.into_any().unbind())
+    }
+    /// The columns in the first but not the second; with a value, `-` subtracts.
+    fn __sub__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if let Ok(other) = other.cast::<PySelector>() {
+            return Ok(Bound::new(py, PySelector(self.0.clone() - other.get().0.clone()))?
+                .into_any()
+                .unbind());
+        }
+        Ok(Bound::new(py, self.expr().__sub__(other)?)?.into_any().unbind())
+    }
+    /// The columns not in it.
+    fn __invert__(&self) -> Self {
+        Self(!self.0.clone())
+    }
+    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__add__(other)
+    }
+    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__radd__(other)
+    }
+    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__mul__(other)
+    }
+    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rmul__(other)
+    }
+    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__truediv__(other)
+    }
+    fn __richcmp__(&self, other: &Bound<'_, PyAny>, op: pyo3::basic::CompareOp) -> PyResult<PyExpr> {
+        self.expr().__richcmp__(other, op)
+    }
+    /// The selector as an expression.
+    fn as_expr(&self) -> PyExpr {
+        self.expr()
+    }
+    /// The methods of `Expr`: `numeric().sum()`.
+    fn __getattr__<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        Bound::new(py, self.expr())?.getattr(name)
+    }
+    fn __repr__(&self) -> String {
+        format!("<Selector {:?}>", self.0)
+    }
+}
+
+/// A selector of `kind`, with `names` for the kinds that take them.
+#[pyfunction]
+#[pyo3(signature = (kind, names = Vec::new()))]
+pub fn _selector(kind: &str, names: Vec<String>) -> PyResult<PySelector> {
+    use pintaildb::frame::selectors as cs;
+    let refs = names.iter().map(String::as_str);
+    Ok(PySelector(match kind {
+        "all" => cs::all(),
+        "by_name" => cs::by_name(refs),
+        "matches" => match names.as_slice() {
+            [pattern] => cs::matches(pattern),
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("matches() takes one pattern")),
+        },
+        "starts_with" => cs::starts_with(refs),
+        "ends_with" => cs::ends_with(refs),
+        "contains" => cs::contains(refs),
+        "numeric" => cs::numeric(),
+        "integer" => cs::integer(),
+        "float" => cs::float(),
+        "string" => cs::string(),
+        "temporal" => cs::temporal(),
+        "boolean" => cs::boolean(),
+        other => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "no selector \"{other}\""
+            )));
+        }
+    }))
+}
+
+/// The row's number in its partition, from 1; give it a window with `over()`.
+#[pyfunction]
+pub fn row_number() -> PyExpr {
+    PyExpr(frame::row_number())
+}
+
 #[pyclass(frozen, module = "pintaildb", name = "Frame")]
 pub struct PyFrame {
     connection: Py<PyConnection>,
@@ -591,6 +1011,154 @@ impl PyFrame {
         let right: Vec<&str> = right.iter().map(String::as_str).collect();
         let joined = self.frame.join_with_suffix(&other.frame, &left, &right, how, suffix);
         self.derive(py, joined, Some(other))
+    }
+
+    /// One row per distinct `index`, one column per distinct value of `on`, holding `aggregate_function` of
+    /// `values`. The values of `on` are read when the frame is lowered.
+    #[pyo3(signature = (on, *, index = None, values, aggregate_function = "first"))]
+    fn pivot(
+        &self,
+        py: Python<'_>,
+        on: &str,
+        index: Option<&Bound<'_, PyAny>>,
+        values: &Bound<'_, PyAny>,
+        aggregate_function: &str,
+    ) -> PyResult<Self> {
+        let index = names(index)?;
+        let values = names(Some(values))?;
+        let index: Vec<&str> = index.iter().map(String::as_str).collect();
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        self.derive(py, self.frame.pivot(on, &index, &values, aggregate_function), None)
+    }
+
+    /// From wide to long: a row per row and column of `on` (every column but `index` when not given).
+    #[pyo3(signature = (on = None, *, index = None, variable_name = "variable", value_name = "value"))]
+    fn unpivot(
+        &self,
+        py: Python<'_>,
+        on: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+        variable_name: &str,
+        value_name: &str,
+    ) -> PyResult<Self> {
+        let (on, index) = (names(on)?, names(index)?);
+        let on: Vec<&str> = on.iter().map(String::as_str).collect();
+        let index: Vec<&str> = index.iter().map(String::as_str).collect();
+        self.derive(py, self.frame.unpivot(&on, &index, variable_name, value_name), None)
+    }
+
+    /// A row per element of these list columns.
+    #[pyo3(signature = (*columns))]
+    fn explode(&self, py: Python<'_>, columns: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        let columns: Vec<String> = flattened(columns)?
+            .iter()
+            .map(|c| c.extract())
+            .collect::<PyResult<_>>()?;
+        self.derive(py, self.frame.explode(columns.iter().map(String::as_str)), None)
+    }
+
+    /// Nulls replaced by `value`: in `subset`, or in every column whose type the value fits.
+    #[pyo3(signature = (value, *, subset = None))]
+    fn fill_null(&self, py: Python<'_>, value: &Bound<'_, PyAny>, subset: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let subset = subset.map(|s| names(Some(s))).transpose()?;
+        let refs: Option<Vec<&str>> = subset.as_ref().map(|s| s.iter().map(String::as_str).collect());
+        self.derive(py, self.frame.fill_null(operand(value)?, refs.as_deref()), None)
+    }
+
+    /// The rows with no null in `subset`, or in any column.
+    #[pyo3(signature = (subset = None))]
+    fn drop_nulls(&self, py: Python<'_>, subset: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let subset = subset.map(|s| names(Some(s))).transpose()?;
+        let refs: Option<Vec<&str>> = subset.as_ref().map(|s| s.iter().map(String::as_str).collect());
+        self.derive(py, self.frame.drop_nulls(refs.as_deref()), None)
+    }
+
+    /// A first column `name` numbering the rows from `offset`.
+    #[pyo3(signature = (name = "index", offset = 0))]
+    fn with_row_index(&self, py: Python<'_>, name: &str, offset: u64) -> PyResult<Self> {
+        self.derive(py, self.frame.with_row_index(name, offset), None)
+    }
+
+    /// The last `n` rows.
+    #[pyo3(signature = (n = 5))]
+    fn tail(&self, py: Python<'_>, n: u64) -> PyResult<Self> {
+        self.derive(py, self.frame.tail(n), None)
+    }
+
+    /// A random sample: `n` rows, or about a `fraction` of them. A `seed` repeats the sample.
+    #[pyo3(signature = (n = None, *, fraction = None, seed = None))]
+    fn sample(&self, py: Python<'_>, n: Option<u64>, fraction: Option<f64>, seed: Option<u64>) -> PyResult<Self> {
+        let size = match (n, fraction) {
+            (Some(n), None) => SampleSize::Rows(n),
+            (None, Some(f)) if (0.0..=1.0).contains(&f) => SampleSize::Fraction(f),
+            (None, Some(f)) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "fraction is {f}: give a share from 0 to 1"
+                )));
+            }
+            _ => return Err(pyo3::exceptions::PyValueError::new_err("sample takes n or fraction")),
+        };
+        self.derive(py, self.frame.sample(size, seed), None)
+    }
+
+    /// For each row, the row of `other` whose key is nearest at or before it (`strategy="backward"`) or at or after
+    /// it (`"forward"`), among the rows of the same `by` values.
+    #[pyo3(signature = (other, on = None, *, left_on = None, right_on = None, by = None, by_left = None,
+                        by_right = None, strategy = "backward", suffix = "_right"))]
+    #[allow(clippy::too_many_arguments)]
+    fn join_asof(
+        &self,
+        py: Python<'_>,
+        other: &PyFrame,
+        on: Option<&str>,
+        left_on: Option<&str>,
+        right_on: Option<&str>,
+        by: Option<&Bound<'_, PyAny>>,
+        by_left: Option<&Bound<'_, PyAny>>,
+        by_right: Option<&Bound<'_, PyAny>>,
+        strategy: &str,
+        suffix: &str,
+    ) -> PyResult<Self> {
+        let refuse = |message: String| error::raise(py, "InvalidInputException", message);
+        let (left_key, right_key) = match (on, left_on, right_on) {
+            (Some(on), None, None) => (on, on),
+            (None, Some(l), Some(r)) => (l, r),
+            _ => return Err(refuse("join_asof needs on=, or left_on= and right_on=".into())),
+        };
+        let (bl, br) = match (by, by_left, by_right) {
+            (Some(by), None, None) => {
+                let by = names(Some(by))?;
+                (by.clone(), by)
+            }
+            (None, l, r) => (names(l)?, names(r)?),
+            _ => return Err(refuse("join_asof takes by=, or by_left= and by_right=".into())),
+        };
+        let strategy = match strategy {
+            "backward" => AsofStrategy::Backward,
+            "forward" => AsofStrategy::Forward,
+            other => {
+                return Err(refuse(format!(
+                    "Unsupported strategy \"{other}\": use backward or forward"
+                )));
+            }
+        };
+        let bl: Vec<&str> = bl.iter().map(String::as_str).collect();
+        let br: Vec<&str> = br.iter().map(String::as_str).collect();
+        let joined = self
+            .frame
+            .join_asof(&other.frame, left_key, right_key, &bl, &br, strategy, suffix);
+        self.derive(py, joined, Some(other))
+    }
+
+    /// Runs the query once into a temporary table, and gives a frame of it.
+    fn cache(&self, py: Python<'_>) -> PyResult<Self> {
+        let frame = self.frame.clone();
+        let (outcome, _) = self
+            .connection
+            .get()
+            .engine(py, Some(&self.objects), move |c| frame.cache(c))?;
+        let cached = outcome.map_err(|e| engine_error(py, &e))?;
+        Ok(Self::new(self.connection.clone_ref(py), cached, HashMap::new()))
     }
 
     /// The SQL the frame stands for.
