@@ -68,7 +68,7 @@ const UNHONORED: &[&str] = &[
 
 /// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a
 /// setting of PintailDB's own. The descriptions are PintailDB's own.
-static EXTENSION_SETTINGS: [SettingDefinition; 9] = [
+static EXTENSION_SETTINGS: [SettingDefinition; 10] = [
     extension_setting(
         "binary_as_string",
         "BOOLEAN",
@@ -80,6 +80,12 @@ static EXTENSION_SETTINGS: [SettingDefinition; 9] = [
         "BOOLEAN",
         Some("false"),
         "Turn off reading ahead the byte ranges a Parquet scan is about to need.",
+    ),
+    extension_setting(
+        "parquet_native_decoder",
+        "BOOLEAN",
+        Some("true"),
+        "Read Parquet files with PintailDB's own page decoder where it supports every column read; `false` reads every file with the Arrow reader.",
     ),
     extension_setting(
         "prefetch_all_parquet_files",

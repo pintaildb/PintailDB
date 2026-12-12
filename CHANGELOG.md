@@ -139,6 +139,12 @@
 
 ### Performance
 
+- Parquet files are read with PintailDB's own page decoder, which decodes pages straight into vectors where the Arrow
+  reader decoded them into Arrow arrays that were then copied. It reads flat columns of integers, decimals stored as
+  integers, dates, floats, booleans and strings, in PLAIN and dictionary pages of either version. A file with another
+  column to read, or whose pages the page index skips, is still read by the Arrow reader, and the setting
+  `parquet_native_decoder = false` reads every file that way. On a 108 million row file, `sum` of one column takes
+  0.25 s of CPU time instead of 0.32 s.
 - A Parquet scan sends on only the columns the rest of the query reads. Before, it sent every column of the
   file, the unread ones as NULLs, through every operator above it. A GROUP BY of string columns that the file
   stores as dictionaries now finds each chunk's groups in one pass, reusing what earlier chunks of the same row
