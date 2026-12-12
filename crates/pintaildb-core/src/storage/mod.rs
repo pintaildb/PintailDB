@@ -83,7 +83,7 @@ pub fn load_database(
 ) -> Result<Arc<BufferManager>> {
     let blocks = Arc::new(SingleFileBlockManager::open(path, read_only, encryption)?);
     let buffer = BufferManager::new(blocks, pool.clone());
-    use crate::execution::profiler::{add_counter, time_metric};
+    use crate::execution::profiler::time_metric;
     metadata::load_free_list(&buffer)?;
     buffer.prefetch_metadata();
     let records = time_metric("storage.attach_replay_wal_latency", || {
@@ -95,9 +95,6 @@ pub fn load_database(
     let mut replay = wal::Replay::new(buffer.clone(), catalog);
     for entry in stored.entries {
         replay.add_entry(entry)?;
-    }
-    if !records.is_empty() {
-        add_counter("storage.wal_replay_entry_count", records.len() as u64);
     }
     time_metric("storage.attach_replay_wal_latency", || replay.replay(records))?;
     Ok(buffer)

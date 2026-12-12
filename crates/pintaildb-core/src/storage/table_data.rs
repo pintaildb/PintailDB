@@ -365,7 +365,7 @@ fn owned_block(buffer: &BufferManager, pointer: &DataPointer, block: u64) -> Res
             "Corrupted uncompressed string segment: overflow string block is not owned by the segment",
         ));
     }
-    buffer.pin(block)
+    buffer.pin_overflow(block)
 }
 
 fn scan_strings(
@@ -820,6 +820,11 @@ pub(super) fn column_segments(
             block_id: pointer.block_id,
             block_offset: pointer.offset as u64,
             info: match buffer {
+                // `UncompressedStringSegmentState::GetSegmentInfo`
+                _ if pointer.compression == COMPRESSION_UNCOMPRESSED && !pointer.overflow_blocks.is_empty() => {
+                    let ids: Vec<String> = pointer.overflow_blocks.iter().map(i64::to_string).collect();
+                    Some(format!("Overflow String Block Ids: {}", ids.join(", ")))
+                }
                 Some(buffer) if pointer.block_id >= 0 => {
                     let handle = segment(buffer, pointer)?;
                     super::compression::segment_info(

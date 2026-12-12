@@ -694,6 +694,8 @@ struct Scan {
     /// the version of its entries
     version: u64,
     expected_iteration: Option<u64>,
+    /// `replay_entry_count`: the entries read, of every kind, where the log did not end torn
+    entries: Option<u64>,
 }
 
 /// `abort`, `abort_on_wal_failure`, refuses a log that ends torn, as a crash leaves it.
@@ -711,11 +713,13 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
     let mut checkpoint = None;
     let mut committed_end = 0;
     let mut marker_start = None;
+    let mut entries = Some(0u64);
     loop {
         last_position = position;
         match reader.next(data, position) {
             Ok((entry, next)) => {
                 position = next;
+                entries = entries.map(|count| count + 1);
                 match entry {
                     Entry::Record(record) => records.push(record),
                     Entry::Version => committed_end = next,
@@ -736,7 +740,10 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
                 }
             }
             // what a crash leaves at the end of a log
-            Err(error) if error.kind == ErrorKind::Serialization && !abort => break,
+            Err(error) if error.kind == ErrorKind::Serialization && !abort => {
+                entries = None;
+                break;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -748,6 +755,7 @@ fn scan(data: &[u8], file: &FileState, kind: LogKind, abort: bool) -> Result<Sca
         committed_end: marker_start.map_or(committed_end, |start| start.min(committed_end)),
         version: reader.version,
         expected_iteration: reader.expected_iteration,
+        entries,
     })
 }
 
@@ -785,6 +793,9 @@ fn replay_log(
     abort: bool,
 ) -> Result<Vec<Record>> {
     let scanned = scan(data, file, kind, abort)?;
+    if let Some(entries) = scanned.entries {
+        crate::execution::profiler::add_counter("storage.wal_replay_entry_count", entries);
+    }
     let mut after = None;
     if let Some((marker, end)) = scanned.checkpoint {
         if kind == LogKind::Checkpoint {

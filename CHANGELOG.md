@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Storage
+
+- A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.
+- A scan of an RLE column gives constant vectors where a whole vector is one run.
+- `pintaildb_memory()` counts the blocks of overflow strings and ZSTD pages as `OVERFLOW_STRINGS`, and
+  `pragma_storage_info(..., include_segment_info = true)` lists their block ids.
+- A VARIANT column is refused as the key of an index or a UNIQUE or PRIMARY KEY constraint.
+- `force_compression = 'roaring'` on a BOOLEAN column of a file before v1.5.0 stores it uncompressed.
+- The profiling metric `storage.wal_replay_entry_count` counts every entry of the log, its version and commits too.
+
 ### Notebook
 
 - The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or

@@ -8,7 +8,7 @@ use super::{Binder, Binding, binder_error};
 use crate::catalog::{ColumnDefinition, ForeignKey, ReferencedTable, SchemaCatalogEntry, TableConstraint, TableOrView};
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, ColumnBinding};
-use pintaildb_common::types::{LogicalType, PhysicalType};
+use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast::{Constraint, ConstraintCheckMode, CreateTableInfo, Expr, ExprKind, sql_quoted_identifier};
 use pintaildb_parser::transformer::visit_expr_mut;
@@ -51,14 +51,21 @@ pub(super) fn bind_unique(
     Ok(indexes)
 }
 
-/// What `ART::ART` refuses as the type of a key.
+/// What `ART::ART` refuses as the type of a key: nested types, INTERVAL, and VARIANT (a STRUCT in C++, stored here
+/// as text).
+pub(super) fn invalid_key_type(ty: &LogicalType) -> bool {
+    ty.id() == LogicalTypeId::Variant
+        || matches!(
+            ty.physical_type(),
+            PhysicalType::List | PhysicalType::Array | PhysicalType::Struct | PhysicalType::Interval
+        )
+}
+
+/// [`invalid_key_type`] of the columns of `key`.
 pub(super) fn check_key_types(columns: &[ColumnDefinition], key: &[usize]) -> Result<()> {
     for index in key {
         let ty = &columns[*index].ty;
-        if matches!(
-            ty.physical_type(),
-            PhysicalType::List | PhysicalType::Array | PhysicalType::Struct | PhysicalType::Interval
-        ) {
+        if invalid_key_type(ty) {
             return Err(Error::new(
                 ErrorKind::InvalidType,
                 format!("Invalid Type [{ty}]: Invalid type for index key."),

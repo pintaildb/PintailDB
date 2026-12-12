@@ -7,7 +7,7 @@ use super::{Binder, Binding, binder_error};
 use crate::catalog::{IndexCatalogEntry, TableCatalogEntry, TableOrView, missing_entry};
 use crate::planner::column_binding_resolver::resolve_expression;
 use crate::planner::expression::{BoundExpr, BoundExprKind, ColumnBinding};
-use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
+use pintaildb_common::types::{LogicalType, LogicalTypeId};
 use pintaildb_common::value::Value;
 use pintaildb_common::{Error, ErrorKind, Result};
 use pintaildb_parser::ast::{
@@ -311,10 +311,7 @@ impl Binder<'_> {
         {
             return Err(binder_error(SIDE_EFFECTS));
         }
-        if matches!(
-            bound.return_type.physical_type(),
-            PhysicalType::List | PhysicalType::Array | PhysicalType::Struct | PhysicalType::Interval
-        ) {
+        if super::table_constraints::invalid_key_type(&bound.return_type) {
             return Err(Error::new(
                 ErrorKind::InvalidType,
                 format!(
