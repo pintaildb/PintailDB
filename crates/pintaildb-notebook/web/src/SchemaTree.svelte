@@ -1,10 +1,11 @@
 <script lang="ts">
   // The tables and views, each with its columns: their types, keys, NOT NULL, defaults and comments, and a column's
   // profile on request. The filter finds tables and columns by name; a click puts the name in the cell being edited,
-  // and "Query" adds a cell that selects from the table.
-  import type { SchemaColumn, SchemaTable } from './api.svelte';
+  // and "Query" adds a cell that selects from the table. The bin drops a table or view, once asked again.
+  import { closeResult, run, type SchemaColumn, type SchemaTable } from './api.svelte';
   import { catalog, refreshCatalog } from './catalog.svelte';
   import { mainDatabase, quoter } from './completion';
+  import { newId } from './notebook';
   import TableColumnProfile from './TableColumnProfile.svelte';
   import TablePeek from './TablePeek.svelte';
 
@@ -51,6 +52,46 @@
   function qualified(t: SchemaTable): string {
     if (t.database === main || t.database === 'temp') return t.schema === 'main' ? ident(t.name) : `${ident(t.schema)}.${ident(t.name)}`;
     return `${ident(t.database)}.${ident(t.schema)}.${ident(t.name)}`;
+  }
+
+  /** database.schema.name, quoted where needed: the one table it names, whatever the search path */
+  const full = (t: SchemaTable) => `${ident(t.database)}.${ident(t.schema)}.${ident(t.name)}`;
+
+  // the table or view asked about before it is dropped; `error` is why the drop failed
+  let dropping = $state<{ id: string; table: SchemaTable; busy: boolean; error: string | null } | null>(null);
+  function askDrop(id: string, table: SchemaTable) {
+    dropping = dropping?.id === id ? null : { id, table, busy: false, error: null };
+  }
+  function cancelDrop() {
+    const id = dropping?.id;
+    dropping = null;
+    if (id) document.getElementById(`drop-${id}`)?.focus();
+  }
+  async function drop() {
+    const d = dropping;
+    if (!d || d.busy) return;
+    d.busy = true;
+    d.error = null;
+    try {
+      const out = await run(`DROP ${d.table.view ? 'VIEW' : 'TABLE'} ${full(d.table)}`, newId());
+      if (!out.ok) {
+        d.error = out.error.message;
+        return;
+      }
+      closeResult(out.page.id).catch(() => {});
+      if (peeking?.id === d.id) peeking = null;
+      if (dropping === d) dropping = null;
+      await refreshCatalog();
+      document.getElementById('schema-filter')?.focus();
+    } catch (e) {
+      d.error = e instanceof Error ? e.message : String(e);
+    } finally {
+      d.busy = false;
+    }
+  }
+  /** puts the focus on the element when it shows */
+  function focusNow(node: HTMLElement) {
+    node.focus();
   }
 
   // the main database's main schema first, then the others by name; tables by name, case aside
@@ -132,7 +173,45 @@
                 ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z" fill="none" stroke="currentColor" stroke-width="1.4" /><circle cx="8" cy="8" r="2" fill="currentColor" /></svg></button>
             {/if}
             <button class="query" type="button" onclick={() => onquery(selectFrom(table))} aria-label="Add a cell that selects from {table.name}" title="Add a cell that selects from {table.name}">Query</button>
+            {#if table.database !== 'temp'}
+              <button
+                class="query dropb"
+                class:on={dropping?.id === id}
+                id="drop-{id}"
+                type="button"
+                aria-label="Drop {table.name}"
+                aria-expanded={dropping?.id === id}
+                title="Drop the {table.view ? 'view' : 'table'} {table.name} from the database"
+                onclick={() => askDrop(id, table)}
+                ><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2.5 4.25h11M6.25 4.25V2.75h3.5v1.5M4 4.25l.75 9h6.5l.75-9M6.75 6.75v4.5M9.25 6.75v4.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" /></svg></button>
+            {/if}
           </div>
+          {#if dropping?.id === id}
+            {@const d = dropping}
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div
+              class="confirm"
+              role="alertdialog"
+              aria-label="Drop {table.name}?"
+              aria-describedby="drop-why-{id}"
+              tabindex="-1"
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelDrop();
+                }
+              }}>
+              <p id="drop-why-{id}">
+                Drop the {table.view ? 'view' : 'table'} <code>{qualified(table)}</code>{#if !table.view && table.rows}{' '}and its {fmt.format(table.rows)} {table.rows === 1 ? 'row' : 'rows'}{/if}? It can't be undone.
+              </p>
+              {#if d.error}<p class="problem" role="alert">{d.error}</p>{/if}
+              <div class="acts">
+                <button class="small" type="button" onclick={cancelDrop} use:focusNow>Cancel</button>
+                <button class="small danger" type="button" onclick={drop} disabled={d.busy}>{d.busy ? 'Dropping…' : 'Drop'}</button>
+              </div>
+            </div>
+          {/if}
           {#if expanded}
             {#if table.comment}<p class="comment">{table.comment}</p>{/if}
             <ul id="columns-{id}" aria-label="Columns of {table.name}">
@@ -225,6 +304,16 @@
   .row:hover .query, .query:focus-visible, .peekb.on { opacity: 1; }
   .peekb { display: grid; place-items: center; padding: 4px 5px; }
   .peekb.on { color: var(--cell-on-bar); }
+  .dropb { display: grid; place-items: center; padding: 4px 5px; }
+  .dropb:hover:not(:disabled), .dropb.on { color: var(--err); opacity: 1; }
+  .confirm { margin: 2px 0 6px 22px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12.5px; }
+  .confirm p { margin: 0 0 8px; color: var(--ink); overflow-wrap: anywhere; }
+  .confirm code { font: 12px var(--mono); }
+  .confirm .problem { color: var(--err); }
+  .acts { display: flex; justify-content: flex-end; gap: 6px; }
+  .small.danger { color: var(--err); border-color: var(--err); }
+  .small.danger:hover:not(:disabled) { background: var(--errbg); border-color: var(--err); }
+  .small:disabled { opacity: 0.6; cursor: default; }
   .col { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 3px 6px; font: 12.5px var(--mono); text-align: left; }
   .cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .type { color: var(--type); flex: none; font-size: 11.5px; margin-left: auto; }

@@ -342,6 +342,10 @@ column** to filter by name.
   rows and runs it.
 - The eye beside a table or view shows its first 10 rows in a box beside the list, without adding a cell. Escape or a
   click elsewhere closes it.
+- The bin at the right of a table or view drops it from the database (`DROP TABLE` or `DROP VIEW`), after asking:
+  **Drop** drops it, **Cancel** or Escape keeps it. If the database refuses (another table's foreign key points at
+  it, or the database is read-only), the panel says why and keeps the table. A view that reads a dropped table stays,
+  and fails when it is read. The views of named cells have no bin: the cell makes them again when it runs.
 - The list is read again after each run, or with **Refresh**. Temporary tables don't show.
 
 Each section of the sidebar (Notebooks, Outline) folds by its heading; the browser remembers which are folded.
