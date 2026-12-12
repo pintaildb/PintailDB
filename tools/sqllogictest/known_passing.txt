@@ -3316,9 +3316,11 @@ test/sql/join/mark/residual_vector_reuse.test
 test/sql/join/mark/test_null_safe_semi_uncommitted_stats.test
 test/sql/join/mark/tuple_inequality.test
 test/sql/join/mark/tuple_value_semantics.test
+test/sql/join/natural/natural_join.test
 test/sql/join/nearest/nearest_basic.test
 test/sql/join/nearest/nearest_errors.test
 test/sql/join/nearest/nearest_parser.test
+test/sql/join/nearest/nearest_storage.test
 test/sql/join/non_inner_decorrelation_regressions.test
 test/sql/join/non_inner_join_subquery.test
 test/sql/join/non_inner_join_subquery_binding.test
@@ -3346,6 +3348,7 @@ test/sql/join/runtime_filter_row_number.test
 test/sql/join/runtime_filter_scalar_pushdown.test
 test/sql/join/runtime_filter_target_safety.test
 test/sql/join/semianti/10406-anti-on-ints-strings.test
+test/sql/join/semianti/antijoin.test
 test/sql/join/semianti/constant_comparison_join.test
 test/sql/join/semianti/mix_equality_inequality.test
 test/sql/join/semianti/plan_blockwise_NL_join_with_mutliple_conditions.test
@@ -3360,6 +3363,7 @@ test/sql/join/test_between_null_bound_join.test
 test/sql/join/test_complex_join_expr.test
 test/sql/join/test_complex_range_join.test
 test/sql/join/test_join_always_true_conditions.test
+test/sql/join/test_join_by.test
 test/sql/join/test_join_on_aggregates.test
 test/sql/join/test_merge_join_predicate.test
 test/sql/join/test_nested_inequality.test
@@ -4312,6 +4316,7 @@ test/sql/sql_export/geometry_values.test
 test/sql/sql_export/grouped_mark_roundtrip.test
 test/sql/sql_export/grouped_tuple_mark_roundtrip.test
 test/sql/sql_export/icu_datepart_roundtrip.test
+test/sql/sql_export/join_multiplicities.test
 test/sql/sql_export/json_ordering.test
 test/sql/sql_export/legacy_source_serialization.test
 test/sql/sql_export/mark_collation.test

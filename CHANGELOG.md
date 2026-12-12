@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Joins
+
+- `JOIN BY (TYPE single)` works: each left row gets its one match or NULLs. More than one match is an error unless
+  `scalar_subquery_error_on_multiple_rows` is off, and then the row gets the last match, as a scalar subquery does.
+  `EXPLAIN (SQL)` writes it as `JOIN BY (TYPE SINGLE)`.
+- A join whose right side has no rows no longer evaluates the join keys of the left side, so a key cast that would
+  fail (`BOOLEAN` to `DATE`) does not.
+- `CREATE VIEW` and `CREATE MACRO` with a NEAREST join in a database of a storage version before v2.0.0 fail, instead
+  of writing what the file can't hold.
+
 ### Rust API
 
 - `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as running its
