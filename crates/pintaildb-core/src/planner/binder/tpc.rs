@@ -187,6 +187,8 @@ impl Binder<'_> {
                 types,
                 expressions,
                 catalog_scan: None,
+                call: None,
+                pruned: None,
             },
             vec![],
         ))

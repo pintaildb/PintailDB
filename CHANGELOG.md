@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### SQL export and recursive CTEs
+
+- `EXPLAIN (SQL)` names a `date_part` call with a constant part after the part's own function for every type
+  (`main.epoch(ts)`), spells `test_all_types(...)` as the call rather than its rows, and leaves the unread columns
+  of DESCRIBE and SHOW rows out. It refuses a Parquet scan that computes `strlen` or `octet_length` itself.
+- A recursive CTE declared `MATERIALIZED`, or any recursive CTE when `cte_inlining` is disabled, runs to the end even
+  when a LIMIT reads only part of it, so an error in a later round is raised.
+- A recursive CTE with USING KEY runs its recursive part once even when the anchor has no rows.
+
 ### Storage
 
 - A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.

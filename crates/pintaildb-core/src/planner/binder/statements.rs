@@ -384,20 +384,23 @@ impl Binder<'_> {
             // `PrepareCTE`: a CTE runs once, and `CTEInlining` puts its query back where that is
             // better, unless it says MATERIALIZED. A NOT MATERIALIZED one is planned the same way, and
             // `CTEInlining` inlines it wherever it can (and not at all when it is disabled).
-            let materialized = matches!(
+            // A recursive one is inlined unless it says MATERIALIZED or inlining is off, and then it runs to the end
+            // however little is read
+            let materialized = (matches!(
                 cte.query.kind,
                 QueryNodeKind::Select(_) | QueryNodeKind::SetOperation(_)
-            )
-            .then(|| {
-                Arc::new(Mutex::new(super::MaterializedCteState {
-                    cte_index: self.generate_table_index(),
-                    data: Arc::new(Mutex::new(ColumnDataCollection::new(Vec::new()))),
-                    bound: None,
-                    inline: false,
-                    always: cte.materialized == ast::CteMaterialize::Always,
-                    never: cte.materialized == ast::CteMaterialize::Never,
-                }))
-            });
+            ) || matches!(cte.query.kind, QueryNodeKind::RecursiveCte(_))
+                && (cte.materialized == ast::CteMaterialize::Always || !self.options.optimizer.cte_inlining))
+                .then(|| {
+                    Arc::new(Mutex::new(super::MaterializedCteState {
+                        cte_index: self.generate_table_index(),
+                        data: Arc::new(Mutex::new(ColumnDataCollection::new(Vec::new()))),
+                        bound: None,
+                        inline: false,
+                        always: cte.materialized == ast::CteMaterialize::Always,
+                        never: cte.materialized == ast::CteMaterialize::Never,
+                    }))
+                });
             self.ctes.push((
                 name.clone(),
                 Arc::new(cte.clone()),
@@ -3459,6 +3462,8 @@ impl Binder<'_> {
                         types,
                         expressions,
                         catalog_scan: None,
+                        call: None,
+                        pruned: None,
                     },
                     vec![],
                 ))
@@ -4554,6 +4559,8 @@ impl Binder<'_> {
                             volatile: false,
                             materialized: false,
                             catalog_scan: None,
+                            call: None,
+                            pruned: None,
                         },
                         vec![],
                     )

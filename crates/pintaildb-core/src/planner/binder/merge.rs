@@ -287,6 +287,8 @@ impl Binder<'_> {
                     types: vec![LogicalType::INTEGER],
                     expressions: vec![vec![BoundExpr::constant(Value::integer(42))]],
                     catalog_scan: None,
+                    call: None,
+                    pruned: None,
                 },
                 vec![],
             );

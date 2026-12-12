@@ -273,6 +273,66 @@ fn visit(op: &mut LogicalOperator, by_position: bool, used: &mut HashSet<ColumnB
     {
         std::sync::Arc::make_mut(scan).projection = Some(read);
     }
+    // `RemoveColumnsFromLogicalColumnDataGet`: rows computed while binding (DESCRIBE, SHOW) keep the columns read;
+    // with none read, one of NULLs, so that the rows are still counted. Not those bound again when they run, nor a
+    // catalog scan, whose filters name its columns by position
+    if let K::ExpressionGet {
+        table_index,
+        types,
+        expressions,
+        materialized: true,
+        volatile: false,
+        catalog_scan: None,
+        pruned,
+        ..
+    } = &mut op.kind
+        && !by_position
+        && op.children.is_empty()
+    {
+        let table_index = *table_index;
+        WINDOW_RENUMBERING.with(|r| {
+            let mut r = r.borrow_mut();
+            let Some(renumbering) = r.as_mut() else { return };
+            let read: Vec<usize> = (0..types.len())
+                .filter(|&column| used.contains(&ColumnBinding::new(table_index, column)))
+                .collect();
+            if read.len() == types.len() || types.is_empty() {
+                return;
+            }
+            if pruned.is_none() {
+                *pruned = Some(Box::new(crate::planner::logical::PrunedRows {
+                    types: types.clone(),
+                    expressions: expressions.clone(),
+                    kept: if read.is_empty() { vec![0] } else { read.clone() },
+                }));
+            }
+            for (at, &column) in read.iter().enumerate() {
+                if at != column {
+                    renumbering.insert(
+                        ColumnBinding::new(table_index, column),
+                        ColumnBinding::new(table_index, at),
+                    );
+                }
+            }
+            if read.is_empty() {
+                for row in expressions.iter_mut() {
+                    *row = vec![BoundExpr::constant(Value::null(
+                        pintaildb_common::types::LogicalType::SQLNULL,
+                    ))];
+                }
+                *types = vec![pintaildb_common::types::LogicalType::SQLNULL];
+                return;
+            }
+            for row in expressions.iter_mut() {
+                let mut old = std::mem::take(row).into_iter().map(Some).collect::<Vec<_>>();
+                *row = read
+                    .iter()
+                    .map(|&column| old[column].take().expect("each once"))
+                    .collect();
+            }
+            *types = read.iter().map(|&column| types[column].clone()).collect();
+        });
+    }
     if let K::Projection {
         table_index,
         expressions,

@@ -226,6 +226,8 @@ pub(super) fn try_execute(op: &LogicalOperator) -> Option<LogicalOperator> {
             types,
             expressions: vec![row],
             catalog_scan: None,
+            call: None,
+            pruned: None,
         },
         Vec::new(),
     ))
