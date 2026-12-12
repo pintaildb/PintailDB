@@ -11,6 +11,8 @@
 - `filename_pattern` with `{uuidv7}` names files with a version 7 UUID (it gave a version 4 one), and COPY options
   that need a value (`FILENAME_PATTERN`, `FILE_EXTENSION`, `ROW_GROUP_SIZE`, `ROW_GROUPS_PER_FILE`) are refused
   without one.
+- `PER_THREAD_OUTPUT` writes a file for each thread (it wrote one), and with `USE_TMP_FILE false` the file is
+  emptied when the copy starts, so a query that fails leaves no old contents behind.
 - With `enable_profiling` in the `query_tree` format and a `profiling_output` file, the text profile (its total
   time and operator tree) is written to the file; nothing was written before.
 

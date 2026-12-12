@@ -67,9 +67,11 @@ Each item gives the number of failing files in `test/` that it should fix, where
     (`bigdecimal`); deep VARIANT values written without recursing; `row_group_size_bytes` of wide rows; the
     estimate from file sizes with a given `schema`; the batch exchange of COPY in EXPLAIN; min/max from the footer
     statistics instead of a scan (`parquet_stats`); `test_aws_files`; the adaptive filter carried across files
-  - [ ] COPY: `PER_THREAD_OUTPUT` writes one file (C++ one per thread); `USE_TMP_FILE false` leaves the old file
-    when the query fails (C++ truncates it first); `RETURN_STATS` row groups of `ROW_GROUP_SIZE 1` over separate
-    chunks
+  - [x] COPY: `PER_THREAD_OUTPUT` writes a file per thread (the chunks go to them in turn); `USE_TMP_FILE false`
+    opens and empties the file before the query runs (`begin_sink`, C++'s `GetGlobalSinkState`) (phase 525)
+  - [ ] `return_stats:180`: `ROW_GROUP_SIZE 1` over a UNION of three one-row SELECTs gives C++ three row groups, as
+    each branch is a pipeline of its own with its own chunks; our UNION gathers small inputs into full chunks
+    (`ordered_rows.rs`, on purpose, for what reads them), so the copy sees one chunk and writes one row group
 - [ ] 2. JSON: `read_json`/`read_json_auto`, the JSON type, JSON functions (`sql/json`: 8 failing, 94.6%)
   - [x] `json_normalize`, `json_deep_merge`, `json_merge_patch_diff`
   - [x] `json_each` / `json_tree`, with columns as arguments (LATERAL) and the hidden `json`, `root`, `rowid`

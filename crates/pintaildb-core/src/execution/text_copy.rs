@@ -150,6 +150,8 @@ struct Incoming {
     order: Vec<String>,
     /// the rows of partitions where the text depends on which are written together
     rows: PartitionBuffers,
+    /// with PER_THREAD_OUTPUT, the blocks that came so far: they go to the files in turn
+    blocks: usize,
 }
 
 /// The texts that are next, in order.
@@ -319,6 +321,15 @@ impl PhysicalCopyToFile {
     /// Adds texts after those that came before them: to the queue, or to those of their partitions.
     fn add_blocks(&self, incoming: &mut Incoming, blocks: Vec<Block>) {
         let Some(partitioning) = &self.options.partitioning else {
+            let mut blocks = blocks;
+            // `PER_THREAD_OUTPUT`: a file for each thread, which take the blocks in turn
+            if self.options.rotation.as_ref().is_some_and(|r| r.per_thread) {
+                let threads = temporary::current().threads().max(1);
+                for block in &mut blocks {
+                    block.directory = super::parquet_copy::per_thread_key(incoming.blocks % threads);
+                    incoming.blocks += 1;
+                }
+            }
             return self.enqueue(blocks);
         };
         for block in blocks {

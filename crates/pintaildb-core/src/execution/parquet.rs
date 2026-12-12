@@ -4338,6 +4338,9 @@ pub struct ParquetWriteOptions {
     pub output: CopyOutputOptions,
     /// by column, those the statistics say have no NULLs
     pub not_null_columns: Vec<bool>,
+    /// `USE_TMP_FILE false` of one file: the file is opened (and emptied) when the copy starts, so a query that fails
+    /// leaves it unfinished (`PhysicalCopyToFile::GetGlobalSinkState`)
+    pub open_at_start: bool,
 }
 
 impl Partitioning {

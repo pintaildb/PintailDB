@@ -2267,6 +2267,7 @@ test/sql/copy/parquet/writer/parquet_write_uuid.test
 test/sql/copy/parquet/writer/partition_without_hive.test
 test/sql/copy/parquet/writer/row_group_size_bytes.test
 test/sql/copy/parquet/writer/skip_empty_write.test
+test/sql/copy/parquet/writer/test_copy_overwrite_parquet.test
 test/sql/copy/parquet/writer/test_parquet_write.test
 test/sql/copy/parquet/writer/test_parquet_write_complex.test
 test/sql/copy/parquet/writer/write_complex_nested.test
@@ -2310,6 +2311,7 @@ test/sql/copy/partitioned/partitioned_write_batch_limits.test
 test/sql/copy/partitioned/partitioned_written_batch_bytes.test
 test/sql/copy/partitioned/partitioned_written_key_edges.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
+test/sql/copy/per_thread_output.test
 test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test
 test/sql/copy/return_stats_all_null_row_group.test
