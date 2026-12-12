@@ -1,6 +1,8 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: draft. Phase 1 (§10) is built on `phase-535-statement-api`; the rest is not started.
+Status, 2026-12-12: phases 1, 2, 4 and 5 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
+`phase-536-frame-core` (`crates/pintaildb/src/frame/`), phase 4 on `phase-539-python-frames`, phase 5 on
+`phase-540-frame-operations`. Phase 3 is dropped (§14). §13–§15 list where the build differs from this draft.
 
 ## 1. Goal
 
@@ -239,7 +241,7 @@ variants (`query_statement_arrow`, `query_statement_arrow_stream`), and re-expor
 | `to_arrow(&mut conn, batch_rows)` / `stream_arrow(...)` | Arrow record batches, whole or streamed |
 | `schema(&mut conn)` | `prepare_parsed` only: names and types, nothing runs |
 | `explain(&mut conn, analyze)` | `Statement::Explain` around the frame |
-| `to_sql()` | the AST printed with `Display`; no connection needed |
+| `to_sql(&mut conn)` | the AST printed with `Display` (a connection, as `with_columns` and `join` need their input's columns, §13) |
 | `write_parquet / write_csv / write_json(path, options)` | `COPY (query) TO path` |
 | `create_table(name)` / `create_view(name)` / `insert_into(name)` | `CREATE TABLE AS`, `CREATE VIEW`, `INSERT INTO ... SELECT` |
 
@@ -256,6 +258,8 @@ mapping (first version), the message shows the generated SQL with the location m
 what `Relation` gives now.
 
 ## 8. Relation and Frame
+
+*Dropped: see §14. `Relation` stays SQL text.*
 
 The two APIs stay, with one implementation:
 
@@ -325,3 +329,78 @@ except the new API.
    doubles the surface. Draft: not now.
 5. **Frames that hold a connection in Rust** for convenience (`frame.on(&mut conn).collect()`)
    instead of passing one per call. Draft: pass per call; revisit after phase 2.
+
+## 13. As built in phase 2
+
+Where phase 2 differs from the sections above:
+
+- **`Expr` is the parser's expression and a name** (`node: ast::Expr`, `name: Option<String>`), not a tree of its
+  own (§6.1): each method builds the AST node at once, so lowering an expression is a copy. A `Sql` variant isn't
+  needed either: `sql_expr(text)` parses into the same type.
+- **Lowering needs a connection.** `with_columns` must know whether a name is a column of its input (replace in
+  place) or new (append), and `join` must know both sides' columns to leave out right keys and add suffixes. So
+  `to_statement`, `to_sql`, `schema` and the output methods take `&mut Connection`, and those steps bind their
+  input (`prepare_parsed`) while lowering. Other steps need no binding.
+- **Names follow Polars** (§6.3, open question 2): `col("a").sum()` is `a`, `col("a") + col("b")` is `a`, a
+  constant is `literal`, `len()` is `len`.
+- **Join keys are column names** (`join(other, left_on, right_on, how)`), not expressions; expressions as keys come
+  with the qualified columns of phase 5. Output columns are listed explicitly (`_f0.id`, `_f1.name AS name_right`),
+  which settles open question 1 for joins: left columns, then the right ones but its keys.
+- **`!` replaces `not()`**: an inherent `not` would shadow `std::ops::Not`, which clippy refuses.
+- **Merging (§6.2)**: a step over a query that is `SELECT *` of a table, table function or subquery with at most a
+  WHERE changes that query (select list, WHERE, GROUP BY) instead of selecting from it. A sort is added to its
+  input unless the input has modifiers or the keys are expressions over an input that isn't such a `SELECT *` (an
+  expression of output columns isn't valid in ORDER BY). A `HAVING`/`QUALIFY` merge isn't done: a filter after an
+  aggregate selects from it, and the optimizer gives the same plan.
+- **Not yet:** `write_parquet` / `create_table` and the other writers of §7.2, `cache()`, window expressions,
+  selectors beyond `all()` / `exclude()` (phase 5), and error mapping to steps (phase 6).
+
+## 14. Phases 3 and 4
+
+**Phase 3 (Relation on Frame) is dropped** (decided 2026-12-12). The Rust `Relation`'s only real user is the Python
+package, which builds its own SQL around `relation.sql()` (joins with aliases, COPY, CREATE, EXPLAIN, `len`) and runs
+`?` parameters by position. Rebuilding `Relation` on `Frame` would have meant printing parsed SQL back out for
+Python to parse again, and a parser option to renumber `?` so that two relations with parameters still combine;
+the string building would mostly have moved into Python, not gone. `Relation` stays the DuckDB-style API over SQL
+text, and frames are the typed API next to it.
+
+**Phase 4 (Python) as built:**
+- `crates/pintaildb-python/src/frame.rs`: `Frame`, `Expr`, `GroupBy`, `When` / `Then`, and `col`, `lit`, `when`,
+  `len`, `all`, `exclude`, `call`, `sql_expr`, `concat`. Expressions take Python values next to them as constants
+  (`col("a") == "x"`, `2 * col("a")`); where a column goes, a string is a column name.
+- **A Python frame runs as a `Relation` of its SQL.** It lowers on its connection (inside `engine`, so the Python
+  objects it reads are in scope), and its outputs call the relation's: `collect()` / `to_arrow()` give a pyarrow
+  Table, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()`, `write_csv()`,
+  `__arrow_c_stream__`, and `relation()` for the rest. So the frame's SQL goes through its printed text: the Rust
+  frame tests run both the parsed statement and the printed SQL, which caught GROUP BY not printing until
+  `grouping_sets` was filled in.
+- Steps don't bind when built (§9): `columns`, `schema`, `sql()` and the outputs do.
+- The module is `pintaildb.frames`, not `pintaildb.frame`: the module-level function `pintaildb.frame(source)` would
+  hide a submodule of that name from `import pintaildb.frame`.
+- `col`, `lit`, `when` and `concat` are also in `pintaildb`; `len` and `all` only in `pintaildb.frames`, so that
+  `from pintaildb import *` doesn't hide Python's built-ins.
+- A `Relation` with `params=` values can't become a frame (`NotSupportedError`): a frame carries no values.
+
+## 15. Phase 5 as built
+
+- **Windows** are methods that make the expression's aggregate or window function a `WindowExpr`: `over` /
+  `over_ordered` (Python: `over(*partition_by, order_by=, descending=)`) set the partitions and order of every
+  aggregate at the top of the expression or under its operators, so `(col("x") - col("x").mean()).over("g")`
+  works. `rank`, `dense_rank`, `shift`, `diff`, the `cum_*` functions and the fills build windows themselves; the
+  cumulative ones and the fills use a `ROWS` frame. Python's `rank(method=)` takes `min`, `dense` and `ordinal`
+  (Polars' default, `average`, has no SQL function and is refused).
+- **Namespaces** (`str`, `dt`, `list`) are thin: each method is one engine function, named after the column.
+- **Selectors are resolved while lowering.** An expression built on a selector holds a placeholder column; the
+  step (`select`, `with_columns`, `agg`) binds its input, picks the columns by name and type, and repeats the
+  expression once per column with the placeholder replaced. `COLUMNS(...)` was not used because it can't pick by
+  type. A selector in `filter`, `sort` or `group_by` is an error.
+- **`pivot` reads the distinct values of `on` while lowering** and builds `agg(v) FILTER (WHERE on = value) AS
+  "value"` per value, grouped by the index. The SQL `PIVOT` without `IN` becomes several statements (it makes an
+  enum type first), which a frame, one SELECT, can't hold. Polars' pivot is eager too.
+- `unpivot`, `tail` (`LIMIT n OFFSET greatest(count - n, 0)`) are built as SQL text and parsed; the rest are AST.
+- `cache()` runs the query into a temporary table (`_pintaildb_frame_cache_N`) and gives a frame of it: Polars'
+  `collect().lazy()`, not the shared-CTE design of §5, which would only help a frame used twice in one query.
+- Writers (`create_table`, `write_parquet`, `write_csv`) are in Rust; Python's go through `Relation`.
+- **Not yet:** `union` / `intersect` / `except_`, `maintain_order` for `group_by`, expression join keys, `explode`
+  of several columns of unequal lengths as Polars errors on them (the engine pads with NULLs), and phase 6.
+

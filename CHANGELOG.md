@@ -14,12 +14,23 @@
 
 ### Rust API
 
+- `pintaildb::frame`: windows (`Expr::over`, `over_ordered`, `rank`, `dense_rank`, `row_number`, `shift`, `diff`,
+  the cumulative functions, `forward_fill`, `backward_fill`), `Expr::str()` / `dt()` / `list()`, selectors
+  (`frame::selectors`), and `Frame::join_asof`, `pivot`, `unpivot`, `explode`, `fill_null`, `drop_nulls`,
+  `with_row_index`, `tail`, `sample`, `cache`, `create_table`, `write_parquet` and `write_csv`.
 - `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as running its
   text would; `prepare_parsed` prepares one, which gives the names and types of its result without running it, and
   `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows as their text
   counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's settings
   (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
   select-list expression. These are the base of the DataFrame API (`docs/DATAFRAME_DESIGN.md`).
+- `pintaildb::frame`: queries as method chains over typed expressions, as in Polars. `Frame::table`, `scan_parquet`,
+  `scan_csv`, `scan_json`, `sql` and `values` start one; `filter`, `select`, `with_columns`, `drop`, `rename`,
+  `group_by(...).agg(...)`, `sort`, `limit`/`slice`, `unique`, `join` (inner, left, right, full, semi, anti),
+  `cross_join` and `concat` (vertical, diagonal) build on it; `collect`, `to_arrow`, `stream_arrow`, `schema`,
+  `explain` and `to_sql` run or show it. Expressions are `col`, `lit`, `when(...).then(...).otherwise(...)`,
+  operators (`+ - * / % ! & |`), comparisons, casts, aggregates and `call(name, args)` for any function. A frame
+  turns into the same statement SQL parses to, so it is planned and optimized as that SQL is.
 
 ### SQL export and recursive CTEs
 
@@ -134,6 +145,18 @@
 
 ### Python
 
+- Frames, more operations: windows (`col("price").sum().over("region")`, `over(order_by=...)`, `rank`,
+  `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`, `forward_fill` /
+  `backward_fill`); the `Expr.str`, `Expr.dt` and `Expr.list` namespaces; `pintaildb.selectors` (`numeric()`,
+  `string()`, `by_name()`, `matches()`, ..., combined with `|`, `&`, `-`, `~`); and the frame steps `pivot`,
+  `unpivot`, `explode`, `fill_null`, `drop_nulls`, `with_row_index`, `tail`, `sample`, `join_asof` and `cache`.
+- Frames: `con.frame(...)` (a table, a Relation or a pandas / Polars / pyarrow frame), `con.scan_parquet`,
+  `scan_csv` and `scan_json` start a query written as a method chain over typed expressions, as in Polars:
+  `filter(col("price") > 3)`, `select`, `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`,
+  `group_by(...).agg(...)`, `sort`, `head` / `slice`, `unique`, `join` (inner, left, right, full, semi, anti, cross)
+  and `concat`. `collect()` / `to_arrow()`, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()`
+  and `write_csv()` run it; `sql()` and `explain()` show it. `col`, `lit`, `when` and `concat` are in `pintaildb`;
+  `pintaildb.frames` has the rest (`len`, `all`, `exclude`, `call`, `sql_expr`).
 - A relation's `fetchmany` gives `[]` once when its rows run out, so a `while rows := rel.fetchmany(n)` loop ends. It
   ran the query again after the last rows, unless the number of rows was a multiple of `n`. `fetchall`, `df()` and
   `arrow()` after the last rows give none, where they ran the query again.
