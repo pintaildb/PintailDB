@@ -1232,7 +1232,7 @@ impl Pipeline<'_> {
             let mut consumer_locals: Vec<LocalSinkState> =
                 direct.iter().map(|d| d.sink.local_sink_state_input(d.input)).collect();
             let mut consumer_states: Vec<OperatorStates> = direct.iter().map(|d| d.operator_states(false)).collect();
-            while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) {
+            while !failed.load(Ordering::Relaxed) && !self.unconsumed(direct) && !self.sink.sink_paused() {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 if index >= morsels {
                     break;
@@ -1280,17 +1280,26 @@ impl Pipeline<'_> {
             }
             self.sink.combine_local_input(self.input, local)
         };
-        workers::scoped(threads.min(morsels), |_| {
-            let run = || {
-                interrupt::with_state(interrupt.clone(), || {
-                    temporary::with_memory(Arc::clone(&memory), worker)
-                })
-            };
-            if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
-                failed.store(true, Ordering::Relaxed);
-                error.lock().get_or_insert(failure);
+        loop {
+            workers::scoped(threads.min(morsels), |_| {
+                let run = || {
+                    interrupt::with_state(interrupt.clone(), || {
+                        temporary::with_memory(Arc::clone(&memory), worker)
+                    })
+                };
+                if let Err(failure) = profiler::with_profiler(query_profiler.clone(), run) {
+                    failed.store(true, Ordering::Relaxed);
+                    error.lock().get_or_insert(failure);
+                }
+            });
+            if failed.load(Ordering::Relaxed) || next.load(Ordering::Relaxed) >= morsels || self.unconsumed(direct) {
+                break;
             }
-        });
+            // the threads stopped for the reader of a streaming result (`BlockSink`): this thread waits for it, so
+            // that the shared threads are free for other queries meanwhile, then gives them the rest
+            debug_assert!(direct.is_empty(), "only a result collector pauses its threads");
+            self.sink.wait_for_reader()?;
+        }
         if let Some(profiler) = &query_profiler {
             profiler.set_rows_scanned(self.source);
         }

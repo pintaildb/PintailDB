@@ -200,6 +200,16 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn batch_done_local(&self, _local: &mut LocalSinkState, _batch: usize) -> Result<()> {
         Ok(())
     }
+    /// Whether the threads of a parallel pipeline into this sink should stop taking morsels for now (`BlockSink`): a
+    /// streaming result whose reader is behind. The pipeline then waits for the reader on its own thread
+    /// ([`Self::wait_for_reader`]), and gives the rest of the morsels to the threads again.
+    fn sink_paused(&self) -> bool {
+        false
+    }
+    /// Waits, on the query's own thread, until the reader took what the threads of the pipeline left queued.
+    fn wait_for_reader(&self) -> Result<()> {
+        Ok(())
+    }
     /// [`Self::parallel_sink`] for one of the inputs of a sink with several (a delim join).
     fn parallel_sink_input(&self, _input: usize) -> bool {
         self.sink_children().len() == 1 && self.parallel_sink()
@@ -7442,6 +7452,8 @@ impl Gathered {
 struct StreamTarget {
     sender: ResultSender,
     order: Mutex<StreamOrder>,
+    /// the reader had no room for rows a thread finished: threads take no more morsels until it caught up
+    behind: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -7460,11 +7472,34 @@ impl StreamTarget {
         self.sender.send(StreamItem::Chunk(chunk))
     }
 
-    /// Sends the rows of the morsels that are next in order, as long as they are finished.
+    /// Sends the rows of the morsels that are next in order, as long as they are finished, waiting for the reader.
+    /// Only for the query's own thread: one of the shared threads that waited would keep it from other queries.
     fn send_ready(&self, order: &mut StreamOrder) -> Result<()> {
         while let Some(chunks) = order.ready.remove(&order.next) {
             order.next += 1;
             chunks.into_iter().try_for_each(|chunk| self.send(chunk))?;
+        }
+        self.behind.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// [`Self::send_ready`] for the threads of a pipeline, which don't wait: once the reader has no room, the rest
+    /// stays queued, and the threads stop taking morsels.
+    fn try_send_ready(&self, order: &mut StreamOrder) -> Result<()> {
+        while let Some(chunks) = order.ready.remove(&order.next) {
+            let mut chunks = chunks.into_iter();
+            while let Some(chunk) = chunks.next() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                if let Some(StreamItem::Chunk(chunk)) = self.sender.try_send(StreamItem::Chunk(chunk))? {
+                    let rest = std::iter::once(chunk).chain(chunks).collect();
+                    order.ready.insert(order.next, rest);
+                    self.behind.store(true, Ordering::Release);
+                    return Ok(());
+                }
+            }
+            order.next += 1;
         }
         Ok(())
     }
@@ -7506,6 +7541,7 @@ impl PhysicalResultCollector {
             stream: Some(StreamTarget {
                 sender,
                 order: Mutex::default(),
+                behind: AtomicBool::new(false),
             }),
             ..Self::new(child)
         }
@@ -7615,6 +7651,18 @@ impl PhysicalOperator for PhysicalResultCollector {
         let chunks = std::mem::take(local);
         let mut order = stream.order.lock();
         order.ready.insert(batch, chunks);
+        stream.try_send_ready(&mut order)
+    }
+    fn sink_paused(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|stream| stream.behind.load(Ordering::Acquire))
+    }
+    fn wait_for_reader(&self) -> Result<()> {
+        let Some(stream) = &self.stream else {
+            return Ok(());
+        };
+        let mut order = stream.order.lock();
         stream.send_ready(&mut order)
     }
     fn combine_local(&self, local: LocalSinkState) -> Result<()> {

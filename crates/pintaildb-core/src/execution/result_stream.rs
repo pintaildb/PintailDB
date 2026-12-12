@@ -2,8 +2,9 @@
 //
 //! A query result that goes to its reader while the query runs (`StreamQueryResult`), instead of being gathered
 //! first. C++ pauses its tasks once the buffer of a stream is full; pintail's executor can't pause, so the result
-//! collector sends each chunk through a bounded channel, and a reader that falls behind blocks the threads that
-//! produce rows until it catches up.
+//! collector sends each chunk through a bounded channel, and a reader that falls behind holds the query back until it
+//! catches up. Only the query's own thread waits for the reader: the threads of a parallel pipeline stop taking
+//! morsels instead, so that a stream nobody reads doesn't keep the threads other queries need.
 
 use pintaildb_common::types::LogicalType;
 use pintaildb_common::vector::DataChunk;
@@ -54,5 +55,15 @@ impl ResultSender {
     /// reader is gone, which stops the query.
     pub fn send(&self, item: StreamItem) -> Result<()> {
         self.0.send(item).map_err(|_| reader_stopped())
+    }
+
+    /// Sends `item` if the reader has room for it, without waiting: `item` back if it has none. An error once the
+    /// reader is gone, which stops the query.
+    pub fn try_send(&self, item: StreamItem) -> Result<Option<StreamItem>> {
+        match self.0.try_send(item) {
+            Ok(()) => Ok(None),
+            Err(mpsc::TrySendError::Full(item)) => Ok(Some(item)),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(reader_stopped()),
+        }
     }
 }

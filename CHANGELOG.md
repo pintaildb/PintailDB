@@ -69,6 +69,10 @@
   baseline gives pandas, where they gave a Python `decimal.Decimal` or `datetime.date` object for each value. Of a
   Parquet file of 9.6 million rows with 4 DECIMAL and 3 DATE columns, `fetchdf()` takes 2 s, where it took 7 to 9 s.
   `arrow()`, `pl()` and nested values keep the exact decimals and the dates.
+- Two streaming results open at once no longer hang: `execute()` of a large query on one connection or cursor, then
+  on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
+  query, with nobody reading its rows, held all the threads, so the second got none. The same held for
+  `query_stream` in Rust.
 
 ### Performance
 
