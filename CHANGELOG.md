@@ -14,6 +14,8 @@
 
 ### Rust API
 
+- `pintaildb::frame`: `Frame::union`, `intersect`, `except`, `join_on` (expression keys) and
+  `GroupBy::maintain_order`; `explode` of several columns refuses lists of different lengths.
 - `pintaildb::frame`: errors name the frame step that causes them (``in `filter` (step 2): ...``), and
   `Frame::diagnose` gives the first step that doesn't bind.
 - `pintaildb::frame`: windows (`Expr::over`, `over_ordered`, `rank`, `dense_rank`, `row_number`, `shift`, `diff`,
@@ -147,6 +149,8 @@
 
 ### Python
 
+- Frames: `union`, `intersect` and `except_`; `group_by(..., maintain_order=True)`; expressions as join keys
+  (`left_on=col("name").str.to_lowercase()`); `explode` of several columns refuses lists of different lengths.
 - A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column
   "pricee" not found``.
 - Frames, more operations: windows (`col("price").sum().over("region")`, `over(order_by=...)`, `rank`,
