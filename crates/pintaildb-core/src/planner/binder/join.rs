@@ -468,6 +468,7 @@ impl Binder<'_> {
             self.bind_context.remove_context(&right_aliases);
             let table_index = self.generate_table_index();
             self.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias: "__mark_join".to_string(),
                 schema: None,
                 catalog: None,

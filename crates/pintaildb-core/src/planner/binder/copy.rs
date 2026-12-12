@@ -1344,6 +1344,7 @@ impl Binder<'_> {
         let names = Self::alias_columns(table_ref, &alias, names)?;
         let table_index = self.generate_table_index();
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -1473,6 +1474,7 @@ impl Binder<'_> {
         let table_index = self.generate_table_index();
         let (virtual_columns, bound_virtual) = crate::execution::multi_file::bind_virtual_columns(&output_names);
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -1565,6 +1567,7 @@ impl Binder<'_> {
         let output_names = Self::alias_columns(table_ref, &alias, names.clone())?;
         let table_index = self.generate_table_index();
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,
@@ -2471,6 +2474,7 @@ impl Binder<'_> {
         binder.aggregate_error = "aggregate functions are not allowed in ORDER_BY";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: "__copy_input".to_string(),
             schema: None,
             catalog: None,
@@ -3361,6 +3365,7 @@ impl Binder<'_> {
         binder.aggregate_error = "aggregate functions are not allowed in PARTITION_PATH";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: String::new(),
             schema: None,
             catalog: None,

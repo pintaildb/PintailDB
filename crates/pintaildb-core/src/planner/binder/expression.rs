@@ -938,6 +938,7 @@ impl Binder<'_> {
             if !outer_aggregates.is_empty() {
                 let table_index = self.generate_table_index();
                 context.add_binding(super::Binding {
+                    name_index: Default::default(),
                     alias: "__outer_aggregates".to_string(),
                     schema: None,
                     catalog: None,
@@ -1781,7 +1782,7 @@ impl Binder<'_> {
             if self
                 .later_select_aliases
                 .as_ref()
-                .is_some_and(|later| later.iter().any(|a| a.eq_ignore_ascii_case(name)))
+                .is_some_and(|(all, from)| all[*from..].iter().any(|a| a.eq_ignore_ascii_case(name)))
             {
                 return Err(binder_error(format!(
                     "Column \"{name}\" referenced that exists in the SELECT clause - but this column cannot be \
