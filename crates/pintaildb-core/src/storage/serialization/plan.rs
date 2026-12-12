@@ -63,6 +63,12 @@ impl PlanJsonOptions {
 /// The columns of each `LOGICAL_CHUNK_GET` (by table index) that the plan above it reads, which the C++ baseline's
 /// `RemoveUnusedColumns` leaves as its `column_ids`. The plan must not have its bindings resolved yet.
 pub fn chunk_get_columns(plan: &mut LogicalOperator) -> HashMap<usize, Vec<usize>> {
+    // the rows whose unread columns were dropped are written whole, as the baseline keeps its collection
+    let mut restored = HashMap::new();
+    restore_pruned_rows(plan, &mut restored);
+    if !restored.is_empty() {
+        renumber_bindings(plan, &restored);
+    }
     let mut chunks = HashMap::new();
     collect_chunk_gets(plan, &mut chunks);
     let mut used: HashMap<usize, BTreeSet<usize>> = HashMap::new();
@@ -199,6 +205,31 @@ fn renumber_expressions(expressions: Vec<&mut BoundExpr>, renumbered: &HashMap<u
                 binding.column_index = new;
             }
         });
+    }
+}
+
+/// Puts back the rows of each `ExpressionGet` from before its unread columns were dropped, with where each kept
+/// column was.
+fn restore_pruned_rows(op: &mut LogicalOperator, restored: &mut HashMap<usize, HashMap<usize, usize>>) {
+    if let K::ExpressionGet {
+        table_index,
+        types,
+        expressions,
+        pruned,
+        ..
+    } = &mut op.kind
+        && let Some(rows) = pruned.take()
+    {
+        let rows = *rows;
+        restored.insert(*table_index, rows.kept.iter().copied().enumerate().collect());
+        *types = rows.types;
+        *expressions = rows.expressions;
+    }
+    if let K::RecursiveCte { recursive, .. } = &mut op.kind {
+        restore_pruned_rows(recursive, restored);
+    }
+    for child in &mut op.children {
+        restore_pruned_rows(child, restored);
     }
 }
 

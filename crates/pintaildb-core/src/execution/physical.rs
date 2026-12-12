@@ -2578,6 +2578,7 @@ impl PhysicalRecursiveCte {
     /// finalized rows of the keys that are new or whose row changed (`GetUsingKeyDataInternal`).
     fn run_keyed(&self) -> Result<()> {
         let mut state = KeyedState::new(&self.key);
+        let mut first = true;
         let mut rows = std::mem::replace(
             &mut *self.data.lock(),
             ColumnDataCollection::new(self.key.internal_types.clone()),
@@ -2600,9 +2601,11 @@ impl PhysicalRecursiveCte {
                 ids.extend(first_new..state.count);
                 self.state_rows(&state, Some(&ids))
             };
-            if next.is_empty() {
+            // the recursive part runs once even after an anchor without rows
+            if next.is_empty() && !first {
                 break;
             }
+            first = false;
             *self.working.lock() = next;
             let mut plan = self.recursive.clone();
             plan.clear_subquery_results();

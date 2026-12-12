@@ -590,6 +590,7 @@ impl Binder<'_> {
     /// `TestAllTypesBind`: a row of minimums, one of maximums and one of NULLs.
     fn bind_test_all_types(&mut self, args: &[FunctionArgument], table_ref: &TableRef) -> Result<LogicalOperator> {
         let (mut large_enum, mut large_bignum) = (false, false);
+        let mut named = Vec::new();
         for argument in args {
             let target = match argument.name.to_lowercase().as_str() {
                 "use_large_enum" => &mut large_enum,
@@ -604,6 +605,7 @@ impl Binder<'_> {
                 ));
             }
             *target = matches!(value.data(), ValueData::Bool(true));
+            named.push((argument.name.to_lowercase(), Value::boolean(*target)));
         }
         let columns = test_all_types(large_enum, large_bignum)?;
         let alias = if table_ref.alias.is_empty() {
@@ -642,6 +644,8 @@ impl Binder<'_> {
                 types,
                 expressions,
                 catalog_scan: None,
+                call: Some(Box::new(("test_all_types".to_string(), named))),
+                pruned: None,
             },
             vec![],
         ))

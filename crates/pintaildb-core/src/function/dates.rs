@@ -2163,10 +2163,6 @@ fn try_strptime(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// The function of its own that a `date_part` of `name` amounts to, if it has one. An unknown name
 /// has none, so it fails where `date_part` would.
 pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
-    let zoned = matches!(
-        value.return_type.id(),
-        LogicalTypeId::TimestampTz | LogicalTypeId::TimestampTzNs
-    ) && super::icu::current().is_some();
     let function = match DatePart::parse(name)? {
         DatePart::Year => "year",
         DatePart::Month => "month",
@@ -2185,18 +2181,15 @@ pub fn date_part_call_of(name: &str, value: BoundExpr) -> Option<BoundExpr> {
         DatePart::Second => "second",
         DatePart::Minute => "minute",
         DatePart::Hour => "hour",
-        // ICU's `BindBinaryDatePart` binds the unary function of every part (`DatePartUnaryFunctionName`)
-        part if zoned => match part {
-            DatePart::Epoch => "epoch",
-            DatePart::Era => "era",
-            DatePart::JulianDay => "julian",
-            DatePart::IsoYear => "isoyear",
-            DatePart::Timezone => "timezone",
-            DatePart::TimezoneHour => "timezone_hour",
-            DatePart::TimezoneMinute => "timezone_minute",
-            _ => return None,
-        },
-        _ => return None,
+        // `DatePartBind` (and ICU's `BindBinaryDatePart`) name the call after the unary function of every part
+        // (`DatePartUnaryFunctionName`)
+        DatePart::Epoch => "epoch",
+        DatePart::Era => "era",
+        DatePart::JulianDay => "julian",
+        DatePart::IsoYear => "isoyear",
+        DatePart::Timezone => "timezone",
+        DatePart::TimezoneHour => "timezone_hour",
+        DatePart::TimezoneMinute => "timezone_minute",
     };
     let set = BuiltinFunctions::get().scalar(function)?;
     let ty = value.return_type.clone();

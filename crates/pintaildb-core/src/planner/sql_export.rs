@@ -1041,6 +1041,35 @@ impl Exporter<'_> {
                 TableRef::empty(),
                 vec![Column::plain(Expr::constant(Literal::null()))],
             )),
+            // `LogicalGet::ToSQL`: rows computed from a table function while binding are the call of it
+            Op::ExpressionGet {
+                types,
+                call: Some(call),
+                ..
+            } if op.children.is_empty() => {
+                let (name, named) = &**call;
+                let mut args = Vec::new();
+                for (parameter, value) in named {
+                    args.push(pintaildb_parser::ast::FunctionArgument {
+                        name: parameter.clone(),
+                        expr: self.constant(value)?,
+                    });
+                }
+                let mut function = FunctionExpr::new(name.clone(), Vec::new());
+                function.args = args;
+                let alias = self.alias();
+                let mut from: TableRef = TableRefKind::TableFunction {
+                    function: Box::new(function.into()),
+                    with_ordinality: false,
+                }
+                .into();
+                from.alias = alias.clone();
+                from.column_name_alias = (0..types.len()).map(field_name).collect();
+                let columns = (0..types.len())
+                    .map(|i| Column::plain(Expr::column(vec![alias.clone(), field_name(i)])))
+                    .collect();
+                Body::Select(Select::new(from, columns))
+            }
             Op::ExpressionGet { types, expressions, .. } => {
                 if op
                     .children
@@ -1752,6 +1781,8 @@ impl Exporter<'_> {
             || scan.union_by_name
             || !scan.hive_overrides.is_empty()
             || scan.int96_as != Int96As::Timestamp
+            // projections the scan took in (`strlen`, `octet_length`), which a call of it can't say
+            || !scan.byte_lengths.is_empty()
         {
             return Err("EXPLAIN (SQL) cannot render table function \"read_parquet\".".into());
         }
