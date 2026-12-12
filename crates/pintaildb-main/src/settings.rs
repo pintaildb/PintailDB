@@ -64,7 +64,6 @@ const UNHONORED: &[&str] = &[
     "legacy_disable_null_type",
     "schema",
     "search_path",
-    "table_function_identifier_conversion",
 ];
 
 /// `config.AddExtensionOption` of the Parquet extension, which is compiled in, and `trusted_extension_keys`, a

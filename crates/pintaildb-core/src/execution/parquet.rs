@@ -4452,6 +4452,9 @@ pub struct ParquetWriteOptions {
     pub output: CopyOutputOptions,
     /// by column, those the statistics say have no NULLs
     pub not_null_columns: Vec<bool>,
+    /// `USE_TMP_FILE false` of one file: the file is opened (and emptied) when the copy starts, so a query that fails
+    /// leaves it unfinished (`PhysicalCopyToFile::GetGlobalSinkState`)
+    pub open_at_start: bool,
 }
 
 impl Partitioning {
@@ -4947,7 +4950,8 @@ impl Rotation {
     }
 }
 
-/// `FilenamePattern::CreateFilename`: `{i}` is the number of the file, `{uuid}` a new UUID; a pattern of neither
+/// `FilenamePattern::CreateFilename`: `{i}` is the number of the file, `{uuid}` (`{uuidv4}`) a new UUID, `{uuidv7}` one
+/// of version 7; a pattern of neither
 /// gets the number at its end.
 pub fn file_name(directory: &str, pattern: &str, extension: &str, offset: usize) -> String {
     let has_placeholder = ["{i}", "{uuid}", "{uuidv4}", "{uuidv7}"]
@@ -4964,7 +4968,11 @@ pub fn file_name(directory: &str, pattern: &str, extension: &str, offset: usize)
     while let Some(at) = rest.find("{uuid") {
         result += &rest[..at];
         let end = rest[at..].find('}').map_or(rest.len(), |e| at + e + 1);
-        result += &crate::function::generic::random_uuid_text();
+        result += &if &rest[at..end] == "{uuidv7}" {
+            crate::function::generic::uuid_v7_text()
+        } else {
+            crate::function::generic::random_uuid_text()
+        };
         rest = &rest[end..];
     }
     result += rest;

@@ -1931,7 +1931,29 @@ impl Binder<'_> {
                         names.join(".")
                     )));
                 }
-                BoundExpr::constant(Value::varchar(names.join(".")))
+                let name = names.join(".");
+                // `table_function_identifier_conversion`: deprecated, so a warning by default, an error when disabled
+                if let Some(session) = self.session.as_ref().filter(|_| !self.identifier_conversion_allowed) {
+                    let setting = (session.setting)("table_function_identifier_conversion")
+                        .ok()
+                        .and_then(|value| value.try_to_string().ok())
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    if setting != "ENABLE_IMPLICIT_STRING" {
+                        let message = format!(
+                            "Deprecated implicit conversion of unbound identifiers to strings in table function \
+                             arguments detected. Please use a string literal instead, e.g. {}.\nUse SET \
+                             table_function_identifier_conversion='ENABLE_IMPLICIT_STRING' to revert to the deprecated \
+                             behavior.",
+                            pintaildb_parser::ast::sql_string(&name)
+                        );
+                        if setting == "DISABLE_IMPLICIT_STRING" {
+                            return Err(binder_error(message));
+                        }
+                        crate::logging::log_warning(session.log_target, &message)?;
+                    }
+                }
+                BoundExpr::constant(Value::varchar(name))
             }
             ExprKind::ColumnRef(names) if self.struct_field_start(names).is_some() => {
                 let start = self.struct_field_start(names).expect("checked by the guard");

@@ -1574,6 +1574,11 @@ pub fn execute_plan_with(root: &dyn PhysicalOperator, threads: usize) -> Result<
     let mut pipelines = Vec::new();
     build_pipelines(root, &mut pipelines);
     let schedule = cte_fanout::select(&pipelines);
+    // `Executor::Initialize`: every sink gets its global state before any pipeline runs; a sink fed by several
+    // pipelines is told once for each
+    for pipeline in &pipelines {
+        pipeline.sink.begin_sink()?;
+    }
     for &index in &schedule.order {
         pipelines[index].run(threads, index, &pipelines, &schedule)?;
     }

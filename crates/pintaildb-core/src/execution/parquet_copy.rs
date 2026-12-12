@@ -62,6 +62,8 @@ struct Incoming {
     targets: HashMap<String, Buffer>,
     /// the directories, in the order their first rows came
     order: Vec<String>,
+    /// with PER_THREAD_OUTPUT, the chunks that came so far: they go to the files in turn
+    chunks: usize,
 }
 
 /// The rows a thread has of a morsel.
@@ -138,6 +140,16 @@ impl Buffer {
         }
         self.rows += rows.len();
         append_rows(&mut self.pieces, chunk, rows);
+    }
+}
+
+/// With PER_THREAD_OUTPUT, the key of the file of thread `thread`: the first is that of the one file without it,
+/// which is opened before the rows come.
+pub(super) fn per_thread_key(thread: usize) -> String {
+    if thread == 0 {
+        String::new()
+    } else {
+        format!("#{thread}")
     }
 }
 
@@ -269,7 +281,16 @@ impl PhysicalCopyToParquet {
         let exact = rotation.is_some_and(|r| r.file_size_bytes.is_some() || r.row_groups_per_file.is_some());
         // a file of no row group has its first four bytes, which may be enough
         let each_chunk = rotation.is_some_and(|r| r.file_size_bytes.is_some_and(|limit| limit <= 4));
-        let buffer = incoming.targets.entry(String::new()).or_insert_with(|| Buffer::new(""));
+        // `PER_THREAD_OUTPUT`: a file for each thread, which take the chunks in turn
+        let key = match rotation.filter(|r| r.per_thread) {
+            Some(_) => {
+                let file = incoming.chunks % temporary::current().threads().max(1);
+                incoming.chunks += 1;
+                per_thread_key(file)
+            }
+            None => String::new(),
+        };
+        let buffer = incoming.targets.entry(key.clone()).or_insert_with(|| Buffer::new(&key));
         let mut done = 0;
         while done < chunk.len() {
             let rest = chunk.len() - done;
@@ -804,6 +825,12 @@ impl PhysicalOperator for PhysicalCopyToParquet {
     fn parallel_sink(&self) -> bool {
         !self.has_variants() && self.options.partitioning.as_ref().is_none_or(|p| p.order.is_empty())
     }
+    fn begin_sink(&self) -> Result<()> {
+        if self.options.open_at_start {
+            self.open_first()?;
+        }
+        Ok(())
+    }
     fn local_sink_state(&self) -> LocalSinkState {
         self.incoming.lock().morsels.start_thread();
         Box::new(LocalRows::default())
@@ -871,8 +898,11 @@ impl PhysicalOperator for PhysicalCopyToParquet {
                     }
                 }
                 None => {
-                    if let Some(buffer) = incoming.targets.get_mut("") {
-                        self.cut_all(buffer);
+                    // "" or, with PER_THREAD_OUTPUT, a target for each thread
+                    let mut keys: Vec<String> = incoming.targets.keys().cloned().collect();
+                    keys.sort();
+                    for key in keys {
+                        self.cut_all(incoming.targets.get_mut(&key).expect("listed"));
                     }
                 }
             }

@@ -174,6 +174,10 @@ pub trait PhysicalOperator: fmt::Debug + Send + Sync {
     fn is_sink(&self) -> bool {
         false
     }
+    /// `GetGlobalSinkState`: before any rows come; it can be called more than once, by each pipeline into the sink.
+    fn begin_sink(&self) -> Result<()> {
+        Ok(())
+    }
     fn sink(&self, _chunk: &DataChunk) -> Result<()> {
         unreachable!("{} is not a sink", self.name())
     }

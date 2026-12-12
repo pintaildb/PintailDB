@@ -141,6 +141,7 @@ impl Binder<'_> {
         }
         let mut binder = self.child_binder();
         binder.table_function_argument = true;
+        binder.identifier_conversion_allowed = self.identifier_conversion_allowed;
         binder.aggregate_error = "Table function cannot contain aggregates!";
         binder.window_error = "Table function cannot contain window functions!";
         let bound = binder.bind_expression(expr);

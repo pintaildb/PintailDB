@@ -692,22 +692,40 @@ fn uuid(args: &DataChunk, result: &mut Vector) -> Result<()> {
 /// bits, with the version and the variant set.
 fn uuid_v7(args: &DataChunk, result: &mut Vector) -> Result<()> {
     for row in 0..args.len() {
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
-        let mut bytes = [0u8; 16];
-        bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
-        let random = [next_random() >> 32, next_random() >> 32, next_random() >> 32].map(|r| r as u32);
-        bytes[6..10].copy_from_slice(&random[0].to_be_bytes());
-        bytes[10..14].copy_from_slice(&random[1].to_be_bytes());
-        bytes[14..16].copy_from_slice(&random[2].to_be_bytes()[..2]);
-        bytes[6] = (bytes[6] & 0x0f) | (7 << 4);
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
         // the top bit is flipped, so that the values sort as their bytes
-        let stored = (u128::from_be_bytes(bytes) ^ (1 << 127)) as i128;
+        let stored = (u128::from_be_bytes(uuid_v7_bytes()) ^ (1 << 127)) as i128;
         result.set_value(row, &Value::uuid(stored))?;
     }
     Ok(())
+}
+
+/// The bytes of a new UUID of version 7.
+fn uuid_v7_bytes() -> [u8; 16] {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let mut bytes = [0u8; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    let random = [next_random() >> 32, next_random() >> 32, next_random() >> 32].map(|r| r as u32);
+    bytes[6..10].copy_from_slice(&random[0].to_be_bytes());
+    bytes[10..14].copy_from_slice(&random[1].to_be_bytes());
+    bytes[14..16].copy_from_slice(&random[2].to_be_bytes()[..2]);
+    bytes[6] = (bytes[6] & 0x0f) | (7 << 4);
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+/// The text of a new UUID of version 7, for `{uuidv7}` in the names of the files a COPY writes.
+pub(crate) fn uuid_v7_text() -> String {
+    let hex = format!("{:032x}", u128::from_be_bytes(uuid_v7_bytes()));
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
 }
 
 /// `ArrayLengthBinaryFunction`: the size of a dimension of an ARRAY, which the third argument

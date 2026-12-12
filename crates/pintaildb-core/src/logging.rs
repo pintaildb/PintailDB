@@ -1212,6 +1212,17 @@ impl Logger {
     }
 }
 
+/// `PINTAILDB_LOG_WARNING(context, ...)` with the logger of the connection whose target is `target_id`; with
+/// `warnings_as_errors` the warning is an error.
+pub fn log_warning(target_id: u64, message: &str) -> Result<()> {
+    let Some(target) = target(target_id) else {
+        return Ok(());
+    };
+    let warnings_as_errors = target.warnings_as_errors.load(std::sync::atomic::Ordering::Relaxed);
+    let logger = target.logger.lock().expect("not poisoned").clone();
+    logger.log(&target.manager, "", LogLevel::Warning, message, warnings_as_errors)
+}
+
 /// What `write_log` writes with: the log manager and the logger of a connection, which the
 /// connection replaces for every statement.
 #[derive(Debug)]

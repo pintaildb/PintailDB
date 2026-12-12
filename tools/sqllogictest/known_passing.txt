@@ -1702,6 +1702,7 @@ test/sql/constraints/unique/test_unique_temp.test
 test/sql/copy/async_file_character_device.test
 test/sql/copy/copy_blob.test
 test/sql/copy/copy_blob_options.test
+test/sql/copy/copy_column_identifier_conversion.test
 test/sql/copy/copy_cte.test
 test/sql/copy/copy_legacy_options.test
 test/sql/copy/copy_order_by_collation.test
@@ -1826,6 +1827,7 @@ test/sql/copy/csv/null_terminator.test
 test/sql/copy/csv/null_value_wrong_type.test
 test/sql/copy/csv/overwrite/test_copy_overwrite.test
 test/sql/copy/csv/parallel/csv_parallel_buffer_size.test
+test/sql/copy/csv/parallel/csv_parallel_null_option.test
 test/sql/copy/csv/parallel/parallel_csv_hive_partitioning.test
 test/sql/copy/csv/parallel/parallel_csv_union_by_name.test
 test/sql/copy/csv/parallel/test_5438.test
@@ -1999,6 +2001,7 @@ test/sql/copy/file_size_bytes_csv_compression.test
 test/sql/copy/file_size_bytes_existing_target.test
 test/sql/copy/file_size_bytes_tiny_limit.test
 test/sql/copy/filename_pattern_serialization.test
+test/sql/copy/format_uuid.test
 test/sql/copy/hive_partition_null_overwrite.test
 test/sql/copy/parquet/afl.test
 test/sql/copy/parquet/allow_empty.test
@@ -2264,6 +2267,7 @@ test/sql/copy/parquet/writer/parquet_write_uuid.test
 test/sql/copy/parquet/writer/partition_without_hive.test
 test/sql/copy/parquet/writer/row_group_size_bytes.test
 test/sql/copy/parquet/writer/skip_empty_write.test
+test/sql/copy/parquet/writer/test_copy_overwrite_parquet.test
 test/sql/copy/parquet/writer/test_parquet_write.test
 test/sql/copy/parquet/writer/test_parquet_write_complex.test
 test/sql/copy/parquet/writer/write_complex_nested.test
@@ -2307,6 +2311,7 @@ test/sql/copy/partitioned/partitioned_write_batch_limits.test
 test/sql/copy/partitioned/partitioned_written_batch_bytes.test
 test/sql/copy/partitioned/partitioned_written_key_edges.test
 test/sql/copy/partitioned/skip_partition_column_writes.test
+test/sql/copy/per_thread_output.test
 test/sql/copy/return_column_types.test
 test/sql/copy/return_files.test
 test/sql/copy/return_stats_all_null_row_group.test
@@ -5115,6 +5120,7 @@ test/sql/table_function/test_range_function.test
 test/sql/table_function/test_repeat_function.test
 test/sql/table_function/test_repeat_row_function.test
 test/sql/table_function/test_table_function.test
+test/sql/table_function/warn_deprecated_identifier_conversion.test
 test/sql/timezone/disable_timestamptz_casts.test
 test/sql/timezone/icu_calendar_operations.test
 test/sql/timezone/test_icu_calendar.test

@@ -866,7 +866,8 @@ impl Binder<'_> {
                     .map_err(|_| binder_error(format!("{name} must be an integer")))
             };
             match name.as_str() {
-                "format" | "use_tmp_file" | "preserve_order" | "order_by" => {}
+                "use_tmp_file" => options.open_at_start = !is_true(&value, &name)?,
+                "format" | "preserve_order" | "order_by" => {}
                 "compression" | "codec" => {
                     if value.logical_type().id() == LogicalTypeId::Boolean {
                         return Err(Error::new(

@@ -2258,7 +2258,7 @@ pub(super) static SETTINGS: &[SettingDefinition] = &[
         default_value: Some("DEFAULT"),
         enum_name: None,
         enum_values: &[],
-        description: "Whether unbound identifiers given to table functions are converted to strings (deprecated behaviour). Only the default is supported in PintailDB.",
+        description: "Whether unbound identifiers given to table functions are converted to strings (deprecated behaviour): DEFAULT converts them and logs a warning, ENABLE_IMPLICIT_STRING converts them silently, DISABLE_IMPLICIT_STRING refuses them.",
         is_debug: false,
         is_deprecated: true,
     },
