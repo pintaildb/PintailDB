@@ -4735,21 +4735,21 @@ impl ClientContext {
         let Some(modification) = conflict else { return Ok(()) };
         let message = match action {
             "insert" => format!(
-                "Transaction conflict: attempting to insert into table {} but it has been {modification} by a different \
+                "Transaction conflict: attempting to insert into table \"{}\" but it has been {modification} by a different \
                  transaction",
-                table.name
+                table.name.replace('"', "\"\"")
             ),
             "update" => format!(
-                "Transaction conflict: attempting to update table {} but it has been {modification} by a different \
+                "Transaction conflict: attempting to update table \"{}\" but it has been {modification} by a different \
                  transaction",
-                table.name
+                table.name.replace('"', "\"\"")
             ),
             // `PhysicalCreateIndex::GetGlobalSinkState`
             "index" => "Transaction conflict: cannot add an index to a table that has been altered or dropped".into(),
             // (the commit of the statement fails)
             _ => format!(
-                "Failed to commit: Attempting to modify table {} but another transaction has {modification} this table",
-                table.name
+                "Failed to commit: Attempting to modify table \"{}\" but another transaction has {modification} this table",
+                table.name.replace('"', "\"\"")
             ),
         };
         Err(Error::new(ErrorKind::Transaction, message))

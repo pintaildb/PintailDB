@@ -171,6 +171,8 @@ pub struct MatcherSuggestion {
     pub score_bonus: i32,
     /// `KeywordInfo::extra_char`: appended to the keyword when it is completed
     pub extra_char: Option<char>,
+    /// The label of the rule the suggestion was found in (`MatcherSuggestion::label`).
+    pub label: Option<&'static str>,
 }
 
 impl MatcherSuggestion {
@@ -180,6 +182,7 @@ impl MatcherSuggestion {
             keyword: String::new(),
             score_bonus: 0,
             extra_char: None,
+            label: None,
         }
     }
 }
@@ -222,6 +225,34 @@ fn keyword_info(keyword: &str) -> (i32, Option<char>) {
     }
 }
 
+/// `LabelRule`: rules that syntax errors summarise by a label instead of their keywords.
+fn rule_label(rule: &str) -> Option<&'static str> {
+    match rule {
+        "Expression"
+        | "LambdaArrowExpression"
+        | "LogicalOrExpression"
+        | "LogicalAndExpression"
+        | "LogicalNotExpression"
+        | "IsExpression"
+        | "IsDistinctFromExpression"
+        | "ComparisonExpression"
+        | "BetweenInLikeExpression"
+        | "OtherOperatorExpression"
+        | "InContainsExpression"
+        | "BitwiseExpression"
+        | "AdditiveExpression"
+        | "MultiplicativeExpression"
+        | "ExponentiationExpression"
+        | "CollateExpression"
+        | "AtTimeZoneExpression"
+        | "PrefixExpression"
+        | "BaseExpression"
+        | "SingleExpression" => Some("an expression"),
+        "Type" => Some("a type"),
+        _ => None,
+    }
+}
+
 /// What is walked to collect suggestions once (`MatchState::added_suggestions`): a matcher is
 /// walked at most once per list, which also ends walks through recursive rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -247,6 +278,11 @@ pub struct Matcher<'a> {
     pub max_position: usize,
     /// Set when the input nested deeper than the matcher's stack budget allows.
     pub depth_exceeded: bool,
+    /// `memoizable_suggestions` for syntax errors: a labelled rule is suggested as its label.
+    pub use_labels: bool,
+    /// `expand_labels`: the suggestions inside labelled rules are collected too.
+    pub expand_labels: bool,
+    active_label: Option<&'static str>,
     /// Where the stack was when matching started, and how much of it matching may use.
     stack_base: usize,
     stack_budget: usize,
@@ -280,6 +316,9 @@ impl<'a> Matcher<'a> {
             memo: Memo::default(),
             max_position: 0,
             depth_exceeded: false,
+            use_labels: false,
+            expand_labels: false,
+            active_label: None,
             stack_base: stack_position(),
             stack_budget,
         }
@@ -531,10 +570,28 @@ impl Matcher<'_> {
             Node::Rule(id) => {
                 let grammar = self.grammar;
                 let rule = &grammar.rules[*id];
+                // `AddLabelledSuggestion`
+                if self.use_labels
+                    && self.active_label.is_none()
+                    && let Some(label) = rule_label(&rule.name)
+                {
+                    if !self.expand_labels {
+                        let mut suggestion = MatcherSuggestion::new(SuggestionState::Variable);
+                        suggestion.label = Some(label);
+                        self.suggestions.push(suggestion);
+                        return SuggestionType::Mandatory;
+                    }
+                    self.active_label = Some(label);
+                    walked.remove(&key);
+                    let result = self.add_suggestion(node, walked);
+                    self.active_label = None;
+                    return result;
+                }
                 match &rule.node {
                     Node::Terminal(Terminal::Identifier { .. } | Terminal::ReservedIdentifier { .. }) => {
-                        self.suggestions
-                            .push(MatcherSuggestion::new(identifier_suggestion(&rule.name)));
+                        let mut suggestion = MatcherSuggestion::new(identifier_suggestion(&rule.name));
+                        suggestion.label = self.active_label;
+                        self.suggestions.push(suggestion);
                         SuggestionType::Mandatory
                     }
                     Node::Terminal(_) => SuggestionType::Mandatory,
@@ -580,6 +637,7 @@ impl Matcher<'_> {
             keyword: keyword.to_string(),
             score_bonus,
             extra_char,
+            label: self.active_label,
         });
     }
 

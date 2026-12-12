@@ -476,10 +476,38 @@ impl BindContext {
                 Some(schema) => format!("{}.{table}", schema.replace(crate::catalog::SCHEMA_PATH_SEPARATOR, ".")),
                 None => table.to_string(),
             };
+            // `GetCandidateAlias`: a reference with a catalog names candidates as far qualified
+            let sep = crate::catalog::SCHEMA_PATH_SEPARATOR;
+            let given_path = schema.map_or(0, |schema| schema.split(sep).count());
+            let candidate = |b: &Binding| {
+                if given_path < 2 {
+                    return b.alias.clone();
+                }
+                let Some(catalog) = &b.catalog else {
+                    return b.alias.clone();
+                };
+                let path = b.schema_path();
+                let components = (given_path - 1).min(path.len());
+                let mut name = format!("{catalog}.");
+                for part in &path[path.len() - components..] {
+                    name.push_str(part);
+                    name.push('.');
+                }
+                name.push_str(&b.alias);
+                name
+            };
             let scores = self
                 .bindings
                 .iter()
-                .map(|b| (b.alias.clone(), similarity_rating(&b.alias, table)))
+                .map(|b| {
+                    let candidate = candidate(b);
+                    let score = if given_path < 2 {
+                        similarity_rating(&b.alias, table)
+                    } else {
+                        similarity_rating(&candidate, &name)
+                    };
+                    (candidate, score)
+                })
                 .collect();
             return Err(binder_error(format!(
                 "Referenced table \"{name}\" not found!{}",

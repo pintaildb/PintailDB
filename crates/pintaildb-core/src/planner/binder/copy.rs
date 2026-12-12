@@ -1951,7 +1951,14 @@ impl Binder<'_> {
             format.as_str(),
             "csv" | "tsv" | "auto" | "json" | "ndjson" | "jsonl" | "geojson" | "geojsonl"
         ) {
-            return Err(crate::unported(format!("COPY with the format {format}")));
+            // `xlsx` comes with the excel extension; no other COPY function exists
+            if format == "xlsx" {
+                return Err(crate::unported(format!("COPY with the format {format}")));
+            }
+            return Err(Error::new(
+                ErrorKind::Catalog,
+                format!("Copy Function with name {format} does not exist!"),
+            ));
         }
         self.copy_json = matches!(format.as_str(), "json" | "ndjson" | "jsonl" | "geojson" | "geojsonl");
         self.copy_geojson = match format.as_str() {

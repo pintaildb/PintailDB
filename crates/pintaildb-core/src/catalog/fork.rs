@@ -864,7 +864,7 @@ impl Fork {
                     Error::new(
                         ErrorKind::Transaction,
                         format!(
-                            "Failed to commit: Transaction conflict: attempting to insert into table {} but it has \
+                            "Failed to commit: Transaction conflict: attempting to insert into table \"{}\" but it has \
                              been {how} by a different transaction",
                             table.name
                         ),

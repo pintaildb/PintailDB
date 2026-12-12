@@ -2975,6 +2975,27 @@ impl Binder<'_> {
         }
     }
 
+    /// `Binder::BindAtClause`: a constant (`ConstantBinder` for the clause "AT clause").
+    fn bind_at_clause(&mut self, at: &pintaildb_parser::ast::AtClause) -> Result<Value> {
+        let mut unsupported = None;
+        visit_expr_mut(&mut (*at.expr).clone(), &mut |e| {
+            let message = match &e.kind {
+                ExprKind::ColumnRef(_) => "AT clause cannot contain column names",
+                ExprKind::Subquery { .. } => "AT clause cannot contain subqueries",
+                _ => return,
+            };
+            unsupported.get_or_insert(message);
+        });
+        if let Some(message) = unsupported {
+            return Err(binder_error(message));
+        }
+        let mut binder = Binder::with_options(self.catalog, self.options.clone());
+        binder.session = self.session.clone();
+        binder.parameters = self.parameters.clone();
+        let bound = binder.bind_expression(&at.expr)?;
+        evaluate_scalar(&bound)
+    }
+
     fn bind_unsampled_table_ref_kind(&mut self, table_ref: &TableRef) -> Result<LogicalOperator> {
         match &table_ref.kind {
             TableRefKind::Empty => {
@@ -2985,8 +3006,10 @@ impl Binder<'_> {
                 ))
             }
             TableRefKind::BaseTable { name, at_clause } => {
-                if at_clause.is_some() {
-                    return Err(not_implemented("AT clauses"));
+                if let Some(at) = at_clause {
+                    self.bind_at_clause(at)?;
+                    // `Catalog::TryLookupEntryInternal`
+                    return Err(binder_error("Catalog type does not support time travel"));
                 }
                 // `ReplacementScan`: a file named like a table, once the catalog has no such table
                 // `ReplacementScan::GetFullPath`: every component of the name, as a file name
@@ -4657,14 +4680,21 @@ impl Binder<'_> {
     }
 
     pub(super) fn bind_create_table(&mut self, info: &CreateTableInfo) -> Result<BoundStatement> {
-        if !info.options.is_empty() {
+        // `Catalog::SupportsCreateTable`
+        let unsupported = if !info.partition_keys.is_empty() {
+            Some("PARTITIONED BY")
+        } else if !info.sort_keys.is_empty() {
+            Some("SORTED BY")
+        } else if !info.options.is_empty() {
+            Some("WITH clause")
+        } else {
+            None
+        };
+        if let Some(clause) = unsupported {
             return Err(Error::new(
                 ErrorKind::Catalog,
-                "WITH clause is not supported for tables in a pintaildb catalog",
+                format!("{clause} is not supported for tables in a pintaildb catalog"),
             ));
-        }
-        if !info.partition_keys.is_empty() || !info.sort_keys.is_empty() {
-            return Err(not_implemented("table options"));
         }
         if !info.temporary
             && info
