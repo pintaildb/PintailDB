@@ -1465,6 +1465,8 @@ pub struct ParquetScanState {
     int96: Option<int96::Int96Columns>,
     /// by virtual column of the scan, whether something reads it ([`PhysicalParquetScan::virtual_needed`])
     virtual_needed: Option<Vec<bool>>,
+    /// which of the scan's own columns the filter, the pushed fields or the output read ([`PhysicalParquetScan::own_needed`])
+    own_needed: Option<Vec<bool>>,
     /// by column of the scan, the dictionary its last batch was read with
     dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
     /// by column of the scan, the constant it is in every chunk of the file, once made: a column of the file
@@ -2794,10 +2796,17 @@ fn batch_chunk(
     state: &mut ParquetScanState,
     batch: &RecordBatch,
     path: &str,
+    needed: &[bool],
 ) -> Result<DataChunk> {
     let count = batch.num_rows();
     let mut columns = Vec::with_capacity(scan.types.len() + 2);
     for (index, ty) in scan.types.iter().enumerate() {
+        // a column nothing reads holds its place with a vector of nothing on the heap: of a scan of a few of a wide
+        // file's columns, a constant for each of the others was cloned and dropped with every chunk
+        if !needed.get(index).copied().unwrap_or(true) {
+            columns.push(Vector::sequence(LogicalType::BIGINT, 0, 0)?);
+            continue;
+        }
         // a hive partition that is a column of the file as well: the path gives its values (below)
         if scan.hive_overrides.iter().any(|(column, _)| *column == index) {
             columns.push(cached_constant(&mut state.constants, index, || {
@@ -3146,6 +3155,36 @@ impl PhysicalParquetScan {
 
     /// By virtual column of the scan, whether the columns it puts out, its filter or a pushed field reads it: the
     /// binder offers them all, and one nothing reads is NULL rather than worked out for every row.
+    /// Which of the scan's own columns (those before the virtual ones and the pushed fields) something reads: the
+    /// output, the filter or a pushed field. All of them when the output is the columns as they are, where a column
+    /// the scan does not project is still there, as NULLs.
+    fn own_needed(&self) -> Vec<bool> {
+        let scan = &self.scan;
+        let Some(output) = &scan.output else {
+            return vec![true; scan.types.len()];
+        };
+        let mut needed = vec![false; scan.types.len()];
+        let mut mark = |at: usize| {
+            if let Some(read) = needed.get_mut(at) {
+                *read = true;
+            }
+        };
+        output.iter().for_each(|&at| mark(at));
+        scan.extracts.iter().for_each(|(base, _)| mark(*base));
+        fn references(expr: &crate::planner::expression::BoundExpr, mark: &mut impl FnMut(usize)) {
+            if let crate::planner::expression::BoundExprKind::Reference(at) = expr.kind {
+                mark(at);
+            }
+            for child in expr.children() {
+                references(child, mark);
+            }
+        }
+        if let Some(filter) = &self.filter {
+            references(filter, &mut mark);
+        }
+        needed
+    }
+
     fn virtual_needed(&self) -> Vec<bool> {
         fn references(expr: &crate::planner::expression::BoundExpr, mark: &mut impl FnMut(usize)) {
             if let crate::planner::expression::BoundExprKind::Reference(at) = expr.kind {
@@ -3204,9 +3243,15 @@ impl PhysicalParquetScan {
             }
             None => None,
         };
+        let needed = match state.own_needed.take() {
+            Some(needed) => needed,
+            None => self.own_needed(),
+        };
         let chunk = with_utf8_validation(self.scan.utf8_validation, || {
-            batch_chunk(&self.scan, state, batch, path)
-        })?;
+            batch_chunk(&self.scan, state, batch, path, &needed)
+        });
+        state.own_needed = Some(needed);
+        let chunk = chunk?;
         let own_columns = chunk.column_count();
         let needed = state.virtual_needed.get_or_insert_with(|| self.virtual_needed());
         let mut chunk = crate::execution::multi_file::append_virtual_columns(

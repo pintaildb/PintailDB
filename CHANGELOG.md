@@ -14,6 +14,8 @@
 
 ### Notebook
 
+- The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or
+  `DROP VIEW` on the notebook's connection. A drop the database refuses says why and keeps the table.
 - **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every cell
   that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in the
   notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run the N
@@ -128,6 +130,11 @@
 
 ### Performance
 
+- A Parquet scan sends on only the columns the rest of the query reads. Before, it sent every column of the
+  file, the unread ones as NULLs, through every operator above it. A GROUP BY of string columns that the file
+  stores as dictionaries now finds each chunk's groups in one pass, reusing what earlier chunks of the same row
+  group found. On a 108 million row file, `sum` of one column takes 0.34 s of CPU time instead of 0.43 s, and
+  grouping by a string column and averaging another takes 0.78 s instead of 0.97 s.
 - Parquet DECIMAL columns stored as INT32 or INT64 are read at that width, where each value was widened to 128 bits
   and narrowed again, and a GROUP BY of up to 16 groups sorts its rows into their groups in one copy. Together with
   the next entry, grouping 108 million rows of a Parquet file by one column and averaging a DECIMAL takes 0.19 s,

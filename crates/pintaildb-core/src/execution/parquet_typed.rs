@@ -10,7 +10,7 @@
 use arrow::array::{Array, ArrayRef, AsArray, GenericStringArray, OffsetSizeTrait};
 use arrow::datatypes::{self as adt, DataType, TimeUnit};
 use pintaildb_common::types::{LogicalType, LogicalTypeId, PhysicalType};
-use pintaildb_common::vector::{SelectionVector, Vector};
+use pintaildb_common::vector::{DictionaryHashes, SelectionVector, Vector};
 use std::sync::Arc;
 
 /// The dictionary a column's last batch was read with, as Arrow gave it and as the vector its rows select from:
@@ -20,6 +20,8 @@ pub(super) struct ScannedDictionary {
     child: Vector,
     /// the row of `child` after the values, which is NULL
     null: u32,
+    /// the hashes of `child`'s rows, shared by the vectors of every batch, whose id tells them as the same dictionary
+    hashes: Arc<DictionaryHashes>,
 }
 
 /// The first `count` rows of a dictionary of strings, which the reader returns for a column whose pages are all
@@ -38,8 +40,10 @@ pub(super) fn dictionary_vector(
     }
     let dictionary = array.as_dictionary_opt::<adt::Int32Type>()?;
     let values = dictionary.values();
-    let (child, null) = match last {
-        Some(scanned) if Arc::ptr_eq(&scanned.values, values) => (scanned.child.clone(), scanned.null),
+    let (child, null, hashes) = match last {
+        Some(scanned) if Arc::ptr_eq(&scanned.values, values) => {
+            (scanned.child.clone(), scanned.null, Arc::clone(&scanned.hashes))
+        }
         _ => {
             let size = values.len();
             let (bytes, ends) = match values.data_type() {
@@ -59,27 +63,40 @@ pub(super) fn dictionary_vector(
             }
             validity.set_invalid(size);
             let null = u32::try_from(size).ok()?;
+            let hashes = DictionaryHashes::new(size + 1);
             *last = Some(ScannedDictionary {
                 values: Arc::clone(values),
                 child: child.clone(),
                 null,
+                hashes: Arc::clone(&hashes),
             });
-            (child, null)
+            (child, null, hashes)
         }
     };
     let keys = dictionary.keys();
-    let mut sel: Vec<u32> = keys.values()[..count].iter().map(|&key| key as u32).collect();
+    // the largest key, found as the keys are copied: the reader checks that every key is within the dictionary, and
+    // a negative one reads as past it
+    let mut largest = 0u32;
+    let mut sel: Vec<u32> = keys.values()[..count]
+        .iter()
+        .map(|&key| {
+            largest = largest.max(key as u32);
+            key as u32
+        })
+        .collect();
     if let Some(nulls) = keys.nulls().filter(|nulls| nulls.null_count() > 0) {
         for row in (0..count).filter(|row| nulls.is_null(*row)) {
             sel[row] = null;
         }
+        // the key under a NULL is whatever the reader left there
+        largest = sel.iter().copied().max().unwrap_or(0);
     }
-    // the reader checks that every key is within the dictionary; a negative one reads as past it
-    if sel.iter().any(|&index| index > null) {
+    if largest > null {
         return None;
     }
     let mut vector = child;
     vector.slice(&SelectionVector::from_vec(sel), count);
+    vector.set_dictionary_hashes(hashes);
     Some(vector)
 }
 

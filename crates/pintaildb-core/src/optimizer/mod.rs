@@ -653,6 +653,10 @@ pub fn optimize_timed(
     }
     // what the binder does in C++, which has them as conditions all the way, and the planner
     range_joins::plan_range_joins(&mut plan, &options.range_joins);
+    // last, once nothing adds a reference to a column: Parquet scans emit only the columns something reads
+    if options.unused_columns {
+        unused_columns::narrow_parquet_outputs(&mut plan);
+    }
     plan
 }
 
