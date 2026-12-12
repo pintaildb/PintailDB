@@ -3808,12 +3808,43 @@ impl ClientContext {
         }
     }
 
+    /// Parses `sql` into statements as running it would: with this session's parser settings
+    /// (`integer_division`, `preserve_identifier_case`, ...).
+    pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
+        pintaildb_parser::parse_ast_with(sql, &self.parser_options())
+    }
+
+    /// Parses one select-list expression ([`pintaildb_parser::parse_expression`]) with this session's parser
+    /// settings.
+    pub fn parse_expression(&self, text: &str) -> Result<Expr> {
+        pintaildb_parser::parse_expression_with(text, &self.parser_options())
+    }
+
+    /// [`Self::query`] for a statement already parsed (or built), as running its text would run it. Its text, for
+    /// logs, profiles, `current_query()` and error locations, is the statement printed as SQL.
+    pub fn query_statement(&mut self, statement: Statement) -> Result<MaterializedQueryResult> {
+        let text = statement.to_string();
+        let _temp = SessionTemp::enter(&self.temp);
+        self.parse_span = None;
+        self.run_statements(vec![(statement, text.clone())], &text)
+            .map_err(|error| self.process_error(&error, &text))
+    }
+
+    /// [`Self::query_stream`] for a statement already parsed (or built).
+    pub fn query_statement_stream(
+        &mut self,
+        statement: Statement,
+        on_item: &mut dyn FnMut(StreamItem) -> Result<()>,
+    ) -> Result<()> {
+        self.stream_with(|context| context.query_statement(statement), on_item)
+    }
+
     fn query_text(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
         let _temp = SessionTemp::enter(&self.temp);
         let parse_start = std::time::Instant::now();
         let parsed = pintaildb_parser::parse_ast_with_text(sql, &self.parser_options());
         self.parse_span = Some((parse_start, std::time::Instant::now()));
-        let mut statements = match parsed {
+        let statements = match parsed {
             Ok(statements) => statements,
             Err(error) => {
                 if let Some(transaction) = &mut self.transaction {
@@ -3822,6 +3853,16 @@ impl ClientContext {
                 return Err(error);
             }
         };
+        self.run_statements(statements, sql)
+    }
+
+    /// Runs `statements`, each with its text (for logging and profiling), parsed from `sql`; the result is the last
+    /// one's.
+    fn run_statements(
+        &mut self,
+        mut statements: Vec<(Statement, String)>,
+        sql: &str,
+    ) -> Result<MaterializedQueryResult> {
         if let Some(alias) = self.appended_name.take() {
             Self::add_appended_cte(&mut statements, &alias)?;
         }
@@ -4095,6 +4136,16 @@ impl ClientContext {
         // binds names as running the statement does: with the schemas `USE` and `SET schema` give
         let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
         self.prepare_statement(statements.remove(0))
+    }
+
+    /// [`Self::prepare`] for a statement already parsed (or built). Binding it gives the names and types of its
+    /// result without running it.
+    pub fn prepare_parsed(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {
+        let _temp = SessionTemp::enter(&self.temp);
+        self.last_profile = None;
+        let _casts = pintaildb_core::function::cast_rules::RegisteredCastsGuard::set(&self.home.user_functions);
+        let _search_path = pintaildb_core::catalog::SearchPathGuard::set(self.search_path_for(&self.db.name.clone()));
+        self.prepare_statement(statement)
     }
 
     fn prepare_statement(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>> {

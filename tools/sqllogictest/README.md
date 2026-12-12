@@ -76,6 +76,10 @@ optimizer pass keeps results the same (the unoptimized side may fail where the o
 engine gets a `.difftest` suffix so the two never share one. Differences go to standard error or, with
 `--diff-out`, one line each to a file.
 
+**`PINTAILDB_SLT_PARSED=1` runs parsed statements.** Each statement is parsed first and run with
+`Connection::query_statement` instead of as text, which checks that the parsed form of every statement in the corpus
+runs as its text does.
+
 **CI fails on regressions, not on failures.** CI runs the whole set with `-j 2 --isolate --timeout 60
 --allow-failures --known-passing tools/sqllogictest/known_passing.txt --status-out STATUS.md`. `--allow-failures`
 lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.

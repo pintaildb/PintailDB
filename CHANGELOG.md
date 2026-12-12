@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Rust API
+
+- `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as running its
+  text would; `prepare_parsed` prepares one, which gives the names and types of its result without running it, and
+  `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows as their text
+  counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's settings
+  (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
+  select-list expression. These are the base of the DataFrame API (`docs/DATAFRAME_DESIGN.md`).
+
 ### Storage
 
 - A checkpoint cuts the free blocks at the end of the database file off it, so the file shrinks after a DROP.

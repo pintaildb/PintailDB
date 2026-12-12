@@ -115,6 +115,58 @@ pub fn parse_ast_with_text(sql: &str, options: &ParserOptions) -> Result<Vec<(as
     })?
 }
 
+/// What [`parse_expression_with`] parses: `SELECT ` and then the expression.
+const EXPRESSION_PREFIX: &str = "SELECT ";
+
+/// Parses one expression, as it may stand in a select list: `price * qty`, `sum(x) FILTER (WHERE y)`,
+/// `a AS b` (the alias is the expression's [`ast::Expr::alias`]), `* EXCLUDE (c)`.
+pub fn parse_expression(text: &str) -> Result<ast::Expr> {
+    parse_expression_with(text, &ParserOptions::default())
+}
+
+/// [`parse_expression`] with explicit options. The expression is parsed as the select list of `SELECT {text}`, so
+/// the byte offsets in its locations are those of that text, `SELECT ` and then `text`.
+pub fn parse_expression_with(text: &str, options: &ParserOptions) -> Result<ast::Expr> {
+    let not_one = || {
+        Error::new(
+            ErrorKind::Parser,
+            format!("Expected a single expression, got \"{text}\""),
+        )
+    };
+    let mut statements = parse_ast_with(&format!("{EXPRESSION_PREFIX}{text}"), options)?;
+    let Some(ast::Statement::Select(select)) = statements.pop() else {
+        return Err(not_one());
+    };
+    if !statements.is_empty() || !select.node.modifiers.is_empty() || !select.node.cte_map.0.is_empty() {
+        return Err(not_one());
+    }
+    let ast::QueryNodeKind::Select(node) = select.node.kind else {
+        return Err(not_one());
+    };
+    let ast::SelectNode {
+        mut select_list,
+        from_table,
+        where_clause,
+        groups,
+        having,
+        qualify,
+        force_aggregates,
+        sample,
+    } = *node;
+    let bare = matches!(from_table.kind, ast::TableRefKind::Empty)
+        && where_clause.is_none()
+        && groups.group_expressions.is_empty()
+        && groups.grouping_sets.is_empty()
+        && having.is_none()
+        && qualify.is_none()
+        && !force_aggregates
+        && sample.is_none();
+    match select_list.pop() {
+        Some(expression) if bare && select_list.is_empty() => Ok(expression),
+        _ => Err(not_one()),
+    }
+}
+
 /// Parses on the current thread (which must have a large enough stack).
 pub fn parse_on_this_thread(sql: &str) -> Result<(Vec<Token>, Vec<Arc<ParseNode>>)> {
     parse_on_this_thread_with(sql, &ParserOptions::default())

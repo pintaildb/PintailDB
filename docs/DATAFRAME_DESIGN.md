@@ -1,6 +1,6 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: draft, nothing built. Branch `phase-534-dataframe-design`.
+Status, 2026-12-12: draft. Phase 1 (§10) is built on `phase-535-statement-api`; the rest is not started.
 
 ## 1. Goal
 
@@ -220,14 +220,16 @@ with or without it, which the tests check (§11).
 ```rust
 pub fn query_statement(&mut self, statement: Statement) -> Result<MaterializedQueryResult>;
 pub fn prepare_parsed(&mut self, statement: Statement) -> Result<Arc<PreparedStatementData>>;
-pub fn stream_statement(&mut self, statement: Statement, on_item: ...) -> Result<()>;
+pub fn query_statement_stream(&mut self, statement: Statement, on_item: ...) -> Result<()>;
+pub fn parse(&self, sql: &str) -> Result<Vec<Statement>>;      // with the session's parser settings
+pub fn parse_expression(&self, text: &str) -> Result<Expr>;
 ```
 
 `query(sql)` becomes `parse` followed by the same path. The text logged and profiled for a frame's
 statement is its `Display` form.
 
 The facade (`crates/pintaildb/src/lib.rs`) gets the matching `Connection` methods, and Arrow
-variants (`query_arrow_statement`, `query_arrow_stream_statement`).
+variants (`query_statement_arrow`, `query_statement_arrow_stream`), and re-exports the AST as `pintaildb::ast`.
 
 ### 7.2 Frame output methods
 
@@ -285,9 +287,9 @@ The two APIs stay, with one implementation:
 
 ## 10. Phases
 
-1. **Statement entry points** (§7.1): `query_statement`, `prepare_parsed`, `stream_statement` in
+1. **Statement entry points** (§7.1): `query_statement`, `prepare_parsed`, `query_statement_stream`, `parse`, `parse_expression` in
    `pintaildb-main` and the facade; `parse_expression` in the parser. Tests: every statement in
-   the sqllogictest corpus run as text and as parsed AST gives the same result.
+   the sqllogictest corpus run as text and as parsed AST gives the same result (`PINTAILDB_SLT_PARSED=1`).
 2. **`Expr` and core frame operations** in `crates/pintaildb/src/frame/`: scans, `select`,
    `with_columns`, `drop`, `rename`, `filter`, `group_by().agg()`, `sort`, `limit`, `unique`, `join`,
    `concat`, `collect`, `schema`, `to_sql`, `explain`.
