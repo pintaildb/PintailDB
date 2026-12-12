@@ -90,9 +90,17 @@
   on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
   query, with nobody reading its rows, held all the threads, so the second got none. The same held for
   `query_stream` in Rust.
+- Results reach Python faster: the record batches are made on several threads, string columns are copied in one
+  piece, and `df()`'s float and datetime columns are made batch by batch on all threads. Of the same Parquet file,
+  `fetchdf()` takes 0.7 s (it took 2 s), `to_arrow_table()` 0.4 s (1.4 s) and `pl()` 0.7 s (1.6 s).
 
 ### Performance
 
+- Files and queries of thousands of columns bind as fast as narrow ones. Binding looked each column's name up by
+  going through all the names, copied the select list's aliases once per entry, and a Parquet scan found each
+  column's statistics by going through all the file's columns. Of a Parquet file of 5000 columns and 40,000 rows,
+  `count(*)` takes 0.06 s (it took 1.3 s), `DESCRIBE` 0.1 s (2.7 s), `SELECT *` 2.1 s (5.7 s) and `SELECT * ...
+  LIMIT 5` 2 s (4 s).
 - `range` and `generate_series` make their values on all threads, so the query over them runs on all threads too:
   summing 100 million values of `range` takes 0.15 s, where it took 0.65 s, and making a table of 20 million rows
   from it 0.36 s, where it took 1.4 s.

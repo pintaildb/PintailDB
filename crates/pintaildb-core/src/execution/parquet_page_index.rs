@@ -354,11 +354,12 @@ impl PageIndexColumns {
     pub(super) fn new(scan: &ParquetScanData, metadata: &ParquetMetaData, path: &str, filter: &BoundExpr) -> Self {
         let descr = metadata.file_metadata().schema_descr();
         let mut leaves = vec![None; scan.names.len()];
+        let top = super::TopLeaves::of(metadata);
         for (column, _) in column_filters(filter) {
             if column >= scan.names.len() || scan.types[column].is_nested() {
                 continue;
             }
-            leaves[column] = super::statistics_leaf(scan, metadata, column, path)
+            leaves[column] = super::statistics_leaf(scan, metadata, &top, column, path)
                 .filter(|&leaf| descr.column(leaf).max_rep_level() == 0);
         }
         Self { leaves }

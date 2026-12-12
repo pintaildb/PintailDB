@@ -147,6 +147,7 @@ impl Binder<'_> {
         let excluded_index = binder.generate_table_index();
         for (name, table_index) in [(alias.clone(), row_index), ("excluded".to_string(), excluded_index)] {
             binder.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias: name,
                 schema: None,
                 catalog: None,

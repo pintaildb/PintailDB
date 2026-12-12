@@ -83,6 +83,7 @@ impl Binder<'_> {
             table_ref.alias.clone()
         };
         self.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias,
             schema: None,
             catalog: None,

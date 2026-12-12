@@ -435,6 +435,7 @@ impl Binder<'_> {
         binder.aggregate_error = "aggregate functions are not allowed in alter statement";
         let table_index = binder.generate_table_index();
         binder.bind_context.add_binding(Binding {
+            name_index: Default::default(),
             alias: table.name.clone(),
             schema: None,
             catalog: None,

@@ -84,6 +84,7 @@ pub(super) fn table_binding(
             .collect()
     };
     Binding {
+        name_index: Default::default(),
         schema: None,
         catalog: None,
         types: columns.iter().map(|c| c.ty.clone()).collect(),
@@ -170,6 +171,7 @@ impl Binder<'_> {
             let table_index = binder.generate_table_index();
             let usable = |i: usize| types[i].clone().unwrap_or(LogicalType::SQLNULL);
             binder.bind_context.add_binding(Binding {
+                name_index: Default::default(),
                 alias: table.to_string(),
                 schema: None,
                 catalog: None,

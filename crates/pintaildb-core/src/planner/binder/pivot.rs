@@ -952,6 +952,7 @@ impl Binder<'_> {
         // `PivotFinalOperator`: the groups, and each aggregate of the PIVOT over its column
         let mut binder = self.child_binder();
         binder.bind_context.add_binding(super::Binding {
+            name_index: Default::default(),
             alias: "__internal_pivot".to_string(),
             schema: None,
             catalog: None,
