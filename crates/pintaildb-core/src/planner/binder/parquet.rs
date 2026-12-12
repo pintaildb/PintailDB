@@ -564,6 +564,7 @@ impl Binder<'_> {
                 column_gap: self.parquet_prefetch_column_gap(),
                 read_ahead: self.read_ahead_config(),
             },
+            native_decoder: self.bool_setting("parquet_native_decoder", true),
         };
         let scan = LogicalOperator::new(
             LogicalOperatorKind::ParquetScan {
