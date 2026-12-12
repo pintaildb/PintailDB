@@ -2392,8 +2392,8 @@ pub struct ClusteredRows {
 }
 
 enum ClusteredLayout {
-    /// the group of each row
-    Direct(Vec<u8>),
+    /// the group of each row, shared with what found them
+    Direct(Arc<Vec<u8>>),
     Sorted {
         order: Vec<u32>,
         bounds: Vec<u32>,
@@ -2429,7 +2429,7 @@ impl ClusteredRows {
                 .collect();
             return Some(Self {
                 counts,
-                layout: ClusteredLayout::Direct(direct),
+                layout: ClusteredLayout::Direct(Arc::new(direct)),
             });
         }
         // counted in turn in one of four banks: rows of a group often come in runs, and an increment would otherwise
@@ -2474,9 +2474,9 @@ impl ClusteredRows {
     }
 
     /// [`Self::new`] of groups given as bytes, as a chunk of fewer than 256 groups has them: of up to
-    /// [`DIRECT_GROUPS`], the bytes are the groups of the rows as they are, copied at once and counted, where
-    /// [`Self::new`] went through them a row at a time to make the same bytes.
-    pub fn of_bytes(ids: &[u8], groups: usize) -> Option<Self> {
+    /// [`DIRECT_GROUPS`], the bytes are the groups of the rows as they are, shared and counted, where [`Self::new`]
+    /// went through them a row at a time to make the same bytes.
+    pub fn of_bytes(ids: &Arc<Vec<u8>>, groups: usize) -> Option<Self> {
         if groups == 0 || groups > DIRECT_GROUPS || groups * 4 > ids.len() {
             return Self::new(ids, groups);
         }
@@ -2497,7 +2497,7 @@ impl ClusteredRows {
         debug_assert!(ids.iter().all(|&id| usize::from(id) < groups));
         Some(Self {
             counts,
-            layout: ClusteredLayout::Direct(ids.to_vec()),
+            layout: ClusteredLayout::Direct(Arc::clone(ids)),
         })
     }
 
@@ -4131,7 +4131,7 @@ mod tests {
             let bytes: Vec<u8> = (0..2048).map(|i| ((i * 13 + i / 7) % groups) as u8).collect();
             let indexes: Vec<usize> = bytes.iter().map(|&b| usize::from(b)).collect();
             for rows in [2048, 64, 5] {
-                let from_bytes = ClusteredRows::of_bytes(&bytes[..rows], groups);
+                let from_bytes = ClusteredRows::of_bytes(&Arc::new(bytes[..rows].to_vec()), groups);
                 let from_indexes = ClusteredRows::new(&indexes[..rows], groups);
                 assert_eq!(
                     from_bytes.is_some(),
