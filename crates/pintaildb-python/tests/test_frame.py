@@ -356,3 +356,12 @@ def test_explode_lengths_must_match(con):
     con.execute("CREATE TABLE pairs AS SELECT * FROM (VALUES (1, [1, 2], ['a', 'b']), (2, [3], ['x', 'y'])) v(id, n, s)")
     with pytest.raises(pintaildb.Error, match="differ in length"):
         con.frame("pairs").explode("n", "s").fetchall()
+
+
+def test_reflected_operators(con, orders):
+    import pintaildb.selectors as cs
+
+    frame = orders.select("id", a=100 // (col("id") + 1), b=7 % (col("id") + 1)).sort("id")
+    assert frame.fetchall() == rows(con, "SELECT id, 100 // (id + 1), 7 % (id + 1) FROM orders ORDER BY id")
+    flipped = orders.select(1 - cs.by_name("qty"), 12 / cs.by_name("price")).filter(col("price") > 0).head(1)
+    assert flipped.columns == ["qty", "price"]

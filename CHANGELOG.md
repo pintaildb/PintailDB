@@ -149,6 +149,8 @@
 
 ### Python
 
+- Frames: a value on the left of `//` and `%` with an expression (`100 // col("a")`), and of `-`, `/`, `&`, `|`
+  with a selector (`1 - cs.numeric()`), now works; the operator stubs match the module under `mypy.stubtest`.
 - Frames: `union`, `intersect` and `except_`; `group_by(..., maintain_order=True)`; expressions as join keys
   (`left_on=col("name").str.to_lowercase()`); `explode` of several columns refuses lists of different lengths.
 - A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column

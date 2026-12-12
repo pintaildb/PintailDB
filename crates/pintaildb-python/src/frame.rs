@@ -103,8 +103,14 @@ impl PyExpr {
     fn __floordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self(frame::call("//", [self.0.clone(), operand(other)?])))
     }
+    fn __rfloordiv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(frame::call("//", [operand(other)?, self.0.clone()])))
+    }
     fn __mod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self(self.0.clone() % operand(other)?))
+    }
+    fn __rmod__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(Self(operand(other)? % self.0.clone()))
     }
     fn __neg__(&self) -> Self {
         Self(-self.0.clone())
@@ -693,6 +699,18 @@ impl PySelector {
     }
     fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
         self.expr().__radd__(other)
+    }
+    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rsub__(other)
+    }
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rand__(other)
+    }
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__ror__(other)
+    }
+    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
+        self.expr().__rtruediv__(other)
     }
     fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<PyExpr> {
         self.expr().__mul__(other)
