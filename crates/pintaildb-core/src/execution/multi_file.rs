@@ -75,6 +75,10 @@ pub struct VirtualRows {
     rows: i64,
     /// of a Parquet file: the row each of its row groups starts at
     row_group_starts: Vec<i64>,
+    /// by virtual column, the constant it is in every chunk of the file, once made: a NULL for one nothing reads,
+    /// the file's name or number. Copying one shares its buffers, where making one for each chunk took a tenth of
+    /// a scan that reads a few columns.
+    constants: Vec<Option<Vector>>,
 }
 
 impl VirtualRows {
@@ -127,6 +131,7 @@ pub fn append_virtual_columns(
     if state.file != Some(file) {
         state.file = Some(file);
         state.rows = 0;
+        state.constants.clear();
     }
     let count = chunk.len();
     let first = state.rows;
@@ -134,15 +139,30 @@ pub fn append_virtual_columns(
     if columns.is_empty() {
         return Ok(chunk);
     }
-    let mut result = chunk.columns().to_vec();
+    let mut result = chunk.into_columns();
+    if state.constants.len() < columns.len() {
+        state.constants.resize(columns.len(), None);
+    }
     for (at, column) in columns.iter().enumerate() {
-        if needed.is_some_and(|needed| !needed.get(at).copied().unwrap_or(true)) {
-            result.push(Vector::constant(&Value::null(column.logical_type())));
+        let constant = if needed.is_some_and(|needed| !needed.get(at).copied().unwrap_or(true)) {
+            Some(Value::null(column.logical_type()))
+        } else {
+            match column {
+                VirtualColumn::Filename => Some(Value::varchar(path)),
+                VirtualColumn::FileIndex => Some(Value::ubigint(file as u64)),
+                _ => None,
+            }
+        };
+        if let Some(value) = constant {
+            result.push(
+                state.constants[at]
+                    .get_or_insert_with(|| Vector::constant(&value))
+                    .clone(),
+            );
             continue;
         }
         result.push(match column {
-            VirtualColumn::Filename => Vector::constant(&Value::varchar(path)),
-            VirtualColumn::FileIndex => Vector::constant(&Value::ubigint(file as u64)),
+            VirtualColumn::Filename | VirtualColumn::FileIndex => unreachable!("constant above"),
             VirtualColumn::FileRowNumber => Vector::sequence(LogicalType::BIGINT, first, 1)?,
             VirtualColumn::FileRowGroupNumber => state.row_group_numbers(first, count),
         });

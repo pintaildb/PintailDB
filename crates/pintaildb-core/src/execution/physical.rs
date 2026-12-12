@@ -4583,7 +4583,8 @@ impl PhysicalAggregate {
             state.bytes += self.bytes_of(&inputs.1, chunk.len());
             return self.charge_states(state, false);
         };
-        let mut known = chunk.clone();
+        // the chunk, or the rows of it whose groups are known while the others spill: copied only for those
+        let mut known = std::borrow::Cow::Borrowed(chunk);
         if states[0].full {
             let vectors = self.grouping_sets[0]
                 .groups
@@ -4628,7 +4629,7 @@ impl PhysicalAggregate {
             }
             if known_rows.len() < chunk.len() {
                 let count = known_rows.len();
-                known.slice(&SelectionVector::from_vec(known_rows), count);
+                known.to_mut().slice(&SelectionVector::from_vec(known_rows), count);
             }
         }
         let inputs = self.sink_inputs(&known)?;
@@ -6235,7 +6236,7 @@ impl PhysicalAggregate {
                     let groups = state.states[i].len();
                     let clustered = clustered
                         .get_or_insert_with(|| match &found.narrow {
-                            Some(ids) => ClusteredRows::new(ids, groups),
+                            Some(ids) => ClusteredRows::of_bytes(ids, groups),
                             None => ClusteredRows::new(found.ids(), groups),
                         })
                         .as_ref()

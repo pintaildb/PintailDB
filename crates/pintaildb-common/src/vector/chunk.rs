@@ -37,6 +37,11 @@ impl DataChunk {
         }
     }
 
+    /// The chunk's vectors, taken out of it.
+    pub fn into_columns(self) -> Vec<Vector> {
+        self.columns
+    }
+
     pub fn types(&self) -> Vec<LogicalType> {
         self.columns.iter().map(|c| c.logical_type().clone()).collect()
     }
