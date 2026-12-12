@@ -128,3 +128,41 @@ fn scans_that_read_no_column_of_the_files() {
         }
     }
 }
+
+#[test]
+fn row_numbers_follow_the_row_groups_read() {
+    let mut conn = Database::open_in_memory().unwrap().connect().unwrap();
+    let path = std::env::temp_dir().join(format!("pintaildb_row_numbers_{}.parquet", std::process::id()));
+    conn.query(&format!(
+        "COPY (SELECT i, i % 7 AS g FROM range(20000) t(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 3000)",
+        path.display()
+    ))
+    .unwrap();
+    let scan = format!("read_parquet('{}')", path.display());
+    for threads in [1, 4] {
+        for prefetch in ["", "SET disable_parquet_prefetching = true"] {
+            conn.query(&format!("SET threads = {threads}; {prefetch}")).unwrap();
+            let mut one = |sql: String| rows(&mut conn, &sql).remove(0).remove(0);
+            // the rows of a file are numbered as they are in it, whichever row groups the filter leaves
+            assert_eq!(
+                one(format!("SELECT count(*) FROM {scan} WHERE file_row_number <> i")),
+                "0"
+            );
+            assert_eq!(
+                one(format!(
+                    "SELECT count(*), min(file_row_number) FROM {scan} WHERE i >= 6500 AND file_row_number = i"
+                )),
+                "13500"
+            );
+            // and the queries that don't read them get the same rows
+            assert_eq!(one(format!("SELECT sum(i) FROM {scan} WHERE i >= 6500")), "178868250");
+            assert_eq!(
+                one(format!(
+                    "SELECT count(*) FROM {scan} WHERE i >= 6500 GROUP BY g ORDER BY 1 LIMIT 1"
+                )),
+                "1928"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+}
