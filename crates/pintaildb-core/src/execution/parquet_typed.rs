@@ -91,41 +91,22 @@ pub(super) fn typed_vector(array: &dyn Array, ty: &LogicalType, count: usize) ->
     }
     macro_rules! copy {
         ($arrow:ty, $native:ty) => {{
-            let mut vector = Vector::new(ty.clone(), count);
-            vector.data_mut::<$native>()[..count].copy_from_slice(&array.as_primitive::<$arrow>().values()[..count]);
-            vector
+            let values = &array.as_primitive::<$arrow>().values()[..count];
+            Vector::from_fn::<$native>(ty.clone(), count, |row| values[row])
         }};
     }
     macro_rules! unscaled {
         ($arrow:ty) => {{
             let values = &array.as_primitive::<$arrow>().values()[..count];
-            let mut vector = Vector::new(ty.clone(), count);
             // `ParquetDecimalUtils::ReadDecimalValue`: a value with more digits than the column's precision is
             // kept as it is, in the column's physical type
             match ty.physical_type() {
-                PhysicalType::Int16 => {
-                    for (out, value) in vector.data_mut::<i16>().iter_mut().zip(values) {
-                        *out = *value as i16;
-                    }
-                }
-                PhysicalType::Int32 => {
-                    for (out, value) in vector.data_mut::<i32>().iter_mut().zip(values) {
-                        *out = *value as i32;
-                    }
-                }
-                PhysicalType::Int64 => {
-                    for (out, value) in vector.data_mut::<i64>().iter_mut().zip(values) {
-                        *out = *value as i64;
-                    }
-                }
-                PhysicalType::Int128 => {
-                    for (out, value) in vector.data_mut::<i128>().iter_mut().zip(values) {
-                        *out = i128::from(*value);
-                    }
-                }
+                PhysicalType::Int16 => Vector::from_fn::<i16>(ty.clone(), count, |row| values[row] as i16),
+                PhysicalType::Int32 => Vector::from_fn::<i32>(ty.clone(), count, |row| values[row] as i32),
+                PhysicalType::Int64 => Vector::from_fn::<i64>(ty.clone(), count, |row| values[row] as i64),
+                PhysicalType::Int128 => Vector::from_fn::<i128>(ty.clone(), count, |row| i128::from(values[row])),
                 _ => return None,
             }
-            vector
         }};
     }
     let id = ty.id();

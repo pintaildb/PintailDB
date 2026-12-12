@@ -602,6 +602,8 @@ fn open_builder_as_bytes(
 /// - INT96 timestamps as microseconds where `int96_as` makes TIMESTAMPs of them, as
 ///   `ImpalaTimestampToMicroseconds` does: the crate's nanoseconds overflow before 1677 and after 2262
 /// - INTERVALs with their months, which the crate's default (DayTime) leaves out
+/// - DECIMALs stored as INT32 or INT64 at that width (Decimal32, Decimal64): the crate's default widens each value to
+///   128 bits, which the scan narrows again to the width the column's type keeps
 fn with_schema_hints(
     input: &PrefetchFile,
     path: &str,
@@ -637,6 +639,7 @@ fn with_schema_hints(
         hint(field.data_type()).map(|ty| field.clone().with_data_type(ty))
     }
     let dictionary_roots = dictionary_roots(builder.metadata());
+    let stored_decimals = stored_decimal_widths(builder.metadata());
     let schema = builder.schema();
     let mut changed = false;
     let fields: Vec<Field> = schema
@@ -653,6 +656,16 @@ fn with_schema_hints(
             }
             if special.get(index) == Some(&Special::Variant) {
                 return field.as_ref().clone();
+            }
+            if let DataType::Decimal128(width, scale) = field.data_type()
+                && let Some(physical) = stored_decimals.get(index).copied().flatten()
+            {
+                changed = true;
+                let narrow = match physical {
+                    parquet::basic::Type::INT32 => DataType::Decimal32(*width, *scale),
+                    _ => DataType::Decimal64(*width, *scale),
+                };
+                return field.as_ref().clone().with_data_type(narrow);
             }
             if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8)
                 && dictionary_roots.get(index).copied().unwrap_or(false)
@@ -684,6 +697,29 @@ fn with_schema_hints(
         input.clone(),
         metadata,
     ))
+}
+
+/// By column of the file, the physical type of a column of its own (not a part of a group) that is a DECIMAL stored as
+/// INT32 or INT64.
+fn stored_decimal_widths(metadata: &ParquetMetaData) -> Vec<Option<parquet::basic::Type>> {
+    let descr = metadata.file_metadata().schema_descr();
+    let roots = descr.root_schema().get_fields().len();
+    let mut widths = vec![None; roots];
+    for leaf in 0..descr.num_columns() {
+        let column = descr.column(leaf);
+        let decimal = matches!(
+            column.logical_type_ref(),
+            Some(parquet::basic::LogicalType::Decimal { .. })
+        ) || column.converted_type() == parquet::basic::ConvertedType::DECIMAL;
+        let physical = column.physical_type();
+        if column.path().parts().len() == 1
+            && decimal
+            && matches!(physical, parquet::basic::Type::INT32 | parquet::basic::Type::INT64)
+        {
+            widths[descr.get_column_root_idx(leaf)] = Some(physical);
+        }
+    }
+    widths
 }
 
 /// By column of the file, whether it is a column of its own (not a part of a group) whose data pages are all

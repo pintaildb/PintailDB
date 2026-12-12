@@ -2473,6 +2473,34 @@ impl ClusteredRows {
         })
     }
 
+    /// [`Self::new`] of groups given as bytes, as a chunk of fewer than 256 groups has them: of up to
+    /// [`DIRECT_GROUPS`], the bytes are the groups of the rows as they are, copied at once and counted, where
+    /// [`Self::new`] went through them a row at a time to make the same bytes.
+    pub fn of_bytes(ids: &[u8], groups: usize) -> Option<Self> {
+        if groups == 0 || groups > DIRECT_GROUPS || groups * 4 > ids.len() {
+            return Self::new(ids, groups);
+        }
+        let mut banks = [[0u32; DIRECT_GROUPS]; 4];
+        let mut four = ids.chunks_exact(4);
+        for ids in four.by_ref() {
+            for bank in 0..4 {
+                banks[bank][usize::from(ids[bank]) % DIRECT_GROUPS] += 1;
+            }
+        }
+        for &group in four.remainder() {
+            banks[0][usize::from(group) % DIRECT_GROUPS] += 1;
+        }
+        let counts = (0..groups)
+            .map(|group| banks[0][group] + banks[1][group] + banks[2][group] + banks[3][group])
+            .collect();
+        // (every id is below `groups`, so none is changed by the `% DIRECT_GROUPS` of `new`)
+        debug_assert!(ids.iter().all(|&id| usize::from(id) < groups));
+        Some(Self {
+            counts,
+            layout: ClusteredLayout::Direct(ids.to_vec()),
+        })
+    }
+
     fn groups(&self) -> usize {
         self.counts.len()
     }
@@ -4090,6 +4118,36 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Groups given as bytes are clustered as the same groups given as indexes are: the same counts, and the same
+    /// sums of each group's values, of few groups (laid out directly) and of more (sorted).
+    #[test]
+    fn groups_as_bytes_cluster_as_indexes_do() {
+        let data: Vec<i64> = (0..2048).map(|i| (i * 37 % 1001) - 500).collect();
+        for groups in [1, 3, 7, 16, 17, 100] {
+            let bytes: Vec<u8> = (0..2048).map(|i| ((i * 13 + i / 7) % groups) as u8).collect();
+            let indexes: Vec<usize> = bytes.iter().map(|&b| usize::from(b)).collect();
+            for rows in [2048, 64, 5] {
+                let from_bytes = ClusteredRows::of_bytes(&bytes[..rows], groups);
+                let from_indexes = ClusteredRows::new(&indexes[..rows], groups);
+                assert_eq!(
+                    from_bytes.is_some(),
+                    from_indexes.is_some(),
+                    "{groups} groups of {rows} rows"
+                );
+                let (Some(a), Some(b)) = (from_bytes, from_indexes) else {
+                    continue;
+                };
+                assert_eq!(a.counts, b.counts, "{groups} groups of {rows} rows");
+                let sel = SelectionVector::Identity;
+                assert_eq!(
+                    a.sums(&data[..rows], &sel),
+                    b.sums(&data[..rows], &sel),
+                    "{groups} groups of {rows} rows"
+                );
             }
         }
     }
