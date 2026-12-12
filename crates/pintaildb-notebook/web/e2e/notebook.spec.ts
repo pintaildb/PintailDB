@@ -1679,3 +1679,38 @@ test('a named cell runs with the cells that read it, each after the cells it rea
   // once A has run, its header runs the others alone
   await expect(cell(page, 0).getByRole('button', { name: 'Run the 3 cells that read it' })).toBeVisible();
 });
+
+test('a table drops from the tables panel once asked again, and a failed drop says why', async ({ page }) => {
+  await open(page);
+  await runIn(cell(page, 0), 'CREATE OR REPLACE TABLE drop_me AS SELECT * FROM range(3) r(i); CREATE TABLE drop_kept (k INTEGER PRIMARY KEY); CREATE TABLE drop_child (k INTEGER REFERENCES drop_kept (k)); CREATE OR REPLACE VIEW drop_view AS SELECT 1 AS v');
+  const tree = page.getByRole('list', { name: 'Tables and columns' });
+  await expect(tree.getByRole('button', { name: 'Drop drop_me' })).toHaveCount(1);
+  // Cancel and Escape keep it
+  await tree.getByRole('button', { name: 'Drop drop_me' }).click();
+  const ask = page.getByRole('alertdialog', { name: 'Drop drop_me?' });
+  await expect(ask).toContainText("Drop the table");
+  await expect(ask.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  await expect(ask).toHaveCount(0);
+  await expect(tree.getByRole('button', { name: 'Drop drop_me' })).toBeFocused();
+  await tree.getByRole('button', { name: 'Drop drop_me' }).click();
+  await page.keyboard.press('Escape');
+  await expect(ask).toHaveCount(0);
+  // Drop drops it
+  await tree.getByRole('button', { name: 'Drop drop_me' }).click();
+  await ask.getByRole('button', { name: 'Drop', exact: true }).click();
+  await expect(tree.getByRole('button', { name: 'Drop drop_me' })).toHaveCount(0);
+  await runIn(cell(page, 0), "SELECT count(*) AS n FROM information_schema.tables WHERE table_name = 'drop_me'");
+  await expect(cell(page, 0).locator('.row .td').first()).toHaveText('0');
+  // a table another's foreign key points at: the engine refuses, and the panel says why and keeps it
+  await tree.getByRole('button', { name: 'Drop drop_kept' }).click();
+  const kept = page.getByRole('alertdialog', { name: 'Drop drop_kept?' });
+  await kept.getByRole('button', { name: 'Drop', exact: true }).click();
+  await expect(kept.getByRole('alert')).not.toBeEmpty();
+  await expect(tree.getByRole('button', { name: 'Drop drop_kept' })).toHaveCount(1);
+  // a view drops as a view
+  await tree.getByRole('button', { name: 'Drop drop_view' }).click();
+  await page.getByRole('alertdialog', { name: 'Drop drop_view?' }).getByRole('button', { name: 'Drop', exact: true }).click();
+  await expect(tree.getByRole('button', { name: 'Drop drop_view' })).toHaveCount(0);
+  await runIn(cell(page, 0), 'DROP TABLE drop_child; DROP TABLE drop_kept');
+});

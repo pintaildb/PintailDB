@@ -4,6 +4,8 @@
 
 ### Notebook
 
+- The **Tables** panel can drop a table or view: the bin at the right of its row asks first, then runs `DROP TABLE` or
+  `DROP VIEW` on the notebook's connection. A drop the database refuses says why and keeps the table.
 - **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every cell
   that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in the
   notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run the N
