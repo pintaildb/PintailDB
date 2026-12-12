@@ -69,6 +69,7 @@ test/fuzzer/duckfuzz/ordagg_nargs.test
 test/fuzzer/duckfuzz/order_by_positional_reference.test
 test/fuzzer/duckfuzz/pivot_aggregate_mismatch.test
 test/fuzzer/duckfuzz/qualify_column_reference.test
+test/fuzzer/duckfuzz/read_ndjson_non_varchar_input.test
 test/fuzzer/duckfuzz/regex_syntax_2889.test
 test/fuzzer/duckfuzz/regexp_replace_constant.test
 test/fuzzer/duckfuzz/repeat_row_null.test
@@ -215,6 +216,7 @@ test/fuzzer/pedro/update_default_segv.test
 test/fuzzer/pedro/update_join_bind_error.test
 test/fuzzer/pedro/update_join_statistics.test
 test/fuzzer/pedro/utf8_invalid_unicode.test
+test/fuzzer/pedro/vacuum_table_with_generated_column.test
 test/fuzzer/pedro/vacuum_unsupported_type.test
 test/fuzzer/pedro/verify_parallelism_batch_index.test
 test/fuzzer/pedro/view_not_rebound_error.test
@@ -519,6 +521,8 @@ test/issues/rigger/test_value_binop.test
 test/issues/rigger/timestamp_overflow.test
 test/issues/rigger/zonemap_column_out_of_range.test
 test/ldbc/ldbc-empty.test
+test/logging/offset_order_warning.test
+test/logging/warnings_as_errors.test
 test/optimizer/aggregate_reuse.test
 test/optimizer/any_join_condition_pruning.test
 test/optimizer/arithmetic_simplification.test
@@ -2325,6 +2329,7 @@ test/sql/copy_database/copy_database_with_index.test
 test/sql/copy_database/copy_database_with_unique_index.test
 test/sql/create/create_as.test
 test/sql/create/create_as_issue_11968.test
+test/sql/create/create_as_partition_sorted_options.test
 test/sql/create/create_database.test
 test/sql/create/create_index_on_issue_13643.test
 test/sql/create/create_objects_readonly.test
@@ -2335,6 +2340,7 @@ test/sql/create/create_table_as_error.test
 test/sql/create/create_table_as_no_data_limit.test
 test/sql/create/create_table_compression.test
 test/sql/create/create_table_empty_name.test
+test/sql/create/create_table_extra_options.test
 test/sql/create/create_using_index.test
 test/sql/cte/cte_bc.test
 test/sql/cte/cte_colname_issue_10074.test
@@ -2474,12 +2480,15 @@ test/sql/execution/lazy_chunk_scalar_execution.test
 test/sql/execution/limit_percent_runtime.test
 test/sql/execution/physical_verify_vector.test
 test/sql/execution/positional_scan_nested.test
+test/sql/explain/explain_all_statements.test
 test/sql/explain/explain_execute.test
 test/sql/explain/explain_formats.test
 test/sql/explain/order_by_topn_explain_fqn.test
 test/sql/explain/test_explain.test
 test/sql/explain/test_explain_analyze.test
+test/sql/explain/test_explain_limit.test
 test/sql/explain/test_explain_table_scan.test
+test/sql/explain/tree_renderer_branches.test
 test/sql/export/empty_export.test
 test/sql/export/export_compression_level.test
 test/sql/export/export_csv_empty_strings.test
@@ -3500,6 +3509,7 @@ test/sql/limit/test_limit0.test
 test/sql/limit/test_preserve_insertion_order.test
 test/sql/logging/enable_logging_file_keeps_path.test
 test/sql/logging/enable_logging_file_no_path.test
+test/sql/logging/file_system_logging_attach.test
 test/sql/logging/http_log_timing.test
 test/sql/logging/http_request_log_redaction.test
 test/sql/logging/logging.test
@@ -3507,10 +3517,13 @@ test/sql/logging/logging_branch_coverage.test
 test/sql/logging/logging_buffer_size.test
 test/sql/logging/logging_call_functions.test
 test/sql/logging/logging_config_change_other_connection.test
+test/sql/logging/logging_config_separate_databases.test
 test/sql/logging/logging_context_ids.test
+test/sql/logging/logging_csv.test
 test/sql/logging/logging_file_bind_replace.test
 test/sql/logging/logging_file_persistence.test
 test/sql/logging/logging_file_truncate_rewrite.test
+test/sql/logging/logging_memory_after_truncate.test
 test/sql/logging/logging_non_queryable_storage.test
 test/sql/logging/logging_types.test
 test/sql/logging/test_enable_logging_unknown_type_file_storage.test
@@ -4026,10 +4039,14 @@ test/sql/pragma/profiling/test_custom_profiling_result_set_size.test
 test/sql/pragma/profiling/test_custom_profiling_rows_scanned.test
 test/sql/pragma/profiling/test_custom_profiling_rows_scanned_parquet.test
 test/sql/pragma/profiling/test_custom_profiling_total_memory_allocated.test
+test/sql/pragma/profiling/test_custom_profiling_using_groups.test
 test/sql/pragma/profiling/test_default_profiling_settings.test
 test/sql/pragma/profiling/test_duckdb_profiling_settings_function.test
 test/sql/pragma/profiling/test_empty_profiling_settings.test
+test/sql/pragma/profiling/test_io_operation_metrics.test
 test/sql/pragma/profiling/test_legacy_metrics_format.test
+test/sql/pragma/profiling/test_logging_interaction.test
+test/sql/pragma/profiling/test_metrics_log_timing.test
 test/sql/pragma/profiling/test_no_reset_setting.test
 test/sql/pragma/profiling/test_operator_info_suppression.test
 test/sql/pragma/profiling/test_profiling_all.test
@@ -4099,6 +4116,7 @@ test/sql/prepared/test_prepare_select.test
 test/sql/prepared/test_prepare_subquery.test
 test/sql/prepared/test_prepare_types.test
 test/sql/prepared/test_prepare_unused_cte.test
+test/sql/profiling/test_io_time_metrics.test
 test/sql/projection/coalesce_error.test
 test/sql/projection/coalesce_rowid.test
 test/sql/projection/reference_only_output.test
@@ -4779,6 +4797,7 @@ test/sql/storage/temp_directory/test_default_temp_directory.test
 test/sql/storage/temp_directory/test_runner_temp_directory.test
 test/sql/storage/test_empty_shutdown.test
 test/sql/storage/test_empty_table.test
+test/sql/storage/test_eviction_queue_dead_nodes_underflow.test
 test/sql/storage/test_ignore_duplicate_deletes_unique_index.test
 test/sql/storage/test_index_checkpoint.test
 test/sql/storage/test_large_commits.test

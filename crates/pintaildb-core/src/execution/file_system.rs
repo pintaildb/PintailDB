@@ -250,6 +250,7 @@ impl std::io::Write for OutputFile {
             }
         };
         self.position += written as u64;
+        super::profiler::track_write(written);
         Ok(written)
     }
 

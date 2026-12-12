@@ -532,10 +532,9 @@ fn bar(args: &DataChunk, result: &mut Vector) -> Result<()> {
     })
 }
 
-/// `StringUtil::BytesToHumanReadableString`
 /// `StringUtil::BytesToHumanReadableString`: the largest unit with a whole amount, and the tenths
 /// truncated.
-fn bytes_to_human(bytes: u64, multiplier: u64) -> String {
+pub fn bytes_to_human(bytes: u64, multiplier: u64) -> String {
     let units = if multiplier == 1000 {
         ["bytes", "kB", "MB", "GB", "TB", "PB"]
     } else {

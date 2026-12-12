@@ -1508,6 +1508,27 @@ fn file_access_on_set(name: &str, value: Value, global: &SettingValues, session:
             }
             Ok(value)
         }
+        // `WarningsAsErrorsSetting::OnSet`: warnings go through the logger
+        "warnings_as_errors" => {
+            if value.is_null() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "warnings_as_errors setting cannot be NULL",
+                ));
+            }
+            let enabled = get_setting("enable_logging", global, session).is_ok_and(|v| {
+                v.as_i128().is_some_and(|n| n != 0)
+                    || matches!(v.data(), pintaildb_common::value::ValueData::Bool(true))
+            });
+            if matches!(value.data(), pintaildb_common::value::ValueData::Bool(true)) && !enabled {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Cannot set 'warnings_as_errors=true'; no logger is available. To solve, run: 'SET \
+                     enable_logging=true;'",
+                ));
+            }
+            Ok(value)
+        }
         // `TempDirectorySetting::SetGlobal`: NULL is no directory, as the empty string
         "temp_directory" => {
             check_temp_directory_change(global, session)?;
