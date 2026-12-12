@@ -267,12 +267,16 @@ fn omitted_projection(op: &mut LogicalOperator) -> Option<LogicalOperator> {
     let LogicalOperatorKind::ParquetScan { scan: data, .. } = &mut scan.kind else {
         return None;
     };
-    let projected = data.projected.as_ref()?;
-    if data.output.is_some() {
-        return None;
-    }
-    let read: Vec<usize> = (0..projected.len()).filter(|&at| projected[at]).collect();
-    let types = data.output_types();
+    // a scan that emits only what is read of it (`unused_columns::narrow_parquet_outputs`): the projection forwards
+    // all it emits, as it is; otherwise the columns read, of all the scan has, which it then emits
+    let (read, types, narrow) = match &data.output {
+        Some(output) => ((0..output.len()).collect::<Vec<_>>(), data.emitted_types(), false),
+        None => {
+            let projected = data.projected.as_ref()?;
+            let read: Vec<usize> = (0..projected.len()).filter(|&at| projected[at]).collect();
+            (read, data.output_types(), true)
+        }
+    };
     let forwards = read.len() == expressions.len()
         && expressions.iter().zip(&read).all(|(e, &at)| {
             matches!(e.kind, BoundExprKind::Reference(index) if index == at)
@@ -282,7 +286,9 @@ fn omitted_projection(op: &mut LogicalOperator) -> Option<LogicalOperator> {
     if !forwards {
         return None;
     }
-    Arc::make_mut(data).output = Some(read);
+    if narrow {
+        Arc::make_mut(data).output = Some(read);
+    }
     Some(op.children.remove(0))
 }
 

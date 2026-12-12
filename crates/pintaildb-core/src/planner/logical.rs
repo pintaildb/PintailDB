@@ -840,7 +840,11 @@ impl LogicalOperator {
             | LogicalOperatorKind::ChunkGet { table_index, types, .. }
             | LogicalOperatorKind::UserTableScan { table_index, types, .. } => numbered(*table_index, types.len()),
             LogicalOperatorKind::ParquetScan { table_index, scan } => {
-                numbered(*table_index, scan.emitted_types().len())
+                // of a scan that emits some of its columns, the bindings of those columns
+                match &scan.output {
+                    Some(output) => output.iter().map(|&at| ColumnBinding::new(*table_index, at)).collect(),
+                    None => numbered(*table_index, scan.output_types().len()),
+                }
             }
             LogicalOperatorKind::JsonScan { table_index, scan } => scan
                 .projected_columns()

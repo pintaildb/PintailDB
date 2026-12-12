@@ -4334,6 +4334,10 @@ struct AggregateSinkState {
     part_groups: usize,
     /// how many times the table went into `parts`: after once, each group is in them once
     flushes: usize,
+    /// the ids of the dictionaries the groups of a chunk were last found by, and the group of each combination of
+    /// their entries, `u32::MAX` for one not seen yet ([`PhysicalAggregate::find_dictionary_groups`]): the chunks of a
+    /// row group share its dictionaries, whose groups are then found once, not for every chunk
+    dictionary_groups: Option<(Vec<u64>, Vec<u32>)>,
 }
 
 impl AggregateSinkState {
@@ -4365,6 +4369,7 @@ impl AggregateSinkState {
             runs: Vec::new(),
             part_groups: 0,
             flushes: 0,
+            dictionary_groups: None,
         }
     }
 
@@ -4867,7 +4872,7 @@ impl PhysicalAggregate {
         state: &mut AggregateSinkState,
     ) -> Result<RowGroups> {
         if set.groups.is_empty() {
-            return Ok(RowGroups::wide(vec![0; count]));
+            return Ok(RowGroups::ungrouped(count));
         }
         // a state that has no group yet finds them in a table, when nothing needs their keys while rows come in
         if state.table.is_none()
@@ -4889,6 +4894,23 @@ impl PhysicalAggregate {
             }
         }
         let columns: Vec<&Vector> = set.groups.iter().map(|&g| &vectors[g]).collect();
+        // groups of small dictionaries that are the same from chunk to chunk (a Parquet column chunk's): their
+        // groups as bytes in one pass over the rows' indices, once the dictionaries' entries have theirs
+        let small_dictionaries = columns
+            .iter()
+            .try_fold(1usize, |combinations, column| {
+                let (_, child, _) = column.dictionary_hashes()?;
+                combinations
+                    .checked_mul(child.capacity().max(1))
+                    .filter(|&c| c <= SMALL_DICTIONARY_COMBINATIONS)
+            })
+            .is_some();
+        if small_dictionaries
+            && !columns.is_empty()
+            && let Some(ids) = self.find_dictionary_groups(set, vectors, &columns, count, state)?
+        {
+            return Ok(ids);
+        }
         if let Some(table) = state.table.as_mut().filter(|_| self.perfect_hash.is_none()) {
             let groups = DataChunk::from_columns(columns.iter().map(|&column| column.clone()).collect(), count);
             if let Some((ids, new_rows)) = table.find_or_create_joined(&groups)? {
@@ -4973,6 +4995,7 @@ impl PhysicalAggregate {
         }
         state.part_groups += groups;
         state.group_count = 0;
+        state.dictionary_groups = None;
         // the table again without groups, as large as it got, whose growth counts from there; what the groups
         // take stays counted
         table.clear();
@@ -5103,6 +5126,19 @@ impl PhysicalAggregate {
             };
             dictionaries.push((sel, entries));
         }
+        // the dictionaries as the same as those of an earlier chunk, whose combinations' groups are known
+        let ids: Option<Vec<u64>> = columns
+            .iter()
+            .map(|column| column.dictionary_hashes().map(|(_, _, hashes)| hashes.id()))
+            .collect::<Option<_>>()
+            .filter(|_| !state.full);
+        if let Some(ids) = &ids
+            && let Some((known, map)) = &state.dictionary_groups
+            && known == ids
+            && let Some(groups) = known_dictionary_groups(&dictionaries, map, count, state.group_count)
+        {
+            return Ok(Some(groups));
+        }
         // the combination of each row, and the first row of each combination
         let few = (combinations <= FewCodes::MAX)
             .then(|| FewCodes::new(&dictionaries, count))
@@ -5174,6 +5210,25 @@ impl PhysicalAggregate {
             }
         }
         self.add_groups(set, vectors, count, new_rows, state)?;
+        if let Some(ids) = ids
+            && state.group_count < u32::MAX as usize
+        {
+            // the combinations of small dictionaries in a table of them all, which [`known_dictionary_groups`] reads
+            // without bounds checks
+            let size = if combinations <= SMALL_DICTIONARY_COMBINATIONS {
+                SMALL_DICTIONARY_COMBINATIONS
+            } else {
+                combinations
+            };
+            let map = match &mut state.dictionary_groups {
+                Some((known, map)) if *known == ids => map,
+                slot => &mut slot.insert((ids, vec![u32::MAX; size])).1,
+            };
+            for &row in &representatives {
+                let code = code_of(row);
+                map[code] = group_of[code] as u32;
+            }
+        }
         // of few groups, each row's as a byte, which is what adding a chunk's values by group reads
         if state.group_count <= usize::from(u8::MAX) {
             let group_of: Vec<u8> = group_of.iter().map(|&id| id as u8).collect();
@@ -6339,33 +6394,107 @@ impl FewCodes {
     }
 }
 
+/// The most combinations of the entries of the dictionaries a chunk's groups are, for those to be found by
+/// [`known_dictionary_groups`] before a table that knows the dictionaries' rows looks them up.
+const SMALL_DICTIONARY_COMBINATIONS: usize = 1024;
+const _: () = assert!(SMALL_DICTIONARY_COMBINATIONS.is_power_of_two());
+
+/// The groups of the rows of a chunk whose group columns are the dictionaries `map` has the groups of the
+/// combinations of ([`AggregateSinkState::dictionary_groups`]), in one pass over their indices. `None` where a row
+/// has a combination `map` has no group of yet, or a dictionary has no indices to read.
+fn known_dictionary_groups(
+    dictionaries: &[(&SelectionVector, usize)],
+    map: &[u32],
+    count: usize,
+    groups: usize,
+) -> Option<RowGroups> {
+    let code_of = |row: usize, indices: &[&[u32]]| -> usize {
+        let mut code = 0usize;
+        for ((_, entries), indices) in dictionaries.iter().zip(indices) {
+            code = code * entries + indices[row] as usize;
+        }
+        code
+    };
+    let indices: Vec<&[u32]> = dictionaries
+        .iter()
+        .map(|(sel, _)| sel.indices().map(|indices| &indices[..count]))
+        .collect::<Option<_>>()?;
+    if groups <= usize::from(u8::MAX) {
+        // a group not known yet is `u32::MAX`, which sets bits no group below 256 has
+        let mut seen = 0u32;
+        let ids: Vec<u8> = match (
+            indices.as_slice(),
+            <&[u32; SMALL_DICTIONARY_COMBINATIONS]>::try_from(map),
+        ) {
+            // of one dictionary, of fewer entries than the table: an index below them all, masked to read with no
+            // bounds check
+            ([single], Ok(table)) => {
+                let mut ids = vec![0u8; count];
+                for (id, &index) in ids.iter_mut().zip(*single) {
+                    let group = table[index as usize & (SMALL_DICTIONARY_COMBINATIONS - 1)];
+                    seen |= group;
+                    *id = group as u8;
+                }
+                ids
+            }
+            _ => (0..count)
+                .map(|row| {
+                    let group = map[code_of(row, &indices)];
+                    seen |= group;
+                    group as u8
+                })
+                .collect(),
+        };
+        return (seen <= u32::from(u8::MAX)).then(|| RowGroups::narrow(ids));
+    }
+    let ids: Vec<usize> = (0..count)
+        .map(|row| map[code_of(row, &indices)])
+        .map(|group| (group != u32::MAX).then_some(group as usize))
+        .collect::<Option<_>>()?;
+    Some(RowGroups::wide(ids))
+}
+
 /// The group of each row of a chunk. Of fewer than 256 groups, as a byte, which is all that adding the values of a
 /// chunk by group reads; the ids as `usize` are made from those when something needs them.
 struct RowGroups {
-    narrow: Option<Vec<u8>>,
+    narrow: Option<Arc<Vec<u8>>>,
     wide: std::cell::OnceCell<Vec<usize>>,
+    /// The rows of the chunk, all of group 0 when neither of the above is given: an aggregate without groups,
+    /// whose ids are made only if something reads them.
+    rows: usize,
 }
 
 impl RowGroups {
     fn wide(ids: Vec<usize>) -> Self {
         Self {
             narrow: None,
+            rows: ids.len(),
             wide: std::cell::OnceCell::from(ids),
         }
     }
 
     fn narrow(ids: Vec<u8>) -> Self {
         Self {
-            narrow: Some(ids),
+            rows: ids.len(),
+            narrow: Some(Arc::new(ids)),
             wide: std::cell::OnceCell::new(),
         }
     }
 
+    fn ungrouped(rows: usize) -> Self {
+        Self {
+            narrow: None,
+            wide: std::cell::OnceCell::new(),
+            rows,
+        }
+    }
+
     fn ids(&self) -> &[usize] {
-        self.wide.get_or_init(|| {
-            let narrow = self.narrow.as_deref().unwrap_or_default();
-            narrow.iter().map(|&id| usize::from(id)).collect()
-        })
+        self.wide
+            .get_or_init(|| match self.narrow.as_deref().map(Vec::as_slice) {
+                Some(narrow) => narrow.iter().map(|&id| usize::from(id)).collect(),
+                None => vec![0; self.rows],
+            })
     }
 }
 

@@ -62,6 +62,50 @@ pub fn remove_unused_columns_with(
     renumbering
 }
 
+/// `projection_ids` of Parquet scans: each emits only the columns of it that an expression of the plan reads, where
+/// it emitted them all, those nothing reads as NULLs, which every operator above carried and dropped with each
+/// chunk. Its own filters read all of its columns still. Nothing is changed in a plan with subqueries or lateral
+/// joins, whose plans of their own may read the scans' columns, nor for a scan of which nothing is read (a count
+/// needs a column for the rows).
+pub fn narrow_parquet_outputs(plan: &mut LogicalOperator) {
+    fn has_parquet_scan(op: &LogicalOperator) -> bool {
+        matches!(op.kind, K::ParquetScan { .. }) || op.children.iter().any(has_parquet_scan)
+    }
+    fn collect(op: &mut LogicalOperator, used: &mut HashSet<ColumnBinding>) {
+        for child in &mut op.children {
+            collect(child, used);
+        }
+        // a scan's own filters read it before it emits anything
+        if !matches!(op.kind, K::ParquetScan { .. }) {
+            super::common_subplan::visit_bindings(&mut op.kind, &mut |binding: &mut ColumnBinding, _| {
+                used.insert(*binding);
+            });
+        }
+    }
+    fn narrow(op: &mut LogicalOperator, used: &HashSet<ColumnBinding>) {
+        for child in &mut op.children {
+            narrow(child, used);
+        }
+        if let K::ParquetScan { table_index, scan } = &mut op.kind
+            && scan.output.is_none()
+        {
+            let columns = scan.output_types().len();
+            let read: Vec<usize> = (0..columns)
+                .filter(|&column| used.contains(&ColumnBinding::new(*table_index, column)))
+                .collect();
+            if !read.is_empty() && read.len() < columns {
+                std::sync::Arc::make_mut(scan).output = Some(read);
+            }
+        }
+    }
+    if !has_parquet_scan(plan) || has_nested_plan(plan) {
+        return;
+    }
+    let mut used = HashSet::new();
+    collect(plan, &mut used);
+    narrow(plan, &used);
+}
+
 fn has_recursive_cte(op: &LogicalOperator) -> bool {
     matches!(op.kind, K::RecursiveCte { .. }) || op.children.iter().any(has_recursive_cte)
 }

@@ -1851,6 +1851,10 @@ impl Exporter<'_> {
                 .insert(ColumnBinding::new(table_index, columns.len()), (column.clone(), ty));
             columns.push(column);
         }
+        // of a scan that emits some of its columns, those
+        if let Some(output) = &scan.output {
+            columns = output.iter().map(|&at| columns[at].clone()).collect();
+        }
         let mut select = Select::new(from, columns);
         for filter in &scan.filters {
             select.filters.push(self.expr(&scope, filter)?);
