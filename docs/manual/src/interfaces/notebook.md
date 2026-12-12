@@ -127,8 +127,12 @@ time it is read, so `random()` or `now()` give new values each time.
 - A name is letters, digits and `_`, not starting with a digit, and belongs to one cell.
 - The **Tables** panel shows the views under `temp.main`. The notebook file keeps the names.
 
-After a named cell has run, its header offers **Run the N cells that read it**: the cells whose SQL reads the name
-(`FROM name`, `JOIN name`), and the cells that read those, in notebook order. A cell that reads a named cell that has
+**Run this and the cells that read name**, in the cell's ⋯ menu or in Commands (Ctrl/⌘+K), runs a named cell, then
+the cells whose SQL reads its name (`FROM name`, `JOIN name`), and the cells that read those in turn. Each runs after
+the cells it reads, wherever it sits in the notebook: if `t2` and `t3` read `t1`, and another cell joins `t2` and
+`t3`, that cell runs last, even when it is above them. Cells that depend on nothing between them keep the notebook's
+order. After a named cell has run, its header offers **Run the N cells that read it**, which runs the same cells
+without it. Changing an input, and **Run the cells that are out of date**, run their cells in this order too. A cell that reads a named cell that has
 not run since the page opened fails with "does not exist". It then says which cell that is, with **Run it, then this
 cell**.
 

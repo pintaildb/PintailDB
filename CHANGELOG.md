@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Notebook
+
+- **Run this and the cells that read name**, in a named SQL cell's ⋯ menu and in Commands, runs the cell and every cell
+  that reads its result, directly or through other named cells. Each cell runs after the cells it reads, not in the
+  notebook's order, so a cell that joins two named results runs after both, even when it is above them. **Run the N
+  cells that read it**, a changed input and **Run the cells that are out of date** use the same order; before, a
+  reader placed above what it reads ran first and failed.
+
 ### COPY and table functions
 
 - `table_function_identifier_conversion` works: a bare name given to a table function (`glob(file.csv)`) is still

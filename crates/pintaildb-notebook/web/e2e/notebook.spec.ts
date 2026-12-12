@@ -1652,3 +1652,30 @@ test('a cell keeps its background when it runs, and its result has another, ligh
     await expect(first.locator('.result')).toHaveCSS('background-color', result);
   }
 });
+
+test('a named cell runs with the cells that read it, each after the cells it reads', async ({ page }) => {
+  await open(page);
+  const add = page.locator('.add.end').getByRole('button', { name: '+ SQL' });
+  const named = async (target: Locator, name: string, sql: string) => {
+    await write(target, sql);
+    await target.getByRole('button', { name: 'Name the result' }).click();
+    await target.getByRole('textbox', { name: "Name of the cell's result" }).fill(name);
+    await target.getByRole('textbox', { name: "Name of the cell's result" }).press('Enter');
+  };
+  // A, then D above the B and C it joins: the page's order would run D too soon
+  await named(cell(page, 0), 't1_dep', "SELECT 1 AS id, 'a' AS v");
+  await add.click();
+  await write(cell(page, 1), 'SELECT t2_dep.v AS b, t3_dep.v AS c FROM t2_dep JOIN t3_dep USING (id)');
+  await add.click();
+  await named(cell(page, 2), 't2_dep', "SELECT id, v || 'b' AS v FROM t1_dep");
+  await add.click();
+  await named(cell(page, 3), 't3_dep', "SELECT id, v || 'c' AS v FROM t1_dep");
+
+  await cell(page, 0).getByRole('button', { name: 'More for cell 1' }).click();
+  await page.getByRole('menuitem', { name: 'Run this and the cells that read t1_dep' }).click();
+  for (const i of [0, 2, 3, 1]) await expect(meta(cell(page, i))).toContainText('1 row');
+  await expect(cell(page, 1).locator('.row .td')).toHaveText(['ab', 'ac']);
+  await expect(page.locator('.toast')).toHaveCount(0);
+  // once A has run, its header runs the others alone
+  await expect(cell(page, 0).getByRole('button', { name: 'Run the 3 cells that read it' })).toBeVisible();
+});

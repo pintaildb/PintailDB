@@ -184,6 +184,28 @@ export function readersOf(cells: NotebookCell[], id: string): string[] {
   return cells.filter((c) => found.has(c.id)).map((c) => c.id);
 }
 
+/** The cells `ids`, in an order to run them in: a named SQL cell before the SQL cells that read it (after FROM or
+ * JOIN), and otherwise in the notebook's order. Cells that read each other in a ring keep the notebook's order. */
+export function runOrder(cells: NotebookCell[], ids: Iterable<string>): NotebookCell[] {
+  const wanted = new Set(ids);
+  const left = cells.filter((c) => wanted.has(c.id));
+  // the cells of `left` each cell reads
+  const before = new Map(
+    left.map((c) => [c.id, c.kind === 'sql' ? left.filter((o) => o.id !== c.id && o.kind === 'sql' && !!o.name && reads(c.source, o.name)) : []]),
+  );
+  const out: NotebookCell[] = [];
+  const done = new Set<string>();
+  while (left.length) {
+    // the first cell, in the notebook's order, whose sources have run; the first of all when a ring leaves none
+    let i = left.findIndex((c) => before.get(c.id)!.every((o) => done.has(o.id)));
+    if (i < 0) i = 0;
+    const [next] = left.splice(i, 1);
+    out.push(next);
+    done.add(next.id);
+  }
+  return out;
+}
+
 /** What SQL cell `id` reads: the inputs it reads as `$name` and the named SQL cells it reads, and what those read in
  * turn (a named cell is a view, so its inputs are read when it is), in the notebook's order. */
 export function sourcesOf(cells: NotebookCell[], id: string): { id: string; name: string; kind: 'input' | 'sql' }[] {
