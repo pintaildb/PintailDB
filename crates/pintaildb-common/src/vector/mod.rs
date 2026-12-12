@@ -689,6 +689,27 @@ impl Vector {
         }
     }
 
+    /// `visit(row, bytes)` for each of the first `count` rows of a VARCHAR/BLOB vector, in order, with `None` for a
+    /// NULL: [`Self::str_at`] of each, with the vector's type checked once rather than per row.
+    pub fn each_str(&self, count: usize, mut visit: impl FnMut(usize, Option<&[u8]>)) {
+        let Repr::Flat(f) = &self.repr else {
+            (0..count).for_each(|row| visit(row, self.str_at(row)));
+            return;
+        };
+        self.check_native::<StringT>();
+        let strings = &f.data.as_slice::<StringT>()[..count];
+        let all_valid = f.validity.all_valid();
+        for (row, s) in strings.iter().enumerate() {
+            if all_valid || f.validity.is_valid(row) {
+                // SAFETY: the string's bytes are inlined or live in a StringBuffer that this vector keeps alive
+                // (directly or via keep_alive), and `&self` borrows it for as long as `visit` sees them.
+                visit(row, Some(unsafe { s.as_bytes() }));
+            } else {
+                visit(row, None);
+            }
+        }
+    }
+
     /// The string buffer of a flat VARCHAR/BLOB vector, for writing strings into it.
     pub fn string_buffer(&self) -> Arc<StringBuffer> {
         match &self.flat_ref().aux {

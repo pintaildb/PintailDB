@@ -73,6 +73,9 @@
   on another, never returned on a machine with 8 or more cores (`SET threads` at the number of cores). The first
   query, with nobody reading its rows, held all the threads, so the second got none. The same held for
   `query_stream` in Rust.
+- Results reach Python faster: the record batches are made on several threads, string columns are copied in one
+  piece, and `df()`'s float and datetime columns are made batch by batch on all threads. Of the same Parquet file,
+  `fetchdf()` takes 0.7 s (it took 2 s), `to_arrow_table()` 0.4 s (1.4 s) and `pl()` 0.7 s (1.6 s).
 
 ### Performance
 
