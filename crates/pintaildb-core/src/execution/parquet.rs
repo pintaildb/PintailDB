@@ -24,6 +24,8 @@ use std::sync::Arc;
 
 #[path = "parquet_int96.rs"]
 mod int96;
+#[path = "parquet_native.rs"]
+mod native;
 #[path = "parquet_page_index.rs"]
 mod page_index;
 #[path = "parquet_prefetch.rs"]
@@ -120,6 +122,9 @@ pub struct ParquetScanData {
     /// how the row groups are prefetched (`disable_parquet_prefetching`, `prefetch_strategy`,
     /// `parquet_prefetch_column_gap`)
     pub prefetch: prefetch::PrefetchOptions,
+    /// `parquet_native_decoder`: files whose columns read it can decode are read by PintailDB's own decoder
+    /// (`docs/PARQUET_DECODER.md`), not the crate's Arrow reader
+    pub native_decoder: bool,
 }
 
 /// `parquet_use_page_index`, and `can_have_nan` (or `parquet_can_have_nan`): how the statistics of a file may prune.
@@ -375,7 +380,13 @@ fn corrupt_file_error(path: &str, message: &str) -> Option<Error> {
 /// An error of the crate reading the file at `path`: what C++ says of the same corruption, if it is one.
 fn read_error(path: &str, prefix: &str, error: impl std::fmt::Display) -> Error {
     let message = error.to_string();
-    known_error(path, &message).unwrap_or_else(|| invalid(format!("{prefix} \"{path}\": {message}")))
+    known_error(path, &message).unwrap_or_else(|| match message.split_once("corrupt page: ") {
+        // a page PintailDB's own decoder could not make sense of
+        Some((_, reason)) => invalid(format!(
+            "Invalid Parquet file \"{path}\": {reason}. Parquet file is likely corrupted"
+        )),
+        None => invalid(format!("{prefix} \"{path}\": {message}")),
+    })
 }
 
 /// What C++ says of the corruption behind an error of the crate: as the crate says it, then by looking at the pages
@@ -1429,7 +1440,7 @@ fn ty_arrow_value(ty: &DataType) -> &DataType {
 #[derive(Default)]
 pub struct ParquetScanState {
     file: usize,
-    reader: Option<ParquetRecordBatchReader>,
+    reader: Option<ScanReader>,
     /// what `reader` holds of the memory limit as it reads a row group ([`read_charge`])
     memory: Option<crate::execution::temporary::Held>,
     /// for each column of the scan, the column of this file
@@ -1682,6 +1693,38 @@ impl RowMap {
                 self.at += 1;
                 self.offset = 0;
             }
+        }
+    }
+}
+
+/// What a scan reads a file with: the crate's Arrow reader, or PintailDB's own decoder (`docs/PARQUET_DECODER.md`).
+enum ScanReader {
+    Arrow(ParquetRecordBatchReader),
+    Native(native::NativeReader),
+}
+
+/// A batch of rows a [`ScanReader`] read.
+enum ScanBatch {
+    Arrow(RecordBatch),
+    Native(native::NativeBatch),
+}
+
+impl ScanBatch {
+    fn num_rows(&self) -> usize {
+        match self {
+            ScanBatch::Arrow(batch) => batch.num_rows(),
+            ScanBatch::Native(batch) => batch.rows,
+        }
+    }
+}
+
+impl Iterator for ScanReader {
+    type Item = std::result::Result<ScanBatch, arrow::error::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ScanReader::Arrow(reader) => reader.next().map(|batch| batch.map(ScanBatch::Arrow)),
+            ScanReader::Native(reader) => reader.next().map(|batch| batch.map(ScanBatch::Native)),
         }
     }
 }
@@ -2561,7 +2604,7 @@ fn open_file(
     let builder = if all_groups {
         builder
     } else {
-        builder.with_row_groups(groups)
+        builder.with_row_groups(groups.clone())
     };
     let builder = if pages_skipped {
         use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
@@ -2597,9 +2640,42 @@ fn open_file(
         skipped: plan.groups.is_empty(),
         ranges: plan.groups.first().and_then(|(_, ranges)| ranges.clone()),
     });
-    state.reader = Some(guarded(path, || {
-        builder.build().map_err(|e| read_error(path, "Could not read", e))
-    })?);
+    // the columns read decoded into vectors as they are, where PintailDB's own decoder reads them all
+    let native = match scan.native_decoder
+        && !pages_skipped
+        && scan.schema.is_none()
+        && scan.utf8_validation == Utf8Validation::Strict
+    {
+        true => {
+            let roots: Vec<usize> = match &read_roots {
+                Some(roots) => roots.clone(),
+                None => (0..schema.fields().len()).collect(),
+            };
+            let plain = roots
+                .iter()
+                .all(|&root| matches!(int96.get(root), None | Some(Special::None)));
+            let types = roots
+                .iter()
+                .map(|&root| read_type(schema.field(root), int96, root, scan.binary_as_string, scan.int96_as))
+                .collect::<Result<Vec<_>>>()?;
+            plain
+                .then(|| native::native_columns(&metadata, &roots, &types, &groups))
+                .flatten()
+        }
+        false => None,
+    };
+    state.reader = Some(match native {
+        Some(columns) => ScanReader::Native(native::NativeReader::new(
+            opened.input.clone(),
+            Arc::clone(&metadata),
+            columns,
+            groups,
+            STANDARD_VECTOR_SIZE,
+        )),
+        None => ScanReader::Arrow(guarded(path, || {
+            builder.build().map_err(|e| read_error(path, "Could not read", e))
+        })?),
+    });
     state.mapping = mapping;
     state.constants.clear();
     state.file_types = file_types;
@@ -2794,7 +2870,7 @@ fn dictionary_slot(
 fn batch_chunk(
     scan: &ParquetScanData,
     state: &mut ParquetScanState,
-    batch: &RecordBatch,
+    batch: &ScanBatch,
     path: &str,
     needed: &[bool],
 ) -> Result<DataChunk> {
@@ -2825,64 +2901,78 @@ fn batch_chunk(
             continue;
         };
         let file_type = &state.file_types[index];
-        let mut array = batch.column(column);
-        // a dictionary read a row at a time is made plain first: `array_value` would cast it for every row
-        let plain;
-        if let DataType::Dictionary(_, value) = array.data_type()
-            && state.transforms[index]
-                .as_ref()
-                .is_some_and(|transform| !matches!(transform, crate::execution::parquet_schema::Transform::Direct))
-        {
-            plain = arrow::compute::cast(array, value)
-                .map_err(|e| invalid(format!("Could not read a dictionary in a Parquet file: {e}")))?;
-            array = &plain;
-        }
-        if let Some(transform) = &state.transforms[index]
-            && !matches!(transform, crate::execution::parquet_schema::Transform::Direct)
-        {
-            let mut vector = Vector::new(ty.clone(), count);
-            for row in 0..count {
-                let value = array_value(array, row, file_type)?;
-                let value = crate::execution::parquet_schema::apply(transform, value, ty, &cast_value)?;
-                vector.set_value(row, &value)?;
-            }
-            columns.push(vector);
-            continue;
-        }
-        let vector = match array.as_binary_opt::<i32>() {
-            // `ImpalaTimestampToTimestamp` and the like, from the raw values the crate does not keep
-            _ if state.int96.as_ref().is_some_and(|columns| columns.reads(index)) => {
-                let rows: Vec<u64> = match &state.batch_numbers {
-                    Some(numbers) => numbers.data::<i64>()[..count].iter().map(|&row| row as u64).collect(),
-                    None => (0..count).map(|at| (state.row + at as i64) as u64).collect(),
-                };
-                let columns = state.int96.as_mut().expect("checked above");
-                columns.vector(index, &rows, scan.int96_as, file_type)?
-            }
-            Some(wkb) if file_type.id() == LogicalTypeId::Geometry => geometry_vector(wkb, file_type, count)?,
-            // a column of values that are the same in Arrow comes over at once, a dictionary as a dictionary
-            _ => match super::parquet_typed::dictionary_vector(
-                array,
-                file_type,
-                count,
-                dictionary_slot(&mut state.dictionaries, index),
-            )
-            .or_else(|| super::parquet_typed::typed_vector(array, file_type, count))
-            {
-                Some(vector) => vector,
-                None => {
-                    let plain = match array.data_type() {
-                        DataType::Dictionary(_, value) => arrow::compute::cast(array, value)
-                            .map_err(|e| invalid(format!("Could not read a dictionary in a Parquet file: {e}")))?,
-                        _ => Arc::clone(array),
-                    };
-                    let mut vector = Vector::new(file_type.clone(), count);
-                    for row in 0..count {
-                        vector.set_value(row, &array_value(&plain, row, file_type)?)?;
-                    }
-                    vector
+        // a VARIANT the file has shredded into a `typed_value`, which reads as a SHREDDED_VECTOR
+        let mut shredded = false;
+        let vector = match batch {
+            // the native decoder gives the vector of the column as it is in the file
+            ScanBatch::Native(native) => native.columns[column].clone(),
+            ScanBatch::Arrow(batch) => {
+                let mut array = batch.column(column);
+                // a dictionary read a row at a time is made plain first: `array_value` would cast it for every row
+                let plain;
+                if let DataType::Dictionary(_, value) = array.data_type()
+                    && state.transforms[index].as_ref().is_some_and(|transform| {
+                        !matches!(transform, crate::execution::parquet_schema::Transform::Direct)
+                    })
+                {
+                    plain = arrow::compute::cast(array, value)
+                        .map_err(|e| invalid(format!("Could not read a dictionary in a Parquet file: {e}")))?;
+                    array = &plain;
                 }
-            },
+                if let Some(transform) = &state.transforms[index]
+                    && !matches!(transform, crate::execution::parquet_schema::Transform::Direct)
+                {
+                    let mut vector = Vector::new(ty.clone(), count);
+                    for row in 0..count {
+                        let value = array_value(array, row, file_type)?;
+                        let value = crate::execution::parquet_schema::apply(transform, value, ty, &cast_value)?;
+                        vector.set_value(row, &value)?;
+                    }
+                    columns.push(vector);
+                    continue;
+                }
+                let vector = match array.as_binary_opt::<i32>() {
+                    // `ImpalaTimestampToTimestamp` and the like, from the raw values the crate does not keep
+                    _ if state.int96.as_ref().is_some_and(|columns| columns.reads(index)) => {
+                        let rows: Vec<u64> = match &state.batch_numbers {
+                            Some(numbers) => numbers.data::<i64>()[..count].iter().map(|&row| row as u64).collect(),
+                            None => (0..count).map(|at| (state.row + at as i64) as u64).collect(),
+                        };
+                        let columns = state.int96.as_mut().expect("checked above");
+                        columns.vector(index, &rows, scan.int96_as, file_type)?
+                    }
+                    Some(wkb) if file_type.id() == LogicalTypeId::Geometry => geometry_vector(wkb, file_type, count)?,
+                    // a column of values that are the same in Arrow comes over at once, a dictionary as a dictionary
+                    _ => match super::parquet_typed::dictionary_vector(
+                        array,
+                        file_type,
+                        count,
+                        dictionary_slot(&mut state.dictionaries, index),
+                    )
+                    .or_else(|| super::parquet_typed::typed_vector(array, file_type, count))
+                    {
+                        Some(vector) => vector,
+                        None => {
+                            let plain = match array.data_type() {
+                                DataType::Dictionary(_, value) => arrow::compute::cast(array, value).map_err(|e| {
+                                    invalid(format!("Could not read a dictionary in a Parquet file: {e}"))
+                                })?,
+                                _ => Arc::clone(array),
+                            };
+                            let mut vector = Vector::new(file_type.clone(), count);
+                            for row in 0..count {
+                                vector.set_value(row, &array_value(&plain, row, file_type)?)?;
+                            }
+                            vector
+                        }
+                    },
+                };
+                shredded = file_type.id() == LogicalTypeId::Variant
+                    && array
+                        .as_struct_opt()
+                        .is_some_and(|group| group.column_by_name("typed_value").is_some());
+                vector
+            }
         };
         let mut vector = vector;
         if scan.byte_lengths.contains(&index) {
@@ -2897,12 +2987,7 @@ fn batch_chunk(
             columns.push(lengths);
             continue;
         }
-        // a VARIANT the file has shredded into a `typed_value` reads as a SHREDDED_VECTOR
-        if file_type.id() == LogicalTypeId::Variant
-            && array
-                .as_struct_opt()
-                .is_some_and(|group| group.column_by_name("typed_value").is_some())
-        {
+        if shredded {
             vector.set_shredded();
         }
         if file_type == ty {
@@ -3115,7 +3200,7 @@ pub struct PhysicalParquetScan {
 impl PhysicalParquetScan {
     /// The chunk the scan gives of a batch of a file: its columns and the virtual ones, the rows the filter keeps
     /// (`None` if it keeps none), the pushed fields, and of all that the columns the scan puts out.
-    fn batch_output(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<Option<DataChunk>> {
+    fn batch_output(&self, state: &mut ParquetScanState, batch: &ScanBatch, path: &str) -> Result<Option<DataChunk>> {
         let mut chunk = self.batch_columns(state, batch, path)?;
         if let Some(filter) = &self.filter {
             if state.row_group.is_some() {
@@ -3216,7 +3301,7 @@ impl PhysicalParquetScan {
     }
 
     /// The columns of a batch of a file, and the virtual ones, before the filter.
-    fn batch_columns(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<DataChunk> {
+    fn batch_columns(&self, state: &mut ParquetScanState, batch: &ScanBatch, path: &str) -> Result<DataChunk> {
         // the file row numbers of the batch's rows, where something reads them: `file_row_number`, the row groups of
         // the rows, or INT96 values (made for each batch, they took a twentieth of a scan of a few columns)
         let needed = state.virtual_needed.get_or_insert_with(|| self.virtual_needed());
