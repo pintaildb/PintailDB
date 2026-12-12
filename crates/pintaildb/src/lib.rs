@@ -19,6 +19,9 @@ pub use pintaildb_core::execution::result_stream::{STREAM_BUFFER_CHUNKS, StreamI
 pub use pintaildb_core::planner::binder::{Replacement, ReplacementScan};
 pub use pintaildb_main::MaterializedQueryResult as QueryResult;
 pub use pintaildb_main::{panic_error, with_error_location};
+/// The parsed form of SQL ([`Connection::parse`]): statements and expressions that
+/// [`Connection::query_statement`] runs, built from parts or changed after parsing.
+pub use pintaildb_parser::ast;
 
 /// Whether `path` is a data file (Parquet, CSV, JSON, compressed or not) that opens as views over it rather than as a
 /// database.
@@ -361,6 +364,60 @@ impl Connection {
         Ok(PreparedStatement {
             data: self.context.prepare(sql)?,
         })
+    }
+
+    /// Parses `sql` into statements as [`Self::query`] would, with this session's parser settings. A statement can be
+    /// changed or built from parts, then run with [`Self::query_statement`].
+    pub fn parse(&self, sql: &str) -> Result<Vec<ast::Statement>> {
+        self.context.parse(sql)
+    }
+
+    /// Parses one expression as it may stand in a select list (`price * qty`, `a AS b`, `* EXCLUDE (c)`), with this
+    /// session's parser settings.
+    pub fn parse_expression(&self, text: &str) -> Result<ast::Expr> {
+        self.context.parse_expression(text)
+    }
+
+    /// [`Self::query`] for one statement already parsed or built: it runs as its text would.
+    pub fn query_statement(&mut self, statement: ast::Statement) -> Result<QueryResult> {
+        self.context.query_statement(statement)
+    }
+
+    /// [`Self::prepare`] for one statement already parsed or built. The prepared statement's
+    /// [`PreparedStatement::result_columns`] are the names and types of its result, found without running it.
+    pub fn prepare_parsed(&mut self, statement: ast::Statement) -> Result<PreparedStatement> {
+        Ok(PreparedStatement {
+            data: self.context.prepare_parsed(statement)?,
+        })
+    }
+
+    /// [`Self::query_arrow`] for one statement already parsed or built.
+    pub fn query_statement_arrow(
+        &mut self,
+        statement: ast::Statement,
+        batch_rows: usize,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>> {
+        let result = self.query_statement(statement)?;
+        record_batches(&result, batch_rows)
+    }
+
+    /// [`Self::query_stream`] for one statement already parsed or built.
+    pub fn query_statement_stream(
+        &mut self,
+        statement: ast::Statement,
+        mut on_item: impl FnMut(StreamItem) -> Result<()>,
+    ) -> Result<()> {
+        self.context.query_statement_stream(statement, &mut on_item)
+    }
+
+    /// [`Self::query_arrow_stream`] for one statement already parsed or built.
+    pub fn query_statement_arrow_stream(
+        &mut self,
+        statement: ast::Statement,
+        on_item: impl FnMut(ArrowStreamItem) -> Result<()>,
+    ) -> Result<()> {
+        let mut on_chunk = arrow_stream(on_item);
+        self.context.query_statement_stream(statement, &mut on_chunk)
     }
 
     /// Runs `sql` and gives its rows as Arrow record batches of up to `batch_rows` rows

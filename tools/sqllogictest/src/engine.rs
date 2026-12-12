@@ -133,6 +133,31 @@ impl Database for PintailDatabase {
 
 struct PintailConnection(pintaildb::Connection);
 
+/// `PINTAILDB_SLT_PARSED=1`: every statement is parsed first and run with `Connection::query_statement`, which checks
+/// that running the parsed form gives what running the text does.
+fn via_parsed() -> bool {
+    static VIA_PARSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VIA_PARSED.get_or_init(|| std::env::var_os("PINTAILDB_SLT_PARSED").is_some_and(|v| v == "1"))
+}
+
+impl PintailConnection {
+    /// Runs `sql` one parsed statement at a time; the result is the last one's. Text that doesn't parse runs as text,
+    /// so that its error is the one `query` gives.
+    fn query_parsed(&mut self, sql: &str) -> pintaildb::Result<pintaildb::QueryResult> {
+        let Ok(statements) = self.0.parse(sql) else {
+            return self.0.query(sql);
+        };
+        if statements.is_empty() {
+            return self.0.query(sql);
+        }
+        let mut last = None;
+        for statement in statements {
+            last = Some(self.0.query_statement(statement)?);
+        }
+        Ok(last.expect("one statement at least"))
+    }
+}
+
 impl Connection for PintailConnection {
     fn query(&mut self, sql: &str) -> Result<QueryOutput, String> {
         self.query_timed(sql).map(|(output, _)| output)
@@ -140,7 +165,12 @@ impl Connection for PintailConnection {
 
     fn query_timed(&mut self, sql: &str) -> Result<(QueryOutput, std::time::Duration), String> {
         let started = std::time::Instant::now();
-        let result = self.0.query(sql).map_err(|e| e.to_string())?;
+        let result = if via_parsed() {
+            self.query_parsed(sql)
+        } else {
+            self.0.query(sql)
+        }
+        .map_err(|e| e.to_string())?;
         let elapsed = started.elapsed();
         let types = result.types.iter().map(column_type).collect();
         // the values turn into text in the session, as C++ casts them to VARCHAR with the connection's context

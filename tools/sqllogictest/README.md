@@ -76,6 +76,16 @@ optimizer pass keeps results the same (the unoptimized side may fail where the o
 engine gets a `.difftest` suffix so the two never share one. Differences go to standard error or, with
 `--diff-out`, one line each to a file.
 
+**`PINTAILDB_SLT_PARSED=1` runs parsed statements.** Each statement is parsed first and run with
+`Connection::query_statement` instead of as text, which checks that the parsed form of every statement in the corpus
+runs as its text does. A parsed statement's text (in logs, profiles, `current_query()` and error locations) is the
+statement printed as SQL, not what the test wrote, so the files that compare that text fail in this mode and only
+there: `catalog/test_set_search_path`, `error/error_location_copied_query`, `error/lineitem_errors`,
+`explain/test_explain_analyze`, `json/table/json_table_in_out_threads`, `logging/logging`,
+`logging/logging_file_bind_replace`, `logging/logging_non_queryable_storage`, `logging/logging_types`,
+`pg_catalog/system_functions`, `pragma/profiling/test_custom_profiling_disable_metrics` and
+`table_function/range_lateral_threads` (all under `test/sql/`). Any other known-passing file that fails is a bug.
+
 **CI fails on regressions, not on failures.** CI runs the whole set with `-j 2 --isolate --timeout 60
 --allow-failures --known-passing tools/sqllogictest/known_passing.txt --status-out STATUS.md`. `--allow-failures`
 lets files that never passed fail; `--known-passing` fails the run if any listed file that ran no longer passes.
