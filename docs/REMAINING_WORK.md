@@ -697,14 +697,16 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 14 failing, 92.0%)
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
 - [x] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: all 3 pass)
-- [ ] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (failing: `explain` 3 of 9, `profiling` 3 of 3; `detailed_profiler` passes)
+- [x] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (`explain` 9 of 9 pass, phase 523)
   - [x] the `graphviz`, `mermaid`, `html` (the viewer page, `html_template.html`) and `compact` formats; EXPLAIN
     ANALYZE in any format but text renders the profile (`QUERY`, `RESULT_COLLECTOR`, `EXPLAIN_ANALYZE` above the
     plan, with estimates), in text with the `Summary` box of its total time; without a FORMAT it follows
     `enable_profiling`, and leaves `profiling_output` alone; `no_output` renders nothing; unknown formats, the
     values of `profiling_renderer_settings` and a `profiling_output` of another file type are errors
-  - [ ] profile files in `html`, `compact`, `graphviz`, `mermaid` and `yaml` (only `json` is written), the SQL
-    highlighting of the HTML page, and the bytes read and written of a query (`tree_renderer_branches`)
+  - [x] profile files in `html`, `compact`, `graphviz`, `mermaid` and `yaml`, and the bytes read and written of a
+    query, COPY TO's writes counted (`tree_renderer_branches`); EXPLAIN of statements that have no plan
+    (`ALTER`, `SET`, `ATTACH`, `PREPARE`, `CHECKPOINT`, ...) as one operator of their name; the percentage of a
+    `LIMIT x%` among its parameters (phase 523)
 - [ ] 29. Query progress bar (`sql/progress`: 1 of 1 failing)
   - [ ] `test_verify_progress` needs `pintaildb_functions()` to list each overload as a row, as C++ does (1779
     rows against C++'s 3342; aggregates are 138 against 1185)
@@ -900,8 +902,14 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [ ] WHEN NOT MATCHED BY SOURCE and CSV/JSON scans stay unsupported, as in C++; data-modifying CTEs
   - [ ] the text of C++ where tests match it (`AS r(column0, ...)` table aliases, its formatter,
     result-type casts); the `*_plan` tests compare C++ plans
-- [ ] 40. Logging and error messages (failing: `sql/logging` 7 of 24, `sql/error` 4 of 23, `test/logging` 2 of 2)
-- [ ] 40a. The query profiler (`sql/pragma/profiling`: 5 failing)
+- [ ] 40. Logging and error messages (`sql/logging`: 3 failing, `test/logging` passes; phase 523)
+  - [x] `warnings_as_errors` refused without a logger; the warning for OFFSET on rows with no order; a failed
+    LOAD logged (`Failed to load extension`); FileSystem trace entries of the database file (open, writes,
+    close); file log storage's `pintaildb_log_entries.csv` (the runner renames the baseline's file name); the
+    runner opens a database per `database:connection` label, as C++ does
+  - [ ] `http_url_log_redaction`, `http_response_log_redaction`: need `INSTALL` from a URL (item 49d) and the network
+  - [ ] `file_system_logging_attach_deadlock`: the in-memory log storage is not counted against `memory_limit`
+- [ ] 40a. The query profiler (`sql/pragma/profiling`: 1 failing, phase 523)
   - [x] `enable_profiling = 'json'`, `profiling_output`, `tracked_metrics` (globs), `profiling_coverage`,
     `legacy_metrics_format`; the grouped JSON of `ToResultTree` with the operator tree
   - [x] measured: query time, CPU time, intermediate rows and size bytes, rows scanned, planner, optimizer
@@ -911,9 +919,13 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] `operator.bytes_scanned` and `query.total_bytes_scanned`: the compressed column chunks of the Parquet row
     groups read, the CSV buffers read (of `buffer_size`), JSON files; the total is left out when a scan doesn't
     count them, and leaves out what is inside secure views; COPY TO `x.json.gz` writes JSON (`ExtractFormat`)
-  - [ ] row groups of local storage, memory metrics, secure views
-  - [ ] the `query_tree` text output, `pintaildb_available_metrics()`, `enable_profiling()` / `disable_profiling()`
-    as table functions, the profiler log entries
+  - [x] the `query_tree` text output, `pintaildb_available_metrics()`, `enable_profiling()` / `disable_profiling()`
+    as table functions; the `Metrics` log entries with the wall-clock bounds of the timing metrics;
+    `parser.total_time`, `planner.binding_time` and the physical planner's steps; RESULT_COLLECTOR at the root of
+    the operator tree (phase 523)
+  - [ ] row groups of local storage (`test_custom_profiling_row_group_metrics_local_storage`): a transaction's
+    appended rows share the table's row groups here, where C++ keeps them in a row group of their own; memory
+    metrics, secure views
 - [ ] 41. **C API** (`pintaildb-capi`): implement `pintaildb.h`, then pass `test/api/capi/*`
   - [x] v1 core (2026-11-26): 319 of the 548 functions of `pintaildb.h` (database, connection, config, query results and
     `pintaildb_value_*`, data chunks and vectors, logical types, prepared statements and binding, extracted statements,
@@ -1486,7 +1498,7 @@ Stage 1, quick wins on the current baseline
 | P1 | ✅ The C++ baseline's own extension tests (`test/extension`, `sql/extensions`) marked as not applying (phase 516) | 49 | 40 out of the count: 36 skipped, 4 pass | S |
 | P2 | ✅ Small directories: secrets, settings, vacuum, progress, `multi_file`, connect (phase 519) | 37, 38, 12, 29, 7, 44 | 12 failing: 8 pass, 1 skipped, 3 left in their items | M |
 | P3 | ✅ Parser and errors: syntax error hints, AT clauses, `@`, UNPACK (phase 521) | 29a | 13 failing: 10 pass, 1 skipped, 2 left in their item | M |
-| P4 | Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON | 40, 40a, 28 | ~17 | M |
+| P4 | ✅ Logging and the profiler: `query_tree`, the metrics functions, profile formats other than JSON (phase 523) | 40, 40a, 28 | 17 failing: 13 pass, 4 left in their items | M |
 
 Stage 2, the largest test directories
 

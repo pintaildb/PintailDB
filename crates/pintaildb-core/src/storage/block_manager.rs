@@ -340,6 +340,23 @@ pub struct SingleFileBlockManager {
     encryption: Option<FileEncryption>,
     /// keeps other processes from writing the file while it is open here (a local file's)
     _lock: Option<super::file_lock::FileLock>,
+    /// the logger of the statement that opened the file, which its writes and its closing log to (`FileHandle::logger`)
+    logger: Option<std::sync::Arc<crate::logging::LogTarget>>,
+    /// whether closing the file is logged: not of the file `create` makes, which `open` takes over
+    log_close: bool,
+}
+
+thread_local! {
+    /// the file `create` made on this thread last, whose opening it logged already
+    static CREATED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Drop for SingleFileBlockManager {
+    fn drop(&mut self) {
+        if self.log_close && self.file.is_some() {
+            self.log("CLOSE", None);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -359,6 +376,18 @@ impl SingleFileBlockManager {
     /// `LoadExistingDatabase`, up to the free list, which takes the metadata layer to read. `encryption` is what
     /// `ATTACH` gave to open an encrypted file with.
     pub fn open(path: &Path, read_only: bool, encryption: Option<&EncryptionRequest>) -> Result<Self> {
+        // the file `create` just made is opened again here, as C++ keeps it open (`CreateNewDatabase`)
+        let created = CREATED.with(|created| created.borrow_mut().take_if(|created| created == path).is_some());
+        Self::open_logged(path, read_only, encryption, !created, true)
+    }
+
+    fn open_logged(
+        path: &Path,
+        read_only: bool,
+        encryption: Option<&EncryptionRequest>,
+        log_open: bool,
+        log_close: bool,
+    ) -> Result<Self> {
         let text = path.to_string_lossy();
         let (file, reader, lock) = if pintaildb_common::file_system::is_remote(&text) {
             // a remote file through the statement's file system, which a write to would have refused
@@ -415,6 +444,10 @@ impl SingleFileBlockManager {
         let h2 = DatabaseHeader::read(&buffer[header_size..])?;
         let (active_header, header) = if h1.iteration > h2.iteration { (0, h1) } else { (1, h2) };
         verify_block_alloc_size(header.block_alloc_size)?;
+        let logger = crate::logging::current_file_logger();
+        if log_open && file.is_some() {
+            crate::logging::log_file_system_to(logger.as_ref(), &text, "OPEN", None);
+        }
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -430,7 +463,14 @@ impl SingleFileBlockManager {
             }),
             encryption,
             _lock: lock,
+            logger,
+            log_close,
         })
+    }
+
+    /// `PINTAILDB_LOG_FILE_SYSTEM` of `op` on the file, with the logger of the statement that opened it.
+    fn log(&self, op: &str, bytes: Option<(i64, u64)>) {
+        crate::logging::log_file_system_to(self.logger.as_ref(), &self.path.to_string_lossy(), op, bytes);
     }
 
     /// `CreateNewDatabase`: a file with no blocks in `version`, which the C++ baseline can open too, encrypted as `encryption`
@@ -451,6 +491,11 @@ impl SingleFileBlockManager {
             .create_new(true)
             .open(path)
             .map_err(|e| io_error(path, e))?;
+        let logger = crate::logging::current_file_logger();
+        let log = |op: &str, bytes: Option<(i64, u64)>| {
+            crate::logging::log_file_system_to(logger.as_ref(), &path.to_string_lossy(), op, bytes);
+        };
+        log("OPEN", None);
 
         let mut buffer = vec![0; FILE_HEADER_SIZE];
         let data = &mut buffer[BLOCK_HEADER_SIZE..];
@@ -475,6 +520,7 @@ impl SingleFileBlockManager {
         }
         data[IDENTIFIER_AT..IDENTIFIER_AT + DB_IDENTIFIER_LEN].copy_from_slice(&identifier);
         write_checked(&mut file, path, 0, &mut buffer, None)?;
+        log("WRITE", Some((buffer.len() as i64, 0)));
         let main_header = MainHeader::read(&buffer[BLOCK_HEADER_SIZE..])?;
         let file_encryption = main_header.encryption(path, encryption, false)?;
 
@@ -497,10 +543,13 @@ impl SingleFileBlockManager {
                 &mut buffer,
                 file_encryption.as_ref(),
             )?;
+            log("WRITE", Some((buffer.len() as i64, FILE_HEADER_SIZE as u64 * slot)));
         }
         file.sync_all().map_err(|e| io_error(path, e))?;
         drop(file);
-        Self::open(path, false, encryption)
+        let blocks = Self::open_logged(path, false, encryption, false, false)?;
+        CREATED.with(|created| *created.borrow_mut() = Some(path.to_path_buf()));
+        Ok(blocks)
     }
 
     /// How the file is encrypted, if it is.
@@ -716,6 +765,7 @@ impl SingleFileBlockManager {
             &mut buffer,
             self.encryption.as_ref(),
         )?;
+        self.log("WRITE", Some((buffer.len() as i64, location)));
         let mut state = self.state.lock();
         state.header.block_count = state.header.block_count.max(block_id + 1);
         Ok(())
@@ -755,6 +805,7 @@ impl SingleFileBlockManager {
         read_checked(&self.reader, &self.path, 0, &mut buffer, None)?;
         buffer[BLOCK_HEADER_SIZE + 4..BLOCK_HEADER_SIZE + 12].copy_from_slice(&number.to_le_bytes());
         write_checked(&mut file, &self.path, 0, &mut buffer, None)?;
+        self.log("WRITE", Some((buffer.len() as i64, 0)));
         drop(file);
         self.main_version.store(number, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -770,6 +821,7 @@ impl SingleFileBlockManager {
         header.write(&mut buffer[self.header_size()..]);
         let location = FILE_HEADER_SIZE as u64 * (slot as u64 + 1);
         write_checked(&mut file, &self.path, location, &mut buffer, self.encryption.as_ref())?;
+        self.log("WRITE", Some((buffer.len() as i64, location)));
         file.sync_all().map_err(|e| io_error(&self.path, e))?;
         state.active_header = slot;
         state.header = header;

@@ -613,6 +613,9 @@ struct FileRunner<'a> {
     storage_version: Option<String>,
     con: Option<Box<dyn Connection>>,
     named: HashMap<String, Box<dyn Connection>>,
+    /// the in-memory databases a `database:connection` label opened, after the connections to them so that those
+    /// close first
+    named_databases: HashMap<String, Box<dyn Database>>,
     /// the extensions `require` loaded, loaded again on every database opened later (`CreateDatabase`)
     extensions: Vec<String>,
 }
@@ -629,6 +632,7 @@ impl<'a> FileRunner<'a> {
 
     fn open(&mut self) -> Result<(), String> {
         self.named.clear();
+        self.named_databases.clear();
         self.con = None;
         self.db = None;
         let db =
@@ -760,6 +764,8 @@ impl<'a> FileRunner<'a> {
                 let con = match connection_for(
                     &mut self.con,
                     &mut self.named,
+                    &mut self.named_databases,
+                    self.engine,
                     self.db.as_deref(),
                     connection.as_deref(),
                 ) {
@@ -792,6 +798,8 @@ impl<'a> FileRunner<'a> {
                 let con = match connection_for(
                     &mut self.con,
                     &mut self.named,
+                    &mut self.named_databases,
+                    self.engine,
                     self.db.as_deref(),
                     connection.as_deref(),
                 ) {
@@ -1190,14 +1198,30 @@ fn run_concurrent_records(
     Flow::Next
 }
 
+/// `GetConnection`: the connection a record names. `database:connection` is a connection to an in-memory database of
+/// that name, opened the first time it is named.
 fn connection_for<'c>(
     con: &'c mut Option<Box<dyn Connection>>,
     named: &'c mut HashMap<String, Box<dyn Connection>>,
+    named_databases: &mut HashMap<String, Box<dyn Database>>,
+    engine: &dyn Engine,
     db: Option<&dyn Database>,
     name: Option<&str>,
 ) -> Result<&'c mut (dyn Connection + 'static), String> {
     match name {
         None => con.as_deref_mut().ok_or_else(|| "no open connection".to_string()),
+        Some(label) if label.contains(':') => {
+            let Some((database, name)) = label.split_once(':').filter(|(_, name)| !name.contains(':')) else {
+                return Err("Expected either connection name or database:connection".to_string());
+            };
+            if !named.contains_key(name) {
+                if !named_databases.contains_key(database) {
+                    named_databases.insert(database.to_string(), engine.open(None, false)?);
+                }
+                named.insert(name.to_string(), named_databases[database].connect()?);
+            }
+            Ok(named.get_mut(name).unwrap().as_mut())
+        }
         Some(name) => {
             if !named.contains_key(name) {
                 let db = db.ok_or_else(|| "no open database".to_string())?;
@@ -1318,6 +1342,7 @@ pub fn run_file(config: &RunConfig, engine: &dyn Engine, name: &str, file_index:
         storage_version: None,
         con: None,
         named: HashMap::new(),
+        named_databases: HashMap::new(),
         extensions: Vec::new(),
     };
     if let Err(e) = runner.open() {

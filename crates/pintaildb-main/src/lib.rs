@@ -2262,6 +2262,10 @@ pub struct ClientContext {
     search_path: Vec<SearchEntry>,
     /// `ClientContext::GetCurrentQuery`: the text of the query that runs
     current_query: String,
+    /// when parsing the text of the query started and ended (`parser.total_time`)
+    parse_span: Option<(std::time::Instant, std::time::Instant)>,
+    /// the bounds of the timing metrics of the statement being profiled, which the `Metrics` log gives
+    metric_bounds: Vec<(&'static str, std::time::Instant, std::time::Instant)>,
     /// the rows of an `Appender` that is flushing
     appended: Option<pintaildb_core::planner::binder::AppendedRows>,
     /// the name the statement an appender flushes with reads its rows under (`BaseAppender::ParseStatement`'s CTE)
@@ -2567,6 +2571,34 @@ impl PreparedStatementData {
     }
 }
 
+/// The logical operator a statement that runs outside a plan binds to, as EXPLAIN names it.
+fn simple_operator_name(statement: &Statement) -> Option<&'static str> {
+    use pintaildb_parser::ast::CreateKind;
+    Some(match statement {
+        Statement::Pragma(_) => "PRAGMA",
+        Statement::Alter(_) => "ALTER",
+        Statement::Drop(_) | Statement::Deallocate { .. } => "DROP",
+        Statement::Vacuum { .. } => "VACUUM",
+        Statement::Transaction { .. } => "TRANSACTION",
+        Statement::SetVariable { .. } => "SET",
+        Statement::ResetVariable { .. } => "RESET",
+        Statement::Load(_) => "LOAD",
+        Statement::Attach(_) => "ATTACH",
+        Statement::Detach { .. } => "DETACH",
+        Statement::UpdateExtensions(_) => "UPDATE_EXTENSIONS",
+        Statement::Create(info) => match &info.kind {
+            CreateKind::View { .. } => "CREATE_VIEW",
+            CreateKind::Schema { .. } => "CREATE_SCHEMA",
+            CreateKind::Sequence { .. } => "CREATE_SEQUENCE",
+            CreateKind::Index { .. } => "CREATE_INDEX",
+            CreateKind::Macro { .. } => "CREATE_MACRO",
+            CreateKind::Type(_) => "CREATE_TYPE",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 impl ClientContext {
     pub fn new(db: Arc<DatabaseInstance>) -> Self {
         let list: Arc<dyn DatabaseList> = db.clone();
@@ -2594,6 +2626,8 @@ impl ClientContext {
             variables: HashMap::new(),
             search_path: Vec::new(),
             current_query: String::new(),
+            parse_span: None,
+            metric_bounds: Vec::new(),
             appended: None,
             appended_name: None,
             replacement_scans: Default::default(),
@@ -3776,7 +3810,10 @@ impl ClientContext {
 
     fn query_text(&mut self, sql: &str) -> Result<MaterializedQueryResult> {
         let _temp = SessionTemp::enter(&self.temp);
-        let mut statements = match pintaildb_parser::parse_ast_with_text(sql, &self.parser_options()) {
+        let parse_start = std::time::Instant::now();
+        let parsed = pintaildb_parser::parse_ast_with_text(sql, &self.parser_options());
+        self.parse_span = Some((parse_start, std::time::Instant::now()));
+        let mut statements = match parsed {
             Ok(statements) => statements,
             Err(error) => {
                 if let Some(transaction) = &mut self.transaction {
@@ -4012,6 +4049,12 @@ impl ClientContext {
     /// a named one can read the user variable of its name.
     fn verify_no_parameters(&self, statement: &Statement) -> Result<()> {
         if self.parameters.is_some() || matches!(statement, Statement::Prepare { .. } | Statement::Execute { .. }) {
+            return Ok(());
+        }
+        // `EXPLAIN PREPARE`: the parameters are the prepared statement's
+        if let Statement::Explain { statement: inner, .. } = statement
+            && matches!(&**inner, Statement::Prepare { .. })
+        {
             return Ok(());
         }
         // the statements a PIVOT was rewritten into, a PREPARE among them, each by itself
@@ -6583,11 +6626,35 @@ impl ClientContext {
         if let Some((ctes, rest)) = dml_cte::split(statement) {
             return self.explain_dml_ctes(&ctes, &rest, analyze);
         }
+        // `LogicalPrepare`: the statement is prepared, not planned; CHECKPOINT is the scan of a table function
+        let leaf = match statement {
+            Statement::Prepare { .. } => Some("PREPARE"),
+            Statement::Call(function) if checkpoint_call(function).is_some() => Some("CHECKPOINT_FUNCTION"),
+            _ => None,
+        };
+        if let Some(name) = leaf {
+            let node = || explain::ExplainNode::leaf(name);
+            return Ok(([node(), node(), node()], Vec::new(), Vec::new()));
+        }
         let catalog = self.catalog();
         let mut binder = Binder::with_options(&catalog, self.bind_options());
         binder.parameters = self.parameters.clone();
         binder.session = Some(self.session_values());
-        let bound = binder.bind(statement)?;
+        let bound = match binder.bind(statement) {
+            Ok(bound) => bound,
+            // a statement the binder plans as one operator with nothing below it (`LogicalSimple`,
+            // `LogicalPragma`, `LogicalCreate`, ...), which runs outside a plan here
+            Err(error)
+                if error.kind == ErrorKind::NotImplemented && error.message.contains(" statements is not yet") =>
+            {
+                let Some(name) = simple_operator_name(statement) else {
+                    return Err(error);
+                };
+                let node = || explain::ExplainNode::leaf(name);
+                return Ok(([node(), node(), node()], Vec::new(), Vec::new()));
+            }
+            Err(error) => return Err(error),
+        };
         let (names, types) = (bound.names.clone(), bound.types.clone());
         let logical = explain::logical_tree(&bound.plan, None, false);
         let mut plan = optimize(bound.plan, self.optimizer_options());
@@ -7610,10 +7677,17 @@ impl ClientContext {
                 if exact {
                     message.push_str(&format!("\nInstall it first using \"INSTALL {}\".", info.filename));
                 }
-                return Err(Error::new(
+                let error = Error::new(
                     ErrorKind::Io,
                     format!("Extension \"{}\" not found.\n{message}", info.filename),
-                ));
+                );
+                // `ExtensionActiveLoad::LoadFail`
+                self.log(
+                    "",
+                    pintaildb_core::logging::LogLevel::Info,
+                    &format!("Failed to load extension {}: {}", info.filename, error.message),
+                )?;
+                return Err(error);
             }
             Statement::CopyDatabase { from, to, schema_only } => {
                 return self.copy_database(from, to, *schema_only);
@@ -7754,11 +7828,36 @@ impl ClientContext {
         });
         pintaildb_core::execution::join_filter::note_probe_estimates(&plan);
         let asof_plans = self.asof_plans(&plan);
+        let binding_start = profiling.map(|_| std::time::Instant::now());
         resolve_column_bindings(&mut plan)?;
+        let bound_columns = profiling.map(|_| std::time::Instant::now());
         pintaildb_core::execution::asof_loop_join::rewrite(&mut plan, &asof_plans)?;
         pintaildb_core::execution::check_plan(&plan)?;
+        if pintaildb_core::execution::offset_without_order(
+            &plan,
+            self.setting_text("preserve_insertion_order") != "false",
+        ) {
+            self.log(
+                "",
+                pintaildb_core::logging::LogLevel::Warning,
+                "OFFSET is applied to a query whose row order is not guaranteed - the result may differ between \
+                 runs. This happens when the query contains order-breaking operators (e.g. hash joins or \
+                 aggregations), reads from a source that does not preserve order, or when \
+                 preserve_insertion_order=false. Add an ORDER BY to make the result deterministic.",
+            )?;
+        }
+        let creating = profiling.map(|_| std::time::Instant::now());
         let plan = create_plan(plan);
         let physical = profiling.map(|_| std::time::Instant::now());
+        // `PhysicalPlanGenerator::Plan`: the column bindings resolved, the plan created and its types resolved
+        let physical_steps = match (binding_start, bound_columns, creating, physical) {
+            (Some(a), Some(b), Some(c), Some(d)) => vec![
+                ("physical_planner.column_binding".to_string(), b - a),
+                ("physical_planner.create_plan".to_string(), d - c),
+                ("physical_planner.resolve_types".to_string(), std::time::Duration::ZERO),
+            ],
+            _ => Vec::new(),
+        };
         // the query a streaming call asked for sends its rows as it gives them, unless it is one a trigger runs
         let target = (matches!(statement, Statement::Select(_))
             && pintaildb_core::planner::trigger_scope::current().is_none()
@@ -7836,10 +7935,24 @@ impl ClientContext {
             (profiling, planned, optimized, physical, &operator_profiler)
         {
             let mut phases = vec![
+                (
+                    "parser.total_time".to_string(),
+                    self.parse_span.map_or(std::time::Duration::ZERO, |(a, b)| b - a),
+                ),
+                ("planner.binding_time".to_string(), planned - start),
                 ("planner.total_time".to_string(), planned - start),
                 ("optimizer.total_time".to_string(), optimized - planned),
                 ("physical_planner.total_time".to_string(), physical - optimized),
             ];
+            phases.extend(physical_steps);
+            self.metric_bounds = vec![
+                ("planner.total_time", start, planned),
+                ("optimizer.total_time", planned, optimized),
+                ("physical_planner.total_time", optimized, physical),
+            ];
+            if let Some((a, b)) = self.parse_span {
+                self.metric_bounds.push(("parser.total_time", a, b));
+            }
             phases.extend(
                 optimizers
                     .iter()
@@ -7852,7 +7965,17 @@ impl ClientContext {
                 select_coverage,
             )
             .into_iter()
-            .next();
+            .next()
+            // the profile's root is the collector of the result, which counts no rows of its own
+            .map(|root| pintaildb_core::execution::profiler::ProfileNode {
+                op_type: "RESULT_COLLECTOR".to_string(),
+                name: "RESULT_COLLECTOR".to_string(),
+                extra_info: Vec::new(),
+                metrics: Default::default(),
+                row_groups: (0, 0),
+                bytes_scanned: None,
+                children: vec![root],
+            });
             self.pending_profile = Some((phases, root));
         }
         let collection = collector.take_result()?;
@@ -7873,7 +7996,7 @@ impl ClientContext {
 
 impl ClientContext {
     /// `QueryProfiler::EndQuery`: the profile of a statement, to `profiling_output` in the format of
-    /// `enable_profiling` (only JSON is written there for now), with the metrics of
+    /// `enable_profiling`, with the metrics of
     /// `FinalizeMetricValues` that pintail doesn't measure as their defaults.
     fn write_profile(
         &mut self,
@@ -7885,20 +8008,105 @@ impl ClientContext {
         let output = self.setting_text("profiling_output");
         let (phases, root) = self.pending_profile.take().unwrap_or_default();
         let has_root = root.is_some();
+        let tree_root = root.clone();
         let (profile, tracked, legacy) = self.profile(sql, total, profiler, phases, root);
         if has_root {
             self.last_profile = Some(Arc::new(profile.to_result_tree(&tracked, legacy)));
         }
-        if format != "json" || output.is_empty() {
+        self.log_metrics(&profile, &tracked, total);
+        let format = format.to_ascii_lowercase();
+        let tree_format = matches!(format.as_str(), "html" | "graphviz" | "mermaid" | "yaml" | "compact");
+        if !(format == "json" || tree_format) || output.is_empty() {
             return Ok(());
         }
         // the profile is written through the opener file system
         if let Some(access) = self.file_access() {
             access.check(&output, false)?;
         }
-        let json = profile.to_json(&tracked, legacy);
-        std::fs::write(&output, json)
+        let text = if tree_format {
+            // `QueryProfiler::RenderProfilingNodeTree` in the format of `enable_profiling`
+            let bytes = |name: &str| match profile.metrics.get(name) {
+                Some(pintaildb_core::execution::profiler::Metric::UBigInt(value)) => *value,
+                _ => 0,
+            };
+            let upper = self
+                .setting_text("profiling_renderer_settings")
+                .to_lowercase()
+                .replace(['\'', ' '], "")
+                .contains("operator_casing=upper");
+            explain::render_profile(
+                &explain::profile_tree(tree_root),
+                &format,
+                upper,
+                total,
+                sql,
+                (bytes("io.total_bytes_read"), bytes("io.total_bytes_written")),
+            )
+        } else {
+            profile.to_json(&tracked, legacy)
+        };
+        std::fs::write(&output, text)
             .map_err(|error| Error::new(ErrorKind::Io, format!("Cannot open file \"{output}\": {error}")))
+    }
+
+    /// `GatheredMetrics::WriteMetricsToLog`: a `Metrics` entry for each metric of the query that is tracked, with
+    /// the wall-clock bounds of the timing metrics.
+    fn log_metrics(
+        &mut self,
+        profile: &pintaildb_core::execution::profiler::QueryProfile,
+        tracked: &pintaildb_core::execution::profiler::TrackedMetrics,
+        total: std::time::Duration,
+    ) {
+        use pintaildb_core::execution::profiler::Metric;
+        let bounds = std::mem::take(&mut self.metric_bounds);
+        let logger = self.log_target.logger.lock().expect("not poisoned").clone();
+        if !logger.should_log("Metrics", pintaildb_core::logging::LogLevel::Info) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let wall_now = std::time::SystemTime::now();
+        // an instant as a timestamp of the wall clock
+        let wall = |instant: std::time::Instant| {
+            let at = wall_now
+                .checked_sub(now.saturating_duration_since(instant))
+                .unwrap_or(wall_now);
+            let micros = at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as i64);
+            Value::timestamp(pintaildb_common::types::Timestamp(micros))
+        };
+        let mut names: Vec<&String> = profile.metrics.keys().filter(|name| tracked.is_tracked(name)).collect();
+        names.sort();
+        for name in names {
+            let value = match &profile.metrics[name] {
+                Metric::Double(value) => Value::double(*value).try_to_string().unwrap_or_default(),
+                Metric::UBigInt(value) => value.to_string(),
+                Metric::Text(value) => value.clone(),
+                Metric::Map(_) => continue,
+            };
+            let span = if name == "query.total_time" {
+                Some((now.checked_sub(total).unwrap_or(now), now))
+            } else {
+                bounds
+                    .iter()
+                    .find(|(metric, ..)| metric == name)
+                    .map(|(_, a, b)| (*a, *b))
+            };
+            let (start, end) = span.map_or(
+                (Value::null(LogicalType::TIMESTAMP), Value::null(LogicalType::TIMESTAMP)),
+                |(a, b)| (wall(a), wall(b)),
+            );
+            pintaildb_core::logging::log_struct(
+                Some(&self.log_target),
+                "Metrics",
+                vec![
+                    ("metric", Value::varchar(name.as_str())),
+                    ("value", Value::varchar(value)),
+                    ("start_time", start),
+                    ("end_time", end),
+                ],
+            );
+        }
     }
 
     /// `QueryProfiler::ToJSON`: the profile of a statement with the metrics `tracked_metrics` asks for, in the format

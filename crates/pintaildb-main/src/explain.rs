@@ -31,6 +31,17 @@ pub(super) struct ExplainNode {
 }
 
 impl ExplainNode {
+    /// An operator with nothing to show but its name, such as `LogicalPragma`.
+    pub(super) fn leaf(name: &str) -> ExplainNode {
+        ExplainNode {
+            name: name.to_string(),
+            info: Vec::new(),
+            estimate: None,
+            rows: None,
+            children: Vec::new(),
+        }
+    }
+
     /// `PhysicalCTE::ParamsToString` of a CTE whose body runs to completion before the query.
     pub(super) fn dependent_cte(name: &str, body: ExplainNode, query: ExplainNode) -> ExplainNode {
         ExplainNode {
@@ -761,6 +772,14 @@ fn operator_info(op: &LogicalOperator, physical: bool) -> Vec<(String, String)> 
                 info.extend(entry("Limit", limit.to_string()));
             }
             if *offset != 0 {
+                info.extend(entry("Offset", offset.to_string()));
+            }
+            info
+        }
+        // `PhysicalLimitPercent::ParamsToString`: the percentage as `std::to_string` of a double
+        K::LimitPercent { percent, offset } => {
+            let mut info = entry("Limit", format!("{percent:.6}%"));
+            if *offset > 0 {
                 info.extend(entry("Offset", offset.to_string()));
             }
             info
@@ -1797,6 +1816,30 @@ fn render_html(root: &ExplainNode, query: Option<(std::time::Duration, &str)>) -
     // the JSON must not end the <script> it is in
     let doc = doc.replace('<', "\\u003c").replace('>', "\\u003e");
     include_str!("html_template.html").replace("__PLAN_JSON__", &doc)
+}
+
+/// `QueryProfiler::ToString` of a profile written to `profiling_output` in a format other than JSON. The compact
+/// format adds the bytes the query read and wrote to its first line (`CompactTreeRenderer::RenderProfiler`).
+pub(super) fn render_profile(
+    node: &ExplainNode,
+    format: &str,
+    upper: bool,
+    time: std::time::Duration,
+    sql: &str,
+    bytes: (u64, u64),
+) -> String {
+    if format != "compact" {
+        return render_with_query(node, format, upper, Some((time, sql)));
+    }
+    let mut stats = vec![format!("time={:.4}s", time.as_secs_f64())];
+    let human = |bytes| pintaildb_core::function::extras::bytes_to_human(bytes, 1000);
+    if bytes.0 > 0 {
+        stats.push(format!("read={}", human(bytes.0)));
+    }
+    if bytes.1 > 0 {
+        stats.push(format!("written={}", human(bytes.1)));
+    }
+    format!("QUERY ({})\n{}", stats.join(", "), render_compact(node, None))
 }
 
 /// [`render`], with the run of EXPLAIN ANALYZE the tree is the profile of.

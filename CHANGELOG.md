@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Logging and profiling
+
+- `SET warnings_as_errors = true` is refused while logging is off, as there is no logger to turn warnings into
+  errors, and NULL is refused.
+- A query that applies OFFSET to rows whose order is not fixed logs a warning that suggests an ORDER BY.
+- A failed `LOAD` logs `Failed to load extension <name>: <error>` at INFO.
+- The database file logs its opening, its writes (with size and position) and its closing as `FileSystem` trace
+  entries.
+- Profiles are written to `profiling_output` in the `html`, `compact`, `graphviz`, `mermaid` and `yaml` formats
+  too, not only `json`. The operator tree of a profile starts at `RESULT_COLLECTOR`, and profiles have
+  `parser.total_time`, `planner.binding_time` and the physical planner's `column_binding`, `create_plan` and
+  `resolve_types`. The bytes COPY TO writes count in `io.total_bytes_written`.
+- With `Metrics` logging on, a profiled query logs each tracked metric with its value, and the timing metrics with
+  their start and end time.
+- EXPLAIN works on statements that have no query plan (`ALTER`, `SET`, `ATTACH`, `PREPARE`, `CHECKPOINT`, ...),
+  showing one operator of the statement's name, and shows the percentage of `LIMIT x%`.
+
 ### Extensions
 
 - Extension files can be signed. `pintaildb-pack keygen` makes an ed25519 key pair, `--sign KEY` signs while

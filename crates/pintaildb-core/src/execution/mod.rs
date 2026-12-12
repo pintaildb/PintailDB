@@ -1470,6 +1470,63 @@ pub fn distinct_in_two_steps(
     (aggregates.iter().all(same) && physical::parallel_expression(argument)).then(|| argument.clone())
 }
 
+/// `OrderPreservationType`: the order the rows of an operator come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowOrder {
+    /// no order at all
+    None,
+    /// the order of the source, as long as `preserve_insertion_order` is on
+    Insertion,
+    /// a fixed order, such as that of ORDER BY
+    Fixed,
+}
+
+/// `PhysicalPlanGenerator::OrderPreservationRecursive` on the logical plan: the first source that does not keep the
+/// insertion order decides.
+fn row_order(op: &LogicalOperator) -> RowOrder {
+    match &op.kind {
+        LogicalOperatorKind::Order { .. } | LogicalOperatorKind::TopN { .. } => return RowOrder::Fixed,
+        LogicalOperatorKind::Aggregate { groups, .. } if !groups.is_empty() => return RowOrder::None,
+        LogicalOperatorKind::Distinct { .. }
+        | LogicalOperatorKind::Join { .. }
+        | LogicalOperatorKind::DelimJoin { .. }
+        | LogicalOperatorKind::AsOfJoin { .. }
+        | LogicalOperatorKind::MarkJoin { .. }
+        | LogicalOperatorKind::ExceptIntersect { .. } => return RowOrder::None,
+        _ => {}
+    }
+    // the materialization of a CTE does not count
+    let skip = usize::from(matches!(op.kind, LogicalOperatorKind::MaterializedCte { .. }));
+    op.children
+        .iter()
+        .skip(skip)
+        .map(row_order)
+        .find(|order| *order != RowOrder::Insertion)
+        .unwrap_or(RowOrder::Insertion)
+}
+
+/// `PhysicalPlanGenerator::CreatePlan(LogicalLimit &)`: whether an OFFSET of the plan skips rows of an order that is
+/// not guaranteed, which is worth a warning.
+pub fn offset_without_order(op: &LogicalOperator, preserve_insertion_order: bool) -> bool {
+    let offset = match &op.kind {
+        LogicalOperatorKind::Limit { offset, .. } | LogicalOperatorKind::LimitPercent { offset, .. } => *offset > 0,
+        _ => false,
+    };
+    if offset && let Some(child) = op.children.first() {
+        let preserved = match row_order(child) {
+            RowOrder::Fixed => true,
+            RowOrder::None => false,
+            RowOrder::Insertion => preserve_insertion_order,
+        };
+        if !preserved {
+            return true;
+        }
+    }
+    op.children
+        .iter()
+        .any(|child| offset_without_order(child, preserve_insertion_order))
+}
+
 /// What `PhysicalPlanGenerator::CreatePlan` refuses of a logical plan, which nothing before it does: a plan that is
 /// only exported (`EXPLAIN (SQL)`) never gets here.
 pub fn check_plan(op: &LogicalOperator) -> Result<()> {

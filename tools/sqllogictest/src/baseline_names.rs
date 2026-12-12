@@ -6,7 +6,8 @@
 //! What stays as it is:
 //! - a word inside a path (a run of name characters, `.`, `-` and `/` that has a `/` in it): it
 //!   names a file of the checkout or one the test writes itself. Not the suffix of an extension file
-//!   (`.<name>_extension`), which is the engine's;
+//!   (`.<name>_extension`), which is the engine's, nor the files the engine names itself, such as the
+//!   `<name>_log_entries.csv` that file log storage writes in the directory it is given;
 //! - the product name on its own, written as a value: in a string literal of the SQL, or in an
 //!   expected result (`SELECT 'name'`, the `created_by` of a Parquet file the baseline wrote). Only
 //!   names made with it (`<name>_tables`) are values that come from the engine. One value names the
@@ -23,6 +24,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 const NAMES: &str = include_str!("../names.tsv");
+
+/// The files the engine writes under names of its own, in a directory the test gives (`FileLogStorage`).
+const ENGINE_FILES: &[&str] = &["duckdb_log_entries", "duckdb_log_contexts"];
 
 fn names() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
@@ -134,7 +138,9 @@ fn translate_into(text: &str, words: Words, out: &mut String) -> bool {
             // `<name>:` opens a path with a database type
             Words::Literal => !(user_agent || (start == 0 && bytes.get(i) == Some(&b':'))),
         };
-        if (value && to.eq_ignore_ascii_case("pintaildb")) || (in_path(bytes, start, i) && !user_agent) {
+        let engine_file = ENGINE_FILES.contains(&word) && bytes.get(i) == Some(&b'.');
+        if (value && to.eq_ignore_ascii_case("pintaildb")) || (in_path(bytes, start, i) && !user_agent && !engine_file)
+        {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -274,6 +280,18 @@ mod tests {
         assert_eq!(
             translate_sql(&sql),
             format!("SELECT regexp_matches(user_agent, '^pintaildb/.*'), '{product}/x'")
+        );
+    }
+
+    #[test]
+    fn a_file_the_engine_names_is_renamed_in_paths() {
+        assert_eq!(
+            translate("FROM '/tmp/logs/duckdb_log_entries.csv'", Words::Literal),
+            "FROM '/tmp/logs/pintaildb_log_entries.csv'"
+        );
+        assert_eq!(
+            translate("FROM '/tmp/duckdb_data.csv'", Words::Literal),
+            "FROM '/tmp/duckdb_data.csv'"
         );
     }
 
