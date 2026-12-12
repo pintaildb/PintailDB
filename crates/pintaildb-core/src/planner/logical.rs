@@ -161,6 +161,12 @@ pub enum LogicalOperatorKind {
         /// the rows are those of `pintaildb_tables()`, `pintaildb_views()` or `pintaildb_columns()`, which take filters on
         /// the names and oids of what they list (`SystemCatalogScanner`)
         catalog_scan: Option<Box<CatalogScan>>,
+        /// the table function call the rows were computed from while binding, with its named arguments, which SQL
+        /// export spells in their place (`LogicalGet::ToSQL` of the function C++ scans)
+        call: Option<Box<TableFunctionCall>>,
+        /// the rows before `RemoveUnusedColumns` dropped the columns nothing reads, which a serialized plan writes
+        /// whole with the ids of the columns kept (`LogicalColumnDataGet::column_ids`)
+        pruned: Option<Box<PrunedRows>>,
     },
     /// `LogicalFilter`: keeps the rows for which all expressions are true.
     Filter { expressions: Vec<BoundExpr> },
@@ -1108,6 +1114,17 @@ impl LogicalOperator {
         }
     }
 }
+
+/// The rows of an `ExpressionGet` before unread columns were dropped, and the columns kept of them.
+#[derive(Debug, Clone)]
+pub struct PrunedRows {
+    pub types: Vec<LogicalType>,
+    pub expressions: Vec<Vec<BoundExpr>>,
+    pub kept: Vec<usize>,
+}
+
+/// A table function by name and its named arguments, as SQL export spells a call of it.
+pub type TableFunctionCall = (String, Vec<(String, pintaildb_common::value::Value)>);
 
 /// The columns of a `SystemCatalogScanner` function's rows that name the database, schema and entry of each row
 /// (`SystemCatalogScannerData`): by position, each `None` where the function lacks it.

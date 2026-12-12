@@ -924,7 +924,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 1 failing, 14 of 17 pass, 2 skipped)
   - [x] `secret_autoloading_errors` does not apply: it expects the S3 and Azure secret types to be missing
   - [ ] `create_secret_persistence_no_client_context` needs `INSTALL x FROM '<url>'` (item 49d)
-- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 86 of 101 pass)
+- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 91 of 101 pass; phase 533)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
     statement verification
@@ -936,9 +936,15 @@ Each item gives the number of failing files in `test/` that it should fix, where
   - [x] the pivot operator of a PIVOT past `pivot_filter_threshold` values (`LogicalPivot`, `PhysicalPivot`), and
     its SQL (`LogicalPivot::ToSQL`): the aggregates of no rows from a materialized CTE, refused where one is
     volatile or can fail, and the row packed (`ExportRow`) so that all of it runs (phase 274)
-  - [ ] the rest of `sql/sql_export` (16 failing, 2026-12-05): secure views, correlated subqueries, SINGLE joins,
-    collated aggregate states, `PARQUET_VARIANT`, USING KEY aggregates, COPY in a CTE, named arguments
-    (`date_part(ts := ...)`), the unary ICU `date_part` specializations, scans that take projections
+  - [x] `date_part` of a constant part named after its unary function for every type (`main.epoch(...)`); the call of
+    `test_all_types(...)` in place of its rows; unread columns of DESCRIBE and SHOW rows pruned (`VALUES (NULL)`);
+    a Parquet scan that took in `strlen` refused; a recursive CTE MATERIALIZED (or with `cte_inlining` off) runs to
+    the end under a LIMIT; a USING KEY recursion runs its recursive part after an empty anchor (phase 533)
+  - [ ] the rest of `sql/sql_export` (10 failing, 2026-12-12): secure views (`secure_view_predicates`,
+    `secure_view_sql_export`), correlated subqueries (`correlated_metadata`), SINGLE joins (`join_multiplicities`),
+    collated aggregate states (`collated_aggregate_state`), `PARQUET_VARIANT` (`parquet_variant_type`), USING KEY
+    aggregates over an expression (`recursive_payload_results`), COPY in a CTE (`write_statements`), MERGE planned
+    as C++ does, a RIGHT JOIN of only the columns read (`dml_statements`), MARK join plans (`mark_strategies`)
   - [ ] WHEN NOT MATCHED BY SOURCE and CSV/JSON scans stay unsupported, as in C++; data-modifying CTEs
   - [ ] the text of C++ where tests match it (`AS r(column0, ...)` table aliases, its formatter,
     result-type casts); the `*_plan` tests compare C++ plans
@@ -1546,7 +1552,7 @@ Stage 2, the largest test directories
 |---|---|---|---|---|
 | P5 | ✅ COPY and CSV: identifier conversion, COPY options, per-thread output, `USE_TMP_FILE` (phase 525) | 1 (+ 67) | 30 failing: 7 pass, 1 not applicable, the rest left in item 1 | L |
 | P6 | ✅ Storage: truncation after a checkpoint, constant RLE vectors, `OVERFLOW_STRINGS`, WAL entry counts (phase 531) | 9 | 29 failing: 6 pass, 23 left in item 9 | L |
-| P7 | SQL export and DDL rendering | 39 | 15 | M |
+| P7 | ✅ SQL export: unary `date_part` names, table-function calls, pruned DESCRIBE rows, MATERIALIZED recursive CTEs (phase 533) | 39 | 15 failing: 5 pass, 10 left in item 39 | M |
 | P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
 | P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |
 | P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |

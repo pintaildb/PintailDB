@@ -4306,6 +4306,7 @@ test/sql/sql_export/explain_sql.test
 test/sql/sql_export/explain_sql_formatting.test
 test/sql/sql_export/explain_sql_roundtrip.test
 test/sql/sql_export/explain_sql_scopes.test
+test/sql/sql_export/expression_results.test
 test/sql/sql_export/function_result_types.test
 test/sql/sql_export/geometry_values.test
 test/sql/sql_export/grouped_mark_roundtrip.test
@@ -4332,11 +4333,13 @@ test/sql/sql_export/plan_reconstruction_coverage.test
 test/sql/sql_export/pruned_offset.test
 test/sql/sql_export/pure_values_input.test
 test/sql/sql_export/pushed_column_paths.test
+test/sql/sql_export/pushed_projection_rejection.test
 test/sql/sql_export/quantile_constant_arguments.test
 test/sql/sql_export/range_folded_offset.test
 test/sql/sql_export/range_frames.test
 test/sql/sql_export/range_origin_inputs.test
 test/sql/sql_export/recursive_payload_types.test
+test/sql/sql_export/recursive_state.test
 test/sql/sql_export/regex_range_filter_export.test
 test/sql/sql_export/result_modifiers.test
 test/sql/sql_export/rewrite_qualification.test
@@ -4347,6 +4350,7 @@ test/sql/sql_export/scope_reuse.test
 test/sql/sql_export/scope_reuse_plan.test
 test/sql/sql_export/single_child_union.test
 test/sql/sql_export/slices_and_limits.test
+test/sql/sql_export/source_arguments.test
 test/sql/sql_export/source_invocation_results.test
 test/sql/sql_export/source_names.test
 test/sql/sql_export/source_results.test
@@ -4364,6 +4368,7 @@ test/sql/sql_export/values_effect_rejection.test
 test/sql/sql_export/variant_key_order.test
 test/sql/sql_export/variant_key_rejection.test
 test/sql/sql_export/window_unnest_results.test
+test/sql/sql_export/zero_column_relations.test
 test/sql/storage/adaptive_segment_lifecycle.test
 test/sql/storage/adaptive_segment_rollback.test
 test/sql/storage/alter/alter_add_col_defaultexpr_sequence.test
