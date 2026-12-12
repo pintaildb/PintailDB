@@ -4417,6 +4417,7 @@ test/sql/storage/checkpoint/checkpoint_with_outstanding_insertions.test
 test/sql/storage/checkpoint/checkpoint_without_transactions.test
 test/sql/storage/checkpoint/initial_database_autocheckpoint_failure.test
 test/sql/storage/checkpoint/sql_maintenance_checkpoint_lock.test
+test/sql/storage/checkpoint/test_checkpoint_abort_truncate.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_commit.test
 test/sql/storage/checkpoint/test_checkpoint_failure_delayed_rollback.test
 test/sql/storage/checkpoint/test_checkpoint_failure_on_detach.test
@@ -4561,6 +4562,7 @@ test/sql/storage/compression/patas/patas_corrupt_metadata_offset_low.test
 test/sql/storage/compression/patas/patas_corrupted_file.test
 test/sql/storage/compression/rle/force_rle.test
 test/sql/storage/compression/rle/rle_bool.test
+test/sql/storage/compression/rle/rle_constant.test
 test/sql/storage/compression/rle/rle_corrupt_run_undercount.test
 test/sql/storage/compression/rle/rle_corrupt_value_capacity.test
 test/sql/storage/compression/rle/rle_corrupted_count_offset.test
@@ -4596,6 +4598,7 @@ test/sql/storage/compression/roaring/roaring_bool_inverted_run_simple.test
 test/sql/storage/compression/roaring/roaring_bool_run_simple.test
 test/sql/storage/compression/roaring/roaring_bool_run_simple_w_null.test
 test/sql/storage/compression/roaring/roaring_bool_smaller_than_vector.test
+test/sql/storage/compression/roaring/roaring_bool_uncompressed_under_v1_5_0.test
 test/sql/storage/compression/roaring/roaring_corrupt_boolean_metadata_offset.test
 test/sql/storage/compression/roaring/roaring_corrupt_cardinality_bitset.test
 test/sql/storage/compression/roaring/roaring_corrupt_container_count.test
@@ -4729,6 +4732,7 @@ test/sql/storage/optimistic_write/optimistic_write_unique_index_wal_replay.test
 test/sql/storage/optimistic_write/optimistic_write_unique_index_wal_replay_desync.test
 test/sql/storage/optimistic_write/optimistic_write_update.test
 test/sql/storage/overflow_strings/blob_row_fetch.test
+test/sql/storage/overflow_strings/null_overflow_string_memory.test
 test/sql/storage/partial_blocks/deferred_checkpoint_colocation.test
 test/sql/storage/partial_blocks/in_memory_checkpoint_abort.test
 test/sql/storage/partial_blocks/many_columns_drop_table.test
@@ -4856,6 +4860,7 @@ test/sql/storage/types/variant/variant_comparator_shredded.test
 test/sql/storage/types/variant/variant_duplicate_keys_shredding.test
 test/sql/storage/types/variant/variant_extract_filter_pushdown.test
 test/sql/storage/types/variant/variant_extract_stats.test
+test/sql/storage/types/variant/variant_index.test
 test/sql/storage/types/variant/variant_null_missing.test
 test/sql/storage/types/variant/variant_null_shredding_inconsistency_issue.test
 test/sql/storage/types/variant/variant_object_key_order_shredded.test
@@ -4886,6 +4891,7 @@ test/sql/storage/update/update_base_rows.test
 test/sql/storage/update/wal_restart_update_insert.test
 test/sql/storage/vacuum/temp_table_vacuum_on_commit.test
 test/sql/storage/wal/test_wal_bc.test
+test/sql/storage/wal/wal_autocheckpoint_entries.test
 test/sql/storage/wal/wal_blob_storage.test
 test/sql/storage/wal/wal_check_constraint.test
 test/sql/storage/wal/wal_create_index.test

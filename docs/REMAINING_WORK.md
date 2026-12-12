@@ -241,6 +241,27 @@ Each item gives the number of failing files in `test/` that it should fix, where
     checkpoints (v2.1.0, with the lists' `ListPersistentColumnData`) and WAL replay; checkpoints write v2.1.0 when
     asked; a table's statistics keep those of what is in its nested columns
   - [ ] string statistics for `stats()` from database files, per-column `USING COMPRESSION`
+  - [x] phase 531: the file truncated after a checkpoint to the blocks before its trailing free ones
+    (`SingleFileBlockManager::Truncate`); whole vectors of one RLE run scanned as constant vectors
+    (`CanEmitConstantVector`); `force_compression='roaring'` on BOOLEAN before v1.5.0 leaves UNCOMPRESSED; VARIANT
+    refused as an index key; overflow string and ZSTD page blocks counted as `OVERFLOW_STRINGS`, and their ids in
+    `segment_info`; `storage.wal_replay_entry_count` counts every entry, as C++ does
+  - [ ] the rest of `sql/storage` (23 failing, 2026-12-12), by cause:
+    - the buffer manager and temporary files: `buffer_manager_temp_dir`, `evict_unpinned_without_temp_directory`,
+      `temp_directory/*` (5), `encryption/temp_files/*` (2), `commit_out_of_memory_reverts_append`,
+      `update_out_of_memory_statistics`, `attach_autocheckpoint_in_memory`: C++'s errors when the memory limit is
+      reached without a place to spill, and its encrypted temporary files
+    - prefetching through a pool of its own (`prefetch/*`, 4): `async_native_scan_*`, `prefetch_run_size_cap`
+    - blocks a checkpoint writes stay in memory, tagged `BASE_TABLE`, and an index read after a restart tagged
+      `ART_INDEX` (`test_persistent_block_memory_tags`): here a checkpoint drops what it wrote from the cache
+    - segment and row group layout: `adaptive_segment_allocation` (`initial_column_segment_size`),
+      `compact_block_size/insertion_order_odd_batches` (segments of 16 KiB blocks),
+      `indexed_table_delete_insert_fragmentation` (appends into row groups a delete thinned),
+      `partial_blocks/in_memory_checkpoint_publication` (row ids remapped in compressed in-memory databases)
+    - `legacy_named_arguments_upgrade`: a view of v1.x with names its functions don't declare (`sum(x := c)`) is
+      bound by position, but COPY FROM DATABASE makes views again from their SQL, which loses that they are legacy
+      calls; C++ copies the parsed views
+    - `variant_comparator_stats`: statistics of `variant_comparator` over shredded VARIANTs
   - [x] shredded VARIANT columns in the file: read and written as C++ does (`variant_minimum_shredding_size`,
     `force_variant_shredding`, the type the values suggest), with their statistics
   - [x] GEOMETRY in a VARIANT; `vector_type` of a shredded scan (SHREDDED_VECTOR); `stats()` of a VARIANT column:
@@ -1523,8 +1544,8 @@ Stage 2, the largest test directories
 
 | # | Phase | Items | Failing files | Size |
 |---|---|---|---|---|
-| P5 | COPY and CSV: sniffer and rejects-table differences, streamed compressed reads, `read_csv`'s `schema` | 1 (+ 67) | 30 | L |
-| P6 | Storage: ALP/ALPRD analyze, string statistics, per-column `USING COMPRESSION`, `MemoryTag` accounting | 9 | 30 | L |
+| P5 | ✅ COPY and CSV: identifier conversion, COPY options, per-thread output, `USE_TMP_FILE` (phase 525) | 1 (+ 67) | 30 failing: 7 pass, 1 not applicable, the rest left in item 1 | L |
+| P6 | ✅ Storage: truncation after a checkpoint, constant RLE vectors, `OVERFLOW_STRINGS`, WAL entry counts (phase 531) | 9 | 29 failing: 6 pass, 23 left in item 9 | L |
 | P7 | SQL export and DDL rendering | 39 | 15 | M |
 | P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
 | P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |

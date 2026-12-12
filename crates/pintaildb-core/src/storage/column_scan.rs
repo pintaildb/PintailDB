@@ -251,6 +251,8 @@ impl ColumnReader {
                 let mut vector = self.cache.take(&self.ty, count.max(STANDARD_VECTOR_SIZE));
                 let target = vector.number_bytes_mut();
                 let mut filled = 0;
+                // `CanEmitConstantVector`: a whole vector of one RLE run is a constant
+                let mut constant = false;
                 while filled < count {
                     let row = first + filled;
                     if at.seek(&self.column, row)? {
@@ -281,7 +283,10 @@ impl ColumnReader {
                                 })?;
                             out.copy_from_slice(bytes);
                         }
-                        FixedSegment::Rle(rle) => rle.scan(local..local + n, out)?,
+                        FixedSegment::Rle(rle) => {
+                            rle.scan(local..local + n, out)?;
+                            constant = count == STANDARD_VECTOR_SIZE && n == count && rle.one_run(&(local..local + n));
+                        }
                         FixedSegment::BitPacked(block, offset) => scan_bitpacking_rows(
                             &block[*offset..],
                             pointer.tuple_count,
@@ -293,6 +298,16 @@ impl ColumnReader {
                         )?,
                     }
                     filled += n;
+                }
+                let all_valid = self
+                    .validity
+                    .as_ref()
+                    .is_none_or(|validity| validity[first..first + count].iter().all(|valid| *valid));
+                if constant && keep.is_none() && all_valid {
+                    self.next += count;
+                    let mut vector = vector;
+                    vector.set_constant();
+                    return Ok(vector);
                 }
                 vector
             }

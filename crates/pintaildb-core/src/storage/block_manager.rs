@@ -597,6 +597,26 @@ impl SingleFileBlockManager {
         state.multi_use_blocks = multi_use_blocks;
     }
 
+    /// `SingleFileBlockManager::Truncate`, after a checkpoint: the free blocks at the end of the file leave the free
+    /// list and the file, which is cut to the blocks before them (or to them, where it is longer).
+    pub fn truncate(&self) -> Result<()> {
+        let new_size = {
+            let mut state = self.state.lock();
+            while state.header.block_count > 0 && state.free_list.contains(&(state.header.block_count - 1)) {
+                state.header.block_count -= 1;
+                let last = state.header.block_count;
+                state.free_list.remove(&last);
+            }
+            BLOCK_START + state.header.block_count * state.header.block_alloc_size
+        };
+        let file = self.writer()?;
+        let size = file.metadata().map_err(|error| io_error(&self.path, error))?.len();
+        if size > new_size {
+            file.set_len(new_size).map_err(|error| io_error(&self.path, error))?;
+        }
+        Ok(())
+    }
+
     /// `MarkBlockAsUsed`: a block a log says holds rows is no longer free, and the file has at least the blocks up
     /// to it.
     pub fn mark_used(&self, block: u64) {

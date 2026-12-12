@@ -157,6 +157,12 @@ impl BufferManager {
         self.pin_tagged(block_id, MemoryTag::BaseTable)
     }
 
+    /// [`Self::pin`] of a block of overflow strings or ZSTD pages, which the pool counts as `OVERFLOW_STRINGS`
+    /// (`WriteOverflowStringsToDisk`, `RegisterBlock`).
+    pub fn pin_overflow(&self, block_id: u64) -> Result<Arc<Vec<u8>>> {
+        self.pin_tagged(block_id, MemoryTag::OverflowStrings)
+    }
+
     /// [`Self::pin`] of a block of the metadata, which the pool counts as that.
     pub fn pin_metadata(&self, block_id: u64) -> Result<Arc<Vec<u8>>> {
         self.pin_tagged(block_id, MemoryTag::Metadata)

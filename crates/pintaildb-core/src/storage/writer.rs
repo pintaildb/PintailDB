@@ -2183,6 +2183,16 @@ impl<'a> Writer<'a> {
         if let Some(forced) = forced {
             methods.retain(|method| *method == forced || *method == COMPRESSION_UNCOMPRESSED);
         }
+        // ROARING is a method of booleans from v1.2.0, so forcing it clears the others, but its `RoaringInitAnalyze`
+        // takes them only from v1.5.0: UNCOMPRESSED is left
+        if forced.is_none()
+            && physical == PhysicalType::Bool
+            && self.version >= StorageVersion::V1_2_0
+            && !self.is_disabled(COMPRESSION_ROARING)
+            && compression_setting_name(COMPRESSION_ROARING) == force
+        {
+            methods.retain(|method| *method == COMPRESSION_UNCOMPRESSED);
+        }
         let mut packed_groups = None;
         let mut best: Option<(u8, usize)> = None;
         for method in methods {
@@ -3828,13 +3838,17 @@ impl<'a> Writer<'a> {
             ..blocks.header()
         })?;
         blocks.set_free_list(free.into_iter().collect(), multi_use.into_iter().collect());
-        for point in ["before_truncate", "before_wal_finish"] {
-            check_abort(
-                &self.abort,
-                point,
-                &format!("Checkpoint aborted before truncate {FLAG}"),
-            )?;
-        }
+        check_abort(
+            &self.abort,
+            "before_truncate",
+            &format!("Checkpoint aborted before truncate {FLAG}"),
+        )?;
+        blocks.truncate()?;
+        check_abort(
+            &self.abort,
+            "before_wal_finish",
+            &format!("Checkpoint aborted before truncate {FLAG}"),
+        )?;
         Ok(())
     }
 }

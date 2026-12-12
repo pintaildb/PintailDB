@@ -275,6 +275,11 @@ impl RleSegment {
         Ok(usize::from(u16::from_le_bytes([self.block[at], self.block[at + 1]])))
     }
 
+    /// Whether rows `rows`, just scanned, are all of one run (`CanEmitConstantVector`).
+    pub fn one_run(&self, rows: &std::ops::Range<usize>) -> bool {
+        self.start <= rows.start && rows.end <= self.end
+    }
+
     /// Rows `rows` into `out`.
     pub fn scan(&mut self, rows: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
         match self.width {
