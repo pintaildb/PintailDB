@@ -330,13 +330,33 @@ impl Binder<'_> {
             if self.rewrite_window_count_star(e) {
                 return;
             }
-            if matches!(
-                &e.kind,
-                ExprKind::Operator {
-                    op: OperatorType::Unpack,
-                    ..
+            if let ExprKind::Operator {
+                op: OperatorType::Unpack,
+                children,
+            } = &e.kind
+            {
+                // `FindStarExpression`: the child has a star or COLUMNS, and no UNPACK of its own
+                let (mut has_star, mut nested) = (false, false);
+                if let Some(child) = children.first() {
+                    // a COLUMNS argument is checked as one, so the walk stays out of it
+                    visit_expr_mut(&mut child.clone(), &mut |c| match &mut c.kind {
+                        ExprKind::Star(star) => {
+                            has_star = true;
+                            star.expr = None;
+                        }
+                        ExprKind::Operator {
+                            op: OperatorType::Unpack,
+                            ..
+                        } => nested = true,
+                        _ => {}
+                    });
                 }
-            ) {
+                if !has_star || nested {
+                    error = Some(binder_error(
+                        "UNPACK can only be used in combination with a STAR (*) expression or COLUMNS expression",
+                    ));
+                    return;
+                }
                 unpacked = true;
                 return;
             }
@@ -422,7 +442,19 @@ impl Binder<'_> {
             Err(_) if !self.options.single_arrow_lambdas && has_arrow_lambda(argument) => {
                 return Err(binder_error(super::lambda::DEPRECATED_ARROW));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // `TableFunctionBinder::BindColumnReference`: a name that is no lambda parameter
+                let name = error
+                    .message
+                    .strip_prefix("Referenced column \"")
+                    .and_then(|rest| rest.strip_suffix("\" was not found because the FROM clause is missing"));
+                if let Some(name) = name {
+                    return Err(binder_error(format!(
+                        "Failed to bind \"{name}\" - COLUMNS expression can only contain lambda parameters"
+                    )));
+                }
+                return Err(error);
+            }
         };
         if !bound.is_foldable() {
             return Err(binder_error("Unsupported expression in COLUMNS"));
@@ -456,7 +488,12 @@ impl Binder<'_> {
                 }
                 Ok((selected, Some(regex)))
             }
-            LogicalTypeId::List | LogicalTypeId::SqlNull => {
+            LogicalTypeId::List
+                if value
+                    .logical_type()
+                    .child_type()
+                    .is_some_and(|child| child.id() == LogicalTypeId::Varchar) =>
+            {
                 let items = match value.data() {
                     ValueData::List(items) => items.as_slice(),
                     _ => &[],
@@ -624,6 +661,29 @@ impl Binder<'_> {
     }
 }
 
+/// `AddChild`: the expression under an UNPACK once for each column, with the column in place
+/// of its star.
+fn unpacked(unpack: &Expr, columns: &[Expr]) -> Vec<Expr> {
+    let ExprKind::Operator { children, .. } = &unpack.kind else {
+        return Vec::new();
+    };
+    let Some(inner) = children.first() else {
+        return Vec::new();
+    };
+    columns
+        .iter()
+        .map(|column| {
+            let mut expr = inner.clone();
+            visit_expr_mut(&mut expr, &mut |e| {
+                if matches!(&e.kind, ExprKind::Star(_)) {
+                    *e = column.clone();
+                }
+            });
+            expr
+        })
+        .collect()
+}
+
 /// `ReplaceUnpackedStarExpression`: `f(*COLUMNS(*))` passes every column.
 fn replace_unpacked(expr: &mut Expr, columns: &[Expr]) -> Result<()> {
     fn is_unpack(expr: &Expr) -> bool {
@@ -660,20 +720,41 @@ fn replace_unpacked(expr: &mut Expr, columns: &[Expr]) -> Result<()> {
                 ))
             });
         }
-        ExprKind::Function(function) if function.args.iter().any(|a| is_unpack(&a.expr)) => {
+        // `ReplaceInFunction`
+        ExprKind::Function(function)
+            if function.args.iter().any(|a| is_unpack(&a.expr))
+                || function.order_by.iter().any(|o| is_unpack(&o.expr)) =>
+        {
             let mut args = Vec::new();
             for argument in std::mem::take(&mut function.args) {
                 if is_unpack(&argument.expr) {
                     args.extend(
-                        columns
-                            .iter()
-                            .map(|c| pintaildb_parser::ast::FunctionArgument::positional(c.clone())),
+                        unpacked(&argument.expr, columns)
+                            .into_iter()
+                            .map(pintaildb_parser::ast::FunctionArgument::positional),
                     );
                 } else {
                     args.push(argument);
                 }
             }
             function.args = args;
+            for order in &mut function.order_by {
+                if !is_unpack(&order.expr) {
+                    continue;
+                }
+                // an ORDER BY key has to stay one key
+                let mut keys = unpacked(&order.expr, columns);
+                if keys.len() != 1 {
+                    error.get_or_insert_with(|| {
+                        pintaildb_common::Error::new(
+                            pintaildb_common::ErrorKind::NotImplemented,
+                            "*COLUMNS(...) is not supported in the order expression",
+                        )
+                    });
+                    return;
+                }
+                order.expr = keys.remove(0);
+            }
         }
         ExprKind::Operator { children, .. } | ExprKind::Conjunction { children, .. }
             if children.iter().any(is_unpack) =>
@@ -681,7 +762,7 @@ fn replace_unpacked(expr: &mut Expr, columns: &[Expr]) -> Result<()> {
             let mut result = Vec::new();
             for child in std::mem::take(children) {
                 if is_unpack(&child) {
-                    result.extend(columns.iter().cloned());
+                    result.extend(unpacked(&child, columns));
                 } else {
                     result.push(child);
                 }

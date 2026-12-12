@@ -12,6 +12,19 @@
 
 ### SQL
 
+- Syntax errors carry a hint on a second line, found by re-parsing the statement with one token changed: `Did you
+  mean "GROUP"?` for a misspelled keyword, `Missing ","` or `Missing ")"`, `Unexpected "WHERE"` for a doubled or
+  stray token, or what was expected there (`Expected an expression`). The caret points at the token the hint is
+  about.
+- `@x` is the absolute value of `x`, as `abs(x)`.
+- `*COLUMNS(...)` and `UNPACK(expr)` repeat the expression around the star for each column (`[UNPACK(a +
+  COLUMNS(['a', 'b']))]` is `[a + a, a + b]`), and an UNPACK without a star, or inside another, is an error.
+- `FROM t AT (VERSION => ...)` fails with "Catalog type does not support time travel", or with "AT clause cannot
+  contain column names" or "... subqueries". It gave "AT clauses is not yet ported".
+- `COPY ... (FORMAT name)` of a format no COPY function has fails with "Copy Function with name ... does not
+  exist!". `CREATE TABLE ... PARTITIONED BY` / `SORTED BY` say which clause is not supported.
+- Transaction conflicts quote the table name: `attempting to insert into table "t"`.
+
 - `EXPLAIN` works in a prepared statement. It failed with "EXPLAIN statements is not yet ported" whenever it went
   through one: run with parameters, from Python's `execute()` with values or `con.sql()` with `params=`, and
   `Relation.explain()` of a relation made with `params=`.

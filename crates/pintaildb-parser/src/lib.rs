@@ -11,6 +11,7 @@ pub mod keywords;
 pub mod matcher;
 mod pool;
 pub mod sql_formatter;
+mod syntax_error;
 pub mod tokenizer;
 pub mod transformer;
 pub mod unicode;
@@ -172,8 +173,7 @@ fn parse_statements(sql: &str, options: &ParserOptions) -> Result<ParsedStatemen
             }
             _ => {
                 let position = matcher.max_position.max(end);
-                let position = missing_comma_position(&text, &tokens, pos, position);
-                return Err(syntax_error(&tokens, position));
+                return Err(syntax_error::create(&tokens, pos, position));
             }
         }
     }
@@ -313,74 +313,6 @@ fn highlight_on_this_thread(sql: &str) -> Vec<(usize, &'static str, String)> {
         .collect()
 }
 
-/// Whether the statement at the start of `text` parses up to its end.
-fn statement_parses(text: &str) -> bool {
-    let Ok(tokens) = tokenizer::tokenize(text) else {
-        return false;
-    };
-    let grammar = Grammar::pintaildb();
-    let statement = grammar.rule("Statement").expect("the grammar has a Statement rule");
-    let mut matcher = Matcher::new(grammar, &tokens);
-    matcher
-        .match_rule(statement, 0)
-        .is_some_and(|(end, _)| matches!(tokens[end].token_type, TokenType::Terminator | TokenType::EndOfInput))
-}
-
-/// `PEGSyntaxError::Create` / `FindMissingToken`: where a missing token is to be reported. A
-/// forgotten comma or closing bracket is the most common cause, so punctuation that repairs the
-/// statement at the failure keeps it there; a comma may also be missing one token earlier, when
-/// the word before the failure was taken as an alias.
-fn missing_comma_position(text: &str, tokens: &[Token], start: usize, error: usize) -> usize {
-    let Some(error_token) = tokens.get(error) else {
-        return error;
-    };
-    if error <= start || tokens[start].offset > error_token.offset {
-        return error;
-    }
-    let statement = &text[tokens[start].offset..];
-    let inserted = |at: usize, what: &str| {
-        let at = at - tokens[start].offset;
-        format!("{} {what} {}", &statement[..at], &statement[at..])
-    };
-    let error_offset = if error_token.token_type == TokenType::EndOfInput {
-        text.len()
-    } else {
-        error_token.offset
-    };
-    if [",", ")", "]", "}"]
-        .iter()
-        .any(|p| statement_parses(&inserted(error_offset, p)))
-    {
-        return error;
-    }
-    let previous = &tokens[error - 1];
-    let is_word = previous.token_type == TokenType::Identifier
-        || (previous.token_type == TokenType::Keyword && !keywords::is_keyword(&previous.text));
-    if is_word && statement_parses(&inserted(previous.offset, ",")) {
-        return error - 1;
-    }
-    error
-}
-
-/// `syntax error at or near "..."` at the furthest token the matcher reached.
-fn syntax_error(tokens: &[Token], position: usize) -> Error {
-    let message = match tokens.get(position) {
-        Some(t) if t.token_type != TokenType::EndOfInput => format!("syntax error at or near \"{}\"", t.text),
-        _ => "syntax error at end of input".to_string(),
-    };
-    let error = Error::new(ErrorKind::Parser, message);
-    // `QueryLocation(token.offset, token.length)`; at the end of input, the last token, as the end has no text
-    let at_end = tokens
-        .get(position)
-        .is_none_or(|t| t.token_type == TokenType::EndOfInput);
-    let report = if at_end && position > 0 { position - 1 } else { position };
-    match tokens.get(report.min(tokens.len().saturating_sub(1))) {
-        Some(token) if token.token_type != TokenType::EndOfInput => error.with_location(token.offset, token.text.len()),
-        Some(token) => error.with_position(token.offset),
-        None => error,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,15 +349,21 @@ mod tests {
     fn syntax_errors_match_pintaildb() {
         assert_eq!(
             parse("SELEC 1").unwrap_err().to_string(),
-            "Parser Error: syntax error at or near \"SELEC\""
+            "Parser Error: syntax error at or near \"SELEC\"\nDid you mean \"SELECT\"?"
         );
-        assert_eq!(
-            parse("SELECT 1 +").unwrap_err().to_string(),
-            "Parser Error: syntax error at end of input"
+        assert!(
+            parse("SELECT 1 +")
+                .unwrap_err()
+                .to_string()
+                .starts_with("Parser Error: syntax error at end of input\nExpected one of: ")
         );
         assert_eq!(
             parse("SELECT * FROM t WHERE").unwrap_err().to_string(),
-            "Parser Error: syntax error at end of input"
+            "Parser Error: syntax error at end of input\nExpected an expression"
+        );
+        assert_eq!(
+            parse("SELECT a b c FROM t").unwrap_err().to_string(),
+            "Parser Error: syntax error at or near \"c\"\nMissing \",\""
         );
     }
 

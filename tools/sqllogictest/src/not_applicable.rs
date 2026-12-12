@@ -44,13 +44,15 @@ const CPP_EXTENSION_REPOSITORIES: &[&str] = &[
     "test/sql/extensions/extension_repository_not_autoloaded.test",
 ];
 
-/// Expect an extension to be missing until it is autoloaded. PintailDB builds parquet, json, httpfs and the S3 and Azure secrets in.
+/// Expect an extension to be missing until it is autoloaded. PintailDB builds parquet, json, httpfs, tpch and the S3 and Azure secrets in.
 const BUILT_IN_EXTENSIONS: &[&str] = &[
     "test/extension/autoloading_copy_function_target.test",
     "test/extension/autoloading_parquet_variant_type.test",
     "test/extension/wrong_function_type.test",
     // the S3 and Azure secret types, which come with httpfs, aws and azure
     "test/sql/secrets/secret_autoloading_errors.test",
+    // tpch's dbgen, built in, runs where the test expects it to be missing
+    "test/sql/error/extension_function_error.test",
 ];
 
 /// Why the test file `path` (relative to the baseline checkout) does not apply to PintailDB, if it does not.
