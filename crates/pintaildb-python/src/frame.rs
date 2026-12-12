@@ -812,6 +812,21 @@ impl PyFrame {
             objects,
             Default::default(),
         )
+        .map_err(|error| self.locate(py, error))
+    }
+
+    /// `error`, which binding the frame's SQL raised, as the step that causes it words it; `error` itself when every
+    /// step binds.
+    fn locate(&self, py: Python<'_>, error: PyErr) -> PyErr {
+        let frame = self.frame.clone();
+        match self
+            .connection
+            .get()
+            .engine(py, Some(&self.objects), move |c| Ok(frame.diagnose(c)))
+        {
+            Ok((Ok(Some(located)), _)) => engine_error(py, &located),
+            _ => error,
+        }
     }
 
     /// Calls `method` of the frame's relation.
