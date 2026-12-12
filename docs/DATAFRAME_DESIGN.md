@@ -1,8 +1,8 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: phases 1, 2, 4 and 5 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
+Status, 2026-12-12: phases 1, 2, 4, 5 and 6 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
 `phase-536-frame-core` (`crates/pintaildb/src/frame/`), phase 4 on `phase-539-python-frames`, phase 5 on
-`phase-540-frame-operations`. Phase 3 is dropped (§14). §13–§15 list where the build differs from this draft.
+`phase-540-frame-operations`, phase 6 on `phase-541-frame-step-errors`. Phase 3 is dropped (§14). §13–§16 list where the build differs from this draft.
 
 ## 1. Goal
 
@@ -403,4 +403,17 @@ text, and frames are the typed API next to it.
 - Writers (`create_table`, `write_parquet`, `write_csv`) are in Rust; Python's go through `Relation`.
 - **Not yet:** `union` / `intersect` / `except_`, `maintain_order` for `group_by`, expression join keys, `explode`
   of several columns of unequal lengths as Polars errors on them (the engine pads with NULLs), and phase 6.
+
+## 16. Phase 6 as built
+
+§7.3 planned to map the error's location in the printed SQL back to the step that printed it. Frames build AST
+nodes with no source locations, and merged steps share one SELECT, so ranges would have been both new plumbing
+and ambiguous. Instead, on a binder, catalog, parser or invalid-input error, the frame binds its steps one at a
+time from the sources on (`Frame::diagnose`): post-order, a join's inputs first, left before right, numbered as
+written. The first step that doesn't bind gives the error, its message prefixed with ``in `step` (step N): ``,
+its kind unchanged (so Python raises the same exception class). Errors only reading rows gives (a bad cast of a
+value) keep the engine's message. The rebinding costs nothing until there is an error.
+
+Python frames run as a `Relation` of their SQL, so their errors come from binding that relation; the frame then
+asks `Frame::diagnose` on its connection, with its Python objects in scope.
 

@@ -172,6 +172,66 @@ enum Node {
     },
 }
 
+impl Node {
+    /// The frames this step reads.
+    fn inputs(&self) -> Vec<&Frame> {
+        match self {
+            Node::Query(_) => Vec::new(),
+            Node::Filter(input, _)
+            | Node::Select(input, _)
+            | Node::WithColumns(input, _)
+            | Node::Drop(input, _)
+            | Node::Rename(input, _)
+            | Node::Aggregate { input, .. }
+            | Node::Sort(input, _)
+            | Node::Slice { input, .. }
+            | Node::Unique(input, _)
+            | Node::Pivot { input, .. }
+            | Node::Unpivot { input, .. }
+            | Node::Explode(input, _)
+            | Node::FillNull(input, ..)
+            | Node::DropNulls(input, _)
+            | Node::WithRowIndex(input, ..)
+            | Node::Tail(input, _)
+            | Node::Sample { input, .. } => vec![input],
+            Node::Join { left, right, .. }
+            | Node::CrossJoin { left, right, .. }
+            | Node::AsofJoin { left, right, .. } => {
+                vec![left, right]
+            }
+            Node::Concat(frames, _) => frames.iter().collect(),
+        }
+    }
+
+    /// The name of the method that made this step.
+    fn step_name(&self) -> &'static str {
+        match self {
+            Node::Query(_) => "source",
+            Node::Filter(..) => "filter",
+            Node::Select(..) => "select",
+            Node::WithColumns(..) => "with_columns",
+            Node::Drop(..) => "drop",
+            Node::Rename(..) => "rename",
+            Node::Aggregate { .. } => "group_by().agg",
+            Node::Sort(..) => "sort",
+            Node::Slice { .. } => "slice",
+            Node::Unique(..) => "unique",
+            Node::Join { .. } => "join",
+            Node::CrossJoin { .. } => "cross_join",
+            Node::Concat(..) => "concat",
+            Node::AsofJoin { .. } => "join_asof",
+            Node::Pivot { .. } => "pivot",
+            Node::Unpivot { .. } => "unpivot",
+            Node::Explode(..) => "explode",
+            Node::FillNull(..) => "fill_null",
+            Node::DropNulls(..) => "drop_nulls",
+            Node::WithRowIndex(..) => "with_row_index",
+            Node::Tail(..) => "tail",
+            Node::Sample { .. } => "sample",
+        }
+    }
+}
+
 /// A `group_by` waiting for its aggregates.
 #[derive(Debug, Clone)]
 pub struct GroupBy {
@@ -508,14 +568,16 @@ impl Frame {
         conn.query(&format!(
             "CREATE TEMPORARY TABLE {} AS {sql}",
             ast::sql_quoted_identifier(&name)
-        ))?;
+        ))
+        .map_err(|e| self.locate(conn, e))?;
         Ok(Frame::table_in(&["temp"], &name))
     }
 
     /// Runs the query into a new table `name` of `conn` (`CREATE TABLE ... AS`).
     pub fn create_table(&self, conn: &mut Connection, name: &str) -> Result<()> {
         let sql = self.to_sql(conn)?;
-        conn.query(&format!("CREATE TABLE {} AS {sql}", ast::sql_quoted_identifier(name)))?;
+        conn.query(&format!("CREATE TABLE {} AS {sql}", ast::sql_quoted_identifier(name)))
+            .map_err(|e| self.locate(conn, e))?;
         Ok(())
     }
 
@@ -531,17 +593,57 @@ impl Frame {
 
     fn copy_to(&self, conn: &mut Connection, path: &str, format: &str) -> Result<()> {
         let sql = self.to_sql(conn)?;
-        conn.query(&format!("COPY ({sql}) TO {} (FORMAT {format})", ast::sql_string(path)))?;
+        conn.query(&format!("COPY ({sql}) TO {} (FORMAT {format})", ast::sql_string(path)))
+            .map_err(|e| self.locate(conn, e))?;
         Ok(())
     }
 
     /// The statement this frame stands for. Steps that need the columns of their input (`with_columns`, `join`)
-    /// bind it on `conn` to find them.
+    /// bind it on `conn` to find them. An error names the step it comes from ([`Frame::diagnose`]).
     pub fn to_statement(&self, conn: &mut Connection) -> Result<SelectStatement> {
+        self.lower(conn).map_err(|e| self.locate(conn, e))
+    }
+
+    fn lower(&self, conn: &mut Connection) -> Result<SelectStatement> {
         let mut lowering = Lowering { conn, next_alias: 0 };
         Ok(SelectStatement {
             node: lowering.query(self)?,
         })
+    }
+
+    /// The first step, from the sources on, that doesn't bind, with its error saying which step it is:
+    /// ``in `filter` (step 3): Binder Error: ...``. Steps are numbered in the order they were written, the steps of
+    /// a joined or concatenated frame before the join. `None` when every step binds: an error that comes only
+    /// when the rows are read (a cast of a bad value, say) belongs to no one step.
+    pub fn diagnose(&self, conn: &mut Connection) -> Option<Error> {
+        let mut step = 0;
+        self.first_failing(conn, &mut step)
+    }
+
+    fn first_failing(&self, conn: &mut Connection, step: &mut usize) -> Option<Error> {
+        for input in self.node.inputs() {
+            if let Some(error) = input.first_failing(conn, step) {
+                return Some(error);
+            }
+        }
+        *step += 1;
+        let error = match self.lower(conn) {
+            Ok(statement) => schema_of(conn, statement).err()?,
+            Err(error) => error,
+        };
+        let message = format!("in `{}` (step {step}): {}", self.node.step_name(), error.message);
+        Some(Error::new(error.kind, message))
+    }
+
+    /// `error`, which running or lowering the frame gave, as [`Frame::diagnose`] words it when it comes from a step.
+    fn locate(&self, conn: &mut Connection, error: Error) -> Error {
+        if !matches!(
+            error.kind,
+            ErrorKind::Binder | ErrorKind::Catalog | ErrorKind::InvalidInput | ErrorKind::Parser
+        ) {
+            return error;
+        }
+        self.diagnose(conn).unwrap_or(error)
     }
 
     /// The SQL this frame stands for.
@@ -553,12 +655,14 @@ impl Frame {
     pub fn collect(&self, conn: &mut Connection) -> Result<QueryResult> {
         let statement = self.to_statement(conn)?;
         conn.query_statement(Statement::Select(statement))
+            .map_err(|e| self.locate(conn, e))
     }
 
     /// Runs the query and gives its rows as Arrow record batches of up to `batch_rows` rows.
     pub fn to_arrow(&self, conn: &mut Connection, batch_rows: usize) -> Result<Vec<arrow::record_batch::RecordBatch>> {
         let statement = self.to_statement(conn)?;
         conn.query_statement_arrow(Statement::Select(statement), batch_rows)
+            .map_err(|e| self.locate(conn, e))
     }
 
     /// Runs the query and gives `on_item` its schema, then a record batch at a time while it runs.
@@ -569,12 +673,13 @@ impl Frame {
     ) -> Result<()> {
         let statement = self.to_statement(conn)?;
         conn.query_statement_arrow_stream(Statement::Select(statement), on_item)
+            .map_err(|e| self.locate(conn, e))
     }
 
     /// The names and types of the columns, found by binding the query, not running it.
     pub fn schema(&self, conn: &mut Connection) -> Result<Vec<(String, LogicalType)>> {
         let statement = self.to_statement(conn)?;
-        schema_of(conn, statement)
+        schema_of(conn, statement).map_err(|e| self.locate(conn, e))
     }
 
     /// The names of the columns, found by binding the query.
@@ -589,7 +694,7 @@ impl Frame {
             explain_type: ast::ExplainType::Standard,
             format: "default".into(),
         };
-        let result = conn.query_statement(statement)?;
+        let result = conn.query_statement(statement).map_err(|e| self.locate(conn, e))?;
         let column = result.column_count().saturating_sub(1);
         let mut out = String::new();
         for row in 0..result.row_count() {

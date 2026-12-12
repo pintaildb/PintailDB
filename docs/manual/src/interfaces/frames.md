@@ -168,3 +168,18 @@ let result = Frame::table("orders")
 
 Rust comparisons are methods (`eq`, `neq`, `lt`, `lt_eq`, `gt`, `gt_eq`), because Rust's `==` must give a `bool`.
 Arithmetic and `!`, `&`, `|` are operators.
+
+## Errors
+
+An error a step causes names that step, numbered in the order the steps were written:
+
+```text
+Binder Error: in `select` (step 3): Referenced column "pricee" not found in FROM clause!
+Candidate bindings: "price", "id"
+```
+
+The frame finds the step by binding its steps from the source on, which it does only after an error. The steps of
+a joined or concatenated frame come before the join. An error found only while reading rows (a value that won't
+cast, say) belongs to no one step and is reported as the engine gives it. In Rust, `Frame::diagnose(&mut conn)`
+gives the first step that doesn't bind, if any.
+

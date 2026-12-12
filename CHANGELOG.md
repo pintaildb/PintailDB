@@ -4,6 +4,8 @@
 
 ### Rust API
 
+- `pintaildb::frame`: errors name the frame step that causes them (``in `filter` (step 2): ...``), and
+  `Frame::diagnose` gives the first step that doesn't bind.
 - `pintaildb::frame`: windows (`Expr::over`, `over_ordered`, `rank`, `dense_rank`, `row_number`, `shift`, `diff`,
   the cumulative functions, `forward_fill`, `backward_fill`), `Expr::str()` / `dt()` / `list()`, selectors
   (`frame::selectors`), and `Frame::join_asof`, `pivot`, `unpivot`, `explode`, `fill_null`, `drop_nulls`,
@@ -135,6 +137,8 @@
 
 ### Python
 
+- A frame's errors name the step that causes them: ``Binder Error: in `select` (step 3): Referenced column
+  "pricee" not found``.
 - Frames, more operations: windows (`col("price").sum().over("region")`, `over(order_by=...)`, `rank`,
   `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`, `forward_fill` /
   `backward_fill`); the `Expr.str`, `Expr.dt` and `Expr.list` namespaces; `pintaildb.selectors` (`numeric()`,

@@ -425,3 +425,66 @@ fn cache_and_writers() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn errors_name_their_step() {
+    let mut conn = connection();
+    let frame = Frame::table("orders")
+        .filter(col("price").gt(lit(1)))
+        .with_columns([(col("qty") * lit(2)).alias("double")])
+        .select(["id", "pricee"])
+        .sort(["id"]);
+    let err = frame.collect(&mut conn).unwrap_err();
+    assert_eq!(err.kind, pintaildb::ErrorKind::Binder);
+    assert!(err.message.starts_with("in `select` (step 4): "), "{}", err.message);
+    assert!(err.message.contains("pricee"), "{}", err.message);
+    // the same from every way of running it
+    let schema = frame.schema(&mut conn).unwrap_err();
+    assert!(schema.message.starts_with("in `select` (step 4)"), "{}", schema.message);
+    assert!(
+        frame.to_sql(&mut conn).is_ok(),
+        "printing binds nothing that fails here"
+    );
+    // a missing table is the source, step 1
+    let missing = Frame::table("nope")
+        .filter(col("a").gt(lit(1)))
+        .collect(&mut conn)
+        .unwrap_err();
+    assert!(
+        missing.message.starts_with("in `source` (step 1): "),
+        "{}",
+        missing.message
+    );
+    assert_eq!(missing.kind, pintaildb::ErrorKind::Catalog);
+    // a step that needs its input's columns while lowering
+    let unnamed = Frame::table("orders").with_columns([lit(1) + lit(2)]).select(["id"]);
+    let ok = unnamed.collect(&mut conn);
+    assert!(ok.is_ok(), "a constant is named literal");
+    // the right side of a join is numbered before the join
+    let bad_right = Frame::table("regions").filter(col("nam").eq(lit("x")));
+    let joined = Frame::table("orders").filter(col("id").gt(lit(0))).join(
+        &bad_right,
+        &["region"],
+        &["region"],
+        pintaildb::frame::JoinHow::Inner,
+    );
+    let err = joined.collect(&mut conn).unwrap_err();
+    assert!(err.message.starts_with("in `filter` (step 4): "), "{}", err.message);
+    // an error in a step's own arguments
+    let err = Frame::table("orders")
+        .join(
+            &Frame::table("regions"),
+            &["region"],
+            &[],
+            pintaildb::frame::JoinHow::Inner,
+        )
+        .collect(&mut conn)
+        .unwrap_err();
+    assert!(err.message.starts_with("in `join` (step 3): "), "{}", err.message);
+    // an error found only while reading rows names no step
+    let cast = Frame::table("orders")
+        .select([col("note").cast(pintaildb::LogicalType::new(pintaildb::LogicalTypeId::Integer))]);
+    let err = cast.collect(&mut conn).unwrap_err();
+    assert!(!err.message.starts_with("in `"), "{}", err.message);
+    assert!(cast.diagnose(&mut conn).is_none());
+}

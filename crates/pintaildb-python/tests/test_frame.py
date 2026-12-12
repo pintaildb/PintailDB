@@ -316,3 +316,16 @@ def test_join_asof_and_cache(con):
     cached = con.frame("ticks").filter(col("px") > 15).cache()
     con.execute("DELETE FROM ticks")
     assert len(cached.fetchall()) == 2
+
+
+def test_errors_name_their_step(con, orders):
+    frame = orders.filter(col("price") > 1).with_columns(double=col("qty") * 2).select("id", "pricee")
+    with pytest.raises(pintaildb.BinderException, match=r"in `select` \(step 4\): .*pricee"):
+        frame.fetchall()
+    with pytest.raises(pintaildb.BinderException, match=r"in `select` \(step 4\)"):
+        frame.columns  # noqa: B018
+    with pytest.raises(pintaildb.CatalogException, match=r"in `source` \(step 1\)"):
+        con.frame("nope").filter(col("a") > 1).to_polars()
+    regions = con.frame("regions").filter(col("nam") == "x")
+    with pytest.raises(pintaildb.BinderException, match=r"in `filter` \(step 3\)"):
+        orders.join(regions, on="region").fetchall()
