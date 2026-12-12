@@ -716,7 +716,7 @@
         title={name ? `Later cells read this result with FROM ${name} (a temporary view of its last query). Click to rename; empty takes the name away` : 'Name the result, so later cells read it with FROM name'}>{#if name}<span class="as">as</span> {name}{:else}+ name{/if}</button>
     {/if}
     {#if name && readers > 0 && cell.kind === 'rows' && cell.query}
-      <button type="button" class="readers" onclick={() => onrunreaders?.()} title="Run the cells that read {name}, and those that read them, in order">{readers === 1 ? 'Run the cell that reads it' : `Run the ${readers} cells that read it`}</button>
+      <button type="button" class="readers" onclick={() => onrunreaders?.()} title="Run the cells that read {name}, and those that read them, each after the cells it reads">{readers === 1 ? 'Run the cell that reads it' : `Run the ${readers} cells that read it`}</button>
     {/if}
     {#if formatProblem}<span class="formatted" role="status">{formatProblem}</span>{/if}
     {#if count !== null && ranAt !== null}

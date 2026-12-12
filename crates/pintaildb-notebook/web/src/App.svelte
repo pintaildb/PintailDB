@@ -25,7 +25,7 @@
   import type { RunMode } from './Editor.svelte';
   import { keepUntitled, loadUntitled, untitledOnLeave } from './untitled';
   import MarkdownCell from './MarkdownCell.svelte';
-  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, sourcesOf, store, toFile, usersOf } from './notebook';
+  import { SAVED_TOTAL_BYTES, cleanInput, cleanPath, newCell, outlineOf, paramsOf, readersOf, runOrder, sourcesOf, store, toFile, usersOf } from './notebook';
   import InputCell from './InputCell.svelte';
   import RunCell from './RunCell.svelte';
   import { reportHtml, reportMarkdown, type ReportCell, type Shown } from './report';
@@ -884,7 +884,6 @@
     await runList(cells.slice(from, to).filter((c) => c.kind === 'sql' || c.kind === 'run'));
   }
 
-  /** Runs the cells that read cell `id`'s name, and those that read them, in order. */
   // The notebook's inputs go with every run, plan and export: a cell reads them as `$name`
   setInputs(() => paramsOf(cells));
 
@@ -950,14 +949,14 @@
     if (cell.source !== value) changedAt[id] = ++clock;
     cell.source = value;
     changed();
-    const ids = new Set(usersOf(cells, id));
-    if (ids.size) runList(cells.filter((c) => ids.has(c.id)));
+    const ids = usersOf(cells, id);
+    if (ids.length) runList(runOrder(cells, ids));
   }
 
   /** Runs every cell that reads an input, and the cells that read theirs, in order. */
   function runInputUsers() {
     const ids = new Set(cells.filter((c) => c.kind === 'input').flatMap((c) => usersOf(cells, c.id)));
-    runList(cells.filter((c) => ids.has(c.id)));
+    runList(runOrder(cells, ids));
   }
 
   /** Adds an input named `name` before cell `id`, which reads `$name`. */
@@ -966,9 +965,10 @@
     addCell(Math.max(0, index), 'input', '', name);
   }
 
-  function runReaders(id: string) {
-    const ids = new Set(readersOf(cells, id));
-    runList(cells.filter((c) => ids.has(c.id)));
+  /** Runs the cells that read cell `id`'s name, and those that read theirs, each after the cells it reads; with `self`,
+   * cell `id` first. */
+  function runReaders(id: string, self = false) {
+    runList(runOrder(cells, self ? [id, ...readersOf(cells, id)] : readersOf(cells, id)));
   }
 
   /** Runs the cell named `name`, then cell `id`, which reads it. */
@@ -1006,7 +1006,7 @@
     runQueue = [];
     const next = new Set(waiting);
     waiting = [];
-    if (next.size && !failed && !stopAll && gen === generation) await runList(cells.filter((c) => next.has(c.id)));
+    if (next.size && !failed && !stopAll && gen === generation) await runList(runOrder(cells, next));
   }
 
   function stopRunning() {
@@ -1049,7 +1049,7 @@
       { id: 'add-input', label: 'Add an input cell ($name)', group: 'Cells', run: () => addCell(after(), 'input') },
       { id: 'add-run', label: 'Add a cell that runs another notebook', group: 'Cells', run: () => addCell(after(), 'run') },
       ...(staleCells.length
-        ? [{ id: 'run-stale', label: staleCells.length === 1 ? 'Run the cell that is out of date' : `Run the ${staleCells.length} cells that are out of date`, group: 'Cells', run: () => runList(staleCells) }]
+        ? [{ id: 'run-stale', label: staleCells.length === 1 ? 'Run the cell that is out of date' : `Run the ${staleCells.length} cells that are out of date`, group: 'Cells', run: () => runList(runOrder(cells, staleCells.map((c) => c.id))) }]
         : []),
       ...(cells.some((c) => c.kind === 'input')
         ? [{ id: 'run-inputs', label: 'Run the cells that read inputs', group: 'Cells', run: runInputUsers }]
@@ -1061,6 +1061,9 @@
             { id: 'run-above', label: 'Run the cells above this one', group: 'Cells', run: () => runCells(0, cells.findIndex((c) => c.id === here.id)) },
             { id: 'run-below', label: 'Run this cell and those below', group: 'Cells', run: () => runCells(cells.findIndex((c) => c.id === here.id)) },
           ]
+        : []),
+      ...(here?.kind === 'sql' && here.name && readersOf(cells, here.id).length
+        ? [{ id: 'run-readers', label: `Run this cell and the cells that read ${here.name}`, group: 'Cells', run: () => runReaders(here.id, true) }]
         : []),
       { id: 'sidebar', label: sidebarOpen ? 'Hide the sidebar' : 'Show the sidebar', group: 'View', run: toggleSidebar },
       { id: 'tables', label: dataOpen ? 'Hide the tables' : 'Show the tables', group: 'View', run: toggleData },
@@ -1630,6 +1633,9 @@
                   {/if}
                   <button type="button" role="menuitem" onclick={() => fromMenu(() => duplicateCell(cell.id))}>Duplicate</button>
                   {#if cell.kind === 'sql'}
+                    {#if cell.name && readersOf(cells, cell.id).length}
+                      <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runReaders(cell.id, true))}>Run this and the cells that read {cell.name}</button>
+                    {/if}
                     <button type="button" role="menuitem" disabled={!!runAll} onclick={() => fromMenu(() => runCells(i))}>Run this and below</button>
                     <button type="button" role="menuitem" onclick={() => fromMenu(() => refs[cell.id]?.format?.())}>Format SQL <span class="key">Shift+Alt+F</span></button>
                     <button type="button" role="menuitem" disabled={!refs[cell.id]?.hasOutput?.()} onclick={() => fromMenu(() => refs[cell.id]?.clear?.())}>Clear output</button>
