@@ -734,7 +734,18 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `lateral_nested_domain_filter`, which times out), the correlation key plan of a correlated aggregate
     (`test_correlated_aggregate_correlation_key_plan`), `TRY` of a subquery planned with HAS_ERROR
     (`test_try_subquery`)
-- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 14 failing, 92.0%)
+- [ ] 25. Joins: ASOF, positional, lateral (`sql/join`: 10 failing; phase 537)
+  - [x] `JOIN BY (TYPE single)`: bound as a SINGLE join, NULL-extending its right side, refusing more than one match
+    under `scalar_subquery_error_on_multiple_rows` and exported as `JOIN BY (TYPE SINGLE)`; a SINGLE join that does
+    not refuse keeps the last match built, as the baseline's chains give it (`antijoin`, `test_join_by`)
+  - [x] a hash join whose build side is empty gives nothing for INNER, RIGHT, SEMI, RIGHT SEMI and RIGHT ANTI without
+    evaluating the probe keys (`EmptyResultIfRHSIsEmpty`, `natural_join`)
+  - [x] a NEAREST join in a view or macro of a file before v2.0.0 is refused when it is created
+    (`JoinRef::SerializedRefType`, `nearest_storage`); a hash join logs `PhysicalHashJoin` `Finalize` with `external`
+  - [ ] what the 10 still need: `debug_force_external`, which no operator honours yet
+    (`null_safe_runtime_filter_external`); the rest compare plans: residual predicates of a hash join, the order of
+    join filters, prefix range filters (4 files), inferred MARK join groups, a FULL join of a pair-dependent CTE, the
+    runtime filter scheduling profile
 - [ ] 26. Set operations, `SAMPLE`, `RETURNING`, `WITH ORDINALITY`, `UNNEST` (`setops` 8, `sample` 7, `returning` 2, `ordinality` 0, `unnest` 2)
 - [x] 27. SQL variables: `SET VARIABLE`, `getvariable` (`sql/variables`: all 3 pass)
 - [x] 28. `EXPLAIN` / `EXPLAIN ANALYZE` and profiling (`explain` 9 of 9 pass, phase 523)
@@ -924,7 +935,7 @@ Each item gives the number of failing files in `test/` that it should fix, where
 - [ ] 38. Secrets manager: `CREATE SECRET` and related statements (`sql/secrets`: 1 failing, 14 of 17 pass, 2 skipped)
   - [x] `secret_autoloading_errors` does not apply: it expects the S3 and Azure secret types to be missing
   - [ ] `create_secret_persistence_no_client_context` needs `INSTALL x FROM '<url>'` (item 49d)
-- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 91 of 101 pass; phase 533)
+- [ ] 39. SQL export and DDL rendering (`sql/sql_export`: 92 of 101 pass; phases 533, 537)
   - [x] `EXPLAIN (SQL)` of SELECT, INSERT (with ON CONFLICT), UPDATE, DELETE, MERGE INTO, RETURNING,
     CREATE TABLE AS and COPY TO from the optimized plan; the `explain_sql` and `explain_sql_strict`
     statement verification
@@ -940,8 +951,8 @@ Each item gives the number of failing files in `test/` that it should fix, where
     `test_all_types(...)` in place of its rows; unread columns of DESCRIBE and SHOW rows pruned (`VALUES (NULL)`);
     a Parquet scan that took in `strlen` refused; a recursive CTE MATERIALIZED (or with `cte_inlining` off) runs to
     the end under a LIMIT; a USING KEY recursion runs its recursive part after an empty anchor (phase 533)
-  - [ ] the rest of `sql/sql_export` (10 failing, 2026-12-12): secure views (`secure_view_predicates`,
-    `secure_view_sql_export`), correlated subqueries (`correlated_metadata`), SINGLE joins (`join_multiplicities`),
+  - [ ] the rest of `sql/sql_export` (9 failing, 2026-12-12): secure views (`secure_view_predicates`,
+    `secure_view_sql_export`), correlated subqueries (`correlated_metadata`),
     collated aggregate states (`collated_aggregate_state`), `PARQUET_VARIANT` (`parquet_variant_type`), USING KEY
     aggregates over an expression (`recursive_payload_results`), COPY in a CTE (`write_statements`), MERGE planned
     as C++ does, a RIGHT JOIN of only the columns read (`dml_statements`), MARK join plans (`mark_strategies`)
@@ -1553,7 +1564,7 @@ Stage 2, the largest test directories
 | P5 | ✅ COPY and CSV: identifier conversion, COPY options, per-thread output, `USE_TMP_FILE` (phase 525) | 1 (+ 67) | 30 failing: 7 pass, 1 not applicable, the rest left in item 1 | L |
 | P6 | ✅ Storage: truncation after a checkpoint, constant RLE vectors, `OVERFLOW_STRINGS`, WAL entry counts (phase 531) | 9 | 29 failing: 6 pass, 23 left in item 9 | L |
 | P7 | ✅ SQL export: unary `date_part` names, table-function calls, pruned DESCRIBE rows, MATERIALIZED recursive CTEs (phase 533) | 39 | 15 failing: 5 pass, 10 left in item 39 | M |
-| P8 | Joins (ASOF, positional, lateral) and subquery edge cases | 25, 24 | 18 | M |
+| P8 | ✅ Joins: explicit SINGLE joins, empty build sides, NEAREST in old files (phase 537) | 25, 24 | 18 failing: 4 pass, 14 left in items 25 and 24 | M |
 | P9 | `ATTACH` and multi-database features, `COPY FROM DATABASE`, `EXPORT` / `IMPORT DATABASE` | 10, 6, 5 | 12 | M |
 | P10 | Parquet, JSON and VARIANT leftovers | 2, 3, 4, 8 | ~23 | M |
 | P11 | Optimizer test shapes, indexes, table functions | 14–18, 30 | ~30 | M |

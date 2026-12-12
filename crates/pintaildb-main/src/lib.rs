@@ -8436,6 +8436,11 @@ impl ClientContext {
         // without the name it keeps working when the database is attached under another one
         let mut query = (**query).clone();
         strip_view_catalog(&mut query, &self.db.name, &catalog);
+        if !info.temporary {
+            check_storable_in(&catalog, || {
+                pintaildb_core::storage::serialization::to_stored::select_statement(&query).map(drop)
+            })?;
+        }
         schema.create_view(
             &info.name.name,
             query,
@@ -8516,6 +8521,16 @@ impl ClientContext {
                     pintaildb_parser::transformer::visit_query_node_exprs_mut(body, &mut to_keyword)
                 }
             }
+        }
+        if !info.temporary {
+            use pintaildb_core::storage::serialization::to_stored;
+            let catalog = self.catalog();
+            check_storable_in(&catalog, || {
+                macros.iter().try_for_each(|function| match &function.body {
+                    pintaildb_parser::ast::MacroBody::Scalar(body) => to_stored::expression(body).map(drop),
+                    pintaildb_parser::ast::MacroBody::Table(body) => to_stored::query_node(body).map(drop),
+                })
+            })?;
         }
         schema.create_macro(
             &info.name.name,
@@ -13576,4 +13591,18 @@ fn configuring_select(statement: &Statement) -> Option<Expr> {
         .iter()
         .any(|name| call.name.name.eq_ignore_ascii_case(name));
     (plain && configuring).then(|| (**function).clone())
+}
+
+/// What a file of an older storage version can't hold is refused before it is created, as the baseline's
+/// serializer refuses it (`JoinRef::SerializedRefType` of a NEAREST join before v2.0.0).
+fn check_storable_in(catalog: &pintaildb_core::catalog::Catalog, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    match catalog.storage_version() {
+        Some(version) if version < pintaildb_common::serializer::StorageVersion::V2_0_0 => {
+            match pintaildb_core::storage::serialization::to_stored::for_version(version, check) {
+                Err(error) if error.kind == ErrorKind::Serialization => Err(error),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
 }
