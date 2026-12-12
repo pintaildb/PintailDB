@@ -1431,6 +1431,10 @@ pub struct ParquetScanState {
     virtual_needed: Option<Vec<bool>>,
     /// by column of the scan, the dictionary its last batch was read with
     dictionaries: Vec<Option<super::parquet_typed::ScannedDictionary>>,
+    /// by column of the scan, the constant it is in every chunk of the file, once made: a column of the file
+    /// nothing reads, the default of one it lacks. Copying one shares its buffers, where making one for each chunk
+    /// took a tenth of a scan that reads a few columns.
+    constants: Vec<Option<Vector>>,
 }
 
 /// `ParquetPrefetchMetrics` and `PrefetchCostModelState` of a scan: what the row groups filtered so far say of
@@ -1625,6 +1629,22 @@ impl RowMap {
             }
         }
         numbers
+    }
+
+    /// Passes over the next `count` rows, as [`Self::take`] does without their numbers.
+    fn skip(&mut self, mut count: usize) {
+        while count > 0 {
+            let Some(&(_, length)) = self.runs.get(self.at) else {
+                break;
+            };
+            let n = ((length - self.offset) as usize).min(count);
+            count -= n;
+            self.offset += n as u64;
+            if self.offset == length {
+                self.at += 1;
+                self.offset = 0;
+            }
+        }
     }
 }
 
@@ -2205,9 +2225,20 @@ fn nested_bloom_target(
 
 /// `ParquetColumnSchema::ValidateColumnMetadata` with `validate_row_count`, for the top-level columns
 /// `reads` says the scan reads: a column outside lists has one value per row of its row group.
-fn validate_column_metadata(path: &str, metadata: &ParquetMetaData, reads: impl Fn(usize) -> bool) -> Result<()> {
+fn validate_column_metadata(
+    path: &str,
+    metadata: &ParquetMetaData,
+    only: Option<usize>,
+    reads: impl Fn(usize) -> bool,
+) -> Result<()> {
     let descr = metadata.file_metadata().schema_descr();
-    for group in metadata.row_groups() {
+    // a reader of one row group checks that one, as C++ checks a row group as it starts reading it
+    // (`ColumnReader::InitializeRead`): checking them all for each took a twentieth of a scan of many row groups
+    let groups = match only {
+        Some(group) => metadata.row_groups().get(group..=group).unwrap_or_default(),
+        None => metadata.row_groups(),
+    };
+    for group in groups {
         for (leaf, chunk) in group.columns().iter().enumerate() {
             let column = descr.column(leaf);
             if !reads(descr.get_column_root_idx(leaf)) {
@@ -2360,7 +2391,7 @@ fn open_file(
         mapping.push(found);
         transforms.push(None);
     }
-    validate_column_metadata(path, builder.metadata(), |root| mapping.contains(&Some(root)))?;
+    validate_column_metadata(path, builder.metadata(), only, |root| mapping.contains(&Some(root)))?;
     let file_roots = mapping.clone();
     state.int96 = int96::Int96Columns::new(
         opened.input.clone(),
@@ -2532,6 +2563,7 @@ fn open_file(
         builder.build().map_err(|e| read_error(path, "Could not read", e))
     })?);
     state.mapping = mapping;
+    state.constants.clear();
     state.file_types = file_types;
     state.transforms = transforms;
     state.row = 0;
@@ -2693,6 +2725,23 @@ fn constant_column(ty: &LogicalType, value: &Value) -> Result<Vector> {
     Ok(column)
 }
 
+/// The constant of column `index` that `slots` keeps for the file being read, made by `make` the first time.
+fn cached_constant(
+    slots: &mut Vec<Option<Vector>>,
+    index: usize,
+    make: impl FnOnce() -> Result<Vector>,
+) -> Result<Vector> {
+    if slots.len() <= index {
+        slots.resize(index + 1, None);
+    }
+    if let Some(vector) = &slots[index] {
+        return Ok(vector.clone());
+    }
+    let vector = make()?;
+    slots[index] = Some(vector.clone());
+    Ok(vector)
+}
+
 /// Where the dictionary of column `index` of a scan is kept between batches.
 fn dictionary_slot(
     dictionaries: &mut Vec<Option<super::parquet_typed::ScannedDictionary>>,
@@ -2715,15 +2764,19 @@ fn batch_chunk(
     for (index, ty) in scan.types.iter().enumerate() {
         // a hive partition that is a column of the file as well: the path gives its values (below)
         if scan.hive_overrides.iter().any(|(column, _)| *column == index) {
-            columns.push(constant_column(ty, &Value::null(ty.clone()))?);
+            columns.push(cached_constant(&mut state.constants, index, || {
+                constant_column(ty, &Value::null(ty.clone()))
+            })?);
             continue;
         }
         let Some(column) = state.mapping[index] else {
-            let default = match &scan.schema {
-                Some(schema) => schema[index].default.clone(),
-                None => Value::null(ty.clone()),
-            };
-            columns.push(constant_column(ty, &default)?);
+            columns.push(cached_constant(&mut state.constants, index, || {
+                let default = match &scan.schema {
+                    Some(schema) => schema[index].default.clone(),
+                    None => Value::null(ty.clone()),
+                };
+                constant_column(ty, &default)
+            })?);
             continue;
         };
         let file_type = &state.file_types[index];
@@ -3089,7 +3142,32 @@ impl PhysicalParquetScan {
 
     /// The columns of a batch of a file, and the virtual ones, before the filter.
     fn batch_columns(&self, state: &mut ParquetScanState, batch: &RecordBatch, path: &str) -> Result<DataChunk> {
-        state.batch_numbers = state.row_map.as_mut().map(|map| map.take(batch.num_rows()));
+        // the file row numbers of the batch's rows, where something reads them: `file_row_number`, the row groups of
+        // the rows, or INT96 values (made for each batch, they took a twentieth of a scan of a few columns)
+        let needed = state.virtual_needed.get_or_insert_with(|| self.virtual_needed());
+        let numbered = self.scan.file_row_number
+            || state.int96.is_some()
+            || self
+                .scan
+                .virtual_columns
+                .iter()
+                .zip(needed.iter())
+                .any(|(column, &needed)| {
+                    needed
+                        && matches!(
+                            column,
+                            crate::execution::multi_file::VirtualColumn::FileRowNumber
+                                | crate::execution::multi_file::VirtualColumn::FileRowGroupNumber
+                        )
+                });
+        state.batch_numbers = match state.row_map.as_mut() {
+            Some(map) if numbered => Some(map.take(batch.num_rows())),
+            Some(map) => {
+                map.skip(batch.num_rows());
+                None
+            }
+            None => None,
+        };
         let chunk = with_utf8_validation(self.scan.utf8_validation, || {
             batch_chunk(&self.scan, state, batch, path)
         })?;

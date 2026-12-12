@@ -96,6 +96,11 @@
 
 ### Performance
 
+- Parquet scans that read a few of a file's columns do less for each chunk: the columns nothing reads and the virtual
+  columns are made once per row group, not for each chunk; the file row numbers are worked out only when something
+  reads them; and a row group's column chunks are checked as it is read, not every row group of the file each time.
+  Grouping 108 million rows of a Parquet file by one column and averaging another takes 0.25 s, where it took 0.41 s,
+  and a third less CPU time.
 - Files and queries of thousands of columns bind as fast as narrow ones. Binding looked each column's name up by
   going through all the names, copied the select list's aliases once per entry, and a Parquet scan found each
   column's statistics by going through all the file's columns. Of a Parquet file of 5000 columns and 40,000 rows,
