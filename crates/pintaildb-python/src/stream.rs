@@ -13,7 +13,7 @@ use pintaildb::arrow::compute::concat_batches;
 use pintaildb::arrow::datatypes::SchemaRef;
 use pintaildb::arrow::error::ArrowError;
 use pintaildb::arrow::record_batch::{RecordBatch, RecordBatchReader};
-use pintaildb::{Error, ErrorKind, LogicalType, StreamItem, Value};
+use pintaildb::{DataChunk, Error, ErrorKind, LogicalType, StreamItem, Value};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -155,41 +155,177 @@ impl Drop for ActiveStream {
     }
 }
 
+/// Chunks a stream turns into record batches on its own thread before it starts others to share the work: a small
+/// result doesn't pay for threads.
+const CONVERT_ALONE: usize = 4;
+
+/// Where the record batch of a chunk that a converting thread works on goes, once it is made.
+type Slot = Arc<(Mutex<Option<pintaildb::Result<RecordBatch>>>, Condvar)>;
+
+/// The chunks waiting for a converting thread, and whether the stream is done with them.
+#[derive(Default)]
+struct Work {
+    jobs: VecDeque<(DataChunk, SchemaRef, Arc<Vec<LogicalType>>, Slot)>,
+    stopped: bool,
+}
+
+/// The chunks of a streamed result as record batches, in their order. The first few are made on the stream's own
+/// thread; after them, threads of its own make them (copying a large result into Arrow on one thread took longer
+/// than the query), at most a few chunks ahead of the reader, so that one that falls behind still holds the query
+/// back.
+struct Converter<'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    work: &'env (Mutex<Work>, Condvar),
+    threads: usize,
+    /// the batches of the chunks handed out, in order
+    pending: VecDeque<Slot>,
+    alone: usize,
+}
+
+impl<'scope, 'env> Converter<'scope, 'env> {
+    fn new(scope: &'scope std::thread::Scope<'scope, 'env>, work: &'env (Mutex<Work>, Condvar)) -> Self {
+        Self {
+            scope,
+            work,
+            threads: 0,
+            pending: VecDeque::new(),
+            alone: 0,
+        }
+    }
+
+    /// Turns `chunk` into a record batch and sends it, or those before it that are made by now, to `sender`.
+    fn add(
+        &mut self,
+        mut chunk: DataChunk,
+        schema: &SchemaRef,
+        types: &Arc<Vec<LogicalType>>,
+        sender: &Channel,
+    ) -> pintaildb::Result<()> {
+        if self.threads == 0 && self.alone < CONVERT_ALONE {
+            self.alone += 1;
+            return sender.send(Message::Batch(pintaildb::chunk_batch(&mut chunk, schema, types)?));
+        }
+        if self.threads == 0 {
+            self.threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(2, 8);
+            for _ in 0..self.threads {
+                let work = self.work;
+                self.scope.spawn(move || convert_jobs(work));
+            }
+        }
+        let slot: Slot = Arc::default();
+        lock(&self.work.0)
+            .jobs
+            .push_back((chunk, schema.clone(), types.clone(), slot.clone()));
+        self.work.1.notify_one();
+        self.pending.push_back(slot);
+        // the reader takes what is made, waiting only for the oldest once enough are on their way
+        while let Some(front) = self.pending.front() {
+            let ready = lock(&front.0).is_some();
+            if !ready && self.pending.len() <= 2 * self.threads {
+                break;
+            }
+            self.send_front(sender)?;
+        }
+        Ok(())
+    }
+
+    /// Sends the batch of the oldest chunk handed out, once it is made.
+    fn send_front(&mut self, sender: &Channel) -> pintaildb::Result<()> {
+        let Some(slot) = self.pending.pop_front() else {
+            return Ok(());
+        };
+        let (made, done) = &*slot;
+        let mut made = lock(made);
+        while made.is_none() {
+            made = done.wait(made).unwrap_or_else(|p| p.into_inner());
+        }
+        let batch = made.take().expect("waited for it");
+        drop(made);
+        sender.send(Message::Batch(batch?))
+    }
+
+    /// Sends the batches of all the chunks handed out, in order.
+    fn finish(&mut self, sender: &Channel) -> pintaildb::Result<()> {
+        while !self.pending.is_empty() {
+            self.send_front(sender)?;
+        }
+        Ok(())
+    }
+}
+
+/// A converting thread of a [`Converter`]: makes the batches of the chunks it takes until the stream is done.
+fn convert_jobs(work: &(Mutex<Work>, Condvar)) {
+    loop {
+        let mut queue = lock(&work.0);
+        let job = loop {
+            if let Some(job) = queue.jobs.pop_front() {
+                break job;
+            }
+            if queue.stopped {
+                return;
+            }
+            queue = work.1.wait(queue).unwrap_or_else(|p| p.into_inner());
+        };
+        drop(queue);
+        let (mut chunk, schema, types, slot) = job;
+        let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pintaildb::chunk_batch(&mut chunk, &schema, &types)
+        }))
+        .unwrap_or_else(|panic| Err(pintaildb::panic_error(&*panic)));
+        *lock(&slot.0) = Some(batch);
+        slot.1.notify_all();
+    }
+}
+
 /// Starts `run` on a thread of its own that holds `connection` while it runs, sending its result to the channel of
 /// the stream it gives.
 pub fn start(connection: Arc<Mutex<Option<pintaildb::Connection>>>, run: Run) -> ActiveStream {
     let channel = Arc::new(Channel::default());
     let sender = channel.clone();
     let thread = std::thread::spawn(move || {
-        let mut columns: Option<(SchemaRef, Vec<LogicalType>)> = None;
-        let on_item = |item: StreamItem| match item {
-            StreamItem::Columns { names, types } => {
-                let schema: SchemaRef = Arc::new(pintaildb::arrow_schema_of(&names, &types));
-                columns = Some((schema.clone(), types.clone()));
-                sender.send(Message::Columns(names, types, schema))
-            }
-            StreamItem::Chunk(mut chunk) => {
-                let Some((schema, types)) = &columns else {
-                    return Err(Error::new(
-                        ErrorKind::Internal,
-                        "a result chunk came before its columns",
-                    ));
-                };
-                sender.send(Message::Batch(pintaildb::chunk_batch(&mut chunk, schema, types)?))
-            }
-        };
+        let work = (Mutex::new(Work::default()), Condvar::new());
         // a panic here, outside of the engine's statements, still ends the stream, or its reader would wait forever
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = lock(&connection);
-            match guard.as_mut() {
-                None => Err(Error::new(ErrorKind::Connection, "Connection already closed")),
-                Some(connection) => match &run {
-                    Run::Sql(sql) => connection.query_stream(sql, on_item),
-                    Run::Prepared(sql, values) => connection
-                        .prepare(sql)
-                        .and_then(|statement| connection.execute_stream(&statement, values, on_item)),
-                },
-            }
+            std::thread::scope(|scope| {
+                let mut converter = Converter::new(scope, &work);
+                let mut columns: Option<(SchemaRef, Arc<Vec<LogicalType>>)> = None;
+                let on_item = |item: StreamItem| match item {
+                    StreamItem::Columns { names, types } => {
+                        let schema: SchemaRef = Arc::new(pintaildb::arrow_schema_of(&names, &types));
+                        columns = Some((schema.clone(), Arc::new(types.clone())));
+                        sender.send(Message::Columns(names, types, schema))
+                    }
+                    StreamItem::Chunk(chunk) => {
+                        let Some((schema, types)) = &columns else {
+                            return Err(Error::new(
+                                ErrorKind::Internal,
+                                "a result chunk came before its columns",
+                            ));
+                        };
+                        converter.add(chunk, schema, types, &sender)
+                    }
+                };
+                let outcome = {
+                    let mut guard = lock(&connection);
+                    match guard.as_mut() {
+                        None => Err(Error::new(ErrorKind::Connection, "Connection already closed")),
+                        Some(connection) => match &run {
+                            Run::Sql(sql) => connection.query_stream(sql, on_item),
+                            Run::Prepared(sql, values) => connection
+                                .prepare(sql)
+                                .and_then(|statement| connection.execute_stream(&statement, values, on_item)),
+                        },
+                    }
+                };
+                // the batches still being made follow those sent, unless the query failed or the reader is gone
+                let outcome = outcome.and_then(|()| converter.finish(&sender));
+                let mut queue = lock(&work.0);
+                queue.stopped = true;
+                queue.jobs.clear();
+                drop(queue);
+                work.1.notify_all();
+                outcome
+            })
         }))
         .unwrap_or_else(|panic| Err(pintaildb::panic_error(&*panic)));
         // a closed channel's error is the reader's doing, not the query's

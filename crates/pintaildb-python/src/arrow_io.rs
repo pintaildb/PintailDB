@@ -5,7 +5,7 @@ use pintaildb::arrow::array::{ArrayRef, AsArray};
 use pintaildb::arrow::compute::{cast, concat_batches};
 use pintaildb::arrow::datatypes::{DataType, Decimal128Type, Float64Type, Schema, SchemaRef, TimeUnit};
 use pintaildb::arrow::error::ArrowError;
-use pintaildb::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+use pintaildb::arrow::record_batch::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader};
 use pintaildb::{DataChunk, Database, Error, ErrorKind, LogicalType, LogicalTypeId, Replacement, ReplacementScan};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -21,8 +21,20 @@ use crate::{ARROW_BATCH_ROWS, error, lock};
 /// `batches`, of `schema`, joined into batches of `rows` rows (the last may have fewer). A result is kept in
 /// batches of a chunk each; Arrow consumers do better with fewer, larger ones.
 pub fn rechunk(schema: &SchemaRef, batches: Vec<RecordBatch>, rows: usize) -> Result<Vec<RecordBatch>, ArrowError> {
+    rechunk_map(schema, batches, rows, Ok)
+}
+
+/// [`rechunk`], with `map` applied to each joined batch: on all threads, a batch each, as they don't depend on one
+/// another (copying a large result into them on one thread took longer than the query).
+fn rechunk_map(
+    schema: &SchemaRef,
+    batches: Vec<RecordBatch>,
+    rows: usize,
+    map: impl Fn(RecordBatch) -> Result<RecordBatch, ArrowError> + Sync,
+) -> Result<Vec<RecordBatch>, ArrowError> {
     let rows = rows.max(1);
-    let mut out = Vec::new();
+    // the pieces of each batch to come, cut from those there are (which shares their buffers)
+    let mut groups: Vec<Vec<RecordBatch>> = Vec::new();
     let mut pending: Vec<RecordBatch> = Vec::new();
     let mut pending_rows = 0;
     for batch in batches {
@@ -33,14 +45,42 @@ pub fn rechunk(schema: &SchemaRef, batches: Vec<RecordBatch>, rows: usize) -> Re
             pending_rows += take;
             start += take;
             if pending_rows == rows {
-                out.push(concat_batches(schema, &pending)?);
-                pending.clear();
+                groups.push(std::mem::take(&mut pending));
                 pending_rows = 0;
             }
         }
     }
-    if pending_rows > 0 || out.is_empty() {
-        out.push(concat_batches(schema, &pending)?);
+    if pending_rows > 0 || groups.is_empty() {
+        groups.push(pending);
+    }
+    let join = |group: &[RecordBatch]| -> Result<RecordBatch, ArrowError> {
+        match group {
+            [one] => map(one.clone()),
+            _ => map(concat_batches(schema, group)?),
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(groups.len());
+    if threads <= 1 {
+        return groups.iter().map(|group| join(group)).collect();
+    }
+    let parts: Vec<Result<Vec<RecordBatch>, ArrowError>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let mine = &groups[groups.len() * thread / threads..groups.len() * (thread + 1) / threads];
+                let join = &join;
+                scope.spawn(move || mine.iter().map(|group| join(group)).collect())
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(groups.len());
+    for part in parts {
+        out.extend(part?);
     }
     Ok(out)
 }
@@ -54,9 +94,12 @@ pub fn data_frame<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let (schema, batches) = py
         .detach(|| {
-            let (schema, batches) = pandas_columns(types, schema, batches)?;
-            let batches = rechunk(&schema, batches, ARROW_BATCH_ROWS)?;
-            Ok((schema, batches))
+            let pandas = pandas_schema(types, schema);
+            let batches = rechunk_map(schema, batches, ARROW_BATCH_ROWS, |batch| match &pandas {
+                Some(pandas) => pandas_batch(types, pandas, &batch),
+                None => Ok(batch),
+            })?;
+            Ok((pandas.unwrap_or_else(|| schema.clone()), batches))
         })
         .map_err(|e: ArrowError| error::raise(py, "InvalidInputException", e.to_string()))?;
     PyTable::try_new(batches, schema)?
@@ -64,63 +107,66 @@ pub fn data_frame<'py>(
         .call_method0("to_pandas")
 }
 
-/// `batches` with the columns pandas would get as Python objects in the types the C++ baseline gives them to pandas
-/// (`NumpyResultConversion`): HUGEINT, UHUGEINT and DECIMAL as doubles, and DATE as `datetime64[us]`. NumPy has no
-/// 128-bit integer and no decimal, so pyarrow makes a `decimal.Decimal` of each such value (and a `datetime.date` of
-/// each date), which takes far longer than the query. The type doesn't depend on the values, so a query gives the
-/// same dtype whatever its rows are; integers beyond 2^53 and decimals of more digits are rounded. Values inside a
-/// nested type stay as they are.
-fn pandas_columns(
-    types: &[LogicalType],
-    schema: &SchemaRef,
-    batches: Vec<RecordBatch>,
-) -> Result<(SchemaRef, Vec<RecordBatch>), ArrowError> {
-    let target = |ty: &LogicalType| match ty.id() {
+/// The schema of a result's pandas frame, if some of its columns would be Python objects in pandas: those whose
+/// types the C++ baseline gives pandas otherwise (`NumpyResultConversion`), HUGEINT, UHUGEINT and DECIMAL as doubles
+/// and DATE as `datetime64[us]`. NumPy has no 128-bit integer and no decimal, so pyarrow makes a `decimal.Decimal` of
+/// each such value (and a `datetime.date` of each date), which takes far longer than the query. The type doesn't
+/// depend on the values, so a query gives the same dtype whatever its rows are; integers beyond 2^53 and decimals of
+/// more digits are rounded. Values inside a nested type stay as they are.
+fn pandas_schema(types: &[LogicalType], schema: &SchemaRef) -> Option<SchemaRef> {
+    if types.iter().all(|ty| pandas_type(ty).is_none()) {
+        return None;
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .zip(types)
+        .map(|(field, ty)| match pandas_type(ty) {
+            Some(data_type) => Arc::new(field.as_ref().clone().with_data_type(data_type)),
+            None => field.clone(),
+        });
+    Some(Arc::new(Schema::new_with_metadata(
+        fields.collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )))
+}
+
+/// The Arrow type a column of `ty` takes for pandas, where it isn't its own ([`pandas_schema`]).
+fn pandas_type(ty: &LogicalType) -> Option<DataType> {
+    match ty.id() {
         LogicalTypeId::HugeInt | LogicalTypeId::UHugeInt | LogicalTypeId::Decimal => Some(DataType::Float64),
         LogicalTypeId::Date => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
         _ => None,
-    };
-    if types.iter().all(|ty| target(ty).is_none()) {
-        return Ok((schema.clone(), batches));
     }
-    let fields = schema.fields().iter().zip(types).map(|(field, ty)| match target(ty) {
-        Some(data_type) => Arc::new(field.as_ref().clone().with_data_type(data_type)),
-        None => field.clone(),
-    });
-    let schema = Arc::new(Schema::new_with_metadata(
-        fields.collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ));
-    let batches = batches
+}
+
+/// `batch`, of a result whose columns have the SQL types `types`, in the [`pandas_schema`] `schema`.
+fn pandas_batch(types: &[LogicalType], schema: &SchemaRef, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    let columns = batch
+        .columns()
         .iter()
-        .map(|batch| {
-            let columns = batch
-                .columns()
-                .iter()
-                .zip(types)
-                .map(|(array, ty)| -> Result<ArrayRef, ArrowError> {
-                    Ok(match ty.id() {
-                        LogicalTypeId::HugeInt => Arc::new(
-                            array
-                                .as_primitive::<Decimal128Type>()
-                                .unary::<_, Float64Type>(|v| v as f64),
-                        ),
-                        // the bits of the UHUGEINT, as a DECIMAL(38, 0)
-                        LogicalTypeId::UHugeInt => Arc::new(
-                            array
-                                .as_primitive::<Decimal128Type>()
-                                .unary::<_, Float64Type>(|v| v as u128 as f64),
-                        ),
-                        _ => match target(ty) {
-                            Some(data_type) => cast(array, &data_type)?,
-                            None => array.clone(),
-                        },
-                    })
-                });
-            RecordBatch::try_new(schema.clone(), columns.collect::<Result<_, _>>()?)
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((schema, batches))
+        .zip(types)
+        .map(|(array, ty)| -> Result<ArrayRef, ArrowError> {
+            Ok(match ty.id() {
+                LogicalTypeId::HugeInt => Arc::new(
+                    array
+                        .as_primitive::<Decimal128Type>()
+                        .unary::<_, Float64Type>(|v| v as f64),
+                ),
+                // the bits of the UHUGEINT, as a DECIMAL(38, 0)
+                LogicalTypeId::UHugeInt => Arc::new(
+                    array
+                        .as_primitive::<Decimal128Type>()
+                        .unary::<_, Float64Type>(|v| v as u128 as f64),
+                ),
+                _ => match pandas_type(ty) {
+                    Some(data_type) => cast(array, &data_type)?,
+                    None => array.clone(),
+                },
+            })
+        });
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), columns.collect::<Result<_, _>>()?, &options)
 }
 
 /// A reader over `batches`, for `pyo3-arrow` to export.

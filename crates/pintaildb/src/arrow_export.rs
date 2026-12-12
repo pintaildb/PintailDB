@@ -16,7 +16,7 @@ use arrow::array::{
     ArrowPrimitiveType, BinaryBuilder, DictionaryArray, FixedSizeListArray, PrimitiveArray, StringBuilder, UnionArray,
 };
 use arrow::buffer::ScalarBuffer;
-use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow::datatypes::{
     ArrowDictionaryKeyType, DataType, Field, FieldRef, Fields, IntervalMonthDayNano, Schema, Time64NanosecondType,
     TimeUnit, UnionFields, UnionMode,
@@ -355,9 +355,13 @@ pub fn arrow_schema_of(names: &[String], types: &[LogicalType]) -> Schema {
 pub fn record_batches(result: &QueryResult, batch_rows: usize) -> Result<Vec<RecordBatch>> {
     let schema = Arc::new(arrow_schema(result));
     let batch_rows = batch_rows.max(1);
+    let chunks = result
+        .collection
+        .chunks()
+        .map(|chunk| chunk.map(std::borrow::Cow::into_owned))
+        .collect::<Result<Vec<_>>>()?;
     let mut batches = Vec::new();
-    for chunk in result.collection.chunks() {
-        let batch = chunk_batch(&mut chunk?.into_owned(), &schema, &result.types)?;
+    for batch in chunk_batches(chunks, &schema, &result.types)? {
         let mut start = 0;
         while start < batch.num_rows() {
             let rows = batch_rows.min(batch.num_rows() - start);
@@ -386,6 +390,50 @@ pub fn chunk_batch(chunk: &mut DataChunk, schema: &SchemaRef, types: &[LogicalTy
     let options = arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows));
     RecordBatch::try_new_with_options(schema.clone(), columns, &options)
         .map_err(|e| Error::new(ErrorKind::Conversion, e.to_string()))
+}
+
+/// [`chunk_batch`] of each of `chunks`, in order: on all threads, a share of the chunks each, for more than a few
+/// (copying a large result into Arrow on one thread took longer than the query).
+pub fn chunk_batches(chunks: Vec<DataChunk>, schema: &SchemaRef, types: &[LogicalType]) -> Result<Vec<RecordBatch>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(chunks.len() / 4);
+    if threads <= 1 {
+        return chunks
+            .into_iter()
+            .map(|mut chunk| chunk_batch(&mut chunk, schema, types))
+            .collect();
+    }
+    let mut chunks = chunks;
+    let count = chunks.len();
+    // each thread's share, the chunks after it split off first
+    let mut shares: Vec<Vec<DataChunk>> = (0..threads)
+        .rev()
+        .map(|thread| chunks.split_off(count * thread / threads))
+        .collect();
+    shares.reverse();
+    let parts: Vec<Result<Vec<RecordBatch>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = shares
+            .into_iter()
+            .map(|share| {
+                scope.spawn(move || {
+                    share
+                        .into_iter()
+                        .map(|mut chunk| chunk_batch(&mut chunk, schema, types))
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    let mut batches = Vec::with_capacity(count);
+    for part in parts {
+        batches.extend(part?);
+    }
+    Ok(batches)
 }
 
 /// The first `rows` rows of `column` (of any vector type) as an array of [`arrow_type`]`(ty)`: from the typed
@@ -645,6 +693,12 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
             |i| IntervalMonthDayNano::new(i.months, i.days, i.micros.saturating_mul(1000)),
         )),
         Varchar => {
+            // the bytes of all the strings as they are, checked as UTF-8 once
+            if let Some((offsets, values, nulls)) = string_parts(column, rows)
+                && let Ok(array) = StringArray::try_new(offsets, values, nulls)
+            {
+                return Some(Arc::new(array));
+            }
             let mut builder = StringBuilder::with_capacity(rows, rows * 16);
             for row in 0..rows {
                 match column.str_at(row) {
@@ -658,6 +712,9 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
             Arc::new(builder.finish())
         }
         Blob | Bit => {
+            if let Some((offsets, values, nulls)) = string_parts(column, rows) {
+                return Some(Arc::new(BinaryArray::new(offsets, values, nulls)));
+            }
             let mut builder = BinaryBuilder::with_capacity(rows, rows * 16);
             for row in 0..rows {
                 match column.str_at(row) {
@@ -668,6 +725,30 @@ fn typed_array(column: &Vector, ty: &LogicalType, rows: usize) -> Option<ArrayRe
             Arc::new(builder.finish())
         }
         _ => return None,
+    })
+}
+
+/// The offsets, bytes and validity of the first `rows` strings of a flat VARCHAR/BLOB `column`, as an Arrow string or
+/// binary array holds them (a NULL has no bytes); `None` past the 2 GiB that 32-bit offsets reach.
+fn string_parts(column: &Vector, rows: usize) -> Option<(OffsetBuffer<i32>, Buffer, Option<NullBuffer>)> {
+    let mut values = Vec::with_capacity(rows * 16);
+    let mut offsets = Vec::with_capacity(rows + 1);
+    offsets.push(0i32);
+    let mut fits = true;
+    column.each_str(rows, |_, bytes| {
+        if let Some(bytes) = bytes {
+            values.extend_from_slice(bytes);
+        }
+        let end = i32::try_from(values.len());
+        fits &= end.is_ok();
+        offsets.push(end.unwrap_or(i32::MAX));
+    });
+    fits.then(|| {
+        (
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Buffer::from_vec(values),
+            validity(column, rows),
+        )
     })
 }
 
