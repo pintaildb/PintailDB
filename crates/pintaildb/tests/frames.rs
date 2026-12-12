@@ -42,7 +42,11 @@ fn same(conn: &mut Connection, frame: &Frame, sql: &str) {
     let actual = frame
         .collect(conn)
         .unwrap_or_else(|e| panic!("{e}\n{}", frame.to_sql(conn).unwrap_or_default()));
-    assert_eq!(rows(&actual), expected, "{}", frame.to_sql(conn).unwrap());
+    let sql_text = frame.to_sql(conn).unwrap();
+    assert_eq!(rows(&actual), expected, "{sql_text}");
+    // the SQL the frame prints gives the same rows: callers that only have text (Python) run that
+    let printed = conn.query(&sql_text).unwrap_or_else(|e| panic!("{e}\n{sql_text}"));
+    assert_eq!(rows(&printed), expected, "printed: {sql_text}");
 }
 
 #[test]

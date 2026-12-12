@@ -1,7 +1,8 @@
 # DataFrame API: design draft
 
-Status, 2026-12-12: phases 1 and 2 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
-`phase-536-frame-core` (`crates/pintaildb/src/frame/`). §13 lists where phase 2 differs from this draft.
+Status, 2026-12-12: phases 1, 2 and 4 (§10) are built: phase 1 on `phase-535-statement-api`, phase 2 on
+`phase-536-frame-core` (`crates/pintaildb/src/frame/`), phase 4 on `phase-539-python-frames`. Phase 3 is dropped
+(§14). §13 and §14 list where the build differs from this draft.
 
 ## 1. Goal
 
@@ -258,6 +259,8 @@ what `Relation` gives now.
 
 ## 8. Relation and Frame
 
+*Dropped: see §14. `Relation` stays SQL text.*
+
 The two APIs stay, with one implementation:
 
 - `Relation` keeps its methods and string arguments; inside, it becomes a `Frame` whose expressions
@@ -351,4 +354,30 @@ Where phase 2 differs from the sections above:
   aggregate selects from it, and the optimizer gives the same plan.
 - **Not yet:** `write_parquet` / `create_table` and the other writers of §7.2, `cache()`, window expressions,
   selectors beyond `all()` / `exclude()` (phase 5), and error mapping to steps (phase 6).
+
+## 14. Phases 3 and 4
+
+**Phase 3 (Relation on Frame) is dropped** (decided 2026-12-12). The Rust `Relation`'s only real user is the Python
+package, which builds its own SQL around `relation.sql()` (joins with aliases, COPY, CREATE, EXPLAIN, `len`) and runs
+`?` parameters by position. Rebuilding `Relation` on `Frame` would have meant printing parsed SQL back out for
+Python to parse again, and a parser option to renumber `?` so that two relations with parameters still combine;
+the string building would mostly have moved into Python, not gone. `Relation` stays the DuckDB-style API over SQL
+text, and frames are the typed API next to it.
+
+**Phase 4 (Python) as built:**
+- `crates/pintaildb-python/src/frame.rs`: `Frame`, `Expr`, `GroupBy`, `When` / `Then`, and `col`, `lit`, `when`,
+  `len`, `all`, `exclude`, `call`, `sql_expr`, `concat`. Expressions take Python values next to them as constants
+  (`col("a") == "x"`, `2 * col("a")`); where a column goes, a string is a column name.
+- **A Python frame runs as a `Relation` of its SQL.** It lowers on its connection (inside `engine`, so the Python
+  objects it reads are in scope), and its outputs call the relation's: `collect()` / `to_arrow()` give a pyarrow
+  Table, `to_pandas()`, `to_polars()`, `fetchall()`, `show()`, `write_parquet()`, `write_csv()`,
+  `__arrow_c_stream__`, and `relation()` for the rest. So the frame's SQL goes through its printed text: the Rust
+  frame tests run both the parsed statement and the printed SQL, which caught GROUP BY not printing until
+  `grouping_sets` was filled in.
+- Steps don't bind when built (§9): `columns`, `schema`, `sql()` and the outputs do.
+- The module is `pintaildb.frames`, not `pintaildb.frame`: the module-level function `pintaildb.frame(source)` would
+  hide a submodule of that name from `import pintaildb.frame`.
+- `col`, `lit`, `when` and `concat` are also in `pintaildb`; `len` and `all` only in `pintaildb.frames`, so that
+  `from pintaildb import *` doesn't hide Python's built-ins.
+- A `Relation` with `params=` values can't become a frame (`NotSupportedError`): a frame carries no values.
 
