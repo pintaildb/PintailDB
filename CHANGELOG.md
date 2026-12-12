@@ -10,6 +10,13 @@
   counterparts do. `Connection::parse` and `Connection::parse_expression` parse with the session's settings
   (`integer_division`, `preserve_identifier_case`, ...); `pintaildb_parser::parse_expression` parses one
   select-list expression. These are the base of the DataFrame API (`docs/DATAFRAME_DESIGN.md`).
+- `pintaildb::frame`: queries as method chains over typed expressions, as in Polars. `Frame::table`, `scan_parquet`,
+  `scan_csv`, `scan_json`, `sql` and `values` start one; `filter`, `select`, `with_columns`, `drop`, `rename`,
+  `group_by(...).agg(...)`, `sort`, `limit`/`slice`, `unique`, `join` (inner, left, right, full, semi, anti),
+  `cross_join` and `concat` (vertical, diagonal) build on it; `collect`, `to_arrow`, `stream_arrow`, `schema`,
+  `explain` and `to_sql` run or show it. Expressions are `col`, `lit`, `when(...).then(...).otherwise(...)`,
+  operators (`+ - * / % ! & |`), comparisons, casts, aggregates and `call(name, args)` for any function. A frame
+  turns into the same statement SQL parses to, so it is planned and optimized as that SQL is.
 
 ### SQL export and recursive CTEs
 
