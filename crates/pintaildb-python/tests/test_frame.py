@@ -193,3 +193,126 @@ def test_errors(con, orders):
         orders.select(3.5)
     with pytest.raises(pintaildb.InvalidInputException):
         concat([orders, pintaildb.connect().frame("x")])
+
+
+# Phase 5: windows, namespaces, selectors and the other operations
+
+
+def test_windows(con, orders):
+    frame = orders.select(
+        "id",
+        total=col("price").sum().over("region"),
+        off=col("price") - col("price").mean().over("region"),
+        rn=frames.row_number().over("region", order_by="id", descending=True),
+        r=col("qty").rank("dense").over("region"),
+        o=col("price").rank("ordinal", descending=True),
+        prev=col("price").shift().over(order_by="id"),
+        delta=col("price").diff().over(order_by="id"),
+        running=col("qty").cum_sum().over("region", order_by="id"),
+        ffill=col("note").forward_fill().over(order_by="id"),
+    ).sort("id")
+    assert frame.fetchall() == rows(
+        con,
+        "SELECT id, sum(price) OVER (PARTITION BY region), price - avg(price) OVER (PARTITION BY region), "
+        "row_number() OVER (PARTITION BY region ORDER BY id DESC), "
+        "dense_rank() OVER (PARTITION BY region ORDER BY qty NULLS LAST), "
+        "row_number() OVER (ORDER BY price DESC NULLS LAST), lag(price) OVER (ORDER BY id), "
+        "price - lag(price) OVER (ORDER BY id), "
+        "sum(qty) OVER (PARTITION BY region ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+        "last_value(note IGNORE NULLS) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) "
+        "FROM orders ORDER BY id",
+    )
+    assert orders.select(col("price").max().over("region")).columns == ["price"]
+    assert orders.with_columns(col("price").rank("ordinal")).columns == ["id", "region", "price", "qty", "note"]
+    with pytest.raises(ValueError, match="rank method"):
+        col("a").rank("average")
+
+
+def test_namespaces(con):
+    con.execute(
+        "CREATE TABLE things AS SELECT * FROM (VALUES (1, 'Ab c', [1, 2, 3], DATE '2024-03-15'), "
+        "(2, ' x ', [], DATE '2023-12-31')) v(id, s, l, d)"
+    )
+    frame = con.frame("things").select(
+        "id",
+        col("s").str.to_uppercase(),
+        n=col("s").str.len_chars(),
+        b=col("s").str.contains("b", literal=True),
+        t=col("s").str.strip_chars(),
+        r=col("s").str.replace_all(" ", "_", literal=True),
+        first=col("l").list.first(),
+        total=col("l").list.sum(),
+        y=col("d").dt.year(),
+        m=col("d").dt.truncate("month"),
+        text=col("d").dt.to_string("%d.%m"),
+    ).sort("id")
+    assert frame.columns[1] == "s"
+    assert frame.fetchall() == rows(
+        con,
+        "SELECT id, upper(s), length(s), contains(s, 'b'), trim(s), replace(s, ' ', '_'), l[1], list_sum(l), "
+        "year(d), date_trunc('month', d), strftime(d, '%d.%m') FROM things ORDER BY id",
+    )
+
+
+def test_selectors(con, orders):
+    import pintaildb.selectors as cs
+
+    assert orders.select(cs.numeric()).columns == ["id", "region", "price", "qty"]
+    assert orders.select(cs.string() | cs.by_name("id")).columns == ["id", "note"]
+    assert orders.select(cs.all() - cs.numeric()).columns == ["note"]
+    assert orders.select(~cs.integer()).columns == ["price", "note"]
+    assert orders.select(cs.starts_with("pr", "qt") & cs.float()).columns == ["price"]
+    assert orders.select(cs.matches("^(id|qty)$")).columns == ["id", "qty"]
+    sums = orders.group_by("region").agg(cs.by_name("price", "qty").sum()).sort("region")
+    assert sums.fetchall() == rows(con, "SELECT region, sum(price), sum(qty) FROM orders GROUP BY region ORDER BY 1")
+    doubled = orders.with_columns(cs.numeric() * 2).sort("id")
+    assert doubled.columns == ["id", "region", "price", "qty", "note"]
+    assert doubled.fetchall()[1] == (2, 2, 3.0, 2, "o1")
+    upper = orders.with_columns(cs.string().str.to_uppercase()).filter(col("id") == 1)
+    assert upper.fetchall() == [(1, 1, 1.5, 1, "O1")]
+    with pytest.raises(pintaildb.InvalidInputException, match="selector"):
+        orders.filter(cs.numeric() > 0).fetchall()
+    with pytest.raises(pintaildb.BinderException, match="nope"):
+        orders.select(cs.by_name("nope")).fetchall()
+
+
+def test_pivot_unpivot_explode(con, orders):
+    wide = orders.pivot("region", index="qty", values="price", aggregate_function="sum").sort("qty")
+    assert wide.columns == ["qty", "0", "1", "2"]
+    assert wide.fetchall() == rows(
+        con, "SELECT * FROM (PIVOT (SELECT qty, region, price FROM orders) ON region USING sum(price) GROUP BY qty) ORDER BY qty"
+    )
+    long = orders.select("id", "region", "qty").unpivot(index="id").sort("id", "variable")
+    assert long.columns == ["id", "variable", "value"]
+    assert long.fetchall()[:2] == [(0, "qty", 0), (0, "region", 0)]
+    con.execute("CREATE TABLE lists AS SELECT * FROM (VALUES (1, [1, 2]), (2, [3])) v(id, l)")
+    assert con.frame("lists").explode("l").sort("id", "l").fetchall() == [(1, 1), (1, 2), (2, 3)]
+
+
+def test_nulls_index_tail_sample(con, orders):
+    assert orders.fill_null("-").filter(col("id") == 0).fetchall() == [(0, 0, 0.0, 0, "-")]
+    assert len(orders.drop_nulls().fetchall()) == 9
+    assert len(orders.drop_nulls(subset="id").fetchall()) == 12
+    indexed = orders.filter(col("qty") == 1).with_row_index("n", offset=1)
+    assert indexed.columns[:2] == ["n", "id"]
+    assert sorted(r[0] for r in indexed.fetchall()) == [1, 2, 3]
+    assert orders.sort("id").tail(2).fetchall() == rows(con, "SELECT * FROM orders ORDER BY id LIMIT 2 OFFSET 10")
+    assert len(orders.sample(4, seed=1).fetchall()) == 4
+    assert len(orders.sample(fraction=1.0, seed=1).fetchall()) == 12
+    with pytest.raises(ValueError):
+        orders.sample()
+
+
+def test_join_asof_and_cache(con):
+    con.execute(
+        "CREATE TABLE ticks AS SELECT * FROM (VALUES (1, 'a', 10), (5, 'a', 20), (3, 'b', 30)) v(t, k, px);"
+        "CREATE TABLE quotes AS SELECT * FROM (VALUES (0, 'a', 1.0), (4, 'a', 2.0), (2, 'b', 3.0)) v(t, k, bid)"
+    )
+    joined = con.frame("ticks").join_asof(con.frame("quotes"), on="t", by="k").sort("t")
+    assert joined.columns == ["t", "k", "px", "bid"]
+    assert joined.fetchall() == [(1, "a", 10, 1.0), (3, "b", 30, 3.0), (5, "a", 20, 2.0)]
+    forward = con.frame("ticks").join_asof(con.frame("quotes"), on="t", by="k", strategy="forward").sort("t")
+    assert forward.fetchall() == [(1, "a", 10, 2.0), (3, "b", 30, None), (5, "a", 20, None)]
+    cached = con.frame("ticks").filter(col("px") > 15).cache()
+    con.execute("DELETE FROM ticks")
+    assert len(cached.fetchall()) == 2

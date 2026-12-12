@@ -33,6 +33,7 @@ from pintaildb._pintaildb import (
     exclude as exclude,
     len as len,  # noqa: A004
     lit as lit,
+    row_number as row_number,
     sql_expr as sql_expr,
     when as when,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "exclude",
     "len",
     "lit",
+    "row_number",
     "sql_expr",
     "when",
 ]

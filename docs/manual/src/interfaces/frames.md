@@ -50,9 +50,23 @@ columns used are read, and so on. `sql()` shows that SQL and `explain()` the pla
 | `unique(subset=None)` | distinct rows, or one row per distinct value of `subset` |
 | `join(other, on=..., how=...)` | `how` is `inner`, `left`, `right`, `full`, `semi`, `anti` or `cross`; `left_on` / `right_on` for keys of different names |
 | `concat([frames], how=...)` | rows one after the other: `vertical` matches columns by position, `diagonal` by name |
+| `join_asof(other, on=..., by=..., strategy=...)` | each row with the row of `other` whose key is nearest at or before it (`backward`) or at or after it (`forward`), among rows of the same `by` values |
+| `pivot(on, index=..., values=..., aggregate_function=...)` | one row per `index`, one column per distinct value of `on` |
+| `unpivot(on=None, index=..., variable_name=..., value_name=...)` | wide to long: a row per row and column of `on` (every column but `index` when not given) |
+| `explode(column, ...)` | a row per element of these list columns |
+| `fill_null(value, subset=None)` | nulls replaced by `value`, in `subset` or in every column whose type the value fits |
+| `drop_nulls(subset=None)` | the rows with no null in `subset`, or in any column |
+| `with_row_index(name="index", offset=0)` | a first column numbering the rows |
+| `tail(n)` | the last rows |
+| `sample(n)`, `sample(fraction=...)`, `seed=` | a random sample of the rows |
+| `cache()` | runs the query once into a temporary table; frames built on the result read that table |
 
 A join keeps the left side's columns, then the right side's without its keys (`full` keeps them). A right column
 whose name the left has gets the suffix `_right` (`suffix=` changes it).
+
+`pivot` reads the distinct values of `on` when the frame becomes SQL, as Polars' pivot does: its columns are those
+values (`{value}_{column}` with more than one `values` column), and the query is `agg(v) FILTER (WHERE on = value)`
+for each.
 
 ## Expressions
 
@@ -71,6 +85,37 @@ whose name the left has gets the suffix `_right` (`suffix=` changes it).
 | `all()`, `exclude("a", ...)` | `*`, `* EXCLUDE (...)` |
 | `call("levenshtein", col("a"), col("b"))` | any function by name, including extension functions and your own |
 | `sql_expr("price * qty")` | an expression written as SQL |
+| `e.over("region")`, `e.over("region", order_by="day")` | the aggregate or window function per partition, every row kept (`OVER (PARTITION BY ... ORDER BY ...)`) |
+| `e.rank("min" \| "dense" \| "ordinal", descending=...)`, `row_number()` | ranks (`rank()`, `dense_rank()`, `row_number()`) |
+| `e.shift(n)`, `e.diff(n)` | the value `n` rows before (`lag`; `lead` when `n` is negative), and the change from it |
+| `e.cum_sum()`, `cum_count`, `cum_min`, `cum_max` | running totals (`... OVER (ROWS UNBOUNDED PRECEDING)`) |
+| `e.forward_fill()`, `e.backward_fill()` | the last (next) value that isn't null (`last_value(... IGNORE NULLS)`) |
+| `e.str.to_uppercase()`, `len_chars`, `contains`, `replace_all`, `slice`, `split`, `strip_chars`, `to_date`, ... | string functions |
+| `e.dt.year()`, `month`, `day`, `weekday`, `hour`, `truncate("month")`, `strftime(...)`, `date`, ... | date and time functions |
+| `e.list.len()`, `get(i)`, `first`, `last`, `contains(x)`, `sum`, `sort`, `unique`, `join(sep)`, ... | list functions |
+
+The window functions (`shift`, the cumulative ones, the fills) follow the row order of `over(order_by=...)`: give
+one, as rows have no order of their own. In Rust, `over_ordered(partition_by, order_by)` takes it, and the
+namespaces are methods: `col("s").str().to_uppercase()`.
+
+### Selectors
+
+A selector picks columns by name or type when the frame runs, as `polars.selectors` does. It stands where
+columns are listed: in `select`, `with_columns` and `agg`.
+
+```python
+import pintaildb.selectors as cs
+
+frame.select(cs.numeric())                         # the numeric columns
+frame.group_by("region").agg(cs.numeric().sum())   # each summed, named after its column
+frame.with_columns(cs.string().str.to_uppercase())
+frame.select(cs.all() - cs.by_name("id"))
+```
+
+The selectors are `all`, `by_name`, `matches` (a regular expression), `starts_with`, `ends_with`, `contains`,
+`numeric`, `integer`, `float`, `string`, `temporal` and `boolean`. `|`, `&`, `-` and `~` combine them; with an
+expression or a value, those operators and the others act on each picked column. In Rust they are in
+`pintaildb::frame::selectors`, and `numeric().expr().sum()` gives the expression.
 
 In Python a plain value next to an expression is a constant: `col("a") == "x"` compares with the text `x`, and
 `2 * col("a")` works. Where a column goes (`select`, `sort`, `group_by`), a string is a column name.
@@ -102,6 +147,8 @@ An expression is named after the column it starts from, as in Polars: `col("pric
 
 A frame also hands its rows to anything that reads the Arrow stream interface: `pl.DataFrame(frame)` and
 `pa.table(frame)` work.
+
+In Rust, `write_parquet`, `write_csv` and `create_table` write the rows out too.
 
 In Rust the frame holds no connection: pass one to `collect(&mut conn)`, `to_arrow`, `stream_arrow`, `schema`,
 `explain` and `to_sql`.

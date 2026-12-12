@@ -4,6 +4,10 @@
 
 ### Rust API
 
+- `pintaildb::frame`: windows (`Expr::over`, `over_ordered`, `rank`, `dense_rank`, `row_number`, `shift`, `diff`,
+  the cumulative functions, `forward_fill`, `backward_fill`), `Expr::str()` / `dt()` / `list()`, selectors
+  (`frame::selectors`), and `Frame::join_asof`, `pivot`, `unpivot`, `explode`, `fill_null`, `drop_nulls`,
+  `with_row_index`, `tail`, `sample`, `cache`, `create_table`, `write_parquet` and `write_csv`.
 - `Connection::query_statement` runs a statement already parsed or built from parts (`pintaildb::ast`), as running its
   text would; `prepare_parsed` prepares one, which gives the names and types of its result without running it, and
   `query_statement_arrow`, `query_statement_stream` and `query_statement_arrow_stream` give its rows as their text
@@ -131,6 +135,11 @@
 
 ### Python
 
+- Frames, more operations: windows (`col("price").sum().over("region")`, `over(order_by=...)`, `rank`,
+  `row_number`, `shift`, `diff`, `cum_sum` / `cum_count` / `cum_min` / `cum_max`, `forward_fill` /
+  `backward_fill`); the `Expr.str`, `Expr.dt` and `Expr.list` namespaces; `pintaildb.selectors` (`numeric()`,
+  `string()`, `by_name()`, `matches()`, ..., combined with `|`, `&`, `-`, `~`); and the frame steps `pivot`,
+  `unpivot`, `explode`, `fill_null`, `drop_nulls`, `with_row_index`, `tail`, `sample`, `join_asof` and `cache`.
 - Frames: `con.frame(...)` (a table, a Relation or a pandas / Polars / pyarrow frame), `con.scan_parquet`,
   `scan_csv` and `scan_json` start a query written as a method chain over typed expressions, as in Polars:
   `filter(col("price") > 3)`, `select`, `with_columns(total=col("price") * col("qty"))`, `drop`, `rename`,

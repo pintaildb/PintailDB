@@ -1397,7 +1397,8 @@ fn setting_literal(value: &Bound<'_, PyAny>) -> PyResult<String> {
 mod _pintaildb {
     #[pymodule_export]
     use super::frame::{
-        PyExpr, PyFrame, PyGroupBy, PyThen, PyWhen, all, call, col, concat, exclude, len, lit, sql_expr, when,
+        _selector, PyDtNamespace, PyExpr, PyFrame, PyGroupBy, PyListNamespace, PySelector, PyStrNamespace, PyThen,
+        PyWhen, all, call, col, concat, exclude, len, lit, row_number, sql_expr, when,
     };
     #[pymodule_export]
     use super::notebook::{PyNotebook, notebook_main, open_notebook};
